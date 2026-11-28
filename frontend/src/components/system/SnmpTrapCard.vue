@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
- * SNMP Trap 接收配置卡片：
- * 启用开关 / 监听地址与端口 / 冷却窗口 / v1/v2c 团体名 /
- * v3 USM 用户表（协议下拉 + 密码掩码 *** 沿用规则 + 逐行校验）。
+ * SNMP Trap 接收配置卡片：启用开关 / 监听地址与端口 / 冷却窗口 /
+ * 接收通道表（v1/v2c 团体名与 v3 USM 用户合并展示，版本列区分）。
+ * 通道的新增/编辑走 SnmpTrapChannelModal 弹窗，统一落库由"保存"承担。
  * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
  */
 import { computed, ref, watch } from "vue";
@@ -12,15 +12,18 @@ import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import SystemSectionCard from "./SystemSectionCard.vue";
-
-/** GET 配置中的 trap 段 USM 用户行（历史数据字段可能缺省） */
-interface TrapUserConfig {
-  username?: string | null;
-  auth_protocol?: string | null;
-  auth_password?: string | null;
-  priv_protocol?: string | null;
-  priv_password?: string | null;
-}
+import SnmpTrapChannelModal from "./SnmpTrapChannelModal.vue";
+import {
+  AUTH_PROTOCOLS,
+  PRIV_PROTOCOLS,
+  SNMP_TRAP_PASSWORD_MASK,
+  type TrapChannelDraft,
+  type TrapChannelKind,
+  type TrapChannelResult,
+  type TrapUserConfig,
+  type TrapUserPayload,
+  type TrapUserRow
+} from "./snmpTrap";
 
 /** trap 段配置（GET /api/system/config 的 snmp.trap 段，后端未生成 ts-rs 类型） */
 interface TrapSection {
@@ -47,24 +50,16 @@ interface SnmpConfigPayload {
   snmp?: SnmpConfigSection | null;
 }
 
-/** PUT 提交的 trap USM 用户行 */
-interface TrapUserPayload {
-  username: string;
-  auth_protocol: string;
-  auth_password: string;
-  priv_protocol: string;
-  priv_password: string;
-}
-
-/** USM 用户表单行：hasValue 标记后端已配置密码（回传 ***），输入框保持留空 */
-interface TrapUserRow {
-  username: string;
-  auth_protocol: string;
-  auth_password: string;
-  authHasValue: boolean;
-  priv_protocol: string;
-  priv_password: string;
-  privHasValue: boolean;
+/** 接收通道表行：community 行仅密码列承载团体名，其余列留空 */
+interface ChannelRow {
+  kind: TrapChannelKind;
+  index: number;
+  version: string;
+  name: string;
+  authProtocol: string;
+  authPassword: string;
+  privProtocol: string;
+  privPassword: string;
 }
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
@@ -73,12 +68,6 @@ const { t } = useI18n();
 const queryClient = useQueryClient();
 
 const readonly = isSectionReadonly("system");
-
-// 与后端一致的密码掩码：*** 表示沿用磁盘上已保存的密码
-const SNMP_TRAP_PASSWORD_MASK = "***";
-// 后端 trap.rs 接受的协议取值（认证 / 加密），与设备 SNMP 弹窗的取值集不同
-const AUTH_PROTOCOLS = ["md5", "sha", "sha224", "sha256", "sha384", "sha512"];
-const PRIV_PROTOCOLS = ["des", "3des", "aes128", "aes192", "aes256"];
 
 const configQuery = useQuery({
   queryKey: ["system-config"],
@@ -99,7 +88,7 @@ const trapEnabled = ref(false);
 const bindHost = ref("0.0.0.0");
 const bindPort = ref("162");
 const cooldown = ref("30");
-const communities = ref("");
+const communities = ref<string[]>([]);
 const trapUsers = ref<TrapUserRow[]>([]);
 
 // 存量协议值大小写归一（后端解析大小写不敏感）；无法识别的取值回落为不启用
@@ -138,17 +127,128 @@ watch(
     bindHost.value = trap.bind_addr || "0.0.0.0";
     bindPort.value = String(trap.port ?? 162);
     cooldown.value = String(trap.cooldown_secs ?? 30);
-    communities.value = (trap.communities || []).join(", ");
+    communities.value = [...(trap.communities || [])];
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
   }
 );
 
-function addUser(): void {
-  trapUsers.value.push(buildRow(null));
+// 合并展示：先列 v1/v2c 团体名，再列 v3 用户
+const channelRows = computed<ChannelRow[]>(() => [
+  ...communities.value.map((community, index) => ({
+    kind: "community" as const,
+    index,
+    version: t("snmp_trap.version_v1v2c"),
+    name: "",
+    authProtocol: "",
+    authPassword: community,
+    privProtocol: "",
+    privPassword: ""
+  })),
+  ...trapUsers.value.map((user, index) => ({
+    kind: "user" as const,
+    index,
+    version: t("snmp_trap.version_v3"),
+    name: user.username,
+    authProtocol: user.auth_protocol ? user.auth_protocol.toUpperCase() : "",
+    authPassword: user.authHasValue ? SNMP_TRAP_PASSWORD_MASK : "",
+    privProtocol: user.priv_protocol ? user.priv_protocol.toUpperCase() : "",
+    privPassword: user.privHasValue ? SNMP_TRAP_PASSWORD_MASK : ""
+  }))
+]);
+
+// 新增/编辑弹窗：index = -1 表示新增，>=0 表示编辑对应通道
+const channelModal = ref<{ kind: TrapChannelKind; index: number } | null>(null);
+
+function openAddChannel(kind: TrapChannelKind): void {
+  channelModal.value = { kind, index: -1 };
 }
 
-function removeRow(index: number): void {
-  trapUsers.value.splice(index, 1);
+function openEditChannel(row: ChannelRow): void {
+  channelModal.value = { kind: row.kind, index: row.index };
+}
+
+const channelDraft = computed<TrapChannelDraft | null>(() => {
+  const state = channelModal.value;
+  if (!state || state.index < 0) {
+    return null;
+  }
+  if (state.kind === "community") {
+    return {
+      name: communities.value[state.index] ?? "",
+      auth_protocol: "",
+      auth_password: "",
+      authHasValue: false,
+      priv_protocol: "",
+      priv_password: "",
+      privHasValue: false
+    };
+  }
+  const user = trapUsers.value[state.index];
+  if (!user) {
+    return null;
+  }
+  return {
+    name: user.username,
+    auth_protocol: user.auth_protocol,
+    auth_password: "",
+    authHasValue: user.authHasValue,
+    priv_protocol: user.priv_protocol,
+    priv_password: "",
+    privHasValue: user.privHasValue
+  };
+});
+
+/** 弹窗查重名单：编辑时排除当前行自身 */
+const existingUsernames = computed<string[]>(() => {
+  const state = channelModal.value;
+  return trapUsers.value
+    .filter((_, index) => !(state?.kind === "user" && index === state.index))
+    .map((user) => user.username.trim())
+    .filter(Boolean);
+});
+
+const existingCommunities = computed<string[]>(() => {
+  const state = channelModal.value;
+  return communities.value.filter((_, index) => !(state?.kind === "community" && index === state.index));
+});
+
+function handleChannelConfirm(result: TrapChannelResult): void {
+  const state = channelModal.value;
+  if (!state) {
+    return;
+  }
+  channelModal.value = null;
+  if (state.kind === "community") {
+    if (state.index < 0) {
+      communities.value.push(result.name);
+    } else {
+      communities.value[state.index] = result.name;
+    }
+    return;
+  }
+  const existing = state.index >= 0 ? trapUsers.value[state.index] : null;
+  const row: TrapUserRow = {
+    username: result.name,
+    auth_protocol: result.auth_protocol,
+    auth_password: result.auth_password,
+    authHasValue: (existing?.authHasValue ?? false) || result.auth_password !== "",
+    priv_protocol: result.priv_protocol,
+    priv_password: result.priv_password,
+    privHasValue: (existing?.privHasValue ?? false) || result.priv_password !== ""
+  };
+  if (state.index < 0) {
+    trapUsers.value.push(row);
+  } else {
+    trapUsers.value[state.index] = row;
+  }
+}
+
+function removeChannel(row: ChannelRow): void {
+  if (row.kind === "community") {
+    communities.value.splice(row.index, 1);
+  } else {
+    trapUsers.value.splice(row.index, 1);
+  }
 }
 
 // 读取单个密码框的提交值：留空且有已配置标记时回传掩码由后端沿用磁盘值；
@@ -239,10 +339,6 @@ async function saveSnmpTrapConfig(): Promise<void> {
   }
 
   const cooldownSecs = Math.min(Math.max(Number.parseInt(cooldown.value, 10) || 0, 0), 86400);
-  const communityList = communities.value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
   const users = collectUsers();
   if (users === null) {
     return;
@@ -257,7 +353,7 @@ async function saveSnmpTrapConfig(): Promise<void> {
           enabled: trapEnabled.value,
           bind_addr: host,
           port,
-          communities: communityList,
+          communities: communities.value.map((item) => item.trim()).filter(Boolean),
           users,
           cooldown_secs: cooldownSecs
         }
@@ -305,23 +401,25 @@ async function saveSnmpTrapConfig(): Promise<void> {
         <label for="snmp-trap-cooldown">{{ t("snmp_trap.cooldown_secs") }}</label>
         <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" placeholder="30">
       </div>
-      <div class="form-group">
-        <label for="snmp-trap-communities">{{ t("snmp_trap.communities") }}</label>
-        <input id="snmp-trap-communities" v-model="communities" type="text" :placeholder="t('snmp_trap.communities_placeholder')" autocomplete="off">
-      </div>
     </div>
 
-    <!-- v3 USM 用户表：新增入口上移标题行动作位，表头操作列仅承载删除 -->
+    <!-- 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，新增/编辑走弹窗 -->
     <div class="section-title-row">
-      <h3>{{ t("snmp_trap.users") }}</h3>
-      <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" @click="addUser">
-        {{ t("snmp_trap.add_user") }}
-      </button>
+      <h3>{{ t("snmp_trap.channels") }}</h3>
+      <div v-if="!readonly" class="section-title-actions">
+        <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel('community')">
+          {{ t("snmp_trap.add_community") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel('user')">
+          {{ t("snmp_trap.add_user") }}
+        </button>
+      </div>
     </div>
-    <div class="table-container snmp-trap-users-container">
+    <div class="table-container snmp-trap-channels-container">
       <table class="data-table">
         <thead>
           <tr>
+            <th>{{ t("snmp_trap.version") }}</th>
             <th>{{ t("snmp_trap.username") }}</th>
             <th>{{ t("snmp_trap.auth_protocol") }}</th>
             <th>{{ t("snmp_trap.auth_password") }}</th>
@@ -331,41 +429,21 @@ async function saveSnmpTrapConfig(): Promise<void> {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="trapUsers.length === 0" class="empty-row">
-            <td class="text-center" :colspan="readonly ? 5 : 6">{{ t("snmp_trap.no_users") }}</td>
+          <tr v-if="channelRows.length === 0" class="empty-row">
+            <td class="text-center" :colspan="readonly ? 6 : 7">{{ t("snmp_trap.no_channels") }}</td>
           </tr>
-          <tr v-for="(row, index) in trapUsers" v-else :key="index">
-            <td><input v-model="row.username" type="text" :placeholder="t('snmp_trap.username')" autocomplete="off"></td>
-            <td>
-              <select v-model="row.auth_protocol">
-                <option value="">{{ t("snmp_trap.no_auth") }}</option>
-                <option v-for="protocol in AUTH_PROTOCOLS" :key="protocol" :value="protocol">{{ protocol.toUpperCase() }}</option>
-              </select>
-            </td>
-            <td>
-              <input
-                v-model="row.auth_password"
-                type="password"
-                autocomplete="new-password"
-                :placeholder="t(row.authHasValue ? 'snmp_trap.password_configured' : 'snmp_trap.password_placeholder')"
-              >
-            </td>
-            <td>
-              <select v-model="row.priv_protocol">
-                <option value="">{{ t("snmp_trap.no_priv") }}</option>
-                <option v-for="protocol in PRIV_PROTOCOLS" :key="protocol" :value="protocol">{{ protocol.toUpperCase() }}</option>
-              </select>
-            </td>
-            <td>
-              <input
-                v-model="row.priv_password"
-                type="password"
-                autocomplete="new-password"
-                :placeholder="t(row.privHasValue ? 'snmp_trap.password_configured' : 'snmp_trap.password_placeholder')"
-              >
-            </td>
-            <td v-if="!readonly">
-              <button type="button" class="btn btn-danger btn-sm" @click="removeRow(index)">
+          <tr v-for="row in channelRows" v-else :key="`${row.kind}-${row.index}`">
+            <td>{{ row.version }}</td>
+            <td>{{ row.name }}</td>
+            <td>{{ row.authProtocol }}</td>
+            <td>{{ row.authPassword }}</td>
+            <td>{{ row.privProtocol }}</td>
+            <td>{{ row.privPassword }}</td>
+            <td v-if="!readonly" class="channel-actions-cell">
+              <button type="button" class="btn btn-secondary btn-sm" @click="openEditChannel(row)">
+                {{ t("common.edit") }}
+              </button>
+              <button type="button" class="btn btn-danger btn-sm" @click="removeChannel(row)">
                 {{ t("common.delete") }}
               </button>
             </td>
@@ -374,4 +452,15 @@ async function saveSnmpTrapConfig(): Promise<void> {
       </table>
     </div>
   </SystemSectionCard>
+
+  <!-- 弹窗置于卡片外：避免继承 .config-card 内 form-row 的四列网格 -->
+  <SnmpTrapChannelModal
+    v-if="channelModal"
+    :kind="channelModal.kind"
+    :draft="channelDraft"
+    :existing-usernames="existingUsernames"
+    :existing-communities="existingCommunities"
+    @confirm="handleChannelConfirm"
+    @close="channelModal = null"
+  />
 </template>
