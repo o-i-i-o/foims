@@ -7,9 +7,8 @@
  *   物理地点层级：区域(大区) → 城市 → 园区/基地 → 楼宇 → 楼层 → 区域分区
  *   功能空间：大厅 / 前台 / 办公室 / 机房 / 弱电井 / 工位 / 机柜 / 机位
  *
- * 模板 icons JSONB 存储图标 key（如 "group"），历史数据中的 emoji 值由
- * OrgIcon 组件以纯文本渲染。形状以结构化对象描述（避免 v-html），由
- * OrgIcon 组件渲染；每个 key 经 ORG_ICON_COLORS 注入语义配色。
+ * 模板 icons JSONB 存储图标 key（如 "group"）。形状以结构化对象描述
+ * （避免 v-html），由 OrgIcon 组件渲染；每个 key 经 ORG_ICON_COLORS 注入语义配色。
  */
 import { i18n } from "../i18n/index";
 
@@ -342,10 +341,9 @@ export function resolveOrgIcon(
 }
 
 /** 组织类型标签：语言包有对应键则翻译，否则原样回显（key 为用户可编辑自由文本） */
-export function getOrgTypeLabel(orgType: unknown): string {
-  if (typeof orgType !== "string" || !orgType) {
-    // 非字符串（历史数据）原样回显，空值回退空串
-    return orgType == null ? "" : (orgType as string);
+export function getOrgTypeLabel(orgType: string): string {
+  if (!orgType) {
+    return "";
   }
   const key = `organization.types.${orgType}`;
   return i18n.global.te(key) ? i18n.global.t(key) : orgType;

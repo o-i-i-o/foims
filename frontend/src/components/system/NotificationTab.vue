@@ -328,13 +328,7 @@ const usersQuery = useQuery({
   enabled: computed(() => props.active)
 });
 
-const notifyUsers = computed<User[]>(() => {
-  const data = usersQuery.data.value;
-  if (Array.isArray(data)) {
-    return data;
-  }
-  return Array.isArray(data?.items) ? data.items : [];
-});
+const notifyUsers = computed<User[]>(() => usersQuery.data.value?.items ?? []);
 
 /** 用户的订阅范围：未出现在收件人列表中视为全不订阅（不接收），语言按中文起底 */
 function scopeOf(userId: string): MailRecipient {

@@ -181,11 +181,8 @@ function editor(): InstanceType<typeof NetworkCardEditor> {
 const templateOptions = ref<DeviceTemplateSummary[]>([]);
 
 async function loadTemplateOptions(): Promise<void> {
-  const result = await apiGet<{ items?: DeviceTemplateSummary[] } | DeviceTemplateSummary[]>(
-    "/api/resources/device-templates"
-  );
-  const data = result.success ? result.data : null;
-  templateOptions.value = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
+  const result = await apiGet<DeviceTemplateSummary[]>("/api/resources/device-templates");
+  templateOptions.value = result.success && Array.isArray(result.data) ? result.data : [];
 }
 
 // 组织树展平为带缩进深度的列表（下拉展示用）
@@ -226,13 +223,9 @@ let workstationsSeq = 0;
 let cabinetsSeq = 0;
 let positionsSeq = 0;
 
-/** 兼容数组与分页两种载荷的条目提取 */
-function extractItems<T>(result: ApiResult<T[] | Paged<T>>): T[] {
-  const data = result.success ? result.data : null;
-  if (Array.isArray(data)) {
-    return data;
-  }
-  return Array.isArray(data?.items) ? data.items : [];
+/** 从分页载荷提取条目 */
+function extractItems<T>(result: ApiResult<Paged<T>>): T[] {
+  return result.success && Array.isArray(result.data?.items) ? result.data.items : [];
 }
 
 /** 按组织/房型过滤加载房间选项；原选中值失效时重置 */

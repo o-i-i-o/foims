@@ -14,6 +14,7 @@ import { showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
 import type { IpDetailWithNames } from "../../types/api/generated/IpDetailWithNames";
+import type { Paged } from "../../types/api";
 import type { Network } from "../../types/api/generated/Network";
 
 const props = withDefaults(defineProps<{ subnetId?: string }>(), { subnetId: "" });
@@ -21,9 +22,6 @@ const props = withDefaults(defineProps<{ subnetId?: string }>(), { subnetId: "" 
 const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
-
-/** GET /ip 响应形态兼容：分页 items 与裸 data 键两种载荷 */
-type IpsResponse = { data?: IpDetailWithNames[]; items?: IpDetailWithNames[] };
 
 // IP 可视化网格最多渲染 256 个地址块
 const MAX_DISPLAY_IPS = 256;
@@ -45,15 +43,13 @@ const ipsQuery = useQuery({
   enabled: computed(() => !!props.subnetId),
   queryFn: async (): Promise<IpDetailWithNames[]> => {
     // 按 subnet_id 过滤拉取：全库拉取在 IP 超过 page_size 上限时还会静默缺数据
-    const result = await apiGet<IpsResponse | IpDetailWithNames[]>(
+    const result = await apiGet<Paged<IpDetailWithNames>>(
       `/api/resources/ip?subnet_id=${props.subnetId}&page_size=1000`
     );
     if (!result.success) {
       throw new Error(result.message || t("ip.load_failed"));
     }
-    // 归一化响应形态：分页对象 / 裸数组
-    const data = result.data;
-    return Array.isArray(data) ? data : (data?.data ?? data?.items ?? []);
+    return result.data?.items ?? [];
   }
 });
 

@@ -37,14 +37,10 @@ const WALK_MAX_REPETITIONS: u32 = 20;
 pub struct IfaceCounters {
     pub in_octets: u64,
     pub out_octets: u64,
-    /// 入向错误计数（Counter32；旧状态缺字段降级 None）
-    #[serde(default)]
+    /// 入向错误计数（Counter32）
     pub in_errors: Option<u64>,
-    #[serde(default)]
     pub out_errors: Option<u64>,
-    #[serde(default)]
     pub in_discards: Option<u64>,
-    #[serde(default)]
     pub out_discards: Option<u64>,
 }
 

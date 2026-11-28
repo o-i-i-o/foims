@@ -44,7 +44,7 @@ const queryClient = useQueryClient();
 
 const isEdit = computed(() => Boolean(props.task));
 
-// 后端 config 为自由 JsonValue，字段历史数据可能缺省或类型漂移，统一收窄取值
+// 后端 config 为自由 JsonValue，按 task_type 收窄读取
 
 /** 读取 config 中指定键的字符串数组（非数组或元素非字符串一律丢弃） */
 function configStringArray(config: JsonValue | null, key: string): string[] {
@@ -84,7 +84,7 @@ const taskType = ref(props.task?.task_type || "mac_sync");
 const enabled = ref(props.task ? Boolean(props.task.enabled) : true);
 
 // cron 五字段：标准 Linux cron 顺序（分 时 日 月 星期）。
-// 兼容历史 6 段（含秒）表达式：新表单不含秒位，去掉秒段后回填
+// 系统任务为 6 段（含秒）表达式：表单不含秒位，回填时去掉秒段
 const CRON_FIELD_DEFS: CronFieldDef[] = [
   { min: 0, max: 59 },
   { min: 0, max: 23 },
@@ -191,7 +191,7 @@ const snmpDevices = computed<DeviceRow[]>(() => {
 const networksQuery = useQuery({
   queryKey: ["st-networks"],
   queryFn: async () => {
-    const result = await apiGet<Paged<Network> | Network[]>("/api/resources/networks");
+    const result = await apiGet<Paged<Network>>("/api/resources/networks");
     if (!result.success) {
       throw new Error(result.message || t("common.load_failed"));
     }
@@ -200,10 +200,7 @@ const networksQuery = useQuery({
   enabled: computed(() => taskType.value === "mac_sync")
 });
 
-const networks = computed<Network[]>(() => {
-  const data = networksQuery.data.value;
-  return Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
-});
+const networks = computed<Network[]>(() => networksQuery.data.value?.items ?? []);
 
 // 勾选设备集合：多设备依次同步、后设备观测覆盖先设备写入
 const selectedDeviceIds = ref<Set<string>>(new Set(configStringArray(props.task?.config ?? null, "device_ids")));

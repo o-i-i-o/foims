@@ -37,9 +37,8 @@ use foims_models::{
 
 // 上一轮状态（raw_metrics 私有键 _snmp_state）
 
-// UCD CPU 计数器快照（total/idle，序列化形状 {total, idle} 保持历史
-// raw_metrics 兼容）：解释器 UCD 计数器候选执行后写回缓存，趋势路径
-// 每轮 take 消费进 [`SnmpState`]。
+// UCD CPU 计数器快照（total/idle）：解释器 UCD 计数器候选执行后写回缓存，
+// 趋势路径每轮 take 消费进 [`SnmpState`]。
 pub use crate::collect::resource::cpu::CpuCounters;
 
 // 流量类型与聚合（契约归属 collect/topology/traffic，本模块 re-export
@@ -48,27 +47,20 @@ pub use crate::collect::topology::traffic::{IfaceCounters, NetRate, net_sums};
 
 /// 上一轮 SNMP 采集状态（monitored_hosts.raw_metrics 私有键 `_snmp_state`）。
 ///
-/// 字段全部 `default`：旧版本 raw_metrics 无此键、或历史数据缺字段时
-/// 反序列化降级为 None，首轮不出差值指标。
+/// 由本版本完整写出与读回；字段缺失视为无效状态直接丢弃，首轮不出差值指标。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SnmpState {
     /// 采集时刻（unix 秒，差值时段分母）
     pub ts: i64,
-    #[serde(default)]
     pub cpu: Option<CpuCounters>,
-    #[serde(default)]
     pub ifaces: BTreeMap<String, IfaceCounters>,
     /// 上一轮各网口 ifOperStatus（IF-MIB 编码：1=up/2=down/…），供链路翻动检测
-    #[serde(default)]
     pub if_status: BTreeMap<String, i32>,
     /// 上一轮各网口 ifAdminStatus，用于 admin-down 降噪标注
-    #[serde(default)]
     pub if_admin: BTreeMap<String, i32>,
     /// 上一轮 sysUpTime（秒），供重启检测（回退即重启）
-    #[serde(default)]
     pub last_boot_uptime: Option<i64>,
     /// 上一轮采集时刻（unix 秒），供重启估算停机时长与轮询间隔
-    #[serde(default)]
     pub last_poll_ts: Option<i64>,
 }
 
@@ -608,18 +600,15 @@ mod tests {
     }
 
     #[test]
-    fn 状态反序列化_缺字段降级与完整解析() {
-        let full = r#"{"ts":1000,"cpu":{"total":10,"idle":8},"ifaces":{"eth0":{"in_octets":1,"out_octets":2}}}"#;
+    fn 状态反序列化_完整解析与缺字段丢弃() {
+        let full = r#"{"ts":1000,"cpu":{"total":10,"idle":8},"ifaces":{"eth0":{"in_octets":1,"out_octets":2}},"if_status":{},"if_admin":{},"last_boot_uptime":null,"last_poll_ts":null}"#;
         let state: SnmpState = serde_json::from_str(full).unwrap_or_default();
         assert_eq!(state.ts, 1000);
         assert_eq!(state.cpu, Some(CpuCounters { total: 10, idle: 8 }));
         assert_eq!(state.ifaces.get("eth0").map(|c| c.in_octets), Some(1));
-        // 缺字段（旧数据）→ default 降级
-        let partial: SnmpState = serde_json::from_str(r#"{"ts":1000}"#).unwrap_or_default();
-        assert_eq!(partial.cpu, None);
-        assert!(partial.ifaces.is_empty());
-        let empty: SnmpState = serde_json::from_str("{}").unwrap_or_default();
-        assert_eq!(empty.ts, 0);
+        // 字段缺失即视为无效状态，不再按 default 降级
+        assert!(serde_json::from_str::<SnmpState>(r#"{"ts":1000}"#).is_err());
+        assert!(serde_json::from_str::<SnmpState>("{}").is_err());
     }
 
     #[test]

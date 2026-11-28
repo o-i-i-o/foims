@@ -369,9 +369,9 @@ pub async fn update_system_config(
     }
 
     if let Some(mut agent) = req.agent {
-        // 空令牌视同「未携带」而非清空：升级窗口期旧版前端缓存提交的
-        // agent 段不含该字段，serde 缺省为空串，直接落盘会使所有 agent
-        // 上报鉴权失效（掩码还原口径同上数据库密码分支）
+        // 空令牌视同「未携带」而非清空：agent 保存表单不携带注册令牌
+        //（系统页仅展示/重新生成，不回传），serde 缺省为空串，直接落盘
+        // 会使所有 agent 上报鉴权失效（掩码还原口径同上数据库密码分支）
         if agent.enrollment_token == "***" || agent.enrollment_token.is_empty() {
             agent.enrollment_token = new_config.agent.enrollment_token.clone();
         }
@@ -521,10 +521,6 @@ pub async fn restore_config(
         &mut new_config.snmp.trap.users,
         &current_config.snmp.trap.users,
     );
-    // 旧版备份文件不含实时采集段：沿用当前磁盘配置，避免恢复后静默回到默认值
-    if new_config.snmp.live.is_none() {
-        new_config.snmp.live = current_config.snmp.live.clone();
-    }
 
     // 备份文件来源不可控（可能缺校验字段或被篡改），必须过落盘校验
     validate_config_for_save(&new_config)?;

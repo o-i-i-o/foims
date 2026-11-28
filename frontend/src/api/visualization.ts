@@ -29,20 +29,6 @@ export function resultArray<T>(result: ApiResult<T[] | null>): T[] {
   return result.success && Array.isArray(result.data) ? result.data : [];
 }
 
-/**
- * 裸数组 / `{items}` 双形态端点归一（macs、lldp-neighbors 实测为裸数组，
- * 分页形态仅作兼容）。
- */
-export function resultList<T>(result: ApiResult<T[] | { items?: T[] } | null>): T[] {
-  if (!result.success || !result.data) {
-    return [];
-  }
-  if (Array.isArray(result.data)) {
-    return result.data;
-  }
-  return Array.isArray(result.data.items) ? result.data.items : [];
-}
-
 /** 工位布局：`element_layouts` 中该房间的工位与门记录 */
 export function getWorkstationLayout(roomId: string): Promise<ApiResult<LayoutItem[]>> {
   return apiGet<LayoutItem[]>(`/api/resources/layouts/workstation/${encodeURIComponent(roomId)}`);
@@ -146,15 +132,13 @@ export function deviceInterfacesPath(deviceId: string): string {
 }
 
 /** 设备 MAC/ARP 表，裸数组响应 */
-export function getDeviceMacs(deviceId: string): Promise<ApiResult<SnmpMac[] | { items?: SnmpMac[] }>> {
-  return apiGet<SnmpMac[] | { items?: SnmpMac[] }>(
-    `/api/resources/devices/${encodeURIComponent(deviceId)}/macs`,
-  );
+export function getDeviceMacs(deviceId: string): Promise<ApiResult<SnmpMac[]>> {
+  return apiGet<SnmpMac[]>(`/api/resources/devices/${encodeURIComponent(deviceId)}/macs`);
 }
 
 /** 设备 LLDP 邻居，裸数组响应 */
-export function getDeviceLldp(deviceId: string): Promise<ApiResult<DeviceLldp[] | { items?: DeviceLldp[] }>> {
-  return apiGet<DeviceLldp[] | { items?: DeviceLldp[] }>(
+export function getDeviceLldp(deviceId: string): Promise<ApiResult<DeviceLldp[]>> {
+  return apiGet<DeviceLldp[]>(
     `/api/resources/devices/${encodeURIComponent(deviceId)}/lldp-neighbors`,
   );
 }

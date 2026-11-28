@@ -3,7 +3,7 @@
 //! 模型校验消息（`#[validate(..., message = "...")]`）已统一使用消息 key，
 //! 此处提取第一个错误的 message 作为 key 返回给前端翻译。
 
-use crate::msg::{AppMessage, msg};
+use crate::msg::AppMessage;
 
 /// 密码字节长度上限：bcrypt 仅使用前 72 字节，超长部分被静默截断——
 /// 前 72 字节相同的口令将得到等价哈希，必须在入口拒绝（按 UTF-8 字节计）
@@ -51,12 +51,7 @@ pub fn validation_errors_to_message(err: &validator::ValidationErrors) -> AppMes
         .and_then(|errs| errs.first())
         .and_then(|e| e.message.as_ref().map(|m| m.to_string()))
         .unwrap_or_else(|| "server.error.validation".to_string());
-    if key.starts_with("server.") {
-        AppMessage::new(key)
-    } else {
-        // 兼容尚未迁移为 key 的历史消息：包装为通用校验失败并透出原文
-        msg("server.error.validation").with("reason", key)
-    }
+    AppMessage::new(key)
 }
 
 #[cfg(test)]
@@ -95,19 +90,5 @@ mod tests {
         ))));
         assert_eq!(m.key(), "server.init.validation.username_length");
         assert!(m.params().is_empty(), "合法 key 不应包装 reason 参数");
-    }
-
-    #[test]
-    fn 非server前缀消息_包装为_reason_参数() {
-        let m = validation_errors_to_message(&errors_with_message(Some(Cow::from(
-            "用户名长度必须在 3 到 50 之间",
-        ))));
-        assert_eq!(m.key(), "server.error.validation");
-        let params = m.params();
-        assert_eq!(params.len(), 1);
-        assert_eq!(
-            (params[0].0.as_str(), params[0].1.as_str()),
-            ("reason", "用户名长度必须在 3 到 50 之间")
-        );
     }
 }
