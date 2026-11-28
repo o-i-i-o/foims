@@ -379,6 +379,9 @@ log:
     token_cleanup_completed: "Cleaned {{count}} expired tokens"
   token:
     revoked_cleaned: "Cleaned {{count}} expired revoked tokens"
+  trap:
+    community_whitelist_empty: "v1/v2c community whitelist is empty; the notification was rejected (anti-spoofing guard): source {{source}}, {{version}}"
+    cooldown_table_full: "SNMP trap cooldown table is full; notification from source {{source}} dropped as in-cooldown"
   user:
     created: "User {{username}} created (ID: {{id}})"
     deleted: "User deleted (ID: {{id}})"

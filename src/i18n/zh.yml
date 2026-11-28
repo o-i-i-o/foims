@@ -379,6 +379,9 @@ log:
     token_cleanup_completed: "清理了 {{count}} 个过期token"
   token:
     revoked_cleaned: "已清理 {{count}} 个过期撤销令牌"
+  trap:
+    community_whitelist_empty: "v1/v2c community 白名单为空，已拒绝该通知（防伪造来源注入站内通知）: 来源 {{source}}, {{version}}"
+    cooldown_table_full: "SNMP Trap 冷却表已满，来源 {{source}} 按冷却中处理丢弃"
   user:
     created: "用户 {{username}} 创建成功（ID: {{id}}）"
     deleted: "用户删除成功（ID: {{id}}）"
