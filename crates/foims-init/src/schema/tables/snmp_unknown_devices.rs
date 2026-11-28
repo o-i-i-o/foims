@@ -8,12 +8,13 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r"CREATE TABLE IF NOT EXISTS snmp_unknown_devices (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            evidence_key VARCHAR(255) NOT NULL DEFAULT '',
             sys_object_id VARCHAR(255) NOT NULL DEFAULT '',
             sys_descr TEXT NOT NULL DEFAULT '',
             first_seen TIMESTAMP WITH TIME ZONE NOT NULL,
             last_seen TIMESTAMP WITH TIME ZONE NOT NULL,
             hit_count BIGINT NOT NULL DEFAULT 1,
-            CONSTRAINT uq_snmp_unknown_devices_evidence UNIQUE (sys_object_id, sys_descr)
+            CONSTRAINT uq_snmp_unknown_devices_evidence UNIQUE (evidence_key)
         )",
     )
     .execute(pool)

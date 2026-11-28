@@ -2,6 +2,8 @@
 
 use crate::vendor::model;
 
+use std::collections::BTreeMap;
+
 use async_snmp::{Oid, Value};
 
 use super::{
@@ -10,9 +12,9 @@ use super::{
 };
 use model::{CandidateKind, Column, SensorKind};
 
-/// entPhySensorTable 列基 OID（1.3.6.1.2.1.99.7.1.1.1.x）：
-/// Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)/UnitsDisplay(6)。
-const SENSOR_TABLE: [u32; 8] = [1, 3, 6, 1, 2, 1, 99, 7];
+/// entPhySensorTable 列基 OID（RFC 3433：table=1.3.6.1.2.1.99.1.1，
+/// entry=.1，列号另拼）：Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)。
+const SENSOR_TABLE: [u32; 9] = [1, 3, 6, 1, 2, 1, 99, 1, 1];
 const COL_TYPE: usize = 1;
 const COL_SCALE: usize = 2;
 const COL_PRECISION: usize = 3;
@@ -24,6 +26,23 @@ fn col_oid(col: usize) -> Oid {
     arcs.push(1);
     arcs.push(col as u32);
     Oid::new(arcs)
+}
+
+/// entPhysicalName（1.3.6.1.2.1.47.1.1.1.1.7）：与 ENTITY-SENSOR 共用
+/// entPhysicalIndex 索引，用于给传感器行补名称（§P2-5）。
+const PHYSICAL_NAME: [u32; 12] = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7];
+
+fn physical_name_oid() -> Oid {
+    Oid::new(PHYSICAL_NAME.to_vec())
+}
+
+/// 按实体索引取 entPhysicalName 文本（缺失/不可读返回 None）。
+fn sensor_name(names: &BTreeMap<u32, Value>, index: u32) -> Option<String> {
+    let value = names.get(&index)?;
+    varbind_text(&async_snmp::VarBind::new(
+        physical_name_oid(),
+        value.clone(),
+    ))
 }
 
 /// entPhySensorType 枚举（IANA-ENTITY-MIB）→ 传感器类型映射。
@@ -68,15 +87,27 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             selection.rows.keys().copied(),
         )
         .await?;
+        let names = walk_single_arc(args.reader, &physical_name_oid()).await;
         let mut readings = Vec::new();
         for ((_, index), value) in values {
-            let Some(RowMeta::Sensor { scale, precision }) = selection.rows.get(&index) else {
+            let Some(RowMeta::Sensor {
+                kind,
+                scale,
+                precision,
+            }) = selection.rows.get(&index)
+            else {
                 continue;
             };
+            // 定向采样同样应用类型过滤（缓存已按 kind 标记）
+            if let Some(filter) = filter
+                && *kind != filter
+            {
+                continue;
+            }
             if let Some(reading) = sensor_reading(
                 index,
-                None,
-                SensorKind::Temperature,
+                sensor_name(&names, index),
+                *kind,
                 &value,
                 *scale,
                 *precision,
@@ -95,6 +126,8 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     let precisions = walk_single_arc(args.reader, &col_oid(COL_PRECISION)).await;
     let values = walk_single_arc(args.reader, &col_oid(COL_VALUE)).await;
     let statuses = walk_single_arc(args.reader, &col_oid(COL_STATUS)).await;
+    // 名称：entPhysicalName 与传感器同 entPhysicalIndex 索引
+    let names = walk_single_arc(args.reader, &physical_name_oid()).await;
 
     let mut cached = SelectionRows::new();
     let mut readings = Vec::new();
@@ -123,8 +156,22 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
         };
         let scale = scales.get(&index).and_then(|v| v.as_i32()).unwrap_or(9);
         let precision = precisions.get(&index).and_then(|v| v.as_i32()).unwrap_or(0);
-        cached.insert(index, RowMeta::Sensor { scale, precision });
-        if let Some(reading) = sensor_reading(index, None, kind, value, scale, precision) {
+        cached.insert(
+            index,
+            RowMeta::Sensor {
+                kind,
+                scale,
+                precision,
+            },
+        );
+        if let Some(reading) = sensor_reading(
+            index,
+            sensor_name(&names, index),
+            kind,
+            value,
+            scale,
+            precision,
+        ) {
             readings.push(reading);
         }
     }
@@ -239,5 +286,19 @@ async fn exec_column<R: crate::core::SnmpReader>(
             return Err(CandidateFailure::Invalid);
         };
         Ok((vec![reading], None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ENTITY-SENSOR 表基必须是 RFC 3433 `99.1.1.1`（P0-2 回归）：
+    /// Type 列完整 OID = 1.3.6.1.2.1.99.1.1.1.1。
+    #[test]
+    fn 传感器表基oid_rfc3433() {
+        assert_eq!(col_oid(COL_TYPE).to_string(), "1.3.6.1.2.1.99.1.1.1.1");
+        assert_eq!(col_oid(COL_VALUE).to_string(), "1.3.6.1.2.1.99.1.1.1.4");
+        assert_eq!(physical_name_oid().to_string(), "1.3.6.1.2.1.47.1.1.1.1.7");
     }
 }

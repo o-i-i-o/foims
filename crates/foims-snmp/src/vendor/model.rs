@@ -1137,4 +1137,24 @@ descr_regex = ["([a"]
         let err = build_profile("test", file.profile.into_iter().next().unwrap()).unwrap_err();
         assert!(err.0.contains("descr_regex"), "{}", err.0);
     }
+
+    /// 内置/社区 profile 正则自检（P1-2 回归）：注册表加载即编译全部
+    /// descr_regex（不可编译会启动失败）；此处额外断言无双重反斜杠
+    /// （TOML 转义错误会把 `\w` 变成字面量 `\\w`，导致规则永不命中）。
+    #[test]
+    fn 内置profile正则_可编译且无双重转义() {
+        for profile in crate::vendor::registry().iter() {
+            let Some(matcher) = &profile.matcher else {
+                continue;
+            };
+            for pattern in &matcher.descr_regex {
+                assert!(
+                    !pattern.as_str().contains("\\\\"),
+                    "profile {} 正则疑似双重转义: {}",
+                    profile.id,
+                    pattern.as_str()
+                );
+            }
+        }
+    }
 }

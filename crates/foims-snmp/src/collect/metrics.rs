@@ -169,7 +169,7 @@ pub async fn read_resources<R: SnmpReader>(
             }
         })
         .collect();
-    let sensors = reader
+    let mut sensors: Vec<SensorRow> = reader
         .sensors()
         .await
         .into_iter()
@@ -179,6 +179,23 @@ pub async fn read_resources<R: SnmpReader>(
             value: s.value,
         })
         .collect();
+    // 趋势温度：多数 profile 仅声明 temp 族（无 sensors），须单独读取并合并；
+    // generic 的 sensors 已含温度类型，同标签不重复追加
+    let mut seen_temp: std::collections::BTreeSet<String> = sensors
+        .iter()
+        .filter(|s| s.kind == "temp")
+        .map(|s| s.label.clone())
+        .collect();
+    for t in reader.temp().await {
+        let label = t.name.clone().unwrap_or_else(|| t.index.clone());
+        if seen_temp.insert(label.clone()) {
+            sensors.push(SensorRow {
+                label,
+                kind: "temp".to_string(),
+                value: t.celsius,
+            });
+        }
+    }
     TrendResources {
         cpu_usage_pct,
         mem_total,

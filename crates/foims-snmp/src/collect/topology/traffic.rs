@@ -27,7 +27,8 @@ const MIN_KNOWN_SPEED_BPS: u64 = 1_000_000;
 /// （状态仍更新）
 const MIN_RATE_ELAPSED_SECS: i64 = 30;
 /// 网卡上报条数上限：按接口名排序后截断，防异常设备返回巨量虚拟接口
-const MAX_NET_IFACES: usize = 24;
+/// （48/96 口交换机需完整覆盖，取 128 兼顾保护与常见端口规模）
+const MAX_NET_IFACES: usize = 128;
 /// 报文聚合请求的 max-repetitions（bulk walk 单次批量大小）
 const WALK_MAX_REPETITIONS: u32 = 20;
 

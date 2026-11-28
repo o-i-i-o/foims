@@ -363,12 +363,13 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "created_at",
         ],
     );
-    // 未知设备登记表：sys_object_id/sys_descr 默认空串（证据二元组唯一键，
-    // 规避 NULL 在 UNIQUE 下互不相等的语义）
+    // 未知设备登记表：evidence_key 为稳定聚合键（objectID 优先、否则归一化
+    // sysDescr），sys_object_id/sys_descr 默认空串规避 NULL 在 UNIQUE 下语义问题
     columns.insert(
         "snmp_unknown_devices",
         vec![
             "id",
+            "evidence_key",
             "sys_object_id",
             "sys_descr",
             "first_seen",

@@ -27,19 +27,30 @@ pub fn record_if_unknown(
         return;
     }
     let object_id = sys_object_id.map_or(String::new(), |o| o.to_string());
-    let descr = sys_descr.unwrap_or_default().trim().to_string();
+    let descr = sys_descr.map(normalize_descr).unwrap_or_default();
     if object_id.is_empty() && descr.is_empty() {
         return;
     }
+    // 证据键：优先 sysObjectID（稳定标识）；无 objectID 时退化为归一化
+    // sysDescr 前缀。避免完整 sysDescr（含版本号/uptime 等易变字段）进入
+    // 唯一键导致持续新增行（§P3-5）。
+    let evidence_key = if object_id.is_empty() {
+        descr.chars().take(EVIDENCE_KEY_MAX).collect::<String>()
+    } else {
+        object_id.chars().take(EVIDENCE_KEY_MAX).collect::<String>()
+    };
     let pool = pool.clone();
     tokio::spawn(async move {
         let result = sqlx::query(
-            r"INSERT INTO snmp_unknown_devices (sys_object_id, sys_descr, first_seen, last_seen, hit_count)
-              VALUES ($1, $2, NOW(), NOW(), 1)
-              ON CONFLICT (sys_object_id, sys_descr) DO UPDATE SET
+            r"INSERT INTO snmp_unknown_devices (evidence_key, sys_object_id, sys_descr, first_seen, last_seen, hit_count)
+              VALUES ($1, $2, $3, NOW(), NOW(), 1)
+              ON CONFLICT (evidence_key) DO UPDATE SET
+                  sys_object_id = EXCLUDED.sys_object_id,
+                  sys_descr = EXCLUDED.sys_descr,
                   last_seen = EXCLUDED.last_seen,
                   hit_count = snmp_unknown_devices.hit_count + 1",
         )
+        .bind(&evidence_key)
         .bind(&object_id)
         .bind(&descr)
         .execute(&pool)
@@ -48,4 +59,12 @@ pub fn record_if_unknown(
             tracing::warn!("SNMP 未知设备登记失败（旁路忽略）: object_id={object_id}: {e}");
         }
     });
+}
+
+/// 未知设备证据键最大长度（与库表 VARCHAR(255) 对齐）。
+const EVIDENCE_KEY_MAX: usize = 255;
+
+/// sysDescr 归一：折叠空白并截断，降低易变/超长描述造成的键膨胀。
+fn normalize_descr(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -174,9 +174,9 @@ pub async fn get_entities_via_snmp(
     Ok(entities)
 }
 
-/// 采集传感器读数（类型/量程标度/精度/当前值/状态，按实体索引归属）。
+/// 采集传感器读数（类型/量程标度/精度/当前值/状态/名称，按实体索引归属）。
 ///
-/// 错误仅来自鉴权构造与会话建立；`name` 不在所 walk 的 5 列内，恒为 None。
+/// 名称取自 entPhysicalTable 的 entPhysicalName（同一 entPhysicalIndex 索引）。
 pub async fn get_sensors_via_snmp(
     params: &SnmpParamsLegacy,
 ) -> Result<Vec<SensorRecord>, SnmpError> {
@@ -198,6 +198,13 @@ pub async fn get_sensors_via_snmp(
     let precision_map = walk_sensor_columns(&client, 3).await;
     let value_map = walk_sensor_columns(&client, 4).await;
     let status_map = walk_sensor_columns(&client, 5).await;
+    // 名称：entPhysicalName 与传感器共用 entPhysicalIndex 索引
+    let name_map = walk_index_value_map(
+        &client,
+        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7),
+        "log.device.snmp.entity_walk_failed",
+    )
+    .await;
 
     for key in type_map
         .keys()
@@ -220,7 +227,7 @@ pub async fn get_sensors_via_snmp(
                     _ => None,
                 }),
                 sensor_status: value_as_i32(status_map.get(&key)),
-                name: None,
+                name: str_value(&name_map, key),
             },
         );
     }
@@ -233,14 +240,14 @@ pub async fn get_sensors_via_snmp(
 /// walk entPhySensorTable 单列，返回 `entPhysicalIndex → 值` 映射
 ///（RFC 3433：单弧索引，实例尾弧即实体索引）。
 async fn walk_sensor_columns(client: &Client, col: u32) -> HashMap<u32, async_snmp::Value> {
-    // 列 OID = 表基(10 弧) + entry(.1) + 列号；RFC 3433 entPhySensorEntry：
-    // Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)
+    // 列 OID = 表基(9 弧：1.3.6.1.2.1.99.1.1) + entry(.1) + 列号；
+    // RFC 3433 entPhySensorEntry：Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)
     let base = match col {
-        1 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1, 1),
-        2 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1, 2),
-        3 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1, 3),
-        4 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1, 4),
-        5 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1, 5),
+        1 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1),
+        2 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 2),
+        3 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 3),
+        4 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 4),
+        5 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 5),
         // 未知列号直接跳过，不给兜底 OID（否则静默 walk 到错列）
         other => {
             tracing::debug!("未知传感器列号 {other}，跳过");
