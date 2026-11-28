@@ -79,7 +79,7 @@ async fn exec_column<R: crate::core::SnmpReader>(
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            &[col.oid.clone()],
+            std::slice::from_ref(&col.oid),
             selection.rows.keys().copied(),
         )
         .await?;

@@ -16,3 +16,4 @@ MIBs-more/
 # 正式类型产物在 frontend/src/types/api/generated/
 /crates/*/bindings/
 /bindings/
+librenms/

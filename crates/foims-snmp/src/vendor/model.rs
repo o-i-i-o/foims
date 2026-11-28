@@ -899,19 +899,18 @@ pub(super) fn build_candidate(
             Some("counters") => CandidateKind::UcdCpuCounters,
             Some("device") => {
                 let mut fields = build_fields(context, &path, c.field)?;
-                let take_vec =
-                    |role: &str, fields: &mut Vec<(String, Column)>| -> Vec<Column> {
-                        let mut out = Vec::new();
-                        let mut i = 0;
-                        while i < fields.len() {
-                            if fields[i].0 == role {
-                                out.push(fields.remove(i).1);
-                            } else {
-                                i += 1;
-                            }
+                let take_vec = |role: &str, fields: &mut Vec<(String, Column)>| -> Vec<Column> {
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < fields.len() {
+                        if fields[i].0 == role {
+                            out.push(fields.remove(i).1);
+                        } else {
+                            i += 1;
                         }
-                        out
-                    };
+                    }
+                    out
+                };
                 let model = take_vec("model", &mut fields);
                 let serial = take_vec("serial", &mut fields);
                 let version = take_vec("version", &mut fields);

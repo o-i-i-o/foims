@@ -91,7 +91,8 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
                     Err(e) => panic!("SNMP 探测 OID 解析失败（注册表不变量破坏）: {s}: {e}"),
                 }
             }
-            let values = probe_oid_values(reader, &oids).await;            let lookup = |oid: &str| values.get(oid).cloned();
+            let values = probe_oid_values(reader, &oids).await;
+            let lookup = |oid: &str| values.get(oid).cloned();
             let probed = vendor::identify(object_id.as_ref(), descr, Some(&lookup));
             if probed.profile.id != "generic" {
                 tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);

@@ -32,7 +32,7 @@ impl SnmpReader for Client<UdpHandle> {
     }
 
     async fn walk(&self, base: &Oid) -> Vec<VarBind> {
-        crate::collect::metrics::walk_all(self, base.clone()).await
+        crate::collect::topology::traffic::walk_all(self, base.clone()).await
     }
 }
 

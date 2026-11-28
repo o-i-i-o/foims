@@ -1,5 +1,9 @@
 //! 业务资源模块（子网/空间/设备/链路/IP 等）。
 
+// sqlx 宏 + 泛型 handler 的 async fn body 布局计算深度超过默认 128 层
+//（device::lldp::sync_lldp_from_snmp），提高递归上限
+#![recursion_limit = "256"]
+
 pub mod cabinets;
 pub mod cable_link;
 pub mod device;

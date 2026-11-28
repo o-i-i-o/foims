@@ -37,6 +37,7 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "snmp_arp_entries",
         "device_lldps",
         "snmp_events",
+        "snmp_unknown_devices",
         "device_entities",
         "device_sensors",
         "device_vlans",
@@ -360,6 +361,19 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "detail",
             "occurred_at",
             "created_at",
+        ],
+    );
+    // 未知设备登记表：sys_object_id/sys_descr 默认空串（证据二元组唯一键，
+    // 规避 NULL 在 UNIQUE 下互不相等的语义）
+    columns.insert(
+        "snmp_unknown_devices",
+        vec![
+            "id",
+            "sys_object_id",
+            "sys_descr",
+            "first_seen",
+            "last_seen",
+            "hit_count",
         ],
     );
     columns.insert(

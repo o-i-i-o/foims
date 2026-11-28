@@ -14,7 +14,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::{DeviceEntity, DeviceSensor};
 
-use foims_snmp::collect::entity::{get_entities_via_snmp, get_sensors_via_snmp};
+use foims_snmp::collect::topology::entity::{get_entities_via_snmp, get_sensors_via_snmp};
 use foims_snmp::core::{get_device_snmp_config, truncate_opt_to_column_width};
 
 /// device_entities 各变长列列宽（与建表契约一致；descr 为 TEXT 不限）

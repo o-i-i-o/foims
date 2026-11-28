@@ -23,6 +23,7 @@ mod patch_panels;
 mod revoked_tokens;
 mod rooms;
 mod snmp_events;
+mod snmp_unknown_devices;
 mod system;
 mod topology;
 mod triggers;
@@ -70,6 +71,9 @@ pub async fn create_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
     // SNMP 观测事件（引用 devices）：轮询/同步路径产出的事实源表
     snmp_events::create(pool).await?;
+
+    // SNMP 未知设备登记（无外键）：识别未命中旁路 upsert，运维补品牌依据
+    snmp_unknown_devices::create(pool).await?;
 
     // 设备网络侧清单/台账（引用 devices）：ENTITY/传感器/VLAN/CDP/LAG/PoE
     device_inventory::create(pool).await?;
