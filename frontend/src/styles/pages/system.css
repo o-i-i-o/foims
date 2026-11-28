@@ -203,12 +203,6 @@
     white-space: nowrap;
   }
 
-  /* 二级分组标题行右侧动作按钮组（接收通道的新增入口） */
-  .system-config-section .section-title-actions {
-    display: flex;
-    gap: var(--space-sm);
-  }
-
   /* 用户管理 2fa 二维码居中 */
   .qr-code-container {
     display: flex;

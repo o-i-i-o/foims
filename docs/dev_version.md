@@ -688,3 +688,7 @@ v0.96.3
 v0.97.0
 2026112913000001
 系统通知管理 SNMP Trap 接收通道改版（仅前端，y 段 +1）：v1/v2c 团体名与 v3 USM 用户的新增/编辑由卡片行内输入改为弹窗（新增 SnmpTrapChannelModal.vue，kind 切换团体名单字段与 v3 用户名/认证/加密协议密码，协议清单与行结构抽到 snmpTrap.ts 共用），原「v3 USM 用户」表格更名为「接收通道」并新增版本列（v1/v2c / v3），合并展示团体名与 USM 用户：团体名行仅密码列承载团体字、其余列留空；表格改为只读展示 + 行内编辑/删除，新增入口拆为「添加 v1/v2c 团体名」「添加 v3 用户」；校验（空值/重复/密码必填与 8 字符下限/加密需认证）随弹窗执行，保存时团体名直接取数组（原逗号串拆分逻辑删除）；system.css 表容器更名 .snmp-trap-channels-container 并重排 7 列宽度与操作列横排样式。验证：npm run typecheck/build、biome check、oxlint 均通过。仅 dev_version y+1，frontend/package.json 0.1.97→0.1.98，Cargo.toml 不联动
+
+v0.97.0
+2026112822050601
+SNMP Trap 接收通道布局与交互优化（仅前端，y 段 +1）：两个新增按钮（添加 v1/v2c 团体名/添加 v3 用户）合并为单个「新增」按钮并移至通道表表头末列（th-inline-action），接收通道标题行不再放按钮；版本（v1/v2c、v3）改到 SnmpTrapChannelModal 弹窗内下拉选择（编辑时锁定为行类型），弹窗标题统一为新增/编辑接收通道；v1/v2c 行新增用户名配置（表格用户名列展示，仅前端草稿态存储不提交后端、刷新后清空），团体名保持显示在认证密码列；确认回传 TrapChannelResult 增加 kind/username 字段、卡片侧 communities 改为 communityRows（community+username）结构、保存时仅取 community 映射；i18n zh/en 删除 add_community/edit_community/add_user/edit_user 四键、新增 add_channel/add_channel_title/edit_channel_title/username_frontend_only；system.css 删除仅此处使用的 .section-title-actions 规则。验证：npm run typecheck/build、biome、oxlint（27 文件 0 警告）均通过。y 段 +1，frontend/package.json 0.1.98→0.1.99 联动，Cargo.toml 不动

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 /**
- * SNMP Trap 接收通道新增/编辑弹窗：v1/v2c 团体名（单字段）与 v3 USM 用户
- * （用户名 + 认证/加密协议与密码）按 kind 切换字段。确认仅回写页面草稿，
- * 统一落库由卡片"保存"承担；密码留空且有已配置标记时由列表侧沿用已存值。
+ * SNMP Trap 接收通道新增/编辑弹窗：版本（v1/v2c / v3）在弹窗内下拉选择，
+ * 编辑时锁定为行类型。v1/v2c 填团体名 + 用户名（仅前端显示，不参与后端业务）；
+ * v3 填用户名 + 认证/加密协议与密码。确认仅回写页面草稿，统一落库由卡片
+ * "保存"承担；密码留空且有已配置标记时由列表侧沿用已存值。
  */
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import ModalShell from "../ModalShell.vue";
 import { showToast } from "../../composables/useToast";
@@ -18,21 +19,27 @@ import {
 
 const props = withDefaults(
   defineProps<{
-    kind: TrapChannelKind;
+    /** 编辑时锁定为行类型；新增时为 null，由弹窗内版本下拉选择 */
+    kind?: TrapChannelKind | null;
     draft?: TrapChannelDraft | null;
     /** 其他已存在的 v3 用户名（查重，不含当前编辑行） */
     existingUsernames?: string[];
     /** 其他已存在的 v1/v2c 团体名（查重，不含当前编辑行） */
     existingCommunities?: string[];
   }>(),
-  { draft: null, existingUsernames: () => [], existingCommunities: () => [] }
+  { kind: null, draft: null, existingUsernames: () => [], existingCommunities: () => [] }
 );
 
 const emit = defineEmits<{ close: []; confirm: [result: TrapChannelResult] }>();
 
 const { t } = useI18n();
 
+const isEdit = computed(() => props.draft !== null);
+const version = ref<TrapChannelKind>(props.kind ?? "community");
+
 const name = ref(props.draft?.name ?? "");
+// v1/v2c 行的用户名：仅前端显示，不参与后端业务
+const displayName = ref(props.draft?.username ?? "");
 const authProtocol = ref(props.draft?.auth_protocol ?? "");
 const authPassword = ref("");
 const authHasValue = props.draft?.authHasValue ?? false;
@@ -59,22 +66,28 @@ function readPassword(value: string, hasValue: boolean, protocol: string, userna
 
 function handleConfirm(): void {
   const trimmed = name.value.trim();
-  if (!trimmed) {
-    showToast(t(props.kind === "community" ? "snmp_trap.community_required" : "snmp_trap.username_required"), "warning");
-    return;
-  }
-  if (props.kind === "community") {
+  if (version.value === "community") {
+    if (!trimmed) {
+      showToast(t("snmp_trap.community_required"), "warning");
+      return;
+    }
     if (props.existingCommunities.includes(trimmed)) {
       showToast(t("snmp_trap.duplicate_community", { community: trimmed }), "warning");
       return;
     }
     emit("confirm", {
+      kind: "community",
       name: trimmed,
+      username: displayName.value.trim(),
       auth_protocol: "",
       auth_password: "",
       priv_protocol: "",
       priv_password: ""
     });
+    return;
+  }
+  if (!trimmed) {
+    showToast(t("snmp_trap.username_required"), "warning");
     return;
   }
   if (props.existingUsernames.includes(trimmed)) {
@@ -95,6 +108,7 @@ function handleConfirm(): void {
     return;
   }
   emit("confirm", {
+    kind: "user",
     name: trimmed,
     auth_protocol: authProtocol.value,
     auth_password: authPasswordValue,
@@ -107,28 +121,47 @@ function handleConfirm(): void {
 <template>
   <ModalShell size="md" @close="emit('close')">
     <template #title>
-      {{ t(kind === "community"
-        ? (draft ? "snmp_trap.edit_community" : "snmp_trap.add_community")
-        : (draft ? "snmp_trap.edit_user" : "snmp_trap.add_user")) }}
+      {{ t(isEdit ? "snmp_trap.edit_channel_title" : "snmp_trap.add_channel_title") }}
     </template>
 
     <form @submit.prevent="handleConfirm">
       <div class="form-row">
         <div class="form-group">
+          <label for="snmp-trap-channel-version">{{ t("snmp_trap.version") }}</label>
+          <select id="snmp-trap-channel-version" v-model="version" :disabled="isEdit">
+            <option value="community">{{ t("snmp_trap.version_v1v2c") }}</option>
+            <option value="user">{{ t("snmp_trap.version_v3") }}</option>
+          </select>
+        </div>
+        <div class="form-group">
           <label for="snmp-trap-channel-name">
-            {{ t(kind === "community" ? "snmp_trap.communities" : "snmp_trap.username") }}<span class="required">*</span>
+            {{ t(version === "community" ? "snmp_trap.communities" : "snmp_trap.username") }}<span class="required">*</span>
           </label>
           <input
             id="snmp-trap-channel-name"
             v-model="name"
             type="text"
             autocomplete="off"
-            :placeholder="t(kind === 'community' ? 'snmp_trap.communities_placeholder' : 'snmp_trap.username')"
+            :placeholder="t(version === 'community' ? 'snmp_trap.communities_placeholder' : 'snmp_trap.username')"
           >
         </div>
       </div>
 
-      <template v-if="kind === 'user'">
+      <!-- v1/v2c：用户名仅前端展示在表格"用户名"列，不提交后端 -->
+      <div v-if="version === 'community'" class="form-row">
+        <div class="form-group">
+          <label for="snmp-trap-channel-display-name">{{ t("snmp_trap.username") }}</label>
+          <input
+            id="snmp-trap-channel-display-name"
+            v-model="displayName"
+            type="text"
+            autocomplete="off"
+            :placeholder="t('snmp_trap.username_frontend_only')"
+          >
+        </div>
+      </div>
+
+      <template v-else>
         <div class="form-row">
           <div class="form-group">
             <label for="snmp-trap-channel-auth-protocol">{{ t("snmp_trap.auth_protocol") }}</label>

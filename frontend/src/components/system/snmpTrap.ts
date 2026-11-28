@@ -36,9 +36,11 @@ export interface TrapUserPayload {
 /** 接收通道类型：v1/v2c 团体名 / v3 USM 用户 */
 export type TrapChannelKind = "community" | "user";
 
-/** 弹窗编辑草稿（community 仅 name 有值） */
+/** 弹窗编辑草稿（community 仅 name/username 有值，username 仅前端显示） */
 export interface TrapChannelDraft {
   name: string;
+  /** v1/v2c 行的用户名（仅前端显示，不参与后端业务） */
+  username?: string;
   auth_protocol: string;
   auth_password: string;
   authHasValue: boolean;
@@ -47,9 +49,12 @@ export interface TrapChannelDraft {
   privHasValue: boolean;
 }
 
-/** 弹窗确认回传（community 仅 name 有值，密码留空表示沿用已存值） */
+/** 弹窗确认回传（kind 由弹窗内版本下拉决定；community 仅 name/username 有值，密码留空表示沿用已存值） */
 export interface TrapChannelResult {
+  kind: TrapChannelKind;
   name: string;
+  /** v1/v2c 行的用户名（仅前端显示，不参与后端业务） */
+  username?: string;
   auth_protocol: string;
   auth_password: string;
   priv_protocol: string;

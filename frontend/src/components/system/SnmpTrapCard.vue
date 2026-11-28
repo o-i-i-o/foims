@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
  * SNMP Trap 接收配置卡片：启用开关 / 监听地址与端口 / 冷却窗口 /
- * 接收通道表（v1/v2c 团体名与 v3 USM 用户合并展示，版本列区分）。
- * 通道的新增/编辑走 SnmpTrapChannelModal 弹窗，统一落库由"保存"承担。
+ * 接收通道表（v1/v2c 团体名与 v3 USM 用户合并展示，版本列区分；
+ * v1/v2c 行的用户名仅前端显示，不参与后端业务）。
+ * 新增按钮统一放表头末列，版本在弹窗内下拉选择，统一落库由"保存"承担。
  * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
  */
 import { computed, ref, watch } from "vue";
@@ -50,7 +51,7 @@ interface SnmpConfigPayload {
   snmp?: SnmpConfigSection | null;
 }
 
-/** 接收通道表行：community 行仅密码列承载团体名，其余列留空 */
+/** 接收通道表行：community 行用户名列承载仅前端显示的用户名，认证密码列承载团体名 */
 interface ChannelRow {
   kind: TrapChannelKind;
   index: number;
@@ -60,6 +61,12 @@ interface ChannelRow {
   authPassword: string;
   privProtocol: string;
   privPassword: string;
+}
+
+/** v1/v2c 团体行：username 仅前端显示，不提交后端 */
+interface CommunityRow {
+  community: string;
+  username: string;
 }
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
@@ -88,7 +95,7 @@ const trapEnabled = ref(false);
 const bindHost = ref("0.0.0.0");
 const bindPort = ref("162");
 const cooldown = ref("30");
-const communities = ref<string[]>([]);
+const communityRows = ref<CommunityRow[]>([]);
 const trapUsers = ref<TrapUserRow[]>([]);
 
 // 存量协议值大小写归一（后端解析大小写不敏感）；无法识别的取值回落为不启用
@@ -127,20 +134,21 @@ watch(
     bindHost.value = trap.bind_addr || "0.0.0.0";
     bindPort.value = String(trap.port ?? 162);
     cooldown.value = String(trap.cooldown_secs ?? 30);
-    communities.value = [...(trap.communities || [])];
+    communityRows.value = (trap.communities || []).map((community) => ({ community, username: "" }));
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
   }
 );
 
-// 合并展示：先列 v1/v2c 团体名，再列 v3 用户
+// 合并展示：先列 v1/v2c 团体名（团体名显示在认证密码列，用户名列仅前端值），
+// 再列 v3 用户
 const channelRows = computed<ChannelRow[]>(() => [
-  ...communities.value.map((community, index) => ({
+  ...communityRows.value.map((row, index) => ({
     kind: "community" as const,
     index,
     version: t("snmp_trap.version_v1v2c"),
-    name: "",
+    name: row.username,
     authProtocol: "",
-    authPassword: community,
+    authPassword: row.community,
     privProtocol: "",
     privPassword: ""
   })),
@@ -156,11 +164,12 @@ const channelRows = computed<ChannelRow[]>(() => [
   }))
 ]);
 
-// 新增/编辑弹窗：index = -1 表示新增，>=0 表示编辑对应通道
-const channelModal = ref<{ kind: TrapChannelKind; index: number } | null>(null);
+// 新增/编辑弹窗：index = -1 表示新增（版本在弹窗内下拉选择，kind 先置空），
+// >=0 表示编辑对应通道（kind 锁定为行类型）
+const channelModal = ref<{ kind: TrapChannelKind | null; index: number } | null>(null);
 
-function openAddChannel(kind: TrapChannelKind): void {
-  channelModal.value = { kind, index: -1 };
+function openAddChannel(): void {
+  channelModal.value = { kind: null, index: -1 };
 }
 
 function openEditChannel(row: ChannelRow): void {
@@ -173,8 +182,10 @@ const channelDraft = computed<TrapChannelDraft | null>(() => {
     return null;
   }
   if (state.kind === "community") {
+    const row = communityRows.value[state.index];
     return {
-      name: communities.value[state.index] ?? "",
+      name: row?.community ?? "",
+      username: row?.username ?? "",
       auth_protocol: "",
       auth_password: "",
       authHasValue: false,
@@ -209,7 +220,10 @@ const existingUsernames = computed<string[]>(() => {
 
 const existingCommunities = computed<string[]>(() => {
   const state = channelModal.value;
-  return communities.value.filter((_, index) => !(state?.kind === "community" && index === state.index));
+  return communityRows.value
+    .filter((_, index) => !(state?.kind === "community" && index === state.index))
+    .map((row) => row.community.trim())
+    .filter(Boolean);
 });
 
 function handleChannelConfirm(result: TrapChannelResult): void {
@@ -218,11 +232,12 @@ function handleChannelConfirm(result: TrapChannelResult): void {
     return;
   }
   channelModal.value = null;
-  if (state.kind === "community") {
+  if (result.kind === "community") {
+    const row: CommunityRow = { community: result.name, username: result.username ?? "" };
     if (state.index < 0) {
-      communities.value.push(result.name);
+      communityRows.value.push(row);
     } else {
-      communities.value[state.index] = result.name;
+      communityRows.value[state.index] = row;
     }
     return;
   }
@@ -245,7 +260,7 @@ function handleChannelConfirm(result: TrapChannelResult): void {
 
 function removeChannel(row: ChannelRow): void {
   if (row.kind === "community") {
-    communities.value.splice(row.index, 1);
+    communityRows.value.splice(row.index, 1);
   } else {
     trapUsers.value.splice(row.index, 1);
   }
@@ -353,7 +368,7 @@ async function saveSnmpTrapConfig(): Promise<void> {
           enabled: trapEnabled.value,
           bind_addr: host,
           port,
-          communities: communities.value.map((item) => item.trim()).filter(Boolean),
+          communities: communityRows.value.map((row) => row.community.trim()).filter(Boolean),
           users,
           cooldown_secs: cooldownSecs
         }
@@ -403,17 +418,9 @@ async function saveSnmpTrapConfig(): Promise<void> {
       </div>
     </div>
 
-    <!-- 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，新增/编辑走弹窗 -->
+    <!-- 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，新增入口放表头末列，编辑走弹窗 -->
     <div class="section-title-row">
       <h3>{{ t("snmp_trap.channels") }}</h3>
-      <div v-if="!readonly" class="section-title-actions">
-        <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel('community')">
-          {{ t("snmp_trap.add_community") }}
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel('user')">
-          {{ t("snmp_trap.add_user") }}
-        </button>
-      </div>
     </div>
     <div class="table-container snmp-trap-channels-container">
       <table class="data-table">
@@ -425,7 +432,11 @@ async function saveSnmpTrapConfig(): Promise<void> {
             <th>{{ t("snmp_trap.auth_password") }}</th>
             <th>{{ t("snmp_trap.priv_protocol") }}</th>
             <th>{{ t("snmp_trap.priv_password") }}</th>
-            <th v-if="!readonly" class="th-inline-action"></th>
+            <th v-if="!readonly" class="th-inline-action">
+              <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel">
+                {{ t("snmp_trap.add_channel") }}
+              </button>
+            </th>
           </tr>
         </thead>
         <tbody>
