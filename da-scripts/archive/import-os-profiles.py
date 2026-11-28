@@ -14,7 +14,7 @@
   - descr_keywords_except（置信度降级词）随 Confidence 一起删除；
   - 空证据占位规则（无任何可转换证据）整体跳过并计入报告。
 
-用法：python3 da-scripts/import-os-profiles.py [--check]
+用法：python3 da-scripts/archive/import-os-profiles.py [--check]
   --check 仅打印对账报告，不写文件。
 """
 

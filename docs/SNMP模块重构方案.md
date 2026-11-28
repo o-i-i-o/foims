@@ -672,7 +672,7 @@ enabled = false        # 整条停用，回落到 generic
 ### Step 2：一次性数据导入
 
 **产出**
-- `da-scripts/import-os-profiles.py`（**一次性脚本，导入后归档，不维护**）
+- `da-scripts/archive/import-os-profiles.py`（**一次性脚本，导入后归档，不维护**）
 - 从 `os_discovery.rs` + `community/` + `profiles_default.toml` 生成
   `profiles/cisco.toml`、`huawei.toml`、`h3c.toml`、其余品牌文件
 - 导入报告（静态审计）：条目数、丢弃项、空证据项、无法转换项、

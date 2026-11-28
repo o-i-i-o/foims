@@ -34,7 +34,7 @@
 | P3-4 | 低 | 启动期以外的 `panic!`（注册表不变量） | 已核对代码 |
 | P3-5 | 低 | 未知设备表以完整 `sysDescr` 为唯一键，存在行膨胀风险 | 设计评审 |
 
-> 修复状态（2026-11-29，v0.96.0 全量修复）：P0-1、P0-2、P1-1、P1-2、P1-3、P2-1、P2-2、P2-3、P2-5（补 name；阈值/dBm 仍缺，随 P1-4 延后项说明）、P2-6、P3-1~P3-5 已修复并补/改单测；P1-4 的 VLAN 厂商回退已实现（Cisco VTP / 华为 L2VLAN），transceiver 与设备状态（电源/风扇/HA/堆叠）经确认为正式范围变更（方案 §4.3 已记录），不作为缺陷。校验：workspace clippy `-D warnings` 与 `cargo test -p foims-snmp`（115 项）通过。
+> 修复状态（2026-11-29，v0.96.0 全量修复）：P0-1、P0-2、P1-1、P1-2、P1-3、P2-1、P2-2、P2-3、P2-5（补 name；阈值/dBm 仍缺，随 P1-4 延后项说明）、P2-6、P3-1~P3-5 已修复并补/改单测；P1-4 的 VLAN 厂商回退已实现（Cisco VTP / 华为 L2VLAN），transceiver 与设备状态（电源/风扇/HA/堆叠）经确认为正式范围变更（方案 §4.3 已记录），不作为缺陷。校验：workspace clippy `-D warnings` 与 `cargo test -p foims-snmp`（115 项）通过。另（v0.96.1）清理不再使用的辅助脚本 `gen_vendor_rule_draft.py`（产出旧 Rust `VendorRule` 草稿且引用的方案文档已删除）与 `snmp_test.sh`（含硬编码测试口令），一次性导入脚本保留在 `da-scripts/archive/`。
 
 ---
 

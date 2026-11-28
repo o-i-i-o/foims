@@ -30,7 +30,7 @@ mod tests {
     #[test]
     fn 注册表_品牌匹配口径() {
         let reg = registry();
-        // 品牌族与品牌级规则同源（导入自 community/）
+        // 品牌族与品牌级规则同源（LibreNMS 上游导入）
         assert_eq!(reg.get("cisco").map(|p| p.kind), Some(ProfileKind::Group));
         assert_eq!(
             reg.get("cisco-brand").map(|p| p.brand.as_str()),
