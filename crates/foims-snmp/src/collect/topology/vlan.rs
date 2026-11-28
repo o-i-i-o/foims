@@ -4,6 +4,7 @@
 //! 编码，需经 BRIDGE-MIB `dot1dBasePortIfIndex`（1.3.6.1.2.1.17.1.4.1.2）
 //! 映射为 ifIndex 后落库。非交换设备无该表，返回空集不报错。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_snmp::{Client, Value, oid};
@@ -12,7 +13,7 @@ use tracing::debug;
 use foims_models::VlanRecord;
 
 use super::ports::{port_list_members, value_as_i32};
-use super::walk::{walk_index_value_map, walk_index_value_map_checked};
+use crate::collect::walk::{walk_index_value_map, walk_index_value_map_checked};
 use crate::core::{
     SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, snmp_target, wrap_snmp_error,
 };
@@ -42,7 +43,7 @@ pub async fn get_vlans_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<VlanRec
         "log.device.snmp.vlan_walk_failed",
     )
     .await;
-    let bp_to_if: std::collections::HashMap<u32, u32> = bp_if_raw
+    let bp_to_if: HashMap<u32, u32> = bp_if_raw
         .into_iter()
         .filter_map(|(bp, value)| {
             let if_index = value_as_i32(Some(&value))?;
@@ -102,5 +103,81 @@ pub async fn get_vlans_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<VlanRec
     }
 
     debug!("获取 VLAN 台账完成: {} 条记录", vlans.len());
+    // Q-BRIDGE 无数据时回退厂商私有表（华为 L2VLAN → Cisco VTP）：
+    // 部分设备不实现 Q-BRIDGE 静态表，只暴露私有 VLAN 表
+    if vlans.is_empty() {
+        let fallback = vendor_vlans(&client).await;
+        if !fallback.is_empty() {
+            debug!("VLAN 台账走厂商私有表回退: {} 条记录", fallback.len());
+            return Ok(fallback);
+        }
+    }
     Ok(vlans)
+}
+
+/// 厂商私有 VLAN 表回退：华为 HUAWEI-L2VLAN-MIB → Cisco CISCO-VTP-MIB。
+///
+/// 两表索引尾弧均为 VLAN id（Cisco VTP 索引为 domain.vlan 两弧，尾弧取
+/// vlan），仅补 VLAN id/名称；成员/非标记端口维持空集（私有表无统一的
+/// dot1dBasePort 位图语义）。
+async fn vendor_vlans(client: &Client) -> Vec<VlanRecord> {
+    // 华为：hwL2VlanDescr（1.3.6.1.4.1.2011.5.25.42.3.1.1.1.1.2）
+    let huawei = walk_index_value_map(
+        client,
+        oid!(1, 3, 6, 1, 4, 1, 2011, 5, 25, 42, 3, 1, 1, 1, 1, 2),
+        "log.device.snmp.vlan_walk_failed",
+    )
+    .await;
+    let records = vlan_records_from_names(&huawei);
+    if !records.is_empty() {
+        return records;
+    }
+    // Cisco VTP：vtpVlanName（1.3.6.1.4.1.9.9.46.1.3.1.1.4）
+    let vtp = walk_index_value_map(
+        client,
+        oid!(1, 3, 6, 1, 4, 1, 9, 9, 46, 1, 3, 1, 1, 4),
+        "log.device.snmp.vlan_walk_failed",
+    )
+    .await;
+    vlan_records_from_names(&vtp)
+}
+
+/// 由「VLAN id → 名称」映射构造台账（仅保留 1..=4094，按 id 升序）。
+fn vlan_records_from_names(names: &HashMap<u32, Value>) -> Vec<VlanRecord> {
+    let mut out: Vec<VlanRecord> = names
+        .iter()
+        .filter_map(|(&vlan, value)| {
+            if !(1u32..=4094).contains(&vlan) {
+                return None;
+            }
+            Some(VlanRecord {
+                vlan_id: i32::try_from(vlan).ok()?,
+                name: clean_snmp_text(value.as_str()),
+                member_ports: Vec::new(),
+                untagged_ports: Vec::new(),
+            })
+        })
+        .collect();
+    out.sort_unstable_by_key(|r| r.vlan_id);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 厂商vlan名称映射_过滤越界并排序() {
+        let mut names = HashMap::new();
+        names.insert(10u32, Value::OctetString(b"  VLAN10  ".to_vec().into()));
+        names.insert(5, Value::OctetString(b"v5".to_vec().into()));
+        names.insert(4095, Value::OctetString(b"invalid".to_vec().into()));
+        let records = vlan_records_from_names(&names);
+        assert_eq!(
+            records.iter().map(|r| r.vlan_id).collect::<Vec<_>>(),
+            vec![5, 10]
+        );
+        assert_eq!(records[1].name.as_deref(), Some("VLAN10"));
+        assert!(records[0].member_ports.is_empty());
+    }
 }

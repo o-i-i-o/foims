@@ -85,8 +85,12 @@ pub(super) enum RowMeta {
     Total(u64),
     /// 该行分配单元（hrStorage units 列缓存）
     Units(u64),
-    /// 该行传感器标定（ENTITY-SENSOR scale/precision 缓存）
-    Sensor { scale: i32, precision: i32 },
+    /// 该行传感器标定（ENTITY-SENSOR kind/scale/precision 缓存）
+    Sensor {
+        kind: SensorKind,
+        scale: i32,
+        precision: i32,
+    },
 }
 
 /// 单族已选候选：候选下标 + 行索引 → 元数据。

@@ -24,7 +24,7 @@ use foims_models::LagRecord;
 use foims_common::log_warn;
 
 use super::ports::value_as_i32;
-use super::walk::{walk_index_value_map, walk_index_value_map_checked};
+use crate::collect::walk::{walk_index_value_map, walk_index_value_map_checked};
 use crate::core::{
     SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, snmp_target, wrap_snmp_error,
 };

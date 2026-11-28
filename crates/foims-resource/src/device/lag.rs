@@ -13,7 +13,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceLag;
 
-use foims_snmp::collect::lag::get_lags_via_snmp;
+use foims_snmp::collect::topology::lag::get_lags_via_snmp;
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 
 /// device_lags.agg_name 列宽（VARCHAR(100)，与建表契约一致）

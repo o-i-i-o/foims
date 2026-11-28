@@ -29,9 +29,10 @@ pub fn to_bytes(raw: u64, unit: Option<Unit>, precision: Option<i32>) -> u64 {
 }
 
 /// 温度列换算：raw × multiplier / divisor → 单位 → 摄氏度。
-/// 有效业务区间 (0, 200]℃（0 常为占位、越界为哨兵值）。
+/// 0 与负温为合法读数；仅剔除 >200℃ 与哨兵值（-127℃ 为不可用占位，
+/// raw=-1000000000 为 ENTITY-SENSOR 哨兵；口径参考 LibreNMS EntitySensorMib）。
 pub fn to_celsius(raw: f64, unit: Option<Unit>, divisor: u64, multiplier: u64) -> Option<f64> {
-    if divisor == 0 {
+    if divisor == 0 || raw == -1_000_000_000.0 {
         return None;
     }
     let scaled = raw * multiplier as f64 / divisor as f64;
@@ -41,7 +42,7 @@ pub fn to_celsius(raw: f64, unit: Option<Unit>, divisor: u64, multiplier: u64) -
         Some(Unit::Micro) => scaled / 1_000_000.0,
         Some(Unit::Fahrenheit) => (scaled - 32.0) * 5.0 / 9.0,
     };
-    (celsius.is_finite() && celsius > 0.0 && celsius <= 200.0).then_some(celsius)
+    (celsius.is_finite() && celsius <= 200.0 && celsius != -127.0).then_some(celsius)
 }
 
 /// 传感器值换算：unit 口径归一（温度类换算到摄氏度，其余原值透传）。
@@ -122,9 +123,16 @@ mod tests {
     fn 温度换算_除数与单位() {
         assert_eq!(to_celsius(45000.0, Some(Unit::Milli), 1, 1), Some(45.0));
         assert_eq!(to_celsius(450.0, None, 10, 1), Some(45.0));
-        // 0 与越界视为无效（哨兵值过滤）
-        assert_eq!(to_celsius(0.0, None, 1, 1), None);
+        // 0 与负温为合法读数（低温环境/半导体制冷），仅剔除 >200 与哨兵
+        assert_eq!(to_celsius(0.0, None, 1, 1), Some(0.0));
+        assert_eq!(to_celsius(-5.0, None, 1, 1), Some(-5.0));
         assert_eq!(to_celsius(500.0, None, 1, 1), None);
+        assert_eq!(to_celsius(-127.0, None, 1, 1), None, "-127 不可用占位");
+        assert_eq!(
+            to_celsius(-1_000_000_000.0, None, 1, 1),
+            None,
+            "ENTITY-SENSOR 哨兵"
+        );
         assert_eq!(
             to_celsius(80.0, Some(Unit::Fahrenheit), 1, 1),
             Some(26.666666666666668)

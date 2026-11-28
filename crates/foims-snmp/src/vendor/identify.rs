@@ -334,7 +334,7 @@ pub fn identify(
     let os_version =
         platform_match.and_then(|(rule, _)| descr.and_then(|d| (rule.version_parser)(d)));
 
-    // —— 前缀通道：最长前缀胜出；同长并列按关键词计数 → id 字典序 ——
+    // —— 前缀通道：最长前缀胜出；同长并列按关键词计数 → 注册表顺序 ——
     let prefix_match = object_id.and_then(|oid| prefix_profile(oid, descr));
     if let Some((profile, prefix)) = &prefix_match {
         let dotted = prefix
@@ -380,13 +380,8 @@ pub fn identify(
         registry().generic()
     });
     // 采集计划与 profile 一一注册（validate_and_resolve 为每条 profile 建链，
-    // 缺失属不变量破坏）
-    let plan = registry().plan(&profile.id).unwrap_or_else(|| {
-        panic!(
-            "SNMP profile {} 采集计划缺失（注册表不变量破坏）",
-            profile.id
-        )
-    });
+    // 缺失属不变量破坏）：不 panic，记错误并回退 generic/空计划
+    let plan = registry().plan_or_generic(&profile.id);
     let brand = brand_of(profile);
     let caps = effective_caps(platform_match.map(|(rule, _)| rule), agent);
     Identity {
@@ -455,7 +450,7 @@ fn prefix_profile(
 
 /// 同长并列裁决：关键词命中数多者 → 注册表顺序先声明者优先。
 /// 注册表顺序与旧 identify() 遍历序一致（内置品牌文件在前、社区文件按名序），
-/// 精确吸收旧「同长时先遍历者保留」语义（一次性导入数据存在 29 组重复前缀，
+/// 精确吸收旧「同长时先遍历者保留」语义（一次性导入数据存在 30 组重复前缀，
 /// 旧代码中同长死规则不生效，此处保持同一裁决）。
 fn tie_break(
     current: (&'static OsProfile, &'static [u32], usize),
@@ -789,4 +784,3 @@ mod tests {
         assert_eq!(id.brand, "Fortinet Fortigate");
     }
 }
-

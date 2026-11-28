@@ -56,6 +56,12 @@ impl ResolvedCollectPlan {
     }
 }
 
+/// 空计划：仅用于注册表不变量破坏时的降级（避免运行期 panic）。
+fn empty_plan() -> &'static ResolvedCollectPlan {
+    static EMPTY: LazyLock<ResolvedCollectPlan> = LazyLock::new(ResolvedCollectPlan::default);
+    &EMPTY
+}
+
 // ───────────────────────── 注册表 ─────────────────────────
 
 /// 冻结的全量注册表：profiles 顺序 = 描述通道识别优先级
@@ -89,6 +95,19 @@ impl Registry {
     /// profile 对应的解析后采集计划（未登记 id 返回 None）。
     pub fn plan(&self, id: &str) -> Option<&ResolvedCollectPlan> {
         self.plans.get(id)
+    }
+
+    /// 识别结果对应的采集计划：正常情况必命中；id 未登记属注册表不变量破坏，
+    /// 记错误日志后回退 generic/空计划，避免运行期 panic（§P3-4）。
+    pub fn plan_or_generic(&self, id: &str) -> &ResolvedCollectPlan {
+        if let Some(plan) = self.plans.get(id) {
+            return plan;
+        }
+        tracing::error!("SNMP profile {id} 采集计划缺失（注册表不变量破坏），回退 generic 计划");
+        match self.plans.get(self.generic().id.as_str()) {
+            Some(plan) => plan,
+            None => empty_plan(),
+        }
     }
 
     /// 全部 profile（描述通道顺序）。
@@ -276,7 +295,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
             }
         }
         // sysobjectid 前缀：完全重复 = 告警（一次性导入的 LibreNMS 数据存在
-        // 29 组重复，属上游常态；裁决由 identify 的注册表顺序兜底，行为确定）；
+        // 30 组重复，属上游常态；裁决由 identify 的注册表顺序兜底，行为确定）；
         // 包含关系 = 信息（层级匹配常态）
         let mut prefixes: Vec<(Vec<u32>, &str)> = Vec::new();
         for profile in profiles.iter() {

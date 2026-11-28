@@ -22,7 +22,7 @@ import {
   deviceInterfacesPath,
   getDeviceLldp,
   getDeviceMacs,
-  resultList,
+  resultArray,
 } from "../../api/visualization";
 import { useModalStack } from "../../composables/useModalStack";
 import { showToast } from "../../composables/useToast";
@@ -104,7 +104,7 @@ async function loadMacs(seq: number): Promise<void> {
     phases.value.macs = "error";
     return;
   }
-  macs.value = resultList(result);
+  macs.value = resultArray(result);
   applyPhase("macs", macs.value.length);
 }
 
@@ -117,7 +117,7 @@ async function loadNeighbors(seq: number): Promise<void> {
     phases.value.lldp = "error";
     return;
   }
-  neighbors.value = resultList(result);
+  neighbors.value = resultArray(result);
   applyPhase("lldp", neighbors.value.length);
 }
 

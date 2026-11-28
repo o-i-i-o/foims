@@ -728,7 +728,7 @@ brand = "Aerohive HiveOS"
 display_name = "Aerohive HiveOS"
 
 [profile.match]
-descr_regex = ["^(Hive)?AP[\\\\w-]+(?:_n)?, (HiveOS|IQ Engine)"]
+descr_regex = ["^(Hive)?AP[\\w-]+(?:_n)?, (HiveOS|IQ Engine)"]
 
 [profile.collect.cpu]
 pick = "max"

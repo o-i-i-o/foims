@@ -72,39 +72,35 @@ export function getResourceTypeText(type: unknown): string {
 }
 
 /**
- * 登录日志 error_message 与通知 title：后端新数据存 i18n key（server.* 前缀），
- * 历史数据为中文/英文原文——key 形式翻译展示，原文原样展示。
+ * 登录日志 error_message 与通知 title：后端存 i18n key（server.* 前缀）。
  */
 export function translateServerKey(value: unknown): string {
-  if (typeof value === "string" && value.startsWith("server.")) {
-    return i18n.global.t(value);
+  if (typeof value !== "string" || !value.startsWith("server.")) {
+    return "";
   }
-  // 非字符串或历史原文原样回显
-  return value as string;
+  return i18n.global.t(value);
 }
 
 /**
- * 通知 content：新格式为 JSON 字符串 {"key":"...","params":{...}}，
- * 历史数据为纯文本——解析成功且含 key 字段则按参数翻译，否则原样展示。
+ * 通知 content：JSON 字符串 {"key":"...","params":{...}}，按参数翻译。
  */
 export function translateNotificationContent(content: unknown): string {
-  if (typeof content !== "string") {
-    return content as string;
+  if (typeof content !== "string" || !content) {
+    return "";
   }
   try {
     const parsed: unknown = JSON.parse(content);
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      typeof (parsed as Record<string, unknown>).key === "string"
-    ) {
-      const record = parsed as { key: string; params?: Record<string, string> | null };
-      return i18n.global.t(record.key, record.params || {});
+    if (parsed === null || typeof parsed !== "object") {
+      return "";
     }
+    const record = parsed as { key?: unknown; params?: Record<string, string> | null };
+    if (typeof record.key !== "string" || !record.key) {
+      return "";
+    }
+    return i18n.global.t(record.key, record.params || {});
   } catch {
-    // 历史纯文本内容，解析失败属预期，原样展示
+    return "";
   }
-  return content;
 }
 
 /** IP 状态文本：语言包映射，未知值原样回显 */

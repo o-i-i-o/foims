@@ -164,39 +164,49 @@
     word-break: break-all;
   }
 
-  /* SNMP Trap v3 USM 用户表：fixed 布局按列宽分配，行内输入控件按列宽自适应，
-   防止 6 列控件以默认尺寸（~170px/列）撑破面板产生横向滚动 */
-  .snmp-trap-users-container .data-table {
+  /* SNMP Trap 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，fixed 布局
+   按列宽分配，防止 7 列按内容自适应撑破面板产生横向滚动 */
+  .snmp-trap-channels-container .data-table {
     table-layout: fixed;
   }
 
-  .snmp-trap-users-container th:nth-child(1) {
-    width: 20%;
+  .snmp-trap-channels-container th:nth-child(1) {
+    width: 8%;
   }
 
-  .snmp-trap-users-container th:nth-child(2),
-  .snmp-trap-users-container th:nth-child(4) {
-    width: 15%;
-  }
-
-  .snmp-trap-users-container th:nth-child(3),
-  .snmp-trap-users-container th:nth-child(5) {
+  .snmp-trap-channels-container th:nth-child(2) {
     width: 18%;
   }
 
-  .snmp-trap-users-container th:nth-child(6) {
+  .snmp-trap-channels-container th:nth-child(3),
+  .snmp-trap-channels-container th:nth-child(5) {
+    width: 13%;
+  }
+
+  .snmp-trap-channels-container th:nth-child(4),
+  .snmp-trap-channels-container th:nth-child(6) {
+    width: 17%;
+  }
+
+  .snmp-trap-channels-container th:nth-child(7) {
     width: 14%;
   }
 
-  .snmp-trap-users-container td input,
-  .snmp-trap-users-container td select {
-    width: 100%;
-    padding: 0.45rem 0.55rem;
-    font-size: 0.85rem;
+  .snmp-trap-channels-container td {
+    word-break: break-all;
   }
 
-  .snmp-trap-users-container td:last-child {
-    text-align: center;
+  /* 操作列按钮横排不换行 */
+  .snmp-trap-channels-container .channel-actions-cell {
+    display: flex;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  /* 二级分组标题行右侧动作按钮组（接收通道的新增入口） */
+  .system-config-section .section-title-actions {
+    display: flex;
+    gap: var(--space-sm);
   }
 
   /* 用户管理 2fa 二维码居中 */

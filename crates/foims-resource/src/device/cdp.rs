@@ -15,7 +15,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceCdp;
 
-use foims_snmp::collect::cdp::{diff_cdp_neighbors, get_cdp_neighbors_via_snmp};
+use foims_snmp::collect::topology::cdp::{diff_cdp_neighbors, get_cdp_neighbors_via_snmp};
 use foims_snmp::core::{
     get_device_snmp_config, truncate_opt_to_column_width, truncate_to_column_width,
 };

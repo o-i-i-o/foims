@@ -15,8 +15,8 @@ use foims_common::log_info;
 use foims_common::{AppError, msg};
 use foims_models::SnmpTestRequest;
 
-use crate::collect::ports::get_device_ports_via_snmp;
 use crate::collect::sysinfo::get_device_info_via_snmp;
+use crate::collect::topology::ports::get_device_ports_via_snmp;
 use crate::core::{
     DecryptedSnmpCredentials, SnmpParamsLegacy, get_device_snmp_config, snmp_tuning, test_snmp,
 };

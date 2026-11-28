@@ -16,8 +16,8 @@ use super::{
     DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSnapshot,
     MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
-use crate::collect::metrics::iface_rate_bps;
 use crate::collect::resource::ResourceReader;
+use crate::collect::topology::traffic::iface_rate_bps;
 
 /// 一次采集的读取项：OID 与语义标签一一对应。
 struct ReadItem {

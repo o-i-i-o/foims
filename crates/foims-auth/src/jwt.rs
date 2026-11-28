@@ -31,8 +31,8 @@ pub struct JwtClaims {
     pub device_fingerprint: Option<String>, // 设备指纹
     pub ip_address: Option<String>,         // IP 地址
     /// 保持登录标志（refresh 续期时沿用原会话时长，不再以 token 时长反推）。
-    /// Option 包装以区分「存量令牌未携带该 claim」：None 时回退旧的
-    /// `token_duration >= 86400` 启发式，保证旧会话续期行为不中断
+    /// `Option` 区分「access 令牌不携带该 claim」与「refresh 令牌显式取值」；
+    /// 存量 refresh 令牌未携带该 claim 时按非持久会话处理。
     #[serde(default)]
     pub remember_me: Option<bool>,
 }
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn test_legacy_token_without_remember_me_claim_deserializes_to_none() {
         // 存量令牌负载不含 remember_me：serde(default) 反序列化为 None，
-        // 续期逻辑据此回退旧的时长启发式
+        // 续期逻辑按非持久会话处理
         let now = Utc::now().timestamp() as usize;
         let payload = format!(
             r#"{{"sub":"{}","username":"bob","role":"admin","exp":{},"iat":{},"iss":"foims-server","jti":"{}","aud":"foims-client","token_type":"refresh","device_fingerprint":null,"ip_address":null}}"#,

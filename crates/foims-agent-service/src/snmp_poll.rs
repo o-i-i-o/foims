@@ -297,6 +297,14 @@ async fn poll_and_upsert(
 
     // 设备识别：profile 采集计划直接进解释器（识别失败回落 generic）
     let identity = identify_device(&client, info.object_id.as_ref(), info.os.as_deref()).await;
+    // 识别未命中（generic 兜底）：后台旁路登记未知设备（首见/末见/次数），
+    // 供运维补品牌 profile；best-effort 不阻塞采集
+    foims_snmp::unknown::record_if_unknown(
+        pool,
+        &identity,
+        info.object_id.as_ref(),
+        info.os.as_deref(),
+    );
 
     // 性能指标：资源组（CPU/内存/磁盘/温度/传感器）经 ResourceReader 解释
     // profile 采集计划（每轮全新缓存，一遍走完）；差值依赖上一轮

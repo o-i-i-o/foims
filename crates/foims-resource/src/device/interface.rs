@@ -34,7 +34,7 @@ use foims_models::{
     DeviceInterface, DeviceInterfaceCreate, DeviceInterfaceUpdate, DeviceInterfaceWithDevice,
     SnmpPort,
 };
-use foims_snmp::collect::ports::get_device_ports_via_snmp;
+use foims_snmp::collect::topology::ports::get_device_ports_via_snmp;
 use foims_snmp::core::DeviceForSnmp;
 use foims_snmp::core::truncate_to_column_width;
 

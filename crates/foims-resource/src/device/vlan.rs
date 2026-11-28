@@ -12,7 +12,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceVlan;
 
-use foims_snmp::collect::vlan::get_vlans_via_snmp;
+use foims_snmp::collect::topology::vlan::get_vlans_via_snmp;
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 
 /// device_vlans.name 列宽（VARCHAR(64)，与建表契约一致）

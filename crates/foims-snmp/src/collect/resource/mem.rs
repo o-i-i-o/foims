@@ -54,13 +54,18 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     let name_col = fields.name.as_ref();
 
     // 定向采样：对已选行 GET 值列（表列取子实例，标量列直取）
+    // values 与 roles 等长对齐，未声明角色占位 None（compute_pool 按角色下标取值）
     if let Some(selection) = args.selection {
         let index = selection.rows.keys().copied().next();
         let Some(index) = index else {
             return Err(CandidateFailure::Empty);
         };
-        let mut values: Vec<Option<Value>> = Vec::new();
-        for col in &value_cols {
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
+        for (_, col) in roles.iter() {
+            let Some(col) = col else {
+                values.push(None);
+                continue;
+            };
             let oid = if col.indexed {
                 super::child_oid(&col.oid, index)
             } else {
@@ -76,9 +81,13 @@ async fn exec_pool<R: crate::core::SnmpReader>(
 
     // 全量发现：walk 全部表列 + 标量列直取，按索引对齐
     if value_cols.iter().all(|c| !c.indexed) && name_col.is_none_or(|c| !c.indexed) {
-        // 标量池：无行选择、无缓存
-        let mut values = Vec::new();
-        for col in &value_cols {
+        // 标量池：无行选择、无缓存；values 与 roles 等长对齐
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
+        for (_, col) in roles.iter() {
+            let Some(col) = col else {
+                values.push(None);
+                continue;
+            };
             values.push(get_one(args.reader, &col.oid).await);
         }
         return match compute_pool(&roles, &values) {
@@ -117,24 +126,26 @@ async fn exec_pool<R: crate::core::SnmpReader>(
 
     let mut chosen: Option<(u32, super::MemReading)> = None;
     for index in indexes {
-        let mut values: Vec<Option<Value>> = Vec::new();
+        // values 与 roles 等长对齐，未声明角色占位 None
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
         let mut name: Option<String> = None;
-        for (role, col) in roles
-            .iter()
-            .filter_map(|(r, c)| c.as_ref().map(|col| (*r, col)))
-        {
+        for (role, col) in roles.iter() {
+            let Some(col) = col else {
+                values.push(None);
+                continue;
+            };
             let value = if col.indexed {
                 maps.iter()
-                    .find(|(r, _)| *r == role)
+                    .find(|(r, _)| r == role)
                     .and_then(|(_, rows)| rows.get(&index))
                     .cloned()
             } else {
                 scalars
                     .iter()
-                    .find(|(r, _)| *r == role)
+                    .find(|(r, _)| r == role)
                     .map(|(_, v)| v.clone())
             };
-            if role == "name" {
+            if *role == "name" {
                 name = value.as_ref().and_then(|v| {
                     varbind_text(&async_snmp::VarBind::new(col.oid.clone(), v.clone()))
                 });
@@ -176,7 +187,8 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     }
 }
 
-/// 由角色值合成池读数（发现与定向采样共用）：值序与 `roles` 一致。
+/// 由角色值合成池读数（发现与定向采样共用）：`values` 必须与 `roles` 等长
+/// 且下标一一对应，未声明角色占位 `None`。
 fn compute_pool(
     roles: &[(&str, &Option<Column>); 4],
     values: &[Option<Value>],
@@ -386,4 +398,133 @@ fn finish_sum(total: u64, used: u64) -> ExecOutput<super::MemReading> {
         return Err(CandidateFailure::Empty);
     }
     Ok((vec![summed(total, used)], None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_snmp::{Oid, Value};
+
+    fn col() -> Column {
+        Column {
+            oid: Oid::new(vec![1]),
+            indexed: false,
+            value: None,
+            unit: None,
+            precision: None,
+            divisor: 1,
+            multiplier: 1,
+        }
+    }
+
+    /// 池角色取值必须与 roles 下标对齐：未声明角色占位 None 也不能让
+    /// 已声明角色错位（P0-1 回归）。
+    #[test]
+    fn 池角色取值_三种形状不错位() {
+        let name: Option<Column> = None;
+        // used+free → total = used + free
+        let used = Some(col());
+        let free = Some(col());
+        let total: Option<Column> = None;
+        let roles = [
+            ("name", &name),
+            ("used", &used),
+            ("free", &free),
+            ("total", &total),
+        ];
+        let values = vec![
+            None,
+            Some(Value::Integer(60)),
+            Some(Value::Integer(40)),
+            None,
+        ];
+        let reading = compute_pool(&roles, &values).unwrap();
+        assert_eq!(
+            (reading.used, reading.free, reading.total),
+            (Some(60), Some(40), Some(100))
+        );
+
+        // total+free → used = total − free
+        let used: Option<Column> = None;
+        let total = Some(col());
+        let roles = [
+            ("name", &name),
+            ("used", &used),
+            ("free", &free),
+            ("total", &total),
+        ];
+        let values = vec![
+            None,
+            None,
+            Some(Value::Integer(40)),
+            Some(Value::Integer(100)),
+        ];
+        let reading = compute_pool(&roles, &values).unwrap();
+        assert_eq!(
+            (reading.used, reading.free, reading.total),
+            (Some(60), Some(40), Some(100))
+        );
+
+        // total+used → free = total − used
+        let used = Some(col());
+        let free: Option<Column> = None;
+        let roles = [
+            ("name", &name),
+            ("used", &used),
+            ("free", &free),
+            ("total", &total),
+        ];
+        let values = vec![
+            None,
+            Some(Value::Integer(60)),
+            None,
+            Some(Value::Integer(100)),
+        ];
+        let reading = compute_pool(&roles, &values).unwrap();
+        assert_eq!(
+            (reading.used, reading.free, reading.total),
+            (Some(60), Some(40), Some(100))
+        );
+    }
+
+    #[test]
+    fn 池角色取值_含名称时仍按角色对齐() {
+        let name = Some(col());
+        let used = Some(col());
+        let free = Some(col());
+        let total: Option<Column> = None;
+        let roles = [
+            ("name", &name),
+            ("used", &used),
+            ("free", &free),
+            ("total", &total),
+        ];
+        let values = vec![
+            Some(Value::OctetString(b"Processor".to_vec().into())),
+            Some(Value::Integer(60)),
+            Some(Value::Integer(40)),
+            None,
+        ];
+        let reading = compute_pool(&roles, &values).unwrap();
+        assert_eq!(
+            (reading.used, reading.free, reading.total),
+            (Some(60), Some(40), Some(100))
+        );
+    }
+
+    #[test]
+    fn 池角色取值_零总量视为无效() {
+        let name: Option<Column> = None;
+        let used = Some(col());
+        let free = Some(col());
+        let total: Option<Column> = None;
+        let roles = [
+            ("name", &name),
+            ("used", &used),
+            ("free", &free),
+            ("total", &total),
+        ];
+        let values = vec![None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
+        assert!(compute_pool(&roles, &values).is_none());
+    }
 }

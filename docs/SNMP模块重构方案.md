@@ -138,14 +138,16 @@
 | 模块 | 上游规模 | 吸收范围 | 不吸收 |
 |------|----------|----------|--------|
 | entity-physical | 28 个 PHP 类 | 标准 ENTITY-MIB + Cisco/Huawei/H3C 的 class/name 映射 | 其余厂商的私有扩展 |
-| transceivers | 28 个 PHP 类 | 标准 ENTITY-SENSOR + Cisco + Huawei 三套 | 其余厂商 |
-| 设备状态 | 30 个 `pollOS` | 重启、电源、风扇、HA/堆叠状态 | 厂商专有业务状态 |
-| VLAN | 9 个 PHP 类 | 现有 `vlan.rs` 补厂商差异 | — |
+| transceivers | 28 个 PHP 类 | **本期移出范围（正式变更）**：当前无光模块数据消费方，待有需求再按本清单落地 | 其余厂商 |
+| 设备状态 | 30 个 `pollOS` | **本期移出范围（正式变更）**：重启已覆盖（sysUpTime），电源/风扇/HA/堆叠当前无台账消费方 | 厂商专有业务状态 |
+| VLAN | 9 个 PHP 类 | 现有 `vlan.rs` 补厂商差异：Q-BRIDGE 无数据时回退 Cisco VTP / 华为 HUAWEI-L2VLAN-MIB | — |
 | 端口/流量 | 核心代码 | 现有 `ports.rs` 保留 | — |
 | LLDP / CDP | 核心代码 | 现有 `lldp.rs` / `cdp.rs` 保留 | — |
 | ARP / FDB | 核心代码 | 现有 `arp.rs` 保留 | — |
 | PoE | 核心代码 | 现有 `poe.rs` 保留 | 非标准私有功率表 |
 | LAG | 核心代码 | 现有 `lag.rs` 保留（含华为变体列） | — |
+
+> 范围变更记录（2026-11-29）：transceivers 与设备状态（电源/风扇/HA/堆叠）由「本期吸收」调整为「延后」，属方案正式范围变更而非实现缺陷；重启检测保留（`collect/metrics.rs` 的 sysUpTime 回退判定）。传感器本期已补 `name`（join entPhysicalName），阈值/dBm 仍缺，作为已知范围说明随延后项一并处理。
 
 ### 4.4 明确不做的清单
 
@@ -177,7 +179,7 @@ live/            调度、快照、告警喂料（不含任何 OID 知识）
   │
 collect/         采集实现
   ├─ resource/   配置驱动：解释 CollectPlan（cpu/mem/temp/storage/sensors/device）
-  └─ topology/   代码驱动：ports/vlan/lldp/cdp/arp/poe/entity/transceiver/lag
+  └─ topology/   代码驱动：ports/vlan/lldp/cdp/arp/poe/entity/lag
   │
 vendor/          纯数据：模型 + 注册表 + 匹配（无 IO、无 async）
 ```
@@ -446,7 +448,7 @@ crates/foims-snmp/src/
       transform.rs    # 单位/精度/状态映射
     topology/         # 原 collect/*.rs 平移，逻辑不变
       ports.rs vlan.rs lldp.rs cdp.rs arp.rs poe.rs entity.rs
-      transceiver.rs lag.rs traffic.rs
+      lag.rs traffic.rs
   live/
     mod.rs            # 快照类型
     collector.rs      # 调度，调用 collect::resource / topology
@@ -670,7 +672,7 @@ enabled = false        # 整条停用，回落到 generic
 ### Step 2：一次性数据导入
 
 **产出**
-- `da-scripts/import-os-profiles.py`（**一次性脚本，导入后归档，不维护**）
+- `da-scripts/archive/import-os-profiles.py`（**一次性脚本，导入后归档，不维护**）
 - 从 `os_discovery.rs` + `community/` + `profiles_default.toml` 生成
   `profiles/cisco.toml`、`huawei.toml`、`h3c.toml`、其余品牌文件
 - 导入报告（静态审计）：条目数、丢弃项、空证据项、无法转换项、
@@ -715,7 +717,8 @@ enabled = false        # 整条停用，回落到 generic
 ### Step 5：复杂逻辑吸收
 
 **产出**
-- `collect/topology/entity.rs`、`transceiver.rs`、`device_state.rs`
+- `collect/topology/entity.rs`、VLAN 厂商回退（`vlan.rs`）
+- `transceiver.rs` / `device_state.rs` 本期移出范围（见 §4.3 范围变更记录）
 - 原 `collect/*.rs` 平移到 `collect/topology/`
 
 **退出条件**
@@ -830,9 +833,9 @@ enabled = false        # 整条停用，回落到 generic
 | storage | YAML | 无 | 配置 |
 | sensors | YAML + `pollSensors`（17 处） | 仅温度 | 配置（全类型） |
 | entity-physical | PHP（28 处） | `entity.rs` | 代码吸收 |
-| transceivers | PHP（28 处） | 无 | 代码吸收（3 套） |
+| transceivers | PHP（28 处） | 无（本期移出范围） | 待有消费需求再吸收 |
 | 端口/流量 | 核心代码 | `ports.rs` | 代码（保留） |
-| VLAN | PHP（9 处） | `vlan.rs` | 代码（保留） |
+| VLAN | PHP（9 处） | `vlan.rs`（Q-BRIDGE + Cisco VTP / 华为 L2VLAN 回退） | 代码（保留 + 厂商差异） |
 | LLDP / CDP | 核心代码 | `lldp.rs` / `cdp.rs` | 代码（保留） |
 | ARP / FDB | 核心代码 | `arp.rs` | 代码（保留） |
 | PoE | 核心代码 | `poe.rs` | 代码（保留） |

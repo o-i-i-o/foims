@@ -6,7 +6,7 @@
 use uuid::Uuid;
 
 /// 组装站内通知内容：以 JSON 形式存储「消息 key + 动态参数」，
-/// 前端展示时解析并按用户语言翻译；历史遗留的纯文本内容原样展示。
+/// 前端展示时解析并按用户语言翻译。
 pub fn encode_notification_content(key: &str, params: &[(&str, &str)]) -> String {
     let params: std::collections::HashMap<String, String> = params
         .iter()

@@ -945,6 +945,18 @@ precision = 100
 kind = "percent"
 [[profile.collect.mem.candidate.field]]
 role = "percent"
+oid = "1.3.6.1.4.1.9694.1.5.2.7.0"
+indexed = false
+[[profile.collect.mem.candidate]]
+kind = "percent"
+[[profile.collect.mem.candidate.field]]
+role = "percent"
+oid = "1.3.6.1.4.1.9694.1.5.2.8.1"
+indexed = false
+[[profile.collect.mem.candidate]]
+kind = "percent"
+[[profile.collect.mem.candidate.field]]
+role = "percent"
 oid = "1.3.6.1.4.1.9694.1.4.2.1.7.0"
 indexed = false
 [[profile.collect.mem.candidate.field]]
@@ -963,18 +975,6 @@ role = "total"
 oid = "1.3.6.1.4.1.9694.1.4.2.1.8.1"
 indexed = false
 unit = "kb"
-[[profile.collect.mem.candidate]]
-kind = "percent"
-[[profile.collect.mem.candidate.field]]
-role = "percent"
-oid = "1.3.6.1.4.1.9694.1.5.2.7.0"
-indexed = false
-[[profile.collect.mem.candidate]]
-kind = "percent"
-[[profile.collect.mem.candidate.field]]
-role = "percent"
-oid = "1.3.6.1.4.1.9694.1.5.2.8.1"
-indexed = false
 
 [[profile]]
 id = "ardmore-encoder"

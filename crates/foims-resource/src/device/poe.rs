@@ -15,7 +15,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DevicePoePort;
 
-use foims_snmp::collect::poe::{diff_poe_power, get_poe_ports_via_snmp};
+use foims_snmp::collect::topology::poe::{diff_poe_power, get_poe_ports_via_snmp};
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 use foims_snmp::events::record_events;
 

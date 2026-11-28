@@ -15,7 +15,7 @@ import {
   toggleScheduledTask,
   type TaskMessagePayload
 } from "../../api/scheduledTasks";
-import { formatDateTime, translateServerKey } from "../../utils/formatter";
+import { formatDateTime } from "../../utils/formatter";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import { onThSort, sortClass, type SortableTable } from "../../composables/usePagedList";
@@ -122,27 +122,20 @@ async function doRun(task: ScheduledTask): Promise<void> {
   }
 }
 
-// 任务结果消息翻译：新格式 {"key","params"?} 按 key+params 翻译；
-// 防御性兜底：历史/异常形态的纯字符串经 translateServerKey 处理
-function translateTaskMessage(payload: TaskMessagePayload | string): string {
-  if (typeof payload === "string") {
-    return translateServerKey(payload);
-  }
+// 任务结果消息翻译：{"key","params"?} 按 key+params 翻译
+function translateTaskMessage(payload: TaskMessagePayload): string {
   return t(payload.key, payload.params ?? {});
 }
 
-// last_result 存执行状态（success/failed）；历史残留 key 值经 translateServerKey 兜底
+// last_result 存执行状态（success/failed），其余值不展示
 function lastResultText(value: string | null): string {
-  if (!value) {
-    return "-";
-  }
   if (value === "success") {
     return t("common.success");
   }
   if (value === "failed") {
     return t("common.failed");
   }
-  return translateServerKey(value);
+  return "-";
 }
 
 // 启停切换：处理期间防抖，连点会在请求返回前再次切换，最终状态被切回原样

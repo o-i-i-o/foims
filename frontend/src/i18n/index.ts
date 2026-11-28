@@ -60,8 +60,7 @@ function normalizeLeaf(value: unknown): string | MessageTree {
   if (value && typeof value === "object") {
     const out: MessageTree = {};
     for (const [key, item] of Object.entries(value)) {
-      // 语言包无数组节点；保留运行时兼容（数组按项归一化后挂回对象树）
-      out[key] = Array.isArray(item) ? (item.map(normalizeLeaf) as unknown as MessageTree) : normalizeLeaf(item);
+      out[key] = normalizeLeaf(item);
     }
     return out;
   }
