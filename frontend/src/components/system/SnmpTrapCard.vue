@@ -2,7 +2,7 @@
 /**
  * SNMP Trap 接收配置卡片：启用开关 / 监听地址与端口 / 冷却窗口 /
  * 接收通道表（v1/v2c 团体名与 v3 USM 用户合并展示，版本列区分；
- * v1/v2c 行的用户名仅前端显示，不参与后端业务）。
+ * v1/v2c 行的用户名为备注名，随团体字一并落盘，不参与接收鉴权）。
  * 新增按钮统一放表头末列，版本在弹窗内下拉选择，统一落库由"保存"承担。
  * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
  */
@@ -32,7 +32,7 @@ interface TrapSection {
   /** 监听地址主机部分（IPv4/主机名/方括号 IPv6），端口见 port */
   bind_addr?: string | null;
   port?: number | null;
-  communities?: string[] | null;
+  communities?: TrapCommunityConfig[] | null;
   users?: TrapUserConfig[] | null;
   cooldown_secs?: number | null;
 }
@@ -63,10 +63,16 @@ interface ChannelRow {
   privPassword: string;
 }
 
-/** v1/v2c 团体行：username 仅前端显示，不提交后端 */
+/** v1/v2c 团体行：username 为备注名，随团体字一并保存 */
 interface CommunityRow {
   community: string;
   username: string;
+}
+
+/** GET 配置中的 trap 段 community 条目（后端未生成 ts-rs 类型） */
+interface TrapCommunityConfig {
+  community: string;
+  username?: string | null;
 }
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
@@ -134,7 +140,10 @@ watch(
     bindHost.value = trap.bind_addr || "0.0.0.0";
     bindPort.value = String(trap.port ?? 162);
     cooldown.value = String(trap.cooldown_secs ?? 30);
-    communityRows.value = (trap.communities || []).map((community) => ({ community, username: "" }));
+    communityRows.value = (trap.communities || []).map((row) => ({
+      community: row.community,
+      username: row.username ?? ""
+    }));
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
   }
 );
@@ -368,7 +377,9 @@ async function saveSnmpTrapConfig(): Promise<void> {
           enabled: trapEnabled.value,
           bind_addr: host,
           port,
-          communities: communityRows.value.map((row) => row.community.trim()).filter(Boolean),
+          communities: communityRows.value
+            .map((row) => ({ community: row.community.trim(), username: row.username.trim() }))
+            .filter((row) => row.community !== ""),
           users,
           cooldown_secs: cooldownSecs
         }

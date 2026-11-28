@@ -235,6 +235,15 @@ pub struct SnmpTrapUsmUser {
     pub priv_password: String,
 }
 
+/// v1/v2c community 白名单条目：`community` 为团体字本身（参与接收鉴权），
+/// `username` 为可选备注名（仅前端表格展示，不参与接收鉴权）。
+#[derive(Debug, Deserialize, Clone, Serialize)]
+pub struct SnmpTrapCommunity {
+    pub community: String,
+    #[serde(default)]
+    pub username: String,
+}
+
 /// SNMP Trap/Inform 接收配置。
 ///
 /// - `communities`：v1/v2c community 白名单，空列表时拒绝处理全部 v1/v2c
@@ -252,7 +261,7 @@ pub struct SnmpTrapConfig {
     #[serde(default = "default_trap_port")]
     pub port: u16,
     #[serde(default)]
-    pub communities: Vec<String>,
+    pub communities: Vec<SnmpTrapCommunity>,
     #[serde(default)]
     pub users: Vec<SnmpTrapUsmUser>,
     #[serde(default = "default_trap_cooldown_secs")]

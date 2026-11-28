@@ -97,8 +97,12 @@ bind_addr = "0.0.0.0"
 port = 162
 
 # v1/v2c community 白名单；留空时拒绝处理全部 v1/v2c 通知
-# （防伪造来源注入站内通知），需接收 v1/v2c trap 必须配置白名单
+# （防伪造来源注入站内通知），需接收 v1/v2c trap 必须配置白名单；
+# username 为可选备注名（仅前端展示，不参与接收鉴权）
 communities = []
+# [[snmp.trap.communities]]
+# community = "public"
+# username = "核心交换机"
 
 # 同一来源地址的通知冷却窗口（秒）：窗口内的后续 trap 只记服务日志，
 # 不重复写站内通知，防止 trap 风暴刷爆通知列表；0 表示不冷却

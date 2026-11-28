@@ -1082,7 +1082,7 @@
     "add_channel": "新增",
     "add_channel_title": "新增接收通道",
     "edit_channel_title": "编辑接收通道",
-    "username_frontend_only": "仅前端显示，不参与后端业务",
+    "username_remark": "备注名（可选，不参与接收鉴权）",
     "username": "用户名",
     "auth_protocol": "认证协议",
     "auth_password": "认证密码",

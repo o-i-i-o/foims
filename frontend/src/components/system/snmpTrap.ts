@@ -36,10 +36,10 @@ export interface TrapUserPayload {
 /** 接收通道类型：v1/v2c 团体名 / v3 USM 用户 */
 export type TrapChannelKind = "community" | "user";
 
-/** 弹窗编辑草稿（community 仅 name/username 有值，username 仅前端显示） */
+/** 弹窗编辑草稿（community 仅 name/username 有值，username 为备注名） */
 export interface TrapChannelDraft {
   name: string;
-  /** v1/v2c 行的用户名（仅前端显示，不参与后端业务） */
+  /** v1/v2c 行的备注名（随团体字一并保存，不参与接收鉴权） */
   username?: string;
   auth_protocol: string;
   auth_password: string;
@@ -53,7 +53,7 @@ export interface TrapChannelDraft {
 export interface TrapChannelResult {
   kind: TrapChannelKind;
   name: string;
-  /** v1/v2c 行的用户名（仅前端显示，不参与后端业务） */
+  /** v1/v2c 行的备注名（随团体字一并保存，不参与接收鉴权） */
   username?: string;
   auth_protocol: string;
   auth_password: string;

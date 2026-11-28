@@ -98,7 +98,7 @@ async fn build_receiver(config: &SnmpTrapConfig) -> Result<NotificationReceiver,
     let mut builder = NotificationReceiver::builder().bind(bind_endpoint.as_str());
 
     if !config.communities.is_empty() {
-        builder = builder.communities(config.communities.iter().map(String::as_str));
+        builder = builder.communities(config.communities.iter().map(|c| c.community.as_str()));
     }
 
     // 库要求：配置任一 USM 用户必须同时提供权威引擎与显式接受策略

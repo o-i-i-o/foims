@@ -1082,7 +1082,7 @@
     "add_channel": "Add",
     "add_channel_title": "Add Receive Channel",
     "edit_channel_title": "Edit Receive Channel",
-    "username_frontend_only": "Frontend display only; not sent to backend",
+    "username_remark": "Optional remark; not used for authentication",
     "username": "Username",
     "auth_protocol": "Auth Protocol",
     "auth_password": "Auth Password",

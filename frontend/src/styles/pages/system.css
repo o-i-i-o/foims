@@ -194,11 +194,17 @@
 
   .snmp-trap-channels-container td {
     word-break: break-all;
+    text-align: center;
   }
 
-  /* 操作列按钮横排不换行 */
+  .snmp-trap-channels-container th {
+    text-align: center;
+  }
+
+  /* 操作列按钮横排居中不换行（td 设为 flex 后 text-align 不生效） */
   .snmp-trap-channels-container .channel-actions-cell {
     display: flex;
+    justify-content: center;
     gap: 6px;
     white-space: nowrap;
   }

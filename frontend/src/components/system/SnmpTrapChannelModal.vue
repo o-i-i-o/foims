@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /**
  * SNMP Trap 接收通道新增/编辑弹窗：版本（v1/v2c / v3）在弹窗内下拉选择，
- * 编辑时锁定为行类型。v1/v2c 填团体名 + 用户名（仅前端显示，不参与后端业务）；
- * v3 填用户名 + 认证/加密协议与密码。确认仅回写页面草稿，统一落库由卡片
- * "保存"承担；密码留空且有已配置标记时由列表侧沿用已存值。
+ * 编辑时锁定为行类型。v1/v2c 填团体名 + 用户名（备注名，随团体字一并
+ * 保存，不参与接收鉴权）；v3 填用户名 + 认证/加密协议与密码。确认仅回写
+ * 页面草稿，统一落库由卡片"保存"承担；密码留空且有已配置标记时由列表侧
+ * 沿用已存值。
  */
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
@@ -38,7 +39,7 @@ const isEdit = computed(() => props.draft !== null);
 const version = ref<TrapChannelKind>(props.kind ?? "community");
 
 const name = ref(props.draft?.name ?? "");
-// v1/v2c 行的用户名：仅前端显示，不参与后端业务
+// v1/v2c 行的用户名：备注名，随团体字一并保存
 const displayName = ref(props.draft?.username ?? "");
 const authProtocol = ref(props.draft?.auth_protocol ?? "");
 const authPassword = ref("");
@@ -147,7 +148,7 @@ function handleConfirm(): void {
         </div>
       </div>
 
-      <!-- v1/v2c：用户名仅前端展示在表格"用户名"列，不提交后端 -->
+      <!-- v1/v2c：用户名为备注名，随团体字一并保存，不参与接收鉴权 -->
       <div v-if="version === 'community'" class="form-row">
         <div class="form-group">
           <label for="snmp-trap-channel-display-name">{{ t("snmp_trap.username") }}</label>
@@ -156,7 +157,7 @@ function handleConfirm(): void {
             v-model="displayName"
             type="text"
             autocomplete="off"
-            :placeholder="t('snmp_trap.username_frontend_only')"
+            :placeholder="t('snmp_trap.username_remark')"
           >
         </div>
       </div>
