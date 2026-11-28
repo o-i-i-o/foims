@@ -171,7 +171,7 @@
     bottom: 0;
     z-index: 10;
     width: 100%;
-    padding: var(--space-md) 0;
+    padding: var(--space-sm) 0;
     border-top: 1px solid var(--color-border);
     margin-top: auto;
     background: var(--color-bg);
