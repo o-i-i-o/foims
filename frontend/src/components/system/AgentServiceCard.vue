@@ -28,6 +28,9 @@ interface AgentConfigSection {
   max_report_bytes?: number;
   snmp_event_retention_days?: number;
   offline_factor?: number;
+  /** GET 注入的只读生效状态，不参与保存 */
+  effective_bind?: string | null;
+  reload_status?: string | null;
 }
 
 /** GET/PUT /api/system/config 局部载荷（本卡片仅带 agent 段） */
@@ -54,6 +57,20 @@ const agentBindHost = ref("[::]");
 const agentBindPort = ref("9100");
 const agentUsePublicUrl = ref(false);
 const agentReportOverride = ref("");
+const agentEffectiveBind = ref("");
+const agentReloadStatus = ref("");
+
+// 只读生效状态：后端监督任务写入，保存后经查询刷新展示
+const agentReloadText = computed(() => {
+  switch (agentReloadStatus.value) {
+    case "ok":
+      return t("agent_service.reload_ok");
+    case "pending_retry":
+      return t("agent_service.reload_pending_retry");
+    default:
+      return t("agent_service.reload_disabled");
+  }
+});
 
 const configQuery = useQuery({
   queryKey: ["system-config"],
@@ -84,6 +101,8 @@ watch(
     agentBindPort.value = String(agent.port ?? 9100);
     agentUsePublicUrl.value = Boolean(agent.use_public_url);
     agentReportOverride.value = agent.report_url_override || "";
+    agentEffectiveBind.value = agent.effective_bind || "";
+    agentReloadStatus.value = agent.reload_status || "";
   }
 );
 
@@ -133,8 +152,6 @@ async function saveAgentConfig(): Promise<void> {
     const result = await updateSystemConfig({ agent });
     if (result.success) {
       showToast(t("agent_service.save_success"), "success");
-      // 接收器随服务启动，监听地址/开关保存后需重启生效
-      showToast(t("system.config_saved_restart_needed"), "warning");
       queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
       showToast(`${t("agent_service.save_failed")}: ${result.message}`, "error");
@@ -247,6 +264,9 @@ async function regenerateToken(): Promise<void> {
         <label for="agent-service-bind-port">{{ t("agent_service.bind_port") }}</label>
         <input id="agent-service-bind-port" v-model="agentBindPort" type="number" min="1025" max="65534" placeholder="9100" :aria-label="t('agent_service.bind_port')">
       </div>
+    </div>
+    <div class="form-hint">
+      {{ t("agent_service.effective_bind") }}: {{ agentEffectiveBind || "-" }} · {{ agentReloadText }}
     </div>
 
     <!-- Agent 客户端配置：上报地址模式 / 注册令牌 / 分发下载 -->

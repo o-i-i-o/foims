@@ -21,12 +21,15 @@ use async_snmp::Version;
 use async_snmp::notification::{Notification, NotificationReceiver, ReceivedNotification};
 use async_snmp::v3::{AuthoritativeEngine, UsmUser};
 use dashmap::DashMap;
-use foims_common::config::{SnmpTrapConfig, SnmpTrapUsmUser};
+use foims_common::config::{SharedConfig, SnmpTrapCommunity, SnmpTrapConfig, SnmpTrapUsmUser};
 use foims_common::{log_error, log_info, log_warn};
 use tokio::sync::broadcast::Receiver as ShutdownReceiver;
+use tokio::sync::watch::Receiver as ChangeReceiver;
 use uuid::Uuid;
 
 use foims_notify::create_notification;
+
+use crate::reload_status::{RELOAD_DISABLED, RELOAD_OK, RELOAD_PENDING_RETRY, ServiceReloadStatus};
 
 /// 站内通知类型标识（notifications.notification_type 列）
 const NOTIFICATION_TYPE_SNMP_TRAP: &str = "snmp_trap";
@@ -41,52 +44,215 @@ const MAX_VARBINDS_TEXT_CHARS: usize = 500;
 /// 冷却表容量上限：达到后清理过期条目，防止伪造来源地址撑大内存
 const COOLDOWN_MAP_CAPACITY: usize = 1024;
 
-/// 启动 Trap/Inform 接收任务；`enabled = false` 时不启动。
-pub fn start_trap_receiver(
-    pool: sqlx::PgPool,
-    config: SnmpTrapConfig,
-    shutdown: ShutdownReceiver<()>,
-) {
-    if !config.enabled {
-        return;
-    }
-    tokio::spawn(run_trap_receiver(pool, config, shutdown));
+/// 重建失败后的重试间隔：一次误配不能让人工修正前的监听永久停摆。
+const REBUILD_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 触发监听器重建的配置指纹。
+///
+/// `cooldown_secs` 不在其中：冷却窗口每包从共享配置读取，改它不需要重建
+/// 监听器，也不应清空来源冷却表。其余字段（白名单/USM 用户/端点/开关）都
+/// 固化在 `NotificationReceiver` 实例里，变化即重建。
+#[derive(Clone, Debug, PartialEq)]
+struct TrapRebuildKey {
+    enabled: bool,
+    bind_addr: String,
+    port: u16,
+    communities: Vec<SnmpTrapCommunity>,
+    users: Vec<SnmpTrapUsmUser>,
 }
 
-/// 接收主循环：绑定失败或运行错误只记日志不终止进程（接收为可选功能）。
+impl TrapRebuildKey {
+    fn of(config: &SnmpTrapConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            bind_addr: config.bind_addr.clone(),
+            port: config.port,
+            communities: config.communities.clone(),
+            users: config.users.clone(),
+        }
+    }
+}
+
+/// 当前生效的监听器及其构建配置（指纹用于与共享配置比对）。
+struct ActiveTrap {
+    key: TrapRebuildKey,
+    config: SnmpTrapConfig,
+    receiver: NotificationReceiver,
+}
+
+/// 启动 Trap/Inform 接收监督任务。
+///
+/// 即使当前 `enabled = false` 也启动：配置保存后无需重启即可开启接收。
+/// 配置由共享槽读取，变更信号到达后按指纹决定是否重建监听器。
+pub fn start_trap_receiver(
+    pool: sqlx::PgPool,
+    config: SharedConfig,
+    changes: ChangeReceiver<u64>,
+    status: std::sync::Arc<ServiceReloadStatus>,
+    shutdown: ShutdownReceiver<()>,
+) {
+    tokio::spawn(run_trap_receiver(pool, config, changes, status, shutdown));
+}
+
+/// 监督主循环：监听器重建失败时保留最后一次可用监听，按 30 秒有界重试，
+/// 期间新配置到达可立即中止等待（「保留最后可用监听 + 有界重试」，不是静默
+/// 回退默认值，也不是让服务消失）。
 async fn run_trap_receiver(
     pool: sqlx::PgPool,
-    config: SnmpTrapConfig,
+    config: SharedConfig,
+    mut changes: ChangeReceiver<u64>,
+    status: std::sync::Arc<ServiceReloadStatus>,
     mut shutdown: ShutdownReceiver<()>,
 ) {
-    let receiver = match build_receiver(&config).await {
-        Ok(receiver) => receiver,
-        Err(message) => {
-            log_error!(
-                "system.snmp_trap_bind_failed",
-                addr = config.bind_endpoint(),
-                error = message
-            );
-            return;
-        }
-    };
-    log_info!("system.snmp_trap_started", addr = receiver.local_addr());
-
     let cooldowns: DashMap<IpAddr, Instant> = DashMap::new();
+    let mut active: Option<ActiveTrap> = None;
+    let mut retry_at: Option<Instant> = None;
+
     loop {
+        let desired = config.load().snmp.trap.clone();
+
+        if !desired.enabled {
+            if active.take().is_some() {
+                log_info!("system.snmp_trap_stopped");
+            }
+            retry_at = None;
+            status.trap.set(RELOAD_DISABLED, None);
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = shutdown.recv() => return,
+            }
+            continue;
+        }
+
+        // 指纹不一致才重建；仅冷却窗口变化走下面的「每包读取」路径
+        if active
+            .as_ref()
+            .is_none_or(|active| active.key != TrapRebuildKey::of(&desired))
+        {
+            if let Some(at) = retry_at
+                && Instant::now() < at
+            {
+                tokio::select! {
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = shutdown.recv() => return,
+                    _ = tokio::time::sleep_until(at.into()) => {}
+                }
+                continue;
+            }
+
+            match rebuild(&mut active, &desired).await {
+                Ok(addr) => {
+                    retry_at = None;
+                    status.trap.set(RELOAD_OK, Some(addr));
+                }
+                Err(message) => {
+                    retry_at = Some(Instant::now() + REBUILD_RETRY_INTERVAL);
+                    // 失败时可能仍保留旧监听，展示实际生效地址便于判断影响面
+                    let bind = active
+                        .as_ref()
+                        .map(|active| active.receiver.local_addr().to_string());
+                    status.trap.set(RELOAD_PENDING_RETRY, bind);
+                    log_error!("system.snmp_trap_reload_failed", error = message);
+                }
+            }
+        }
+
+        let Some(active_ref) = active.as_ref() else {
+            // 首次构建失败：等 30 秒再试（或新配置到达）
+            retry_at.get_or_insert_with(|| Instant::now() + REBUILD_RETRY_INTERVAL);
+            continue;
+        };
+        // 克隆构建快照供处理函数读取白名单：冷却窗口从共享槽实时读取
+        let active_config = active_ref.config.clone();
+        let receiver = &active_ref.receiver;
+
         tokio::select! {
             _ = shutdown.recv() => {
                 log_info!("system.snmp_trap_stopped");
                 return;
             }
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
             received = receiver.recv() => match received {
-                Ok(item) => handle_notification(&pool, &config, item, &cooldowns).await,
+                Ok(item) => {
+                    let cooldown_secs = config.load().snmp.trap.cooldown_secs;
+                    handle_notification(&pool, &active_config, cooldown_secs, item, &cooldowns).await;
+                }
                 Err(e) => {
                     // 接收错误不终止监听；短暂退避避免持续错误时热循环
                     log_error!("system.snmp_trap_recv_error", error = e);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             },
+        }
+    }
+}
+
+/// 按期望配置重建监听器，成功时返回实际监听地址。
+///
+/// - 端点变化：先绑定新监听，成功后再丢弃旧监听（零中断）；新监听失败则
+///   保留旧监听；
+/// - 端点不变（含首次启动）：旧监听占用同一地址，必须先关闭再构建；构建
+///   失败时按旧配置恢复监听，避免一次误配让 Trap 永久停摆。
+async fn rebuild(
+    active: &mut Option<ActiveTrap>,
+    desired: &SnmpTrapConfig,
+) -> Result<String, String> {
+    let endpoint_changed = active
+        .as_ref()
+        .is_some_and(|active| active.config.bind_endpoint() != desired.bind_endpoint());
+
+    if endpoint_changed {
+        let receiver = build_receiver(desired).await?;
+        let local = receiver.local_addr().to_string();
+        *active = Some(ActiveTrap {
+            key: TrapRebuildKey::of(desired),
+            config: desired.clone(),
+            receiver,
+        });
+        log_info!("system.snmp_trap_started", addr = local);
+        return Ok(local);
+    }
+
+    let previous = active.take();
+    match build_receiver(desired).await {
+        Ok(receiver) => {
+            let local = receiver.local_addr().to_string();
+            *active = Some(ActiveTrap {
+                key: TrapRebuildKey::of(desired),
+                config: desired.clone(),
+                receiver,
+            });
+            log_info!("system.snmp_trap_started", addr = local);
+            Ok(local)
+        }
+        Err(message) => {
+            let Some(previous) = previous else {
+                return Err(message);
+            };
+            match build_receiver(&previous.config).await {
+                Ok(receiver) => {
+                    let local = receiver.local_addr().to_string();
+                    *active = Some(ActiveTrap {
+                        key: previous.key,
+                        config: previous.config,
+                        receiver,
+                    });
+                    Err(format!("{message}（已按旧配置恢复监听 {local}）"))
+                }
+                Err(fallback) => Err(format!("{message}；旧配置恢复监听也失败: {fallback}")),
+            }
         }
     }
 }
@@ -178,6 +344,7 @@ fn build_usm_user(config: &SnmpTrapUsmUser) -> Result<UsmUser, String> {
 async fn handle_notification(
     pool: &sqlx::PgPool,
     config: &SnmpTrapConfig,
+    cooldown_secs: u64,
     received: ReceivedNotification,
     cooldowns: &DashMap<IpAddr, Instant>,
 ) {
@@ -210,7 +377,7 @@ async fn handle_notification(
         return;
     }
 
-    if config.cooldown_secs > 0 && is_in_cooldown(cooldowns, source_ip, config.cooldown_secs) {
+    if cooldown_secs > 0 && is_in_cooldown(cooldowns, source_ip, cooldown_secs) {
         log_warn!("system.snmp_trap_suppressed", source = source_ip);
         return;
     }
@@ -421,5 +588,52 @@ mod tests {
         let truncated = truncate_text(&long, MAX_VARBINDS_TEXT_CHARS);
         assert_eq!(truncated.chars().count(), MAX_VARBINDS_TEXT_CHARS + 1);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn 重建指纹_仅冷却窗口变化不触发重建() {
+        let base = SnmpTrapConfig {
+            enabled: true,
+            communities: vec![SnmpTrapCommunity {
+                community: "public".to_string(),
+                username: "核心交换机".to_string(),
+            }],
+            users: vec![SnmpTrapUsmUser {
+                username: "trapuser".to_string(),
+                auth_protocol: "sha256".to_string(),
+                auth_password: "authpass".to_string(),
+                priv_protocol: String::new(),
+                priv_password: String::new(),
+            }],
+            ..SnmpTrapConfig::default()
+        };
+
+        let mut cooldown_only = base.clone();
+        cooldown_only.cooldown_secs = cooldown_only.cooldown_secs.saturating_add(10);
+        assert_eq!(
+            TrapRebuildKey::of(&base),
+            TrapRebuildKey::of(&cooldown_only),
+            "冷却窗口每包实时读取，不应触发监听器重建"
+        );
+
+        let mut port = base.clone();
+        port.port = 1162;
+        assert_ne!(TrapRebuildKey::of(&base), TrapRebuildKey::of(&port));
+
+        let mut community = base.clone();
+        community.communities[0].community = "private".to_string();
+        assert_ne!(TrapRebuildKey::of(&base), TrapRebuildKey::of(&community));
+
+        let mut password = base.clone();
+        password.users[0].auth_password = "changed".to_string();
+        assert_ne!(
+            TrapRebuildKey::of(&base),
+            TrapRebuildKey::of(&password),
+            "USM 凭据固化在接收器实例中，变化必须重建"
+        );
+
+        let mut disabled = base.clone();
+        disabled.enabled = false;
+        assert_ne!(TrapRebuildKey::of(&base), TrapRebuildKey::of(&disabled));
     }
 }

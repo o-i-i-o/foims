@@ -6,9 +6,8 @@ use async_trait::async_trait;
 
 use foims_auth::jwt::JwtUtils;
 use foims_auth::provider::AuthProvider;
-use foims_common::ArcSwap;
 use foims_common::SharedConfig;
-use foims_common::config::Config;
+use foims_common::config::{Config, ConfigNotifier};
 use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
 use foims_common::db::DbPool;
 use foims_common::rate_limit::RateLimiter;
@@ -21,9 +20,13 @@ use crate::shutdown::ShutdownSignal;
 
 #[derive(Clone)]
 pub struct AppState {
-    /// 共享配置槽：六个写盘端点成功落盘后刷新（store），GET 类端点与
+    /// 共享配置槽：写库端点成功落盘后刷新（store），GET 类端点与
     /// src 侧读取一律经 `config_snapshot()` 取最新值，消除启动快照陈旧问题。
     pub config: SharedConfig,
+    /// 配置变更通知器：Trap/Agent 监督任务据此重建一次性构建的监听器。
+    pub config_notifier: Arc<ConfigNotifier>,
+    /// Trap/Agent 配置热重载状态（GET /api/system/config 只读展示）。
+    pub reload_status: Arc<foims_agent_service::ServiceReloadStatus>,
     /// 进程启动时的配置快照。仅供 `AuthProvider::config()` trait 实现——
     /// 该 trait（foims-auth，签名 `fn config(&self) -> &Config`）要求按引用
     /// 返回，无法从共享槽出借；其内部唯一读取点为重置链接的 public_url。
@@ -63,6 +66,9 @@ impl AppState {
     )]
     pub fn new(
         config: Config,
+        shared_config: SharedConfig,
+        config_notifier: Arc<ConfigNotifier>,
+        reload_status: Arc<foims_agent_service::ServiceReloadStatus>,
         pool: Option<DbPool>,
         task_registry: Arc<TaskRegistry>,
         live_registry: Arc<foims_agent_service::LiveRegistry>,
@@ -75,7 +81,9 @@ impl AppState {
     ) -> Result<Self, String> {
         let jwt_utils = JwtUtils::new(&config)?;
         Ok(Self {
-            config: Arc::new(ArcSwap::from_pointee(config.clone())),
+            config: shared_config,
+            config_notifier,
+            reload_status,
             startup_config: config,
             pool,
             jwt_utils,
@@ -103,6 +111,8 @@ impl AppState {
     pub fn store_config(&self, config: Arc<Config>) {
         foims_snmp::core::set_snmp_tuning(foims_snmp::core::SnmpTuning::from_config(&config.snmp));
         self.config.store(config);
+        // 唤醒 Trap/Agent 监督任务：二者按配置指纹决定是否重建监听器
+        self.config_notifier.bump();
     }
 
     /// 借用连接池；仅初始化模式不建池（见 main.rs），此时转为统一错误。

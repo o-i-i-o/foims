@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.39"
+version = "0.33.40"
 dependencies = [
  "async-trait",
  "axum",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "foims-agent-service"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1574,6 +1574,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-stream",
+ "toml 1.2.1+spec-1.1.0",
  "tracing",
  "ts-rs",
  "uuid",
@@ -1612,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "foims-common"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "aes-gcm",
  "arc-swap",

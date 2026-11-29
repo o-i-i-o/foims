@@ -35,6 +35,9 @@ interface TrapSection {
   communities?: TrapCommunityConfig[] | null;
   users?: TrapUserConfig[] | null;
   cooldown_secs?: number | null;
+  /** GET 注入的只读生效状态，不参与保存 */
+  effective_bind?: string | null;
+  reload_status?: string | null;
 }
 
 /** snmp 段配置（本卡片仅消费基础参数 + trap 段） */
@@ -103,6 +106,20 @@ const bindPort = ref("162");
 const cooldown = ref("30");
 const communityRows = ref<CommunityRow[]>([]);
 const trapUsers = ref<TrapUserRow[]>([]);
+const trapEffectiveBind = ref("");
+const trapReloadStatus = ref("");
+
+// 只读生效状态：后端监督任务写入，保存后经查询刷新展示
+const trapReloadText = computed(() => {
+  switch (trapReloadStatus.value) {
+    case "ok":
+      return t("snmp_trap.reload_ok");
+    case "pending_retry":
+      return t("snmp_trap.reload_pending_retry");
+    default:
+      return t("snmp_trap.reload_disabled");
+  }
+});
 
 // 存量协议值大小写归一（后端解析大小写不敏感）；无法识别的取值回落为不启用
 function normalizeProtocol(value: string | null | undefined, protocols: string[]): string {
@@ -140,6 +157,8 @@ watch(
     bindHost.value = trap.bind_addr || "0.0.0.0";
     bindPort.value = String(trap.port ?? 162);
     cooldown.value = String(trap.cooldown_secs ?? 30);
+    trapEffectiveBind.value = trap.effective_bind || "";
+    trapReloadStatus.value = trap.reload_status || "";
     communityRows.value = (trap.communities || []).map((row) => ({
       community: row.community,
       username: row.username ?? ""
@@ -388,7 +407,6 @@ async function saveSnmpTrapConfig(): Promise<void> {
     const result = await updateSystemConfig(payload);
     if (result.success) {
       showToast(t("snmp_trap.save_success"), "success");
-      showToast(t("system.config_saved_restart_needed"), "warning");
       // 重新加载以刷新密码占位符（后端对新密码返回 ***）
       queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
@@ -427,6 +445,9 @@ async function saveSnmpTrapConfig(): Promise<void> {
         <label for="snmp-trap-cooldown">{{ t("snmp_trap.cooldown_secs") }}</label>
         <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" placeholder="30">
       </div>
+    </div>
+    <div class="form-hint">
+      {{ t("snmp_trap.effective_bind") }}: {{ trapEffectiveBind || "-" }} · {{ trapReloadText }}
     </div>
 
     <!-- 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，新增入口放表头末列，编辑走弹窗 -->

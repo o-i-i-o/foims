@@ -12,6 +12,7 @@ use foims_scheduler::{SchedulerError, SchedulerResult, TaskContext, TaskExecutor
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use foims_common::config::SharedConfig;
 use foims_common::{AppMessage, log_debug, msg};
 
 use crate::ipmi_poll;
@@ -22,13 +23,6 @@ use crate::snmp_poll;
 const DEFAULT_SNMP_POLL_INTERVAL_SECS: u64 = 300;
 /// IPMI 轮询间隔缺省值（秒，与 SNMP 同 5 分钟节奏）
 const DEFAULT_IPMI_POLL_INTERVAL_SECS: u64 = 300;
-/// 历史保留天数缺省值与上限（天数类清理任务共用口径）
-const DEFAULT_RETENTION_DAYS: i64 = 30;
-const MAX_RETENTION_DAYS: i64 = 3650;
-/// 5min 桶层（granularity=5）保留天数缺省值：趋势曲线主层
-const DEFAULT_ARCHIVE_RETENTION_DAYS: i64 = 30;
-/// 1h 桶层（granularity=60）保留天数缺省值：长期趋势层
-const DEFAULT_ROLLUP_RETENTION_DAYS: i64 = 365;
 /// 单轮滚降处理的小时桶数上限：每小时例行运行，积压断点顺延至下一轮
 const ROLLUP_HOURS_PER_RUN: i64 = 500;
 
@@ -41,29 +35,22 @@ fn config_u64(config: &Value, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// 从任务配置读取保留天数（缺失/类型不符/越界回落默认值，范围 1-3650）。
-fn retention_days(config: &Value, key: &str, default: i64) -> i64 {
-    config
-        .get(key)
-        .and_then(Value::as_i64)
-        .filter(|d| (1..=MAX_RETENTION_DAYS).contains(d))
-        .unwrap_or(default)
-}
-
 /// Agent 离线判定任务执行器：last_seen 超过 判定间隔 × 倍数 的
 /// active agent 置为 offline（disabled 不参与判定）。
 /// 仅对 source='agent' 生效：SNMP 采集行轮询间隔更长（默认 5 分钟），
 /// 由 snmp_poll 按自身间隔 × 2 独立判定离线。
 ///
 /// 判定间隔与采集节奏解耦（agent 独立维护上报节奏，服务端不再可配），
-/// 固定基准 [`AGENT_OFFLINE_BASE_INTERVAL_SECS`]；离线敏感度倍数仍为
-/// AgentConfig.offline_factor；任务配置显式给出 interval_secs/factor 时
-/// 以任务配置优先。
+/// 固定基准 [`AGENT_OFFLINE_BASE_INTERVAL_SECS`]；离线敏感度倍数每次执行时
+/// 从共享配置读取 `agent.offline_factor`，保存后下一次任务即生效。
+///
+/// 系统任务只读：任务行 config 不再承载配置派生值（`factor`），只保留
+/// 真正属于任务本身的 `interval_secs`，避免「展示值 ≠ 生效值」的双轨。
 pub struct AgentOfflineTaskExecutor {
+    /// 共享配置槽：离线倍数运行时读取
+    config: SharedConfig,
     /// 默认判定间隔（秒），固定基准常量
     default_interval_secs: u64,
-    /// 默认离线倍数，注册时取自 AgentConfig.offline_factor
-    default_factor: u64,
 }
 
 /// 离线判定间隔固定基准（秒）：agent 上报节奏 clamp 后下限 10s 批量，
@@ -71,10 +58,10 @@ pub struct AgentOfflineTaskExecutor {
 pub const AGENT_OFFLINE_BASE_INTERVAL_SECS: u64 = 60;
 
 impl AgentOfflineTaskExecutor {
-    pub fn new(default_interval_secs: u64, default_factor: u64) -> Self {
+    pub fn new(config: SharedConfig, default_interval_secs: u64) -> Self {
         Self {
+            config,
             default_interval_secs,
-            default_factor,
         }
     }
 }
@@ -92,7 +79,7 @@ impl TaskExecutor for AgentOfflineTaskExecutor {
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
         let interval_secs = config_u64(&ctx.config, "interval_secs", self.default_interval_secs);
-        let factor = config_u64(&ctx.config, "factor", self.default_factor);
+        let factor = u64::from(self.config.load().agent.offline_factor);
         let seconds = interval_secs.saturating_mul(factor);
 
         let result = sqlx::query(
@@ -120,7 +107,18 @@ impl TaskExecutor for AgentOfflineTaskExecutor {
 /// Agent 历史指标分层清理任务执行器：按 granularity 分层删除超过保留期的
 /// host_metrics_history 行（5min 桶/1h 桶保留期独立可配），并同轮清理
 /// snmp_events。
-pub struct AgentHistoryCleanupTaskExecutor;
+///
+/// 保留期每次执行时从共享配置读取，保存后下一轮即生效；任务行 config 不再
+/// 承载配置派生值（避免展示值与生效值双轨）。
+pub struct AgentHistoryCleanupTaskExecutor {
+    config: SharedConfig,
+}
+
+impl AgentHistoryCleanupTaskExecutor {
+    pub fn new(config: SharedConfig) -> Self {
+        Self { config }
+    }
+}
 
 #[async_trait]
 impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
@@ -134,22 +132,27 @@ impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        // 两层保留期：5min 桶层默认 30 天、1h 桶层（长期趋势）默认 365 天，
-        // 均 clamp 1-3650
-        let layers: [(&str, i64, i32); 2] = [
-            ("archive_retention_days", DEFAULT_ARCHIVE_RETENTION_DAYS, 5),
-            ("rollup_retention_days", DEFAULT_ROLLUP_RETENTION_DAYS, 60),
+        let agent = self.config.load().agent.clone();
+        // 两层保留期：5min 桶层与 1h 桶层（长期趋势）独立可配
+        let layers: [(&str, u32, i32); 2] = [
+            ("archive_retention_days", agent.archive_retention_days, 5),
+            ("rollup_retention_days", agent.rollup_retention_days, 60),
         ];
         let mut total = 0u64;
-        for (key, default_days, granularity) in layers {
-            let days = retention_days(&ctx.config, key, default_days);
+        for (name, days, granularity) in layers {
+            let days = i32::try_from(days).map_err(|e| {
+                SchedulerError::Execution(
+                    msg("server.task.agent_history_cleanup_failed")
+                        .with("error", format!("{name} 越界: {e}")),
+                )
+            })?;
             let result = sqlx::query(
                 r"DELETE FROM host_metrics_history
                    WHERE granularity = $1
                      AND collected_at < NOW() - make_interval(days => $2)",
             )
             .bind(granularity)
-            .bind(i32::try_from(days).unwrap_or(i32::MAX))
+            .bind(days)
             .execute(&ctx.pool)
             .await
             .map_err(|e| {
@@ -162,18 +165,18 @@ impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
 
         log_debug!("log.task.agent_history_cleanup_completed", count = total);
 
-        // 同任务内追加清理 snmp_events：保留天数取任务 config（注册侧由 agent
-        // 配置段注入，缺省 30，范围 1-3650），与指标分层保留期独立
-        let snmp_days = retention_days(
-            &ctx.config,
-            "snmp_event_retention_days",
-            DEFAULT_RETENTION_DAYS,
-        );
+        // 同任务内追加清理 snmp_events，保留天数同属 Agent 配置段
+        let snmp_days = i32::try_from(agent.snmp_event_retention_days).map_err(|e| {
+            SchedulerError::Execution(
+                msg("server.task.agent_history_cleanup_failed")
+                    .with("error", format!("snmp_event_retention_days 越界: {e}")),
+            )
+        })?;
         let snmp_result = sqlx::query(
             r"DELETE FROM snmp_events
                WHERE occurred_at < NOW() - make_interval(days => $1)",
         )
-        .bind(i32::try_from(snmp_days).unwrap_or(i32::MAX))
+        .bind(snmp_days)
         .execute(&ctx.pool)
         .await
         .map_err(|e| {
@@ -466,17 +469,6 @@ mod tests {
         // 负数/非数字（as_u64 返回 None）→ 默认
         assert_eq!(config_u64(&cfg, "neg", 300), 300);
         assert_eq!(config_u64(&cfg, "text", 300), 300);
-    }
-
-    #[test]
-    fn 保留天数越界回落默认() {
-        let cfg = serde_json::json!({"retention_days": 7, "zero": 0, "big": 9999, "text": "x"});
-        assert_eq!(retention_days(&cfg, "retention_days", 3), 7);
-        // 缺失/0/超上限/非数字 → 默认
-        assert_eq!(retention_days(&cfg, "missing", 3), 3);
-        assert_eq!(retention_days(&cfg, "zero", 3), 3);
-        assert_eq!(retention_days(&cfg, "big", 3), 3);
-        assert_eq!(retention_days(&cfg, "text", 3), 3);
     }
 
     #[test]

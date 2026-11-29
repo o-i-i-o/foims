@@ -1,6 +1,6 @@
 [package]
 name = "foims-agent-service"
-version = "0.1.41"
+version = "0.1.42"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS 数据采集服务：agent 分发打包与 QUIC mTLS 接收、SNMP 轮询/Trap 接收、证书签发续期"
@@ -31,6 +31,8 @@ sha2 = { workspace = true }
 sqlx = { workspace = true }
 tar = { workspace = true }
 time = { workspace = true }
+# 一次性导入旧 config.toml 的 [snmp.trap]/[agent] 段（区分「段存在」与缺省默认）
+toml = { workspace = true }
 ts-rs = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"

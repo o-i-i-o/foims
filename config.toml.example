@@ -86,38 +86,6 @@ retries = 3
 lldp_timeout_secs = 30
 mac_scan_timeout_secs = 10
 
-# SNMP Trap/Inform 接收：常驻 UDP 监听，收到的消息写入「日志-通知」页面
-[snmp.trap]
-# 是否启用接收（默认 true）
-enabled = true
-
-# UDP 监听地址（主机部分）与端口；标准 trap 端口 162 需要 root 权限，
-# 可用 1162 等非特权端口
-bind_addr = "0.0.0.0"
-port = 162
-
-# v1/v2c community 白名单；留空时拒绝处理全部 v1/v2c 通知
-# （防伪造来源注入站内通知），需接收 v1/v2c trap 必须配置白名单；
-# username 为可选备注名（仅前端展示，不参与接收鉴权）
-communities = []
-# [[snmp.trap.communities]]
-# community = "public"
-# username = "核心交换机"
-
-# 同一来源地址的通知冷却窗口（秒）：窗口内的后续 trap 只记服务日志，
-# 不重复写站内通知，防止 trap 风暴刷爆通知列表；0 表示不冷却
-cooldown_secs = 30
-# v3 USM 用户（接收 v3 trap/inform 时配置；不配置则拒绝全部 v3 通知）
-# 认证协议 auth_protocol：md5 / sha1 / sha224 / sha256 / sha384 / sha512
-# 加密协议 priv_protocol：des / 3des / aes128 / aes192 / aes256（须与认证协议配套）
-# 注意：密码以明文保存在配置文件中，请确保配置文件权限（建议 600）
-# [[snmp.trap.users]]
-# username = "trapuser"
-# auth_protocol = "sha256"
-# auth_password = "authpass123"
-# priv_protocol = "aes128"
-# priv_password = "privpass123"
-
 # SNMP 实时采集（秒级定向 GET，结果只进内存快照供实时展示/Top 榜，不落库；
 # 趋势与告警仍由默认 5 分钟全量轮询承担）。整段缺省即按下列默认值启动
 [snmp.live]
@@ -143,30 +111,4 @@ inventory_refresh_secs = 21600
 # 连续失败的最大退避（秒）
 max_backoff_secs = 60
 
-# 主机采集 Agent 接收：agent 安装包由发布页（Release）按需下载，
-# 服务端 web 页仅按所选操作系统现场打包配置包（agent.toml + mTLS 证书）
-[agent]
-# 注册令牌（64 位十六进制）：agent 配置包与上报共用的入网凭据，
-# 留空时服务启动自动生成并写回本文件；系统设置页可查看与重新生成
-enrollment_token = ""
-# QUIC 上报接收开关（agent 经 HTTP/3 mTLS 上报指标，UDP 端口需防火墙放行）
-enabled = false
-# QUIC 监听地址（UDP 主机部分；[::] 双栈，IPv4-mapped 兼容 IPv4 agent）
-bind_addr = "[::]"
-# QUIC 监听端口（UDP）
-port = 9100
-# 单条上报 payload 上限（字节），超出返回 413
-max_report_bytes = 262144
-# host_metrics_history 5min 桶层（granularity=5）保留天数（1-3650）
-archive_retention_days = 30
-# host_metrics_history 1h 桶层（granularity=60）保留天数（1-3650）
-rollup_retention_days = 365
-# snmp_events 保留天数（同一清理任务按此删除旧事件，1-3650）
-snmp_event_retention_days = 30
-# 离线判定倍数：last_seen 超过固定判定基准（60s）× 该倍数置为 offline
-offline_factor = 3
-# 上报地址开关：开启后下载包内上报地址取 server.public_url 的主机名 + 监听端口
-#（监听地址/端口可能经代理、NAT 映射，并非 agent 可达的真实上报地址）
-use_public_url = false
-# 手动上报地址（开关关闭时生效）：host:port 形式，留空回退监听地址推导
-report_url_override = ""
+# 主机采集 Agent 接收（[agent] 段）已迁移到数据库，见上方说明。

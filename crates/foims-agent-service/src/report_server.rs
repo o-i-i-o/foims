@@ -9,17 +9,24 @@
 //! Incoming → Connection → accept() → Option<RequestResolver> → resolve_request()。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use bytes::{Buf, Bytes};
 use http::{Method, Request, Response, StatusCode, header};
+use quinn::VarInt;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
+use tokio::sync::broadcast::Receiver as ShutdownReceiver;
+use tokio::sync::watch::Receiver as ChangeReceiver;
 
+use foims_common::config::SharedConfig;
 use foims_common::net::normalize_ipv4_address;
 use foims_common::{log_debug, log_error, log_info, log_warn};
 
+use crate::cert::AgentCertMaterial;
 use crate::ingest;
+use crate::reload_status::{RELOAD_DISABLED, RELOAD_OK, RELOAD_PENDING_RETRY, ServiceReloadStatus};
 use crate::renew;
 
 /// 上报端点路径（协议约定 §3.3）
@@ -56,22 +63,54 @@ impl ReportContext {
     }
 }
 
-/// 启动入口（main.rs 调用）：`agent.enabled` 为真时异步完成证书准备并拉起
-/// 监听；证书缺失/绑定失败仅记错误日志，不影响主服务进程。
+/// 重建失败后的重试间隔（与 Trap 监督任务同口径）。
+const REBUILD_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 触发 QUIC 端点重建的配置指纹：只有监听开关/地址/端口会重建，
+/// payload 上限、令牌、上报地址等字段保持每请求读取。
+#[derive(Clone, Debug, PartialEq)]
+struct AgentEndpointKey {
+    bind_addr: String,
+    port: u16,
+}
+
+impl AgentEndpointKey {
+    fn of(agent: &foims_common::config::AgentConfig) -> Self {
+        Self {
+            bind_addr: agent.bind_addr.clone(),
+            port: agent.port,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}:{}", self.bind_addr, self.port)
+    }
+}
+
+struct ActiveEndpoint {
+    key: AgentEndpointKey,
+    endpoint: quinn::Endpoint,
+}
+
+/// 启动 Agent 上报监督任务。
+///
+/// 即使当前 `enabled = false` 也启动：保存配置后无需重启即可开启/关闭上报
+/// 监听。证书物料在首次真正需要监听时准备（与「未生成时提示先启用 Agent
+/// 采集」的既有语义一致），失败按 30 秒有界重试。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "启动装配入参天然较多，聚合结构体反增样板"
+)]
 pub fn spawn_report_server_task(
     pool: sqlx::PgPool,
-    config: foims_common::config::SharedConfig,
+    config: SharedConfig,
+    changes: ChangeReceiver<u64>,
+    status: Arc<ServiceReloadStatus>,
     alerts: Arc<crate::alert_episode::AlertRuntime>,
     agent_live: Arc<crate::live_poll::AgentLiveRegistry>,
     metrics: Arc<crate::metrics_aggregator::MetricsAggregator>,
+    shutdown: ShutdownReceiver<()>,
 ) {
-    let agent_enabled = config.load().agent.enabled;
-    if !agent_enabled {
-        log_debug!("log.agent.report_disabled");
-        return;
-    }
-    let bind_addr = config.load().agent.bind_endpoint();
-    log_info!("log.agent.report_enabling", bind = bind_addr);
     tokio::spawn(async move {
         let ctx = ReportContext {
             pool,
@@ -80,25 +119,140 @@ pub fn spawn_report_server_task(
             agent_live,
             metrics,
         };
-        // 证书物料缺失时拒绝启动监听（mTLS 无法建立），不 panic
-        let material = match crate::cert::ensure_agent_certs().await {
-            Ok(m) => m,
-            Err(e) => {
-                log_error!("log.agent.cert_prepare_failed", error = e);
+        supervise(ctx, changes, status, shutdown).await;
+    });
+}
+
+/// 监督主循环：端点变化时先绑定新 endpoint 再关闭旧 endpoint（零中断），
+/// 失败保留最后一次可用监听并 30 秒后重试。
+async fn supervise(
+    ctx: ReportContext,
+    mut changes: ChangeReceiver<u64>,
+    status: Arc<ServiceReloadStatus>,
+    mut shutdown: ShutdownReceiver<()>,
+) {
+    let mut active: Option<ActiveEndpoint> = None;
+    let mut material: Option<AgentCertMaterial> = None;
+    let mut retry_at: Option<Instant> = None;
+
+    loop {
+        let agent = ctx.config.load().agent.clone();
+
+        if !agent.enabled {
+            if let Some(active) = active.take() {
+                active.endpoint.close(VarInt::from_u32(0), b"disabled");
+                log_info!("log.agent.report_stopped");
+            }
+            retry_at = None;
+            status.agent.set(RELOAD_DISABLED, None);
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = shutdown.recv() => return,
+            }
+            continue;
+        }
+
+        let key = AgentEndpointKey::of(&agent);
+        if active.as_ref().is_none_or(|active| active.key != key) {
+            if let Some(at) = retry_at
+                && Instant::now() < at
+            {
+                tokio::select! {
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = shutdown.recv() => return,
+                    _ = tokio::time::sleep_until(at.into()) => {}
+                }
+                continue;
+            }
+
+            if material.is_none() {
+                match crate::cert::ensure_agent_certs().await {
+                    Ok(prepared) => material = Some(prepared),
+                    Err(e) => {
+                        // 证书缺失/签发失败：无法建立 mTLS 监听，按有界重试等待
+                        log_error!("log.agent.cert_prepare_failed", error = e);
+                        retry_at = Some(Instant::now() + REBUILD_RETRY_INTERVAL);
+                        status.agent.set(RELOAD_PENDING_RETRY, None);
+                        continue;
+                    }
+                }
+            }
+
+            let bind = key.endpoint();
+            let built = material.as_ref().map_or_else(
+                || Err("证书物料未就绪".to_string()),
+                |material| {
+                    build_endpoint(&bind, &material.server_cert_path, &material.server_key_path)
+                },
+            );
+
+            match built {
+                Ok(endpoint) => {
+                    let local = endpoint
+                        .local_addr()
+                        .map(|addr| addr.to_string())
+                        .unwrap_or_else(|_| bind.clone());
+                    if let Some(previous) = active.take() {
+                        previous.endpoint.close(VarInt::from_u32(0), b"reload");
+                    }
+                    active = Some(ActiveEndpoint { key, endpoint });
+                    retry_at = None;
+                    status.agent.set(RELOAD_OK, Some(local.clone()));
+                    log_info!("log.agent.report_listening", bind = local);
+                }
+                Err(e) => {
+                    retry_at = Some(Instant::now() + REBUILD_RETRY_INTERVAL);
+                    let bind = active
+                        .as_ref()
+                        .and_then(|active| active.endpoint.local_addr().ok())
+                        .map(|addr| addr.to_string());
+                    status.agent.set(RELOAD_PENDING_RETRY, bind);
+                    log_error!("log.agent.report_rebuild_failed", error = e);
+                }
+            }
+        }
+
+        let Some(active_ref) = active.as_ref() else {
+            retry_at.get_or_insert_with(|| Instant::now() + REBUILD_RETRY_INTERVAL);
+            continue;
+        };
+        // 克隆 endpoint（内部 Arc）避免在 select 分支中持有对 active 的借用
+        let endpoint = active_ref.endpoint.clone();
+
+        tokio::select! {
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => {
+                    let ctx = ctx.clone();
+                    tokio::spawn(handle_connection(ctx, incoming));
+                }
+                None => {
+                    // 端点被关闭（替换/退出路径之外不应出现）：丢弃后按配置重建
+                    active = None;
+                    continue;
+                }
+            },
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = shutdown.recv() => {
+                if let Some(active) = active.take() {
+                    active.endpoint.close(VarInt::from_u32(0), b"shutdown");
+                }
+                log_info!("log.agent.report_stopped");
                 return;
             }
-        };
-        if let Err(e) = run(
-            ctx,
-            bind_addr.clone(),
-            material.server_cert_path,
-            material.server_key_path,
-        )
-        .await
-        {
-            log_error!("log.agent.report_server_failed", error = e);
         }
-    });
+    }
 }
 
 /// 读取 PEM 证书文件（可含多张），解析失败/无有效内容时报错。
@@ -159,26 +313,6 @@ fn build_endpoint(
         .parse()
         .map_err(|e| format!("监听地址非法 {bind_addr}: {e}"))?;
     quinn::Endpoint::server(server_config, addr).map_err(|e| format!("QUIC 绑定 {addr} 失败: {e}"))
-}
-
-/// 接收主循环：阻塞当前任务直至进程退出（关闭随进程整体终止）。
-pub async fn run(
-    ctx: ReportContext,
-    bind_addr: String,
-    server_cert_path: String,
-    server_key_path: String,
-) -> Result<(), String> {
-    let endpoint = build_endpoint(&bind_addr, &server_cert_path, &server_key_path)?;
-    let local = endpoint
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    log_info!("log.agent.report_listening", bind = local);
-    while let Some(incoming) = endpoint.accept().await {
-        let ctx = ctx.clone();
-        tokio::spawn(handle_connection(ctx, incoming));
-    }
-    Ok(())
 }
 
 /// 单连接处理：等待握手完成（此处已完成客户端证书校验），循环接受 h3 请求。

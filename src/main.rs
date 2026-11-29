@@ -28,7 +28,7 @@ use foims_agent_service::tasks::{
     AGENT_OFFLINE_BASE_INTERVAL_SECS, AgentHistoryCleanupTaskExecutor, AgentIpmiPollTaskExecutor,
     AgentMetricsRollupTaskExecutor, AgentOfflineTaskExecutor, AgentSnmpPollTaskExecutor,
 };
-use foims_common::config::Config;
+use foims_common::config::{ArcSwap, Config, ConfigNotifier, SharedConfig};
 use foims_common::db::DbPool;
 use foims_common::rate_limit::{
     RateLimitState, RateLimiter, rate_limit_middleware, start_cleanup_task,
@@ -435,26 +435,6 @@ async fn main() -> std::io::Result<()> {
 
     foims_common::log_info!("system.config_loaded");
 
-    // Agent 注册令牌引导：为空或格式非法（存量配置缺字段）时自动生成并写回
-    // 配置文件。令牌是 agent 上报鉴权与配置包生成的凭据，缺失时两链路均
-    // 不可用；写盘失败仅记错误不阻塞启动（运行期内存值生效，重启前可经
-    // 配置页重新生成落盘）
-    if !foims_common::net::valid_enrollment_token(config.agent.enrollment_token.trim()) {
-        config.agent.enrollment_token = foims_common::net::generate_enrollment_token();
-        let config_path = foims_common::config::get_config_file_path();
-        match toml::to_string_pretty(&config)
-            .map_err(|e| e.into())
-            .and_then(|text| {
-                std::fs::write(&config_path, text)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
-            }) {
-            Ok(()) => {
-                foims_common::log_info!("system.enrollment_token_generated", path = config_path)
-            }
-            Err(e) => foims_common::log_error!("system.enrollment_token_write_failed", error = e),
-        }
-    }
-
     if let Err(e) = foims_common::crypto::check_key_integrity() {
         foims_common::log_error!("system.key_integrity_check_failed", error = e);
         // 密钥不可用（加载/校验失败）时以错误退出：存量密文将无法解密，
@@ -480,6 +460,23 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    // Trap/Agent 服务配置以数据库为唯一事实源：启动时把 DB 值合并进配置
+    // （首次启动从 config.toml 一次性导入旧段）。失败即退出——带病运行
+    // 会让监听器按错误凭据静默失效。
+    if let Some(db_pool) = pool.as_ref() {
+        let conn = db_pool.get_conn();
+        if let Err(e) = foims_agent_service::config_store::load_into(&mut config, &conn).await {
+            foims_common::log_error!("system.config_db_load_failed", error = e);
+            std::process::exit(1);
+        }
+    }
+
+    // 共享配置槽与变更通知器：Trap/Agent 监督任务按变更信号重建监听器，
+    // 所有写盘端点经 `AppState::store_config` 刷新后唤醒。
+    let shared_config: SharedConfig = Arc::new(ArcSwap::from_pointee(config.clone()));
+    let config_notifier = Arc::new(ConfigNotifier::new());
+    let reload_status = Arc::new(foims_agent_service::ServiceReloadStatus::new());
+
     init_start_time();
     foims_common::log_info!("system.start_time_initialized");
 
@@ -494,14 +491,14 @@ async fn main() -> std::io::Result<()> {
     }
     foims_common::log_info!("system.fail2ban_cleanup_started");
 
-    // SNMP Trap/Inform 接收：常驻 UDP 监听，收到的消息写入站内通知
-    // （日志-通知页面展示），职责归采集服务 foims-agent-service
-    if config.snmp.trap.enabled
-        && let Some(db_pool) = pool.as_ref()
-    {
+    // SNMP Trap/Inform 接收：监督任务常驻（当前未启用也运行），配置页保存
+    // 后经变更信号即时开启/关闭/重建监听，无需重启
+    if let Some(db_pool) = pool.as_ref() {
         foims_agent_service::start_trap_receiver(
             db_pool.get_conn(),
-            config.snmp.trap.clone(),
+            shared_config.clone(),
+            config_notifier.subscribe(),
+            reload_status.clone(),
             shutdown.subscribe(),
         );
     }
@@ -600,13 +597,16 @@ async fn main() -> std::io::Result<()> {
         registry.register(Box::new(MacSyncTaskExecutor));
         registry.register(Box::new(IpStatusSyncTaskExecutor));
         registry.register(Box::new(PasswordExpirySyncTaskExecutor));
-        // 离线判定：固定基准间隔 + 配置离线倍数（agent 上报节奏独立维护，
-        // 服务端不再可配），任务配置显式覆盖时仍优先
+        // 离线判定：固定基准间隔；离线倍数每次执行从共享配置读取，
+        // 配置页保存后下一轮即生效（任务行不再承载派生值）
         registry.register(Box::new(AgentOfflineTaskExecutor::new(
+            shared_config.clone(),
             AGENT_OFFLINE_BASE_INTERVAL_SECS,
-            u64::from(config.agent.offline_factor),
         )));
-        registry.register(Box::new(AgentHistoryCleanupTaskExecutor));
+        // 历史清理：保留期每次执行从共享配置读取
+        registry.register(Box::new(AgentHistoryCleanupTaskExecutor::new(
+            shared_config.clone(),
+        )));
         // 轮询路径喂料口：趋势存储统一经降采样聚合器（实时开启时秒级
         // 路径与本路径共用同一键集指纹，见 live_poll/snmp_poll 注释）
         registry.register(Box::new(AgentSnmpPollTaskExecutor::new(
@@ -660,28 +660,24 @@ async fn main() -> std::io::Result<()> {
                         "0 20 * * * *",
                         serde_json::json!({}),
                     ),
-                    // Agent 离线判定（每分钟）：last_seen 超过固定基准 × 倍数置 offline
+                    // Agent 离线判定（每分钟）：last_seen 超过固定基准 × 倍数置
+                    // offline；倍数由执行器运行时读取，任务配置只承载本任务
+                    // 真正拥有的 interval_secs
                     (
                         "system_agent_offline",
                         "agent_offline",
                         "0 * * * * *",
                         serde_json::json!({
-                            "interval_secs": AGENT_OFFLINE_BASE_INTERVAL_SECS,
-                            "factor": config.agent.offline_factor
+                            "interval_secs": AGENT_OFFLINE_BASE_INTERVAL_SECS
                         }),
                     ),
-                    // Agent 历史指标分层清理（每日 03:40）：5min 桶/1h 桶
-                    // 保留期与 SNMP 事件保留期同属本任务配置，清理量均随运行
-                    // 时长增长，故合并在同一轮执行
+                    // Agent 历史指标分层清理（每日 03:40）：5min 桶/1h 桶保留期
+                    // 与 SNMP 事件保留期均由执行器运行时读取，任务配置无派生值
                     (
                         "system_agent_history_cleanup",
                         "agent_history_cleanup",
                         "0 40 3 * * *",
-                        serde_json::json!({
-                            "archive_retention_days": config.agent.archive_retention_days,
-                            "rollup_retention_days": config.agent.rollup_retention_days,
-                            "snmp_event_retention_days": config.agent.snmp_event_retention_days
-                        }),
+                        serde_json::json!({}),
                     ),
                     // SNMP 设备轮询（每 5 分钟）：已配置 SNMP 的设备以 source='snmp'
                     // 呈现于主机监控页，连续两轮失败置 offline（snmp_poll 自行判定）
@@ -804,6 +800,9 @@ async fn main() -> std::io::Result<()> {
     let app_state = Arc::new(
         AppState::new(
             config.clone(),
+            shared_config,
+            config_notifier.clone(),
+            reload_status.clone(),
             pool.clone(),
             task_registry.clone(),
             live_registry,
@@ -831,9 +830,12 @@ async fn main() -> std::io::Result<()> {
         foims_agent_service::report_server::spawn_report_server_task(
             db_pool.get_conn(),
             app_state.config.clone(),
+            config_notifier.subscribe(),
+            reload_status,
             runtime,
             agent_live_registry,
             metrics_aggregator.clone(),
+            shutdown.subscribe(),
         );
 
         // 5min 桶降采样聚合器落库循环：30s 节拍冲刷到期桶，关闭信号到达时

@@ -17,7 +17,7 @@ use crate::app_state::AppState;
 use crate::system::services::trigger_service_restart;
 use foims_common::AppError;
 use foims_common::AppJson;
-use foims_common::config::{Config, I18nConfig, ServerConfig, SnmpTrapUsmUser};
+use foims_common::config::{Config, I18nConfig, ServerConfig};
 use foims_common::{log_error, log_info, log_warn, msg};
 use foims_notify::smtp::{
     SmtpConfig, get_smtp_config_from_db, save_smtp_config_to_db, send_email_to_users,
@@ -123,14 +123,32 @@ fn validate_config_for_save(config: &Config) -> Result<(), AppError> {
                 .with("param", "agent.snmp_event_retention_days (1-3650)"),
         ));
     }
+    // 历史指标分层保留期与清理任务同口径（1-3650）：0 会删光对应层全部数据
+    if agent.archive_retention_days == 0 || agent.archive_retention_days > 3650 {
+        return Err(AppError::Validation(
+            msg("server.common.invalid_param")
+                .with("param", "agent.archive_retention_days (1-3650)"),
+        ));
+    }
+    if agent.rollup_retention_days == 0 || agent.rollup_retention_days > 3650 {
+        return Err(AppError::Validation(
+            msg("server.common.invalid_param")
+                .with("param", "agent.rollup_retention_days (1-3650)"),
+        ));
+    }
     if agent.offline_factor < 2 {
         return Err(AppError::Validation(
             msg("server.common.invalid_param").with("param", "agent.offline_factor (at least 2)"),
         ));
     }
 
-    // SNMP Trap：端口仅标准 162（cap_net_bind_service 授权绑定）或非特权
-    // 区间，与 Config::load 启动校验同口径
+    // SNMP Trap：监听地址非空、端口仅标准 162（cap_net_bind_service 授权绑定）
+    // 或非特权区间，与 Config::validate_runtime 合并后校验同口径
+    if config.snmp.trap.bind_addr.trim().is_empty() {
+        return Err(AppError::Validation(
+            msg("server.common.invalid_param").with("param", "snmp.trap.bind_addr"),
+        ));
+    }
     if !foims_common::config::is_valid_trap_port(config.snmp.trap.port) {
         return Err(AppError::Validation(
             msg("server.common.invalid_param").with(
@@ -174,46 +192,62 @@ pub fn start_time() -> u64 {
     START_TIME.load(Ordering::SeqCst)
 }
 
-/// SNMP Trap v3 USM 用户密码的脱敏掩码（与数据库密码/JWT 密钥的 "***" 口径一致）
-const SNMP_TRAP_SECRET_MASK: &str = "***";
-
-/// 脱敏配置中的 SNMP Trap v3 USM 用户密码（非空替换为掩码，空保持空）。
-/// 用于配置读取响应、更新响应与配置备份，避免明文凭据回传浏览器。
-fn mask_snmp_trap_secrets(config: &mut Config) {
-    for user in &mut config.snmp.trap.users {
-        if !user.auth_password.is_empty() {
-            user.auth_password = SNMP_TRAP_SECRET_MASK.to_string();
-        }
-        if !user.priv_password.is_empty() {
-            user.priv_password = SNMP_TRAP_SECRET_MASK.to_string();
-        }
-    }
+/// 读取「文件 + DB」合并后的最新配置（写盘端点统一以磁盘/DB 最新值为基底）。
+///
+/// 初始化模式无连接池时只读文件；正常模式在文件值之上合并 DB 中的
+/// `snmp.trap` / `agent` 与注册令牌。
+async fn load_effective_config(state: &AppState) -> Result<Config, AppError> {
+    let pool = state.pool.as_ref().map(|pool| pool.get_conn());
+    foims_agent_service::config_store::load_effective(pool.as_ref()).await
 }
 
-/// 将请求/备份中携带掩码的 USM 用户密码还原为磁盘配置中的真实密码
-/// （按用户名匹配；磁盘上无同名用户时置空，新增用户的密码不应携带掩码）。
-fn restore_snmp_trap_secrets(incoming: &mut [SnmpTrapUsmUser], disk: &[SnmpTrapUsmUser]) {
-    for user in incoming {
-        if user.auth_password == SNMP_TRAP_SECRET_MASK {
-            user.auth_password = disk
-                .iter()
-                .find(|d| d.username == user.username)
-                .map_or_else(String::new, |d| d.auth_password.clone());
-        }
-        if user.priv_password == SNMP_TRAP_SECRET_MASK {
-            user.priv_password = disk
-                .iter()
-                .find(|d| d.username == user.username)
-                .map_or_else(String::new, |d| d.priv_password.clone());
-        }
+/// 序列化配置文件：`[snmp.trap]` 与 `[agent]` 已迁移至数据库，不再写入文件。
+///
+/// 继续写入会让下次启动把已迁移的段误判为「待导入旧配置」，也会让 USM
+/// 密码以明文回到磁盘。
+fn serialize_config_file(config: &Config) -> Result<String, AppError> {
+    let mut value = toml::Value::try_from(config).map_err(|e| {
+        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    })?;
+    if let Some(snmp) = value.get_mut("snmp").and_then(toml::Value::as_table_mut) {
+        snmp.remove("trap");
     }
+    if let Some(table) = value.as_table_mut() {
+        table.remove("agent");
+    }
+    toml::to_string_pretty(&value).map_err(|e| {
+        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    })
+}
+
+/// 向 GET 配置 JSON 的 `snmp.trap` / `agent` 段注入只读生效状态（决策 D-4）。
+/// 字段不属于 [`Config`]，不参与写回与持久化。
+fn inject_reload_status(
+    root: &mut serde_json::Value,
+    path: &[&str],
+    snapshot: foims_agent_service::reload_status::ReloadSnapshot,
+) {
+    let Some(section) = path.iter().try_fold(root, |value, key| value.get_mut(*key)) else {
+        return;
+    };
+    let Some(object) = section.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "effective_bind".to_string(),
+        serde_json::to_value(snapshot.effective_bind).unwrap_or(serde_json::Value::Null),
+    );
+    object.insert(
+        "reload_status".to_string(),
+        serde_json::Value::String(snapshot.reload_status),
+    );
 }
 
 async fn save_config_to_file(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = foims_common::config::get_config_file_path();
     log_info!("log.config.save_start", path = config_path);
 
-    let toml_str = toml::to_string_pretty(config)?;
+    let toml_str = serialize_config_file(config)?;
     log_info!("log.config.toml_length", count = toml_str.len());
 
     tokio::fs::write(&config_path, &toml_str).await?;
@@ -287,9 +321,21 @@ pub async fn get_system_config(
     config.database.password = "***".to_string();
     config.jwt.secret = "***".to_string();
     config.agent.enrollment_token = "***".to_string();
-    mask_snmp_trap_secrets(&mut config);
+    foims_agent_service::config_store::mask_trap_secrets(&mut config);
+
+    // 注入只读生效状态（决策 D-4）：便于前端提示「已生效 / 重载失败」，
+    // 不参与写回与持久化
+    let mut value = serde_json::to_value(&config).map_err(|e| {
+        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    })?;
+    inject_reload_status(
+        &mut value,
+        &["snmp", "trap"],
+        state.reload_status.trap.snapshot(),
+    );
+    inject_reload_status(&mut value, &["agent"], state.reload_status.agent.snapshot());
     Ok(foims_common::ok_json(
-        config,
+        value,
         "server.system.config_retrieved",
     ))
 }
@@ -309,14 +355,7 @@ pub async fn update_system_config(
     // 落盘成功后刷新共享配置槽让后续读取立即生效
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut new_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let mut new_config = load_effective_config(&state).await?;
 
     // req 各分支互斥且按值取出，避免逐子结构克隆
     if let Some(database) = req.database {
@@ -357,9 +396,14 @@ pub async fn update_system_config(
         new_config.rate_limit = rate_limit;
     }
 
+    let trap_updated = req.snmp.is_some();
     if let Some(snmp) = req.snmp {
         let mut snmp_config = snmp;
-        restore_snmp_trap_secrets(&mut snmp_config.trap.users, &new_config.snmp.trap.users);
+        // 掩码还原的来源是 DB 现值（`new_config` 已由 load_effective 合并）
+        foims_agent_service::config_store::restore_trap_secrets(
+            &mut snmp_config.trap.users,
+            &new_config.snmp.trap.users,
+        );
         // 实时采集配置暂未在系统设置页暴露：请求未携带时沿用磁盘值，
         // 避免保存其他 SNMP 设置时被重置为默认值
         if snmp_config.live.is_none() {
@@ -368,6 +412,7 @@ pub async fn update_system_config(
         new_config.snmp = snmp_config;
     }
 
+    let agent_updated = req.agent.is_some();
     if let Some(mut agent) = req.agent {
         // 空令牌视同「未携带」而非清空：agent 保存表单不携带注册令牌
         //（系统页仅展示/重新生成，不回传），serde 缺省为空串，直接落盘
@@ -378,7 +423,23 @@ pub async fn update_system_config(
         new_config.agent = agent;
     }
 
+    // 写库前唯一校验点：非法端口/保留期/令牌整体拒绝，DB 与文件均不落盘
     validate_config_for_save(&new_config)?;
+
+    // Trap/Agent 以 DB 为事实源：先写库再写文件，库写失败时文件保持旧值，
+    // 避免「文件已改、库未改」的半状态
+    if let Some(db_pool) = state.pool.as_ref() {
+        let conn = db_pool.get_conn();
+        if trap_updated {
+            // save_trap 返回掩码还原后的明文配置：共享槽必须使用该值，
+            // 否则运行中的监听器会按 "***" 重建认证凭据
+            new_config.snmp.trap =
+                foims_agent_service::config_store::save_trap(&conn, &new_config.snmp.trap).await?;
+        }
+        if agent_updated {
+            foims_agent_service::config_store::save_agent(&conn, &new_config.agent).await?;
+        }
+    }
 
     let config_path = foims_common::config::get_config_file_path();
     log_info!("log.config.save_start", path = config_path);
@@ -401,7 +462,7 @@ pub async fn update_system_config(
     masked.database.password = "***".to_string();
     masked.jwt.secret = "***".to_string();
     masked.agent.enrollment_token = "***".to_string();
-    mask_snmp_trap_secrets(&mut masked);
+    foims_agent_service::config_store::mask_trap_secrets(&mut masked);
 
     Ok(foims_common::ok_json(
         masked,
@@ -418,29 +479,15 @@ pub async fn disable_init_mode(
 
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut new_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let mut new_config = load_effective_config(&state).await?;
 
     new_config.init.enabled = false;
 
     validate_config_for_save(&new_config)?;
 
-    let config_path = foims_common::config::get_config_file_path();
-    let config_str = toml::to_string(&new_config).map_err(|e| {
-        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    save_config_to_file(&new_config).await.map_err(|e| {
+        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
     })?;
-
-    tokio::fs::write(&config_path, config_str)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_write_failed").with("error", e))
-        })?;
 
     state.store_config(Arc::new(new_config));
 
@@ -457,7 +504,7 @@ pub async fn backup_config(
     config.database.password = "***".to_string();
     config.jwt.secret = "***".to_string();
     config.agent.enrollment_token = "***".to_string();
-    mask_snmp_trap_secrets(&mut config);
+    foims_agent_service::config_store::mask_trap_secrets(&mut config);
     let config_json = serde_json::to_string_pretty(&config).map_err(|e| {
         AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
     })?;
@@ -499,15 +546,8 @@ pub async fn restore_config(
         )));
     }
 
-    // 掩码还原的来源是磁盘最新配置而非内存快照，避免写回进程启动时的旧密钥
-    let current_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    // 掩码还原的来源是 DB/磁盘最新配置而非内存快照，避免写回旧密钥
+    let current_config = load_effective_config(&state).await?;
     if new_config.database.password == "***" {
         new_config.database.password = current_config.database.password.clone();
     }
@@ -517,7 +557,7 @@ pub async fn restore_config(
     if new_config.agent.enrollment_token == "***" || new_config.agent.enrollment_token.is_empty() {
         new_config.agent.enrollment_token = current_config.agent.enrollment_token.clone();
     }
-    restore_snmp_trap_secrets(
+    foims_agent_service::config_store::restore_trap_secrets(
         &mut new_config.snmp.trap.users,
         &current_config.snmp.trap.users,
     );
@@ -525,16 +565,17 @@ pub async fn restore_config(
     // 备份文件来源不可控（可能缺校验字段或被篡改），必须过落盘校验
     validate_config_for_save(&new_config)?;
 
-    let config_path = foims_common::config::get_config_file_path();
-    let config_str = toml::to_string(&new_config).map_err(|e| {
-        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
-    })?;
+    // 恢复同样以 DB 为 Trap/Agent 事实源：先写库再写文件
+    if let Some(db_pool) = state.pool.as_ref() {
+        let conn = db_pool.get_conn();
+        new_config.snmp.trap =
+            foims_agent_service::config_store::save_trap(&conn, &new_config.snmp.trap).await?;
+        foims_agent_service::config_store::save_agent(&conn, &new_config.agent).await?;
+    }
 
-    tokio::fs::write(&config_path, config_str)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_write_failed").with("error", e))
-        })?;
+    save_config_to_file(&new_config).await.map_err(|e| {
+        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
+    })?;
 
     state.store_config(Arc::new(new_config));
 
@@ -571,37 +612,28 @@ pub async fn get_enrollment_token(
 
 /// POST /api/agents/enrollment-token/regenerate：重新生成共享注册令牌。
 /// 共享槽刷新后旧令牌即刻失效：已部署 agent 的上报将被 401 拒收，需
-/// 重新下载配置包覆盖安装；不写库，仅改配置文件与内存槽。
+/// 重新下载配置包覆盖安装；令牌独立成行密文落库，不改配置文件。
 pub async fn regenerate_enrollment_token(
     State(state): State<Arc<AppState>>,
     _user: foims_auth::extractor::AdminOrSecAdminUser,
 ) -> Result<Response, AppError> {
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut new_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let token =
+        foims_agent_service::config_store::regenerate_enrollment_token(&state.pool()?.get_conn())
+            .await?;
 
-    new_config.agent.enrollment_token = foims_common::net::generate_enrollment_token();
+    // 以共享槽为基底刷新令牌：令牌不在配置文件中，无需写盘
+    let mut new_config = (*state.config_snapshot()).clone();
+    new_config.agent.enrollment_token = token.clone();
 
-    validate_config_for_save(&new_config)?;
-
-    save_config_to_file(&new_config).await.map_err(|e| {
-        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
-    })?;
-
-    state.store_config(Arc::new(new_config.clone()));
+    state.store_config(Arc::new(new_config));
 
     log_info!("log.system.enrollment_token_regenerated");
 
     Ok(foims_common::ok_json(
         EnrollmentTokenResponse {
-            enrollment_token: new_config.agent.enrollment_token,
+            enrollment_token: token,
         },
         "server.agent.enrollment_token_regenerated",
     ))
@@ -654,27 +686,13 @@ pub async fn update_session_timeout_config(
 ) -> Result<Response, AppError> {
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut current_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let mut current_config = load_effective_config(&state).await?;
 
     current_config.server.session_timeout = req.session_timeout;
 
-    let config_path = foims_common::config::get_config_file_path();
-    let config_str = toml::to_string(&current_config).map_err(|e| {
-        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    save_config_to_file(&current_config).await.map_err(|e| {
+        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
     })?;
-
-    tokio::fs::write(&config_path, config_str)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_write_failed").with("error", e))
-        })?;
 
     state.store_config(Arc::new(current_config));
 
@@ -731,14 +749,7 @@ pub async fn update_language_setting(
 
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut current_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let mut current_config = load_effective_config(&state).await?;
 
     // 在已加载配置基础上仅更新 log_language 字段，保留 supported_languages /
     // logfiles_i18n_out 等其余 i18n 设置；配置中尚无 [i18n] 段时新建并带默认支持语言列表
@@ -750,16 +761,9 @@ pub async fn update_language_setting(
     i18n.log_language = language;
     current_config.i18n = Some(i18n);
 
-    let config_path = foims_common::config::get_config_file_path();
-    let config_str = toml::to_string(&current_config).map_err(|e| {
-        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    save_config_to_file(&current_config).await.map_err(|e| {
+        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
     })?;
-
-    tokio::fs::write(&config_path, config_str)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_write_failed").with("error", e))
-        })?;
 
     state.store_config(Arc::new(current_config));
 
@@ -794,27 +798,13 @@ pub async fn update_page_timeout_config(
 ) -> Result<Response, AppError> {
     let _write_guard = state.config_write_lock.lock().await;
 
-    let mut current_config = tokio::task::spawn_blocking(Config::load)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?;
+    let mut current_config = load_effective_config(&state).await?;
 
     current_config.server.page_timeout = req.page_timeout;
 
-    let config_path = foims_common::config::get_config_file_path();
-    let config_str = toml::to_string(&current_config).map_err(|e| {
-        AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
+    save_config_to_file(&current_config).await.map_err(|e| {
+        AppError::Internal(msg("server.system.config_save_failed").with("error", e))
     })?;
-
-    tokio::fs::write(&config_path, config_str)
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.system.config_write_failed").with("error", e))
-        })?;
 
     state.store_config(Arc::new(current_config));
 
