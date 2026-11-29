@@ -71,9 +71,9 @@
 | 3 | `ILIKE` 大小写不敏感匹配（大量列表/搜索接口） | user.rs:108、cabinets.rs:135 等 | ⬜ |
 | 4 | `DISTINCT ON`（拓扑去重） | topology.rs:356 | ⬜ |
 | 5 | `FOR UPDATE` 行锁、`FOR UPDATE OF 别名` | position.rs:435（`FOR UPDATE OF r`） | ⬜ |
-| 6 | `make_interval(days => N)` / 命名参数 | password_policy.rs:270、ip.rs:942、ip.rs:999 | ⬜ |
+| 6 | `make_interval(days => N)` / 命名参数 | password_policy.rs:270、ip/ip_change.rs:117、ip/mac_sync.rs:453 | ⬜ |
 | 7 | `::TIMESTAMPTZ` / `::uuid` / `::jsonb` 等强转 | 全仓大量 | ⬜ |
-| 8 | `CAST($n AS INET)` 与 `<<=` 包含运算符 | ip.rs:311-312、import/mod.rs:673-674 | ⬜ |
+| 8 | `CAST($n AS INET)` 与 `<<=` 包含运算符 | ip/assign.rs:120-121、import/mod.rs:673-674 | ⬜ |
 | 9 | 数组绑定参数 `$8::INET[]` 及数组列读写 | network.rs:419 | ⬜ |
 | 10 | `= ANY(ARRAY[...])` / `array_agg` | helpers.rs、topology.rs 等（57 处分布 19 文件） | ⬜ |
 | 11 | JSONB 操作符 `->>`、`#>>`、`jsonb_agg`、`jsonb_array_elements … WITH ORDINALITY` | tasks.rs:306、upgrade/0.33 SQL | ⬜ |

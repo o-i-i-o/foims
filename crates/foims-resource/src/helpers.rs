@@ -145,6 +145,23 @@ pub fn parse_network_from_row(
     })
 }
 
+/// 取网段摘要 `(网段名, 区域名, 区域ID)`：IP 创建与批量创建共用，
+/// 保证返回的每条 IP 明细都带所属网段与区域名称；网段不存在返回 None。
+pub(crate) async fn fetch_network_summary<'e, E>(
+    executor: E,
+    subnet_id: Uuid,
+) -> Result<Option<(String, String, Uuid)>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query_as(
+        "SELECT nc.name, nr.name, nc.network_region_id FROM network_cidrs nc LEFT JOIN network_regions nr ON nc.network_region_id = nr.id WHERE nc.id = $1",
+    )
+    .bind(subnet_id)
+    .fetch_optional(executor)
+    .await
+}
+
 /// 校验子网已绑定到指定房间：`subnet_id` 为 None 表示未选子网直接通过，
 /// 已选但 `room_networks` 无对应关联时返回 400（房间与子网的绑定只能经房间侧维护）。
 pub async fn validate_network_in_room<'e, E>(
