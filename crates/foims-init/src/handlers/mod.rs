@@ -1,9 +1,9 @@
 //! 初始化 HTTP 接口。
 
-pub mod database_ops;
-pub mod db_config;
-pub mod init;
-pub mod status;
+mod database_ops;
+mod db_config;
+mod init;
+mod status;
 
 pub use database_ops::{clear_database, create_database_api, import_database_from_file};
 pub use db_config::test_db_connection;

@@ -173,7 +173,7 @@ pub async fn create_device_ip<P: DbProvider>(
     })?;
 
     // 新地址可能是设备的管理地址：同事务刷新主机监控（SNMP 来源）行的 ip
-    crate::device::host_monitor::sync_snmp_host_ip(tx.as_mut(), id).await?;
+    crate::device::sync_snmp_host_ip(tx.as_mut(), id).await?;
 
     tx.commit().await?;
 
@@ -301,7 +301,7 @@ pub async fn auto_assign_ip<P: DbProvider>(
     .map_err(|e| map_ip_insert_error(e, msg("server.ip.already_assigned")))?;
 
     // 新地址可能是设备的管理地址：同事务刷新主机监控（SNMP 来源）行的 ip
-    crate::device::host_monitor::sync_snmp_host_ip(tx.as_mut(), device_id).await?;
+    crate::device::sync_snmp_host_ip(tx.as_mut(), device_id).await?;
 
     tx.commit().await?;
 

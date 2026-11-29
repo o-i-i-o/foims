@@ -2,21 +2,21 @@
 //! 拉取与判活、批量录入，供前端 IP 台账与设备纳管使用。
 //!
 //! 子模块按职责划分：
-//! - [`list`]：IP 明细列表过滤与设备视角查询；
-//! - [`assign`]：单条新增与自动分配；
-//! - [`available`]：网段可用地址枚举与可用列表接口；
-//! - [`mac_sync`]：交换机 SNMP ARP 观测同步、判活与陈旧翻转；
-//! - [`ip_change`]：IP 移动检测与通知下发；
-//! - [`pull`]：拉取入口与默认拉取配置；
-//! - [`batch`]：批量新增。
+//! - list：IP 明细列表过滤与设备视角查询；
+//! - assign：单条新增与自动分配；
+//! - available：网段可用地址枚举与可用列表接口；
+//! - mac_sync：交换机 SNMP ARP 观测同步、判活与陈旧翻转；
+//! - ip_change：IP 移动检测与通知下发；
+//! - pull：拉取入口与默认拉取配置；
+//! - batch：批量新增。
 
-pub mod assign;
-pub mod available;
-pub mod batch;
-pub mod ip_change;
-pub mod list;
-pub mod mac_sync;
-pub mod pull;
+mod assign;
+mod available;
+mod batch;
+mod ip_change;
+mod list;
+mod mac_sync;
+mod pull;
 
 pub use assign::*;
 pub use available::*;

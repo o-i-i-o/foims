@@ -1,19 +1,19 @@
 //! 设备子模块（CRUD/统一端口接口/网卡/MAC/LLDP/SNMP/模板/通知，
 //! 以及第二层网络侧台账 ENTITY/VLAN/CDP/LAG/PoE）。
 
-pub mod cdp;
-pub mod crud;
-pub mod entity;
-pub mod host_monitor;
-pub mod interface;
-pub mod lag;
-pub mod lldp;
-pub mod mac;
-pub mod nic;
-pub mod notify;
-pub mod poe;
-pub mod template;
-pub mod vlan;
+mod cdp;
+mod crud;
+mod entity;
+mod host_monitor;
+mod interface;
+mod lag;
+mod lldp;
+mod mac;
+mod nic;
+mod notify;
+mod poe;
+mod template;
+mod vlan;
 
 pub use cdp::*;
 pub use crud::*;
