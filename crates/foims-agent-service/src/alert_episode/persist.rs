@@ -1,0 +1,230 @@
+//! episode 落盘、刷盘、兜底扫描与常驻调度。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use tokio::sync::broadcast::Receiver as ShutdownReceiver;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use super::consts::{
+    ACTIVE_HOST_SQL, EpisodeKey, FLUSH_INTERVAL_SECS, RESOLVED_KEEP_SECS, SWEEP_INTERVAL_SECS,
+    SWEEP_SQL_PREFIX,
+};
+use super::model::SweepHost;
+use super::runtime::AlertRuntime;
+use super::state::{Episode, EpisodeStatus};
+
+impl AlertRuntime {
+    /// 静默窗口内累计：就地改写同一批通知的文案（不新增行、不改时间，
+    /// 通知中心的条目数与已读状态都不被持续告警刷新）。
+    pub(super) async fn refresh_notifications(
+        &self,
+        ids: &[Uuid],
+        content: &str,
+    ) -> Result<(), sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let joined = ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        sqlx::query(
+            "UPDATE notifications SET content = $2 \
+             WHERE id::text = ANY(string_to_array($1, ','))",
+        )
+        .bind(&joined)
+        .bind(content)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn upsert(&self, episode: &Episode) -> Result<(), sqlx::Error> {
+        let notify_ids = episode
+            .notify_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        sqlx::query(
+            r"INSERT INTO host_alert_episodes (host_id, metric, status, started_at, opened_at,
+                                               resolved_at, last_exceed_at, last_notified_at,
+                                               last_value, threshold, exceed_count, notify_ids,
+                                               updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+               ON CONFLICT (host_id, metric) DO UPDATE SET
+                   status = EXCLUDED.status,
+                   started_at = EXCLUDED.started_at,
+                   opened_at = EXCLUDED.opened_at,
+                   resolved_at = EXCLUDED.resolved_at,
+                   last_exceed_at = EXCLUDED.last_exceed_at,
+                   last_notified_at = EXCLUDED.last_notified_at,
+                   last_value = EXCLUDED.last_value,
+                   threshold = EXCLUDED.threshold,
+                   exceed_count = EXCLUDED.exceed_count,
+                   notify_ids = EXCLUDED.notify_ids,
+                   updated_at = NOW()",
+        )
+        .bind(episode.host_id)
+        .bind(episode.metric)
+        .bind(episode.status.as_str())
+        .bind(episode.started_at)
+        .bind(episode.opened_at)
+        .bind(episode.resolved_at)
+        .bind(episode.last_exceed_at)
+        .bind(episode.last_notified_at)
+        .bind(episode.last_value)
+        .bind(i16::from(episode.threshold))
+        .bind(episode.exceed_count)
+        .bind(notify_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn delete_row(&self, host_id: Uuid, metric: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM host_alert_episodes WHERE host_id = $1 AND metric = $2")
+            .bind(host_id)
+            .bind(metric)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 周期刷盘：写回 dirty 或尚未落库的 episode（计数变化不逐次写库）。
+    pub async fn flush_dirty(&self) {
+        let targets: Vec<Episode> = self
+            .episodes
+            .iter()
+            .filter(|entry| entry.value().dirty || !entry.value().persisted)
+            .map(|entry| entry.value().clone())
+            .collect();
+        for mut episode in targets {
+            if let Err(e) = self.upsert(&episode).await {
+                foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+                continue;
+            }
+            episode.dirty = false;
+            episode.persisted = true;
+            self.episodes
+                .insert((episode.host_id, episode.metric), episode);
+        }
+    }
+
+    /// 兜底扫描：用 monitored_hosts 快照列评估一轮（复位停止上报的主机告警），
+    /// 清理主机已不在 active 集合的 episode，回收过期 resolved，最后刷盘。
+    pub async fn sweep_once(&self) {
+        let Some(policy) = self.policy().await else {
+            return;
+        };
+        let hosts = match self.load_hosts().await {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                foims_common::log_error!("log.agent.episode_sweep_load_failed", error = e);
+                return;
+            }
+        };
+        if policy.thresholds.enabled {
+            for host in &hosts {
+                self.evaluate_with_policy(&host.reference(), host.values(), &policy)
+                    .await;
+            }
+        }
+        self.cleanup_missing().await;
+        self.purge_resolved().await;
+        self.flush_dirty().await;
+    }
+
+    async fn load_hosts(&self) -> Result<Vec<SweepHost>, sqlx::Error> {
+        // agent 始终兜底；SNMP/IPMI 仅当各自实时路径未开启时纳入（否则由实时
+        // 路径按秒级读数评估，兜底扫描的 5 分钟快照会与之冲突）。source 列表
+        // 全为固定字面量，经 QueryBuilder 拼接无注入风险。
+        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(SWEEP_SQL_PREFIX);
+        qb.push("'agent'");
+        if !self.live_covers_snmp {
+            qb.push(", 'snmp'");
+        }
+        if !self.live_covers_ipmi {
+            qb.push(", 'ipmi'");
+        }
+        qb.push(")");
+        qb.build_query_as::<SweepHost>().fetch_all(&self.pool).await
+    }
+
+    /// 主机行被删除/禁用/离线后其 episode 不再有意义：静默清理
+    /// （失联不等于恢复，不发恢复通知）。口径取全量 active 主机，不能复用
+    /// 兜底扫描的结果集——实时路径覆盖的 SNMP 主机不在扫描子集内。
+    /// 查询失败时跳过清理，避免把仍在告警的 episode 误删后重复通知。
+    async fn cleanup_missing(&self) {
+        let active = match sqlx::query_scalar::<_, Uuid>(ACTIVE_HOST_SQL)
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                foims_common::log_error!("log.agent.episode_active_hosts_load_failed", error = e);
+                return;
+            }
+        };
+        let active: HashSet<Uuid> = active.into_iter().collect();
+        let stale: Vec<EpisodeKey> = self
+            .episodes
+            .iter()
+            .filter(|entry| !active.contains(&entry.key().0))
+            .map(|entry| *entry.key())
+            .collect();
+        for (host_id, metric) in stale {
+            self.episodes.remove(&(host_id, metric));
+            if let Err(e) = self.delete_row(host_id, metric).await {
+                foims_common::log_error!("log.agent.episode_delete_failed", error = e);
+            }
+        }
+    }
+
+    /// 回收过期 resolved：内存与库同步（超期条目按已清理对待，
+    /// 此后再次超标视为全新告警，不再受旧冷却约束）。
+    async fn purge_resolved(&self) {
+        let cutoff = Utc::now() - chrono::Duration::seconds(RESOLVED_KEEP_SECS);
+        self.episodes.retain(|_, episode| {
+            episode.status != EpisodeStatus::Resolved
+                || episode.resolved_at.is_none_or(|at| at >= cutoff)
+        });
+        let result = sqlx::query(
+            "DELETE FROM host_alert_episodes WHERE status = 'resolved' \
+             AND resolved_at < NOW() - make_interval(secs => $1)",
+        )
+        .bind(RESOLVED_KEEP_SECS as f64)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = result {
+            foims_common::log_error!("log.agent.episode_purge_failed", error = e);
+        }
+    }
+
+    /// 常驻调度：每 [`FLUSH_INTERVAL_SECS`] 刷一次计数，每
+    /// [`SWEEP_INTERVAL_SECS`] 做一轮兜底扫描；关闭信号到达即退出。
+    pub fn start_sweeper(self: Arc<Self>, mut shutdown: ShutdownReceiver<()>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let sweeps_per_tick = (SWEEP_INTERVAL_SECS / FLUSH_INTERVAL_SECS).max(1);
+            let mut ticks = 0u64;
+            loop {
+                tokio::select! {
+                    _ = shutdown.recv() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(FLUSH_INTERVAL_SECS)) => {}
+                }
+                ticks += 1;
+                if ticks.is_multiple_of(sweeps_per_tick) {
+                    self.sweep_once().await;
+                } else {
+                    self.flush_dirty().await;
+                }
+            }
+            foims_common::log_info!("log.agent.episode_sweeper_stopped");
+        })
+    }
+}

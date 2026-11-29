@@ -6,7 +6,7 @@
 //!   client.key；agent 二进制安装包由 CI 直出（Release 页按需下载），
 //!   服务端不再动态组二进制包。
 //!
-//! 注册令牌的查看/重新生成端点在主程序 src/system/config.rs（需配置写锁
+//! 注册令牌的查看/重新生成端点在主程序 src/system/config/enrollment.rs（需配置写锁
 //! 与共享配置槽写权限，AppState 专属能力）。
 
 use std::path::Path;

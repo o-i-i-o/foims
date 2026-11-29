@@ -124,7 +124,7 @@
 ```
 
 约束：`port` 满足 `is_valid_agent_port`；`max_report_bytes >= 1024`；三个保留期 1-3650；
-`offline_factor >= 2`；`bind_addr` 非空。与 `src/system/config.rs` `validate_config_for_save` 现有规则一致。
+`offline_factor >= 2`；`bind_addr` 非空。与 `src/system/config/store.rs` `validate_config_for_save` 现有规则一致。
 
 ### 3.4 敏感值与掩码语义
 
@@ -210,8 +210,8 @@ pub async fn regenerate_enrollment_token(pool: &PgPool) -> Result<String, AppErr
 |---|---|
 | `src/main.rs` `Config::load()` | 保留文件加载；新增 DB 覆盖（4.1） |
 | `src/main.rs` 令牌生成块（438-456） | 删除文件写回，改为 `load_or_init_enrollment_token` |
-| `src/system/config.rs` 7 处 `spawn_blocking(Config::load)` | 改为「文件加载 + DB 覆盖」的统一 helper，禁止各处自行拼装 |
-| `src/system/config.rs` `get_system_config` / `backup_config` | 继续读 `config_snapshot()`（已含 DB 值），掩码逻辑不变 |
+| `src/system/config/store.rs` `load_effective_config` | 统一「文件加载 + DB 覆盖」helper，禁止各处自行拼装 |
+| `src/system/config/basic.rs` `get_system_config` / `backup_config` | 继续读 `config_snapshot()`（已含 DB 值），掩码逻辑不变 |
 | `crates/foims-agent-service/src/trap.rs` | 改为监督任务，配置由共享槽读取（5.1） |
 | `crates/foims-agent-service/src/report_server.rs` | 改为监督任务（5.2） |
 
@@ -221,7 +221,7 @@ pub async fn regenerate_enrollment_token(pool: &PgPool) -> Result<String, AppErr
 pub async fn load_effective(pool: Option<&sqlx::PgPool>) -> Result<Config, ConfigLoadError>;
 ```
 
-由主 crate 与 `system/config.rs` 共用，避免 7 处调用点重复「文件 + DB」合并逻辑。
+由主 crate 与 `src/system/config/store.rs` 共用，避免 7 处调用点重复「文件 + DB」合并逻辑。
 `foims-common` 已有 `sqlx` 依赖，不新增依赖方向。
 
 ---
@@ -405,7 +405,7 @@ loop select:
 | `crates/foims-agent-service/src/tasks.rs` | 两个执行器注入 `SharedConfig`，运行时读取 |
 | `src/main.rs` | 启动合并 DB 配置、令牌初始化、监督任务入参、播种调整 |
 | `src/app_state.rs` | 持有 `Arc<ConfigNotifier>`，`store_config` 触发通知 |
-| `src/system/config.rs` | 写库替代写文件、掩码还原来自 DB、备份/恢复分支 |
+| `src/system/config/`（store/basic） | 写库替代写文件、掩码还原来自 DB、备份/恢复分支 |
 | `config.toml.example` | 删除 `[snmp.trap]` 与 `[agent]` 段 |
 | `src/i18n/{zh,en}.yml` | 新增重载/导入/失败相关日志键 |
 | `frontend/src/components/system/{SnmpTrapCard,AgentServiceCard}.vue` | 预期不改；若采纳 D-4 则增加生效状态展示 |

@@ -66,7 +66,7 @@
 
 | # | 特性 | 代码位置（示例） | 结果 |
 |---|------|------------------|------|
-| 1 | `ON CONFLICT (…) DO UPDATE`（约 54 处） | config.rs:884、password_policy.rs:103、import 路径等 | ⬜ |
+| 1 | `ON CONFLICT (…) DO UPDATE`（约 54 处） | src/system/config/recipients.rs、password_policy.rs:103、import 路径等 | ⬜ |
 | 2 | `INSERT … DO UPDATE … RETURNING` 组合 | agents_api.rs、ingest.rs、ipmi_poll.rs 等（13 处） | ⬜ |
 | 3 | `ILIKE` 大小写不敏感匹配（大量列表/搜索接口） | user.rs:108、cabinets.rs:135 等 | ⬜ |
 | 4 | `DISTINCT ON`（拓扑去重） | topology.rs:356 | ⬜ |

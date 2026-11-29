@@ -1,0 +1,341 @@
+//! `AlertRuntime` 定义、策略缓存与单次评估主流程。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::Utc;
+use dashmap::DashMap;
+use sqlx::PgPool;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::alerts::{self, MetricValues, NOTIFICATION_TITLE_KEY, NOTIFICATION_TYPE};
+
+use super::consts::{EpisodeKey, POLICY_TTL_SECS};
+use super::message::host_alert_message;
+use super::model::{
+    CachedPolicy, EmailAlert, EpisodeRow, HostRef, MetricEvaluation, alert_content,
+};
+use super::state::{AlertWindows, Effects, Episode};
+
+/// 读取告警运行时的 AppState 能力（避免 agent-service 反向依赖主 crate）。
+///
+/// 返回 None 表示本进程未启用告警评估（初始化模式无连接池），调用方据此跳过
+/// 评估与配置补扫。
+pub trait AlertProvider {
+    fn alert_runtime(&self) -> Option<Arc<AlertRuntime>>;
+}
+
+/// 告警评估运行时：阈值缓存 + 内存 episode 表 + episode 持久化与通知。
+///
+/// 进程内单实例（由 main.rs 构造，经 [`AlertProvider`] 与各采集上下文共享）。
+/// 初始化模式无数据库连接池时不构造，评估路径缺席。
+pub struct AlertRuntime {
+    pub(super) pool: PgPool,
+    /// 已评估的 episode（含 Pending/Resolved，规模受告警数约束）
+    pub(super) episodes: DashMap<EpisodeKey, Episode>,
+    policy: RwLock<Option<CachedPolicy>>,
+    /// 配置保存后置位：下一轮评估强制重载阈值与收件人
+    policy_stale: AtomicBool,
+    /// SNMP 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='snmp' 行，
+    /// 避免 5 分钟前的快照读数把实时路径刚恢复的告警重新拖回 Pending
+    pub(super) live_covers_snmp: bool,
+    /// IPMI 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='ipmi' 行
+    /// （IPMI 仅温度参与告警，与 SNMP 同理由实时路径评估）
+    pub(super) live_covers_ipmi: bool,
+}
+
+impl AlertRuntime {
+    pub fn new(pool: PgPool, live_covers_snmp: bool, live_covers_ipmi: bool) -> Self {
+        Self {
+            pool,
+            episodes: DashMap::new(),
+            policy: RwLock::new(None),
+            policy_stale: AtomicBool::new(true),
+            live_covers_snmp,
+            live_covers_ipmi,
+        }
+    }
+
+    /// 阈值配置变更：作废缓存，下一轮评估重新读取。
+    pub fn invalidate_policy(&self) {
+        self.policy_stale.store(true, Ordering::Relaxed);
+    }
+
+    /// 启动时恢复既有 episode（进程重启不重复告警）。失败仅记日志：
+    /// 内存态为空时最坏结果是一次重复通知，不影响采集与展示主流程。
+    pub async fn hydrate(&self) {
+        let rows = sqlx::query_as::<_, EpisodeRow>(
+            "SELECT host_id, metric, status, started_at, opened_at, resolved_at, \
+                    last_exceed_at, last_notified_at, last_value, threshold, \
+                    exceed_count, notify_ids \
+             FROM host_alert_episodes",
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => {
+                foims_common::log_error!("log.agent.episode_hydrate_failed", error = e);
+                return;
+            }
+        };
+        let mut loaded = 0usize;
+        for row in rows {
+            let Some(episode) = row.into_episode() else {
+                continue;
+            };
+            self.episodes
+                .insert((episode.host_id, episode.metric), episode);
+            loaded += 1;
+        }
+        if loaded > 0 {
+            foims_common::log_info!("log.agent.episode_hydrated", episodes = loaded);
+        }
+    }
+
+    /// 取评估策略：缓存有效期内直接复用；阈值或收件人查询失败返回 None
+    /// （收件人查不到就不评估，避免发出无人可见的通知后把告警记成已通知）。
+    pub(super) async fn policy(&self) -> Option<CachedPolicy> {
+        let stale = self.policy_stale.load(Ordering::Relaxed);
+        {
+            let cached = self.policy.read().await;
+            if let Some(policy) = cached.as_ref()
+                && !stale
+                && (Utc::now() - policy.loaded_at).num_seconds() < POLICY_TTL_SECS
+            {
+                return Some(policy.clone());
+            }
+        }
+        let thresholds = alerts::load_thresholds(&self.pool).await;
+        let recipients = match alerts::admin_recipient_ids(&self.pool).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                foims_common::log_error!("log.agent.alert_recipients_query_failed", error = e);
+                return None;
+            }
+        };
+        let policy = CachedPolicy {
+            thresholds,
+            recipients,
+            loaded_at: Utc::now(),
+        };
+        *self.policy.write().await = Some(policy.clone());
+        self.policy_stale.store(false, Ordering::Relaxed);
+        Some(policy)
+    }
+
+    /// 单台主机一轮评估（实时与上报路径入口）。
+    pub async fn evaluate_host(&self, host: &HostRef, values: MetricValues) {
+        let Some(policy) = self.policy().await else {
+            return;
+        };
+        if !policy.thresholds.enabled {
+            return;
+        }
+        self.evaluate_with_policy(host, values, &policy).await;
+    }
+
+    pub(super) async fn evaluate_with_policy(
+        &self,
+        host: &HostRef,
+        values: MetricValues,
+        policy: &CachedPolicy,
+    ) {
+        let windows = AlertWindows::from_thresholds(&policy.thresholds);
+        let now = Utc::now();
+        for spec in alerts::metric_specs(&policy.thresholds, values) {
+            let Some(threshold) = spec.threshold else {
+                continue;
+            };
+            let evaluation = MetricEvaluation {
+                host,
+                metric: spec.metric,
+                threshold,
+                value: spec.value,
+                body_key: spec.body_key,
+                resolved_key: spec.resolved_key,
+                now,
+            };
+            self.evaluate_metric(&evaluation, &windows, policy).await;
+        }
+    }
+
+    /// 单指标评估：先在内存里推进状态（无副作用时不留痕），再执行副作用。
+    async fn evaluate_metric(
+        &self,
+        ev: &MetricEvaluation<'_>,
+        windows: &AlertWindows,
+        policy: &CachedPolicy,
+    ) {
+        let key = (ev.host.id, ev.metric);
+        // 常见路径快进：没有进行中的 episode 且本次未超标，不建条目也不写库
+        let exceeding = ev.value.is_some_and(|v| v > f64::from(ev.threshold));
+        if !exceeding && !self.episodes.contains_key(&key) {
+            return;
+        }
+
+        let (mut episode, effects) = match self.episodes.get_mut(&key) {
+            Some(mut existing) => {
+                let mut episode = existing.clone();
+                let effects = episode.step(ev.value, ev.threshold, windows, ev.now);
+                if episode.is_placeholder() {
+                    return;
+                }
+                *existing = episode.clone();
+                (episode, effects)
+            }
+            None => {
+                let mut episode = Episode::pristine(ev.host.id, ev.metric, ev.threshold, ev.now);
+                let effects = episode.step(ev.value, ev.threshold, windows, ev.now);
+                if episode.is_placeholder() {
+                    return;
+                }
+                self.episodes.insert(key, episode.clone());
+                (episode, effects)
+            }
+        };
+
+        if effects.delete {
+            self.episodes.remove(&key);
+            if episode.persisted
+                && let Err(e) = self.delete_row(ev.host.id, ev.metric).await
+            {
+                foims_common::log_error!("log.agent.episode_delete_failed", error = e);
+            }
+            return;
+        }
+        if effects.is_none() {
+            return;
+        }
+        self.apply_effects(&mut episode, effects, ev, &policy.recipients)
+            .await;
+        self.episodes.insert(key, episode);
+    }
+
+    /// 执行 [`Effects`]：发通知 + 落盘。任一步失败只记日志并保持「未通知」态，
+    /// 由下一轮观测重试（宁可重复，不遗漏告警）。
+    async fn apply_effects(
+        &self,
+        episode: &mut Episode,
+        effects: Effects,
+        ev: &MetricEvaluation<'_>,
+        recipients: &[Uuid],
+    ) {
+        if effects.notify_open || effects.renotify {
+            let content = alert_content(ev.host, episode, ev.body_key);
+            let email = effects.notify_open.then_some(EmailAlert {
+                metric: episode.metric,
+                value: episode.last_value,
+                threshold: episode.threshold,
+            });
+            match self
+                .notify(ev.host, episode, &content, email, recipients)
+                .await
+            {
+                Ok(ids) => {
+                    episode.notify_ids = ids;
+                    episode.last_notified_at = Some(ev.now);
+                }
+                Err(e) => foims_common::log_error!("log.agent.alert_notify_failed", error = e),
+            }
+            episode.persisted = true;
+            if let Err(e) = self.upsert(episode).await {
+                foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+            }
+            return;
+        }
+
+        if effects.notify_resolved {
+            let content = alert_content(ev.host, episode, ev.resolved_key);
+            match self
+                .notify(ev.host, episode, &content, None, recipients)
+                .await
+            {
+                Ok(_) => episode.notify_ids.clear(),
+                Err(e) => foims_common::log_error!("log.agent.alert_notify_failed", error = e),
+            }
+            if let Err(e) = self.upsert(episode).await {
+                foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+            }
+            return;
+        }
+
+        if effects.refresh {
+            let content = alert_content(ev.host, episode, ev.body_key);
+            if let Err(e) = self
+                .refresh_notifications(&episode.notify_ids, &content)
+                .await
+            {
+                foims_common::log_error!("log.agent.alert_accumulate_failed", error = e);
+            }
+            return;
+        }
+
+        if effects.persist {
+            episode.persisted = true;
+            if let Err(e) = self.upsert(episode).await {
+                foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+            }
+        }
+    }
+
+    /// 向全部管理员各写一条站内通知，返回新行 ID（静默窗口内就地刷新按 ID 更新）。
+    async fn notify(
+        &self,
+        host: &HostRef,
+        episode: &Episode,
+        content: &str,
+        email: Option<EmailAlert<'_>>,
+        recipients: &[Uuid],
+    ) -> Result<Vec<Uuid>, sqlx::Error> {
+        let mut ids = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            ids.push(
+                foims_notify::create_notification(
+                    &self.pool,
+                    NOTIFICATION_TITLE_KEY,
+                    content,
+                    NOTIFICATION_TYPE,
+                    Some(recipient),
+                )
+                .await?,
+            );
+        }
+        foims_common::log_info!(
+            "log.agent.episode_notified",
+            hostname = host.hostname.as_str(),
+            metric = episode.metric,
+            recipients = recipients.len()
+        );
+
+        // 邮件 + Webhook 双渠道按订阅过滤外发：邮件发送失败只记日志——邮件
+        // 丢失可接受，站内通知失败才保持未通知态重试；Webhook 内部按各目标
+        // 订阅过滤逐条尽力推送
+        if let Some(email) = &email {
+            let (title, body) = host_alert_message(
+                &host.hostname,
+                &host.ip,
+                email.metric,
+                email.value,
+                email.threshold,
+            );
+            if let Err(e) = foims_notify::push(
+                &self.pool,
+                foims_notify::NotifyKind::AgentAlert,
+                &title,
+                &body,
+            )
+            .await
+            {
+                foims_common::log_error!(
+                    "log.agent.alert_email_send_failed",
+                    hostname = host.hostname.as_str(),
+                    metric = email.metric,
+                    error = e
+                );
+            }
+        }
+        Ok(ids)
+    }
+}
