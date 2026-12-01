@@ -83,7 +83,7 @@ async fn exec_counters<R: crate::core::SnmpReader>(
     let Some(prev) = args.prev_cpu else {
         return Err(CandidateFailure::Unsupported);
     };
-    let base = Oid::new([1, 3, 6, 1, 4, 1, 2021, 11]);
+    let base = crate::core::oids::ucd_cpu_base();
     let oids: Vec<Oid> = UCD_CPU_ARCS
         .iter()
         .map(|arc| {

@@ -39,6 +39,37 @@ pub async fn create_notification(
     Ok(id)
 }
 
+/// 批量写入站内通知（单语句 UNNEST）：同一事件批次的多事件 × 多管理员一次往返。
+///
+/// 行结构 `(title, content, notification_type, user_id)`；空批次直接返回 0。
+pub async fn create_notifications_batch(
+    pool: &sqlx::PgPool,
+    rows: &[(String, String, String, Option<Uuid>)],
+) -> Result<u64, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|_| Uuid::new_v4()).collect();
+    let titles: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let contents: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    let types: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+    let users: Vec<Option<Uuid>> = rows.iter().map(|r| r.3).collect();
+    let result = sqlx::query(
+        r"INSERT INTO notifications (id, user_id, title, content, notification_type, read, created_at)
+          SELECT unnest($1::uuid[]), unnest($2::uuid[]), unnest($3::text[]),
+                 unnest($4::text[]), unnest($5::text[]), FALSE, $6",
+    )
+    .bind(&ids)
+    .bind(&users)
+    .bind(&titles)
+    .bind(&contents)
+    .bind(&types)
+    .bind(chrono::Utc::now())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// 查启用状态的管理员（admin/secadmin）ID；站内通知按人各发一条，
 /// 已读状态随用户独立。SNMP Trap 通道含 sysadmin 角色，由调用方自行查询。
 pub async fn active_admin_ids(pool: &sqlx::PgPool) -> Result<Vec<Uuid>, sqlx::Error> {

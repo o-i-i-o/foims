@@ -116,3 +116,45 @@ pub fn dot1q_tp_fdb_port() -> Oid {
 pub fn ent_physical_name() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7)
 }
+
+/// 由「表基 + entry + 列号」构造列 OID，供各拓扑/资源采集共用，
+/// 避免同一张表的列 OID 在多个模块内联重复。
+pub(crate) fn column_oid(table: &[u32], entry: u32, col: u32) -> Oid {
+    let mut arcs = table.to_vec();
+    arcs.push(entry);
+    arcs.push(col);
+    Oid::new(arcs)
+}
+
+/// entPhySensorTable 列（RFC 3433）：Type(1)/Scale(2)/Precision(3)/
+/// Value(4)/OperStatus(5)。
+pub(crate) fn ent_phy_sensor_column(col: u32) -> Oid {
+    column_oid(&[1, 3, 6, 1, 2, 1, 99, 1, 1], 1, col)
+}
+
+// ── UCD-SNMP-MIB / HOST-RESOURCES-MIB（趋势指标）──
+
+/// UCD memTotalSwap（KB）
+pub fn ucd_mem_total_swap() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 4, 3, 0)
+}
+
+/// UCD memAvailSwap（KB）
+pub fn ucd_mem_avail_swap() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 4, 4, 0)
+}
+
+/// UCD laLoad（1/5/15 分钟，index = 1..=3）
+pub fn ucd_la_load(index: u32) -> Oid {
+    column_oid(&[1, 3, 6, 1, 4, 1, 2021, 10, 1], 3, index)
+}
+
+/// UCD cpuTable 表基（计数器列号为 5..=9，实例后缀 .0）
+pub fn ucd_cpu_base() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 11)
+}
+
+/// HOST-RESOURCES-MIB hrProcessorLoad（每逻辑核一行）
+pub fn hr_processor_load() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2)
+}

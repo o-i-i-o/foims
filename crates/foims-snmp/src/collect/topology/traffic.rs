@@ -30,7 +30,7 @@ const MIN_RATE_ELAPSED_SECS: i64 = 30;
 const IF_TYPE_SOFTWARE_LOOPBACK: u64 = 24;
 /// 网卡上报条数上限：按接口名排序后截断，防异常设备返回巨量虚拟接口
 /// （48/96 口交换机需完整覆盖，取 128 兼顾保护与常见端口规模）
-const MAX_NET_IFACES: usize = 128;
+const MAX_TREND_IFACES: usize = 128;
 /// 单网卡收发字节与错误/丢弃计数器快照（差值算速率与本轮错误增量）
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfaceCounters {
@@ -98,7 +98,12 @@ pub(crate) async fn collect_nets(
     let mut out_err: BTreeMap<u32, u64> = BTreeMap::new();
     let mut in_disc: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_disc: BTreeMap<u32, u64> = BTreeMap::new();
-    for vb in &walk_all(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)).await {
+    // ifTable / ifXTable 两次全表 walk 互不依赖：并发下发
+    let (if_table, ifx_table) = tokio::join!(
+        walk_all(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)),
+        walk_all(client, oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1)),
+    );
+    for vb in &if_table {
         let Some((col, idx)) = table_parts(&vb.oid, 9) else {
             continue;
         };
@@ -122,7 +127,7 @@ pub(crate) async fn collect_nets(
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut hc_in: BTreeMap<u32, u64> = BTreeMap::new();
     let mut hc_out: BTreeMap<u32, u64> = BTreeMap::new();
-    for vb in &walk_all(client, oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1)).await {
+    for vb in &ifx_table {
         let Some((col, idx)) = table_parts(&vb.oid, 10) else {
             continue;
         };
@@ -175,7 +180,7 @@ pub(crate) async fn collect_nets(
 
     let mut nets = Vec::new();
     let mut state_ifaces = BTreeMap::new();
-    for idx in idxs.into_iter().take(MAX_NET_IFACES) {
+    for idx in idxs.into_iter().take(MAX_TREND_IFACES) {
         let Some(name) = name_of(&idx) else {
             continue;
         };

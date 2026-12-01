@@ -166,6 +166,21 @@ pub const ALL_FAMILIES: [Family; 6] = [
 ];
 
 impl Family {
+    /// 在 [`ALL_FAMILIES`] 中的下标。
+    ///
+    /// 与枚举判别式解耦的显式映射：`ResolvedCollectPlan` 按此下标存族，
+    /// 新增变体时编译器会强制补全分支，不再靠运行期线性查找 + 静默兜底。
+    pub const fn index(self) -> usize {
+        match self {
+            Family::Cpu => 0,
+            Family::Mem => 1,
+            Family::Temp => 2,
+            Family::Storage => 3,
+            Family::Sensors => 4,
+            Family::Device => 5,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Family::Cpu => "cpu",
@@ -1092,6 +1107,15 @@ pub(super) fn build_profile(context: &str, p: ProfileToml) -> BuildResult<OsProf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Family::index 必须与 ALL_FAMILIES 的声明顺序一致：ResolvedCollectPlan
+    /// 按 index() 存取族，两者漂移会导致族数据错位（曾用运行期线性查找兜底）。
+    #[test]
+    fn family_index_与_all_families_对齐() {
+        for (idx, family) in ALL_FAMILIES.iter().enumerate() {
+            assert_eq!(family.index(), idx);
+        }
+    }
 
     #[test]
     fn schema_列候选解析() {

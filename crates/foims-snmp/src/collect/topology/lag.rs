@@ -39,6 +39,10 @@ const UNATTACHED_SENTINEL: i32 = i32::MAX;
 /// 进程内，重启后重新确认一次。
 const STANDARD_EMPTY_TTL_SECS: u64 = 21600;
 
+/// 空表记忆容量上限：超过后插入前惰性清理过期项，避免设备下线后
+/// 「设备地址|OID」键无界增长。
+const STANDARD_EMPTY_MAX_ENTRIES: usize = 4096;
+
 /// 标准 portEntry.13 基 OID（写死与采集点一致的文本，供记忆键使用）。
 const OID_STANDARD_ATTACHED: &str = "1.2.840.10006.300.43.1.1.1.1.13";
 
@@ -61,10 +65,13 @@ fn standard_empty_hit(key: &str) -> bool {
 }
 
 fn standard_empty_confirm(key: &str) {
-    STANDARD_EMPTY_MEMORY
+    let mut map = STANDARD_EMPTY_MEMORY
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.to_string(), Instant::now());
+        .unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= STANDARD_EMPTY_MAX_ENTRIES {
+        map.retain(|_, at| at.elapsed() <= Duration::from_secs(STANDARD_EMPTY_TTL_SECS));
+    }
+    map.insert(key.to_string(), Instant::now());
 }
 
 fn standard_empty_evict(key: &str) {

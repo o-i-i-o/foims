@@ -12,20 +12,16 @@ use super::{
 };
 use model::{CandidateKind, Column, SensorKind};
 
-/// entPhySensorTable 列基 OID（RFC 3433：table=1.3.6.1.2.1.99.1.1，
-/// entry=.1，列号另拼）：Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)。
-const SENSOR_TABLE: [u32; 9] = [1, 3, 6, 1, 2, 1, 99, 1, 1];
-const COL_TYPE: usize = 1;
-const COL_SCALE: usize = 2;
-const COL_PRECISION: usize = 3;
-const COL_VALUE: usize = 4;
-const COL_STATUS: usize = 5;
+/// entPhySensorTable 列号（RFC 3433）：Type(1)/Scale(2)/Precision(3)/
+/// Value(4)/OperStatus(5)。列 OID 构造与拓扑侧共用 `core::oids`。
+const COL_TYPE: u32 = 1;
+const COL_SCALE: u32 = 2;
+const COL_PRECISION: u32 = 3;
+const COL_VALUE: u32 = 4;
+const COL_STATUS: u32 = 5;
 
-fn col_oid(col: usize) -> Oid {
-    let mut arcs = SENSOR_TABLE.to_vec();
-    arcs.push(1);
-    arcs.push(col as u32);
-    Oid::new(arcs)
+fn col_oid(col: u32) -> Oid {
+    crate::core::oids::ent_phy_sensor_column(col)
 }
 
 fn physical_name_oid() -> Oid {
@@ -80,13 +76,14 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             selection.rows.keys().copied(),
         )
         .await?;
-        let names = walk_single_arc(args.reader, &physical_name_oid()).await;
+        // 行名已在发现期缓存，定向采样不再重走 entPhysicalName 全表
         let mut readings = Vec::new();
         for ((_, index), value) in values {
             let Some(RowMeta::Sensor {
                 kind,
                 scale,
                 precision,
+                name,
             }) = selection.rows.get(&index)
             else {
                 continue;
@@ -97,14 +94,9 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             {
                 continue;
             }
-            if let Some(reading) = sensor_reading(
-                index,
-                sensor_name(&names, index),
-                *kind,
-                &value,
-                *scale,
-                *precision,
-            ) {
+            if let Some(reading) =
+                sensor_reading(index, name.clone(), *kind, &value, *scale, *precision)
+            {
                 readings.push(reading);
             }
         }
@@ -158,22 +150,18 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             }
         };
         let precision = precisions.get(&index).and_then(|v| v.as_i32()).unwrap_or(0);
+        // 行名一次性取出：既用于本轮读数，也缓存供后续定向采样复用
+        let name = sensor_name(&names, index);
         cached.insert(
             index,
             RowMeta::Sensor {
                 kind,
                 scale,
                 precision,
+                name: name.clone(),
             },
         );
-        if let Some(reading) = sensor_reading(
-            index,
-            sensor_name(&names, index),
-            kind,
-            value,
-            scale,
-            precision,
-        ) {
+        if let Some(reading) = sensor_reading(index, name, kind, value, scale, precision) {
             readings.push(reading);
         }
     }

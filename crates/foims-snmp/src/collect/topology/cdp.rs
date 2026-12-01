@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use async_snmp::{Client, Value, oid};
+use async_snmp::{Client, Value};
 use tracing::debug;
 
 use foims_models::{CdpRecord, DeviceCdp, SNMP_EVENT_CDP_ADDED, SNMP_EVENT_CDP_REMOVED};
@@ -14,20 +14,17 @@ use foims_models::{CdpRecord, DeviceCdp, SNMP_EVENT_CDP_ADDED, SNMP_EVENT_CDP_RE
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text, is_exception_literal};
 use crate::events::ObsEvent;
 
+/// cdpCacheTable 表基（entry 前 12 弧），列号另拼。
+const CDP_CACHE_TABLE: [u32; 12] = [1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1];
+
 /// walk cdpCacheTable 单列，返回 `(本地 ifIndex, 缓存条目) → 值` 映射。
 async fn walk_cdp_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
-    let base = match col {
-        3 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 3),
-        4 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 4),
-        6 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 6),
-        7 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 7),
-        8 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 8),
-        // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
-        other => {
-            tracing::debug!("未知 CDP 列号 {other}，跳过");
-            return HashMap::new();
-        }
-    };
+    // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
+    if !matches!(col, 3 | 4 | 6 | 7 | 8) {
+        tracing::debug!("未知 CDP 列号 {col}，跳过");
+        return HashMap::new();
+    }
+    let base = crate::core::oids::column_oid(&CDP_CACHE_TABLE, 1, col);
     crate::collect::walk::walk_pair_value_map(client, base, "log.device.snmp.cdp_walk_failed").await
 }
 
@@ -87,19 +84,19 @@ fn hex_bytes(bytes: &[u8]) -> String {
 pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
-    // 本地端口名（ifDescr，单弧索引 ifIndex）
-    let if_descr = crate::collect::walk::walk_index_value_map(
-        &client,
-        crate::core::oids::if_descr(),
-        "log.device.snmp.cdp_walk_failed",
-    )
-    .await;
-
-    let address_type = walk_cdp_column(&client, 3).await;
-    let address = walk_cdp_column(&client, 4).await;
-    let device_id = walk_cdp_column(&client, 6).await;
-    let device_port = walk_cdp_column(&client, 7).await;
-    let platform = walk_cdp_column(&client, 8).await;
+    // 本地端口名 + 五列互不依赖：并发下发
+    let (if_descr, address_type, address, device_id, device_port, platform) = tokio::join!(
+        crate::collect::walk::walk_index_value_map(
+            &client,
+            crate::core::oids::if_descr(),
+            "log.device.snmp.cdp_walk_failed",
+        ),
+        walk_cdp_column(&client, 3),
+        walk_cdp_column(&client, 4),
+        walk_cdp_column(&client, 6),
+        walk_cdp_column(&client, 7),
+        walk_cdp_column(&client, 8),
+    );
 
     let mut neighbors = Vec::new();
     // C1：四列索引取并集驱动并排序，保证输出确定、不因 walk 到达顺序漏行

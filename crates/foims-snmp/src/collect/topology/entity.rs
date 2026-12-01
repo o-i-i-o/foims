@@ -58,72 +58,64 @@ fn str_value(map: &HashMap<u32, Value>, index: u32) -> Option<String> {
 pub async fn get_entities_via_snmp(params: &SnmpParams) -> Result<Vec<EntityRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
-    let descr = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 2),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let class_map = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 5),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let contained = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 4),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let name_map = walk_index_value_map(
-        &client,
-        crate::core::oids::ent_physical_name(),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let hw_rev = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 8),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let fw_rev = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 9),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let sw_rev = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 10),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let serial = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let mfg = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 12),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let model = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 13),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
-    let is_fru = walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 16),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
+    // 11 列互不依赖：并发下发，避免串行 RTT 叠加（端口/LLDP 采集同口径）
+    let (descr, class_map, contained, name_map, hw_rev, fw_rev, sw_rev, serial, mfg, model, is_fru) = tokio::join!(
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 2),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 5),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 4),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            crate::core::oids::ent_physical_name(),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 8),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 9),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 10),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 12),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 13),
+            "log.device.snmp.entity_walk_failed",
+        ),
+        walk_index_value_map(
+            &client,
+            oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 16),
+            "log.device.snmp.entity_walk_failed",
+        ),
+    );
 
     let mut entities = Vec::new();
     // 排序去重保证台账输出确定性
@@ -167,18 +159,20 @@ pub async fn get_sensors_via_snmp(params: &SnmpParams) -> Result<Vec<SensorRecor
 
     let mut by_key: HashMap<u32, SensorRecord> = HashMap::new();
 
-    let type_map = walk_sensor_columns(&client, 1).await;
-    let scale_map = walk_sensor_columns(&client, 2).await;
-    let precision_map = walk_sensor_columns(&client, 3).await;
-    let value_map = walk_sensor_columns(&client, 4).await;
-    let status_map = walk_sensor_columns(&client, 5).await;
-    // 名称：entPhysicalName 与传感器共用 entPhysicalIndex 索引
-    let name_map = walk_index_value_map(
-        &client,
-        crate::core::oids::ent_physical_name(),
-        "log.device.snmp.entity_walk_failed",
-    )
-    .await;
+    // 六列互不依赖：并发下发
+    let (type_map, scale_map, precision_map, value_map, status_map, name_map) = tokio::join!(
+        walk_sensor_columns(&client, 1),
+        walk_sensor_columns(&client, 2),
+        walk_sensor_columns(&client, 3),
+        walk_sensor_columns(&client, 4),
+        walk_sensor_columns(&client, 5),
+        // 名称：entPhysicalName 与传感器共用 entPhysicalIndex 索引
+        walk_index_value_map(
+            &client,
+            crate::core::oids::ent_physical_name(),
+            "log.device.snmp.entity_walk_failed",
+        ),
+    );
 
     for key in type_map
         .keys()
@@ -225,21 +219,18 @@ pub async fn get_sensors_via_snmp(params: &SnmpParams) -> Result<Vec<SensorRecor
 /// walk entPhySensorTable 单列，返回 `entPhysicalIndex → 值` 映射
 ///（RFC 3433：单弧索引，实例尾弧即实体索引）。
 async fn walk_sensor_columns(client: &Client, col: u32) -> HashMap<u32, async_snmp::Value> {
-    // 列 OID = 表基(9 弧：1.3.6.1.2.1.99.1.1) + entry(.1) + 列号；
-    // RFC 3433 entPhySensorEntry：Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)
-    let base = match col {
-        1 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 1),
-        2 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 2),
-        3 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 3),
-        4 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 4),
-        5 => oid!(1, 3, 6, 1, 2, 1, 99, 1, 1, 1, 5),
-        // 未知列号直接跳过，不给兜底 OID（否则静默 walk 到错列）
-        other => {
-            tracing::debug!("未知传感器列号 {other}，跳过");
-            return HashMap::new();
-        }
-    };
-    walk_index_value_map(client, base, "log.device.snmp.sensor_walk_failed").await
+    // RFC 3433 entPhySensorEntry：Type(1)/Scale(2)/Precision(3)/Value(4)/
+    // OperStatus(5)；列 OID 与资源侧共用 `core::oids`，避免两套实现漂移
+    if !(1..=5).contains(&col) {
+        tracing::debug!("未知传感器列号 {col}，跳过");
+        return HashMap::new();
+    }
+    walk_index_value_map(
+        client,
+        crate::core::oids::ent_phy_sensor_column(col),
+        "log.device.snmp.sensor_walk_failed",
+    )
+    .await
 }
 
 #[cfg(test)]

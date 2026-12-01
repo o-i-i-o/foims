@@ -53,8 +53,7 @@ pub struct ResolvedCollectPlan {
 
 impl ResolvedCollectPlan {
     pub fn family(&self, family: Family) -> &ResolvedFamily {
-        let idx = ALL_FAMILIES.iter().position(|f| *f == family).unwrap_or(0);
-        &self.families[idx]
+        &self.families[family.index()]
     }
 }
 

@@ -10,7 +10,8 @@ use tracing::debug;
 use foims_common::log_warn;
 use foims_models::ArpEntry;
 
-use crate::core::{SnmpError, SnmpParams, clean_snmp_text, format_snmp_error, wrap_snmp_error};
+use crate::collect::walk::{WalkError, walk_index_value_map, walk_varbinds};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 use crate::events::ObsEvent;
 
 fn parse_vlan_from_interface(iface: &str) -> Option<i32> {
@@ -35,39 +36,15 @@ fn parse_vlan_from_interface(iface: &str) -> Option<i32> {
 }
 
 async fn walk_if_name_map(client: &Client) -> HashMap<u32, String> {
-    let if_name_oid = crate::core::oids::if_name();
-    let mut map = HashMap::new();
-
-    let mut walk = match client.walk(if_name_oid) {
-        Ok(walk) => walk,
-        Err(e) => {
-            // 留痕底层错误详情：区分"设备无接口名称表"与"采集失败"
-            log_warn!(
-                "log.device.snmp.if_name_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
-            return map;
-        }
-    };
-
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else {
-            tracing::debug!("SNMP walk 接口名称迭代错误，跳过");
-            continue;
-        };
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-        let oid_parts = vb.oid.arcs();
-        if let Some(&if_index) = oid_parts.last()
-            && let Some(name) = clean_snmp_text(vb.value.as_str())
-        {
-            map.insert(if_index, name);
-        }
-    }
+    let map: HashMap<u32, String> = walk_index_value_map(
+        client,
+        crate::core::oids::if_name(),
+        "log.device.snmp.if_name_walk_failed",
+    )
+    .await
+    .into_iter()
+    .filter_map(|(if_index, value)| clean_snmp_text(value.as_str()).map(|name| (if_index, name)))
+    .collect();
 
     debug!("获取接口名称映射: {} 条", map.len());
     map
@@ -77,35 +54,16 @@ async fn walk_if_name_map(client: &Client) -> HashMap<u32, String> {
 /// 返回 FdbId → VLAN id。dot1qTpFdbPort 的首索引是 FdbId 而非 VLAN id，
 /// 多数实现两者恰好相等但无规范保证，须经本表映射。
 async fn walk_vlan_fdb_map(client: &Client) -> HashMap<u32, i32> {
-    let oid = crate::core::oids::dot1q_vlan_fdb_id();
-    let mut map = HashMap::new();
-    let mut walk = match client.walk(oid) {
-        Ok(walk) => walk,
-        Err(e) => {
-            log_warn!(
-                "log.device.snmp.vlan_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
-            return map;
-        }
-    };
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else { continue };
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-        let Some(&vlan_id) = vb.oid.arcs().last() else {
-            continue;
-        };
-        let Some(fdb_id) = vb.value.as_u32() else {
-            continue;
-        };
-        map.insert(fdb_id, vlan_id as i32);
-    }
-    map
+    // 该表实例尾弧为 VLAN id，值为 FdbId：walk 后反转成 FdbId → VLAN
+    walk_index_value_map(
+        client,
+        crate::core::oids::dot1q_vlan_fdb_id(),
+        "log.device.snmp.vlan_walk_failed",
+    )
+    .await
+    .into_iter()
+    .filter_map(|(vlan_id, value)| value.as_u32().map(|fdb_id| (fdb_id, vlan_id as i32)))
+    .collect()
 }
 
 async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
@@ -113,29 +71,16 @@ async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
     let fdb_to_vlan = walk_vlan_fdb_map(client).await;
     let mut map = HashMap::new();
 
-    let mut walk = match client.walk(dot1q_tp_fdb_port_oid) {
-        Ok(walk) => walk,
+    let varbinds = match walk_varbinds(client, &dot1q_tp_fdb_port_oid).await {
+        Ok(varbinds) => varbinds,
         Err(e) => {
             // 留痕底层错误详情：区分"设备无 VLAN 表"与"采集失败"
-            log_warn!(
-                "log.device.snmp.vlan_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
+            log_warn!("log.device.snmp.vlan_walk_failed", error = e.log_detail());
             return map;
         }
     };
 
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else {
-            tracing::debug!("SNMP walk VLAN映射迭代错误，跳过");
-            continue;
-        };
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
+    for vb in varbinds {
         let oid_parts = vb.oid.arcs();
         // 前缀 1.3.6.1.2.1.17.7.1.2.2.1.2 共 13 弧（下标 0..=12），
         // 实例索引从下标 13 开始：Q-BRIDGE-MIB 为 VLAN 编码（多数实现
@@ -215,30 +160,23 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
 
     debug!("尝试获取IPv4 ARP表");
     let arp_oid = oid!(1, 3, 6, 1, 2, 1, 4, 22, 1, 2);
+    let arp_base_len = arp_oid.arcs().len();
+    let arp_varbinds = walk_varbinds(&client, &arp_oid)
+        .await
+        .map_err(WalkError::into_snmp_error)?;
 
-    let mut walk = client
-        .walk(arp_oid)
-        .map_err(|e| wrap_snmp_error("server.snmp.error.walk_failed", e))?;
-
-    while let Some(result) = walk.next().await {
-        let vb = result.map_err(|e| wrap_snmp_error("server.snmp.error.walk_failed", e))?;
-
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-
+    for vb in arp_varbinds {
         let oid_parts = vb.oid.arcs();
-        if oid_parts.len() >= 14 {
-            let if_index = oid_parts[oid_parts.len() - 5];
+        // 标准实例 = base(10) + ifIndex(1) + IPv4(4) = 15 弧；
+        // 非标准编码跳过，避免按末位弧误取 ifIndex
+        if oid_parts.len() == arp_base_len + 5 {
+            let if_index = oid_parts[arp_base_len];
             let ip_addr = format!(
                 "{}.{}.{}.{}",
-                oid_parts[oid_parts.len() - 4],
-                oid_parts[oid_parts.len() - 3],
-                oid_parts[oid_parts.len() - 2],
-                oid_parts[oid_parts.len() - 1]
+                oid_parts[arp_base_len + 1],
+                oid_parts[arp_base_len + 2],
+                oid_parts[arp_base_len + 3],
+                oid_parts[arp_base_len + 4]
             );
 
             if let Some(bytes) = vb.value.as_bytes()
@@ -271,22 +209,11 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
 
     debug!("尝试获取IPv6 MAC表");
     let ip_mib_oid = oid!(1, 3, 6, 1, 2, 1, 4, 35, 1, 4);
+    let ip_varbinds = walk_varbinds(&client, &ip_mib_oid)
+        .await
+        .map_err(WalkError::into_snmp_error)?;
 
-    let mut walk = client
-        .walk(ip_mib_oid)
-        .map_err(|e| wrap_snmp_error("server.snmp.error.walk_failed", e))?;
-
-    while let Some(result) = walk.next().await {
-        let vb = result.map_err(|e| wrap_snmp_error("server.snmp.error.walk_failed", e))?;
-
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                debug!("IPv6 MAC表walk完成: 到达MIB视图末尾");
-                break;
-            }
-            continue;
-        }
-
+    for vb in ip_varbinds {
         let oid_parts = vb.oid.arcs();
         if let Some((if_index, ip_addr)) = parse_ipnet_to_physical_index(oid_parts)
             && let Some(bytes) = vb.value.as_bytes()

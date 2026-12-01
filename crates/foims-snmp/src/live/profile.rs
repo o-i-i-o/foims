@@ -117,11 +117,14 @@ const LIVE_IF_TYPES: [u32; 4] = [6, 62, 117, 161];
 
 /// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed。
 async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
-    let names = walk_column(reader, if_name()).await;
-    let descrs = walk_column(reader, if_descr()).await;
-    let types = walk_column(reader, if_type()).await;
-    let high_speeds = walk_column(reader, if_high_speed()).await;
-    let speeds = walk_column(reader, if_speed()).await;
+    // 五列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
+    let (names, descrs, types, high_speeds, speeds) = tokio::join!(
+        walk_column(reader, if_name()),
+        walk_column(reader, if_descr()),
+        walk_column(reader, if_type()),
+        walk_column(reader, if_high_speed()),
+        walk_column(reader, if_speed()),
+    );
 
     let mut indexes: Vec<u32> = names
         .keys()
@@ -166,36 +169,15 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 // 工具
 
 /// walk 一列并返回 `行索引 → 值`（异常值跳过）。
+///
+/// 与资源解释器共用同一份单弧 walk 原语，避免两套实现的口径漂移。
 pub(crate) async fn walk_column<R: SnmpReader>(reader: &R, base: Oid) -> BTreeMap<u32, Value> {
-    let mut map = BTreeMap::new();
-    let varbinds = match reader.walk(&base).await {
-        Ok(varbinds) => varbinds,
-        Err(e) => {
-            tracing::warn!("SNMP walk 失败，按空结果处理: oid={base}, error={e}");
-            return map;
-        }
-    };
-    for vb in varbinds {
-        if vb.value.is_exception() {
-            continue;
-        }
-        if let Some(&index) = vb.oid.arcs().last() {
-            map.insert(index, vb.value);
-        }
-    }
-    map
+    crate::collect::resource::walk_single_arc(reader, &base).await
 }
 
-/// 定向 GET 单值（异常值视为缺失）。
+/// 定向 GET 单值（异常值视为缺失）。同样复用资源解释器原语。
 pub(crate) async fn get_one<R: SnmpReader>(reader: &R, oid: Oid) -> Option<Value> {
-    reader
-        .get_many(&[oid])
-        .await
-        .ok()?
-        .into_iter()
-        .next()
-        .filter(|vb| !vb.value.is_exception())
-        .map(|vb| vb.value)
+    crate::collect::resource::get_one(reader, &oid).await
 }
 
 #[cfg(test)]

@@ -16,7 +16,8 @@ use foims_models::{
     SNMP_EVENT_UNKNOWN_DEVICE,
 };
 use foims_notify::{
-    LocalizedText, NotifyKind, active_admin_ids, create_notification, encode_notification_content,
+    LocalizedText, NotifyKind, active_admin_ids, create_notifications_batch,
+    encode_notification_content,
 };
 
 use crate::core::truncate_to_column_width;
@@ -227,11 +228,18 @@ pub async fn record_events(
 
     let window_start =
         chrono::Utc::now() - chrono::Duration::minutes(EVENT_SUPPRESSION_WINDOW_MINUTES);
+    // 只取本轮候选事件涉及的类型：首轮 ARP 全量同步时若拉整窗全部事件，
+    // 数百行详情会被反复读出；按类型收窄后抑制比对仍在类型粒度内等价。
+    let mut types: Vec<String> = events.iter().map(|e| e.event_type.to_string()).collect();
+    types.sort_unstable();
+    types.dedup();
     let recent: Vec<(String, Option<String>, serde_json::Value)> = sqlx::query_as(
-        "SELECT event_type, interface, detail FROM snmp_events WHERE device_id = $1 AND occurred_at >= $2",
+        "SELECT event_type, interface, detail FROM snmp_events \
+         WHERE device_id = $1 AND occurred_at >= $2 AND event_type = ANY($3)",
     )
     .bind(device_id)
     .bind(window_start)
+    .bind(&types)
     .fetch_all(&mut *tx)
     .await?;
     let mut seen_keys: HashSet<(String, String, String)> = recent
@@ -290,63 +298,61 @@ pub async fn record_events(
     // 先提交事务再发通知：通知/邮件失败不回滚已落库事件
     tx.commit().await?;
 
-    // 通知只发抑制后的集合，逐条降级不回滚已落库事件
+    // 通知只发抑制后的集合：站内通知按「事件 × 管理员」一次批量插入；
+    // 未知设备另走邮件/Webhook 外发。任一步失败只记日志，不回滚已落库事件。
     if pending.iter().any(|e| should_notify(e.event_type)) {
         let admin_ids = active_admin_ids(pool).await?;
+        let mut batch: Vec<(String, String, String, Option<Uuid>)> = Vec::new();
         for ev in pending.iter().filter(|e| should_notify(e.event_type)) {
-            notify_event(pool, &device_name, ev, &admin_ids).await;
+            let Some(meta) = notify_meta(ev.event_type) else {
+                continue;
+            };
+            let iface = ev.interface.clone().unwrap_or_default();
+            let params = (meta.params)(ev, &device_name, &iface);
+            let param_refs: Vec<(&str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let content = encode_notification_content(meta.body_key, &param_refs);
+            for admin_id in &admin_ids {
+                batch.push((
+                    "server.notification.snmp_event.title".to_string(),
+                    content.clone(),
+                    "snmp_event".to_string(),
+                    Some(*admin_id),
+                ));
+            }
+        }
+        if let Err(e) = create_notifications_batch(pool, &batch).await {
+            log_error!("log.snmp.notification_failed", error = e);
+        }
+        for ev in pending
+            .iter()
+            .filter(|e| e.event_type == SNMP_EVENT_UNKNOWN_DEVICE)
+        {
+            notify_unknown_device_email(pool, &device_name, ev).await;
         }
     }
 
     Ok(())
 }
 
-/// 对单条关键事件发站内通知（全体管理员各一条），`unknown_device` 另发邮件。
-async fn notify_event(pool: &PgPool, device_name: &str, ev: &ObsEvent, admin_ids: &[Uuid]) {
-    let Some(meta) = notify_meta(ev.event_type) else {
-        return;
-    };
+/// 未知设备接入：邮件 + Webhook 双渠道按订阅过滤外发（站内通知已批量落库）。
+async fn notify_unknown_device_email(pool: &PgPool, device_name: &str, ev: &ObsEvent) {
     let iface = ev.interface.clone().unwrap_or_default();
-    let params = (meta.params)(ev, device_name, &iface);
-    let param_refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let content = encode_notification_content(meta.body_key, &param_refs);
-
-    for admin_id in admin_ids {
-        if let Err(e) = create_notification(
-            pool,
-            "server.notification.snmp_event.title",
-            &content,
-            "snmp_event",
-            Some(admin_id),
-        )
-        .await
-        {
-            log_error!(
-                "log.snmp.notification_failed",
-                event_type = ev.event_type,
-                error = e
-            );
-        }
-    }
-
-    if ev.event_type == SNMP_EVENT_UNKNOWN_DEVICE {
-        let vlan_id = ev
-            .detail
-            .get("vlan_id")
-            .and_then(|v| v.as_i64())
-            .map(|v| v as i32);
-        let (title, body) = unknown_device_message(
-            device_name,
-            &iface,
-            vlan_id,
-            &ev.str_field("ip"),
-            &ev.str_field("mac"),
-        );
-        // 邮件 + Webhook 双渠道按订阅过滤外发：邮件结果记日志（无人订阅时
-        // 静默跳过），Webhook 内部按各目标订阅过滤逐条尽力推送
-        if let Err(e) = foims_notify::push(pool, NotifyKind::SnmpEvent, &title, &body).await {
-            log_warn!("log.snmp.unknown_device_email_failed", error = e);
-        }
+    let vlan_id = ev
+        .detail
+        .get("vlan_id")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let (title, body) = unknown_device_message(
+        device_name,
+        &iface,
+        vlan_id,
+        &ev.str_field("ip"),
+        &ev.str_field("mac"),
+    );
+    // 邮件结果记日志（无人订阅时静默跳过），Webhook 内部按各目标订阅过滤
+    if let Err(e) = foims_notify::push(pool, NotifyKind::SnmpEvent, &title, &body).await {
+        log_warn!("log.snmp.unknown_device_email_failed", error = e);
     }
 }
 

@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_snmp::{Oid, Value, VarBind};
+use futures_util::future::join_all;
 
 use crate::core::SnmpReader;
 use crate::vendor::PlatformCaps;
@@ -85,11 +86,13 @@ pub(super) enum RowMeta {
     Total(u64),
     /// 该行分配单元（hrStorage units 列缓存）
     Units(u64),
-    /// 该行传感器标定（ENTITY-SENSOR kind/scale/precision 缓存）
+    /// 该行传感器标定（ENTITY-SENSOR kind/scale/precision 与静态行名缓存；
+    /// 名称缓存避免实时路径每轮重走 entPhysicalName 全表）
     Sensor {
         kind: SensorKind,
         scale: i32,
         precision: i32,
+        name: Option<String>,
     },
 }
 
@@ -118,8 +121,13 @@ impl IndexCache {
         self.families.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn get(&self, family: Family) -> Option<FamilySelection> {
-        self.lock_families().get(&family).cloned()
+    /// 取指定候选命中的行缓存：一次加锁内完成比对与克隆，避免旧实现
+    /// 「先整族克隆再过滤」在每个候选上重复深拷贝。
+    pub(super) fn get_for(&self, family: Family, candidate: usize) -> Option<FamilySelection> {
+        self.lock_families()
+            .get(&family)
+            .filter(|sel| sel.candidate == candidate)
+            .cloned()
     }
 
     pub(super) fn put(&self, family: Family, selection: FamilySelection) {
@@ -349,7 +357,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     }
 
     fn cached(&self, idx: usize, family: Family) -> Option<FamilySelection> {
-        self.cache.get(family).filter(|sel| sel.candidate == idx)
+        self.cache.get_for(family, idx)
     }
 
     /// 缓存写回：仅发现模式产出行缓存的候选入缓存（标量/计数器候选无需缓存，
@@ -395,11 +403,20 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 }
                 true
             }
-            CandidateFailure::Invalid | CandidateFailure::Unsupported => {
+            CandidateFailure::Invalid => {
+                if was_cached {
+                    // 定向采样值长期无效（如行索引漂移/值域变化）：丢弃缓存
+                    // 以便下轮重新发现，避免每轮都带着同一份失效索引重试
+                    self.cache.drop_family(family);
+                }
                 tracing::debug!(
-                    "SNMP 采集 {} 候选 {idx} 无效/不支持，尝试下一候选",
+                    "SNMP 采集 {} 候选 {idx} 数值无效，尝试下一候选",
                     family.key()
                 );
+                true
+            }
+            CandidateFailure::Unsupported => {
+                tracing::debug!("SNMP 采集 {} 候选 {idx} 不支持，尝试下一候选", family.key());
                 true
             }
         }
@@ -489,7 +506,7 @@ pub(super) fn numeric_u64(value: &Value) -> Option<u64> {
 
 /// 单弧索引 walk（容错版）：walk 失败记告警并返回空映射，供辅助列使用
 /// （辅助列缺失只降级对应字段，不中止候选）。
-pub(super) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
+pub(crate) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
     match walk_single_arc_checked(reader, base).await {
         Ok(rows) => rows,
         Err(CandidateFailure::Error(e)) => {
@@ -521,7 +538,7 @@ pub(super) async fn walk_single_arc_checked<R: SnmpReader>(
 }
 
 /// 标量 GET（OID 已含实例后缀）。
-pub(super) async fn get_one<R: SnmpReader>(reader: &R, oid: &Oid) -> Option<Value> {
+pub(crate) async fn get_one<R: SnmpReader>(reader: &R, oid: &Oid) -> Option<Value> {
     let binds = reader.get_many(std::slice::from_ref(oid)).await.ok()?;
     binds.first().and_then(varbind_value)
 }
@@ -551,22 +568,41 @@ pub(super) async fn get_rows<R: SnmpReader>(
     columns: &[Oid],
     indexes: impl Iterator<Item = u32>,
 ) -> Result<BTreeMap<(usize, u32), Value>, CandidateFailure> {
-    let mut oids = Vec::new();
-    let mut keys = Vec::new();
+    let mut pairs: Vec<((usize, u32), Oid)> = Vec::new();
     for index in indexes {
         for (ci, base) in columns.iter().enumerate() {
-            oids.push(child_oid(base, index));
-            keys.push((ci, index));
+            pairs.push(((ci, index), child_oid(base, index)));
         }
     }
-    let binds = reader
-        .get_many(&oids)
-        .await
-        .map_err(CandidateFailure::Error)?;
+    // 分块并发：库层 get_many 会按单请求上限把 OID 串行切片，行数多时
+    // 单轮采样被拖到秒级。按实时采集同口径分块并并发下发（各块不相交）。
+    let batches = join_all(
+        pairs
+            .chunks(crate::live::MAX_OIDS_PER_REQUEST)
+            .map(|chunk| {
+                let oids: Vec<Oid> = chunk.iter().map(|(_, oid)| oid.clone()).collect();
+                async move {
+                    let binds = reader
+                        .get_many(&oids)
+                        .await
+                        .map_err(CandidateFailure::Error)?;
+                    Ok::<_, CandidateFailure>(
+                        chunk
+                            .iter()
+                            .map(|(key, _)| *key)
+                            .zip(binds)
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }),
+    )
+    .await;
     let mut out = BTreeMap::new();
-    for (key, vb) in keys.into_iter().zip(binds) {
-        if let Some(value) = varbind_value(&vb) {
-            out.insert(key, value);
+    for batch in batches {
+        for (key, vb) in batch? {
+            if let Some(value) = varbind_value(&vb) {
+                out.insert(key, value);
+            }
         }
     }
     Ok(out)

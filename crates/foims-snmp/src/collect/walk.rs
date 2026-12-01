@@ -55,6 +55,28 @@ const WALK_MEMORY_TTL_SECS: u64 = 1800;
 static WALK_DEGRADED_MEMORY: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Cr10 档「可用」正向记忆 TTL：健康设备首轮探针通过后记忆其大重复数
+/// 可用性，TTL 内后续 walk 直接走 Cr10 整段采集，跳过每列必付的探针 RTT
+/// （多列表采集的主要固定开销）。取值覆盖一次趋势轮询间隔，过期后重新
+/// 探针（设备可能已拥塞），避免长期沿用过期能力观测。
+const WALK_BULK_OK_TTL_SECS: u64 = 600;
+
+/// 记忆表容量上限：插入前若超过上限则惰性清理过期项，避免设备下线后
+/// 「设备地址|OID」键无界增长（降级记忆与正向记忆同口径）。
+const WALK_MEMORY_MAX_ENTRIES: usize = 4096;
+
+/// Cr10 可用正向记忆表：键同降级记忆，值为最近一次 Cr10 档采集成功时刻。
+static WALK_BULK_OK_MEMORY: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记忆表超限时清理过期项（惰性周期清理，避免无界增长）。
+fn purge_if_large(map: &mut HashMap<String, Instant>, ttl: Duration) {
+    if map.len() < WALK_MEMORY_MAX_ENTRIES {
+        return;
+    }
+    map.retain(|_, confirmed_at| confirmed_at.elapsed() <= ttl);
+}
+
 /// 单个 GETBULK 阶段内单请求无响应的中止阈值。
 ///
 /// 实测华为 CE12800 在 lldpRemTable 上对 Cr10「慢而不死」——每请求重传 1-2 次
@@ -127,6 +149,7 @@ pub(crate) async fn walk_varbinds(
             return match walk_bulk_stage(client, target, WALK_DEGRADED_REPETITIONS).await {
                 BulkStage::Done(varbinds) => {
                     walk_memory_confirm(&memory_key);
+                    walk_bulk_ok_evict(&memory_key);
                     Ok(varbinds)
                 }
                 BulkStage::Retry(detail) => {
@@ -135,7 +158,27 @@ pub(crate) async fn walk_varbinds(
                         target, detail
                     );
                     walk_memory_evict(&memory_key);
+                    walk_bulk_ok_evict(&memory_key);
                     walk_getnext(client, target).await
+                }
+                BulkStage::Fatal(err) => Err(*err),
+            };
+        }
+        // Cr10 正向记忆命中：该列近期已确认大重复数可用，直接整段采集，
+        // 跳过每列必付的探针 RTT（健康设备多列表采集的主要固定开销）
+        if walk_bulk_ok_hit(&memory_key) {
+            return match walk_bulk_stage(client, target, WALK_MAX_REPETITIONS).await {
+                BulkStage::Done(varbinds) => {
+                    walk_bulk_ok_confirm(&memory_key);
+                    Ok(varbinds)
+                }
+                BulkStage::Retry(detail) => {
+                    warn!(
+                        "SNMP walk GETBULK 失败，降重复数重试: oid={}, error={}",
+                        target, detail
+                    );
+                    walk_bulk_ok_evict(&memory_key);
+                    walk_degraded(&memory_key, client, target).await
                 }
                 BulkStage::Fatal(err) => Err(*err),
             };
@@ -149,8 +192,9 @@ pub(crate) async fn walk_varbinds(
             BulkProbe::Ok => {
                 match walk_bulk_stage(client, target, WALK_MAX_REPETITIONS).await {
                     BulkStage::Done(varbinds) => {
-                        // Cr10 档采集成功：清除该 OID 的降级记忆（若设备曾
-                        // 拥塞现已恢复）
+                        // Cr10 档采集成功：记住其可用性（供后续跳过探针），
+                        // 并清除降级记忆（若设备曾拥塞现已恢复）
+                        walk_bulk_ok_confirm(&memory_key);
                         walk_memory_evict(&memory_key);
                         Ok(varbinds)
                     }
@@ -210,15 +254,52 @@ fn walk_memory_hit(key: &str) -> bool {
 
 /// 记录/刷新降级记忆。
 fn walk_memory_confirm(key: &str) {
-    WALK_DEGRADED_MEMORY
+    let mut map = WALK_DEGRADED_MEMORY
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.to_string(), Instant::now());
+        .unwrap_or_else(PoisonError::into_inner);
+    purge_if_large(&mut map, Duration::from_secs(WALK_MEMORY_TTL_SECS));
+    map.insert(key.to_string(), Instant::now());
 }
 
 /// 清除降级记忆（Cr10 档恢复或该档位彻底不可用需重走探针链）。
 fn walk_memory_evict(key: &str) {
     WALK_DEGRADED_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(key);
+}
+
+/// Cr10 可用正向记忆命中判定（TTL 内即命中，过期惰性清理）。
+fn walk_bulk_ok_hit(key: &str) -> bool {
+    let mut map = WALK_BULK_OK_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match map.get(key) {
+        Some(confirmed_at)
+            if confirmed_at.elapsed() <= Duration::from_secs(WALK_BULK_OK_TTL_SECS) =>
+        {
+            true
+        }
+        Some(_) => {
+            map.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// 记录 Cr10 档可用。
+fn walk_bulk_ok_confirm(key: &str) {
+    let mut map = WALK_BULK_OK_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    purge_if_large(&mut map, Duration::from_secs(WALK_BULK_OK_TTL_SECS));
+    map.insert(key.to_string(), Instant::now());
+}
+
+/// 清除 Cr10 可用记忆（设备已降级或出现失败）。
+fn walk_bulk_ok_evict(key: &str) {
+    WALK_BULK_OK_MEMORY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(key);
@@ -234,6 +315,8 @@ async fn walk_degraded(
     match walk_bulk_stage(client, target, WALK_DEGRADED_REPETITIONS).await {
         BulkStage::Done(varbinds) => {
             walk_memory_confirm(memory_key);
+            // 设备当前不能走 Cr10，清除正向记忆避免下次误判
+            walk_bulk_ok_evict(memory_key);
             Ok(varbinds)
         }
         // 小重复数仍失败：设备 bulk 实现异常或单条响应即超限，
@@ -244,6 +327,7 @@ async fn walk_degraded(
                 target, detail
             );
             walk_memory_evict(memory_key);
+            walk_bulk_ok_evict(memory_key);
             walk_getnext(client, target).await
         }
         BulkStage::Fatal(err) => Err(*err),

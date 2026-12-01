@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 
 use async_snmp::value::Value as SnmpValue;
-use async_snmp::{Client, oid, transport::UdpHandle};
+use async_snmp::{Client, transport::UdpHandle};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -222,18 +222,21 @@ pub async fn collect(
     now: DateTime<Utc>,
 ) -> SnmpSnapshot {
     let now_unix = now.timestamp();
-    let swap = ucd_swap(client).await;
     // 上一轮状态切片注入流量差值编排（首轮 prev=None，差值指标为 None）
     let empty_ifaces = BTreeMap::new();
-    let (nets, state_ifaces, state_if_status, state_if_admin) = traffic::collect_nets(
-        client,
-        prev.map(|p| p.ts),
-        prev.map_or(&empty_ifaces, |p| &p.ifaces),
-        now_unix,
-    )
-    .await;
-    let load = collect_load(client).await;
-    let cores = collect_cores(client).await;
+    // 四组采集互不依赖：并发下发，避免串行 RTT 叠加
+    let (swap, nets_state, load, cores) = tokio::join!(
+        ucd_swap(client),
+        traffic::collect_nets(
+            client,
+            prev.map(|p| p.ts),
+            prev.map_or(&empty_ifaces, |p| &p.ifaces),
+            now_unix,
+        ),
+        collect_load(client),
+        collect_cores(client),
+    );
+    let (nets, state_ifaces, state_if_status, state_if_admin) = nets_state;
 
     SnmpSnapshot {
         cpu_usage_pct: resources.cpu_usage_pct,
@@ -410,11 +413,11 @@ pub fn parse_linux_sysdescr(descr: &str) -> Option<(String, String)> {
 /// UCD 交换分区：memTotalSwap(4.3)/memAvailSwap(4.4)，KB → 字节；
 /// 未配置（total=0）或不支持 → (None, None)。
 async fn ucd_swap(client: &Client<UdpHandle>) -> (Option<u64>, Option<u64>) {
-    let Some(total_kb) = get_nonneg_scalar(client, oid!(1, 3, 6, 1, 4, 1, 2021, 4, 3, 0)).await
+    let Some(total_kb) = get_nonneg_scalar(client, crate::core::oids::ucd_mem_total_swap()).await
     else {
         return (None, None);
     };
-    let Some(avail_kb) = get_nonneg_scalar(client, oid!(1, 3, 6, 1, 4, 1, 2021, 4, 4, 0)).await
+    let Some(avail_kb) = get_nonneg_scalar(client, crate::core::oids::ucd_mem_avail_swap()).await
     else {
         return (None, None);
     };
@@ -428,22 +431,18 @@ async fn ucd_swap(client: &Client<UdpHandle>) -> (Option<u64>, Option<u64>) {
 
 /// 负载：GET laLoad.1/2/3（字符串形式浮点），解析失败容忍缺失
 async fn collect_load(client: &Client<UdpHandle>) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let load1 = get_f64_string(client, oid!(1, 3, 6, 1, 4, 1, 2021, 10, 1, 3, 1)).await;
-    let load5 = get_f64_string(client, oid!(1, 3, 6, 1, 4, 1, 2021, 10, 1, 3, 2)).await;
-    let load15 = get_f64_string(client, oid!(1, 3, 6, 1, 4, 1, 2021, 10, 1, 3, 3)).await;
+    let load1 = get_f64_string(client, crate::core::oids::ucd_la_load(1)).await;
+    let load5 = get_f64_string(client, crate::core::oids::ucd_la_load(2)).await;
+    let load15 = get_f64_string(client, crate::core::oids::ucd_la_load(3)).await;
     (load1, load5, load15)
-}
-
-/// HOST-RESOURCES-MIB hrProcessorLoad（每逻辑核一行，单弧行索引）
-fn hr_processor_load() -> async_snmp::Oid {
-    oid!(1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2)
 }
 
 /// CPU 逻辑核数：hrProcessorLoad 每逻辑核一行，有效行（load 值 ≥0）数即
 /// 核数。多数网络设备不支持 HOST-RESOURCES → None，报告 cores 留空。
 async fn collect_cores(client: &Client<UdpHandle>) -> Option<u64> {
-    let column_len = hr_processor_load().len();
-    let cores = walk_all(client, hr_processor_load())
+    let base = crate::core::oids::hr_processor_load();
+    let column_len = base.arcs().len();
+    let cores = walk_all(client, base)
         .await
         .iter()
         .filter(|vb| vb.oid.len() > column_len && vb.value.as_i32().is_some_and(|v| v >= 0))

@@ -64,6 +64,8 @@ impl LiveSampleSpec {
         traffic: false,
     };
     /// 主机列表观察：列表只展示资源组，不读端口状态与流量。
+    /// 与 [`Self::BASELINE`] 当前取值相同，但语义是两种独立采集需求
+    /// （无人观察 vs 列表观察），后续任一需求变化不应牵连另一方。
     pub const WATCH: Self = Self {
         ports: false,
         traffic: false,

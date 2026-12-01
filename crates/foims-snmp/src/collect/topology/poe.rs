@@ -26,15 +26,13 @@ const PSE_DELIVERING: i32 = 3;
 /// RFC 3621 pethPsePortEntry：AdminEnable(3)/DetectionStatus(6)/
 /// PowerClassifications(10)；越界列号显式拒绝，禁止兜底分支静默 walk 错列。
 async fn walk_poe_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
-    let base = match col {
-        3 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 3),
-        6 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 6),
-        10 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 10),
-        other => {
-            tracing::debug!("未知 PoE 列号 {other}，跳过");
-            return HashMap::new();
-        }
-    };
+    // RFC 3621 pethPsePortEntry：AdminEnable(3)/DetectionStatus(6)/
+    // PowerClassifications(10)；越界列号显式拒绝，禁止兜底分支静默 walk 错列
+    if !matches!(col, 3 | 6 | 10) {
+        tracing::debug!("未知 PoE 列号 {col}，跳过");
+        return HashMap::new();
+    }
+    let base = crate::core::oids::column_oid(&[1, 3, 6, 1, 2, 1, 105, 1, 1], 1, col);
     crate::collect::walk::walk_pair_value_map(client, base, "log.device.snmp.poe_walk_failed").await
 }
 
@@ -64,17 +62,18 @@ async fn walk_poe_power_consumption(client: &Client) -> HashMap<(u32, u32), f64>
 pub async fn get_poe_ports_via_snmp(params: &SnmpParams) -> Result<Vec<PoeRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
-    let if_descr = crate::collect::walk::walk_index_value_map(
-        &client,
-        crate::core::oids::if_descr(),
-        "log.device.snmp.poe_walk_failed",
-    )
-    .await;
-
-    let admin = walk_poe_column(&client, 3).await;
-    let detection = walk_poe_column(&client, 6).await;
-    let class_map = walk_poe_column(&client, 10).await;
-    let power_map = walk_poe_power_consumption(&client).await;
+    // 端口名 + 三列 + 实测功率互不依赖：并发下发
+    let (if_descr, admin, detection, class_map, power_map) = tokio::join!(
+        crate::collect::walk::walk_index_value_map(
+            &client,
+            crate::core::oids::if_descr(),
+            "log.device.snmp.poe_walk_failed",
+        ),
+        walk_poe_column(&client, 3),
+        walk_poe_column(&client, 6),
+        walk_poe_column(&client, 10),
+        walk_poe_power_consumption(&client),
+    );
 
     // 行由三列键并集驱动；RFC 3621 无 IfIndex 列，主流厂商 pethPsePortIndex
     // 即 ifIndex，直接以表内端口号归属端口（见模块注释）

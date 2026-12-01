@@ -6,7 +6,8 @@
 //! 本模块只做给定结果后的裁决。识别失败返回 generic 兜底 profile，
 //! `Identity.profile` 直接进采集，不再有裸字符串 id 查表。
 
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use async_snmp::Oid;
 use regex::Regex;
@@ -310,6 +311,13 @@ static DESCR_REGEXES: LazyLock<Vec<Vec<Regex>>> = LazyLock::new(|| {
         .collect()
 });
 
+/// 描述通道结果缓存：同一 sysDescr 在趋势轮询/探测中反复出现，而注册表
+/// 启动后冻结，`descr → profile` 是确定性映射，可直接记忆，避免每次
+/// 重扫数百条 profile 与正则。容量上限防止异常长尾描述撑大内存。
+static DESCR_PROFILE_CACHE: LazyLock<Mutex<HashMap<String, Option<&'static OsProfile>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const DESCR_PROFILE_CACHE_MAX: usize = 512;
+
 /// 识别入口：输入 sysObjectID 与 sysDescr（均可缺失）。
 ///
 /// `probe_values` 为探测取值闭包（oid → 响应值文本）：静态证据（前缀/
@@ -491,7 +499,28 @@ fn tie_break(
 }
 
 /// 描述通道：注册表顺序首个命中者（词元关键词全词命中或正则命中）。
+///
+/// 结果按 sysDescr 缓存（注册表冻结 ⇒ 结果确定），命中缓存跳过全表扫描。
 fn descr_profile(descr: &str) -> Option<&'static OsProfile> {
+    {
+        let cache = DESCR_PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = cache.get(descr) {
+            return *hit;
+        }
+    }
+    let result = descr_profile_uncached(descr);
+    let mut cache = DESCR_PROFILE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.len() < DESCR_PROFILE_CACHE_MAX {
+        cache.insert(descr.to_string(), result);
+    }
+    result
+}
+
+fn descr_profile_uncached(descr: &str) -> Option<&'static OsProfile> {
     let lowered = descr.to_lowercase();
     let tokens: Vec<String> = vendor_tokens(&lowered);
     for (idx, profile) in registry().iter().enumerate() {

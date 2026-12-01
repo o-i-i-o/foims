@@ -32,7 +32,8 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
     }
 }
 
-/// 值列候选：raw × multiplier / divisor → 单位 → 摄氏度，业务区间 (0, 200]℃。
+/// 值列候选：raw × multiplier / divisor → 单位 → 摄氏度。有效区间以
+/// [`transform::to_celsius`] 为准（物理下限 -273.15 至设备上报上限 200℃）。
 async fn exec_column<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     col: &Column,

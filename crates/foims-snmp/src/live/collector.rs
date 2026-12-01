@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use async_snmp::transport::UdpHandle;
-use async_snmp::{Client, Oid, Value};
+use async_snmp::{Client, ErrorStatus, Oid, Value, Version};
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 
@@ -298,8 +298,26 @@ async fn fetch(
             match client.get_many(&oids).await {
                 Ok(response) => (len, response.varbinds, false),
                 Err(e) => {
-                    // SNMPv1 下块内任一 OID 缺失会让整包 noSuchName：回退
-                    // 逐 OID GET，避免在线设备因个别缺失被误判离线
+                    // 仅 SNMPv1 的 noSuchName 需要逐 OID 回退：v1 下块内任一
+                    // OID 缺失会让整包失败，逐条 GET 可保住其余在线数据。
+                    // 其余错误（超时/网络/认证/v2c-v3 协议错误）直接按分块
+                    // 失败计——否则离线设备会退化成 N 次串行单 OID 超时，
+                    // 单轮耗时被放大数十倍，采样节拍与退避判定同时失效。
+                    let v1_no_such_name = client.version() == Version::V1
+                        && matches!(
+                            &*e,
+                            async_snmp::Error::Snmp {
+                                status: ErrorStatus::NoSuchName,
+                                ..
+                            }
+                        );
+                    if !v1_no_such_name {
+                        tracing::debug!(
+                            "SNMP 实时分块 GET 失败（{len} 个 OID）: {}",
+                            crate::core::format_snmp_error(e).log_string()
+                        );
+                        return (len, Vec::new(), true);
+                    }
                     let mut varbinds = Vec::new();
                     let mut any_ok = false;
                     for oid in &oids {
@@ -307,12 +325,6 @@ async fn fetch(
                             any_ok = true;
                             varbinds.extend(response.varbinds);
                         }
-                    }
-                    if !any_ok {
-                        tracing::debug!(
-                            "SNMP 实时分块 GET 失败（{len} 个 OID）: {}",
-                            crate::core::format_snmp_error(e).log_string()
-                        );
                     }
                     (len, varbinds, !any_ok)
                 }

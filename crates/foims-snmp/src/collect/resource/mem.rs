@@ -9,7 +9,7 @@ use async_snmp::Value;
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_rows, numeric_u64,
-    transform, varbind_text, walk_single_arc, walk_single_arc_checked,
+    transform, varbind_text, varbind_value, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, Column, EntityFields, PercentFields, PoolFields, StorageType};
 
@@ -58,18 +58,31 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         let Some(index) = index else {
             return Err(CandidateFailure::Empty);
         };
-        let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
-        for (_, col) in roles.iter() {
+        // 角色列一次批量 GET（≤4 个 OID），避免逐角色串行 RTT
+        let mut oids = Vec::with_capacity(roles.len());
+        let mut positions = Vec::with_capacity(roles.len());
+        for (pos, (_, col)) in roles.iter().enumerate() {
             let Some(col) = col else {
-                values.push(None);
                 continue;
             };
-            let oid = if col.indexed {
+            oids.push(if col.indexed {
                 super::child_oid(&col.oid, index)
             } else {
                 col.oid.clone()
-            };
-            values.push(get_one(args.reader, &oid).await);
+            });
+            positions.push(pos);
+        }
+        let binds = if oids.is_empty() {
+            Vec::new()
+        } else {
+            args.reader
+                .get_many(&oids)
+                .await
+                .map_err(CandidateFailure::Error)?
+        };
+        let mut values: Vec<Option<Value>> = vec![None; roles.len()];
+        for (pos, vb) in positions.into_iter().zip(binds) {
+            values[pos] = varbind_value(&vb);
         }
         return match compute_pool(&roles, &values) {
             Some(reading) => Ok((vec![reading], None)),
@@ -253,8 +266,17 @@ async fn exec_entity<R: crate::core::SnmpReader>(
         return finish_sum(total, used);
     }
 
-    // 全量发现：walk usage + size 列，join 后过滤
-    let usage_rows = walk_single_arc_checked(args.reader, &fields.usage.oid).await?;
+    // 全量发现：walk usage + size 列，join 后过滤。usage 为标量列时
+    // 直接 GET 并以索引 0 落表（与 size/percent 的标量处理一致）
+    let usage_rows = if fields.usage.indexed {
+        walk_single_arc_checked(args.reader, &fields.usage.oid).await?
+    } else {
+        let mut map = BTreeMap::new();
+        if let Some(value) = get_one(args.reader, &fields.usage.oid).await {
+            map.insert(0u32, value);
+        }
+        map
+    };
     if usage_rows.is_empty() {
         return Err(CandidateFailure::Empty);
     }
@@ -331,7 +353,15 @@ async fn exec_percent<R: crate::core::SnmpReader>(
     }
 
     // 全量发现：walk percent 列 + total 列（表列 walk、标量 GET 共用索引 0）
-    let percent_rows = walk_single_arc_checked(args.reader, &fields.percent.oid).await?;
+    let percent_rows = if fields.percent.indexed {
+        walk_single_arc_checked(args.reader, &fields.percent.oid).await?
+    } else {
+        let mut map = BTreeMap::new();
+        if let Some(value) = get_one(args.reader, &fields.percent.oid).await {
+            map.insert(0u32, value);
+        }
+        map
+    };
     if percent_rows.is_empty() {
         return Err(CandidateFailure::Empty);
     }
