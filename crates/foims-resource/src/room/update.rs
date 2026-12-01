@@ -162,14 +162,17 @@ pub async fn update_room<P: DbProvider>(
 
     if let Some(subnet_ids) = &req.subnet_ids {
         // 解绑子网前校验：本房间存量设备的 IP 若仍落在将被移除的子网上，
-        // 拒绝变更（不变量：设备 IP 必须归属其所在房间绑定的子网）
+        // 拒绝变更（不变量：设备 IP 必须归属其所在房间绑定的子网）。
+        // 注意用 `!= ALL`（subnet_id 不在保留列表内）而非 `!= ANY`——
+        // PG 的 `!= ANY` 语义是「存在任一元素不等」，保留列表含多个网段时
+        // 会被误判为全部越界，导致已用网段的房间无法再新增网段
         let stale_ip_count: i64 = sqlx::query_scalar(
             r"SELECT COUNT(*)
                FROM interface_ips i
                JOIN device_interfaces di ON di.id = i.device_interface_id
                JOIN devices d ON d.id = di.device_id
                WHERE d.room_id = $1
-                 AND i.subnet_id != ANY($2)",
+                 AND i.subnet_id != ALL($2)",
         )
         .bind(id)
         .bind(subnet_ids)

@@ -712,3 +712,7 @@ v0.99.2
 v0.99.3
 2026112912203301
 全局模块可见性统一（纯重构，z 段 +1，不联动 Cargo.toml / frontend/package.json）：按“拆分目录只做实现细节、对外路径透明”的原则，将仅做全量 re-export 的拆分目录子模块统一改为私有 mod——src/system/config/（11 项）、foims-models models/device/（7 项）、foims-resource ip/（7 项）与 device/（13 项）、foims-init handlers/（4 项）；room/alert_episode 此前已私有。配套把 4 处 crate::device::host_monitor::sync_snmp_host_ip 调用点改走已再导出的 crate::device::sync_snmp_host_ip，并同步 lib.rs 递归上限注释。保留 pub mod 的目录均为真实公开 API 树（如 foims-snmp collect/、src/log::forwarding、models/ 的各模型文件、system::services），其子模块路径被跨模块按路径引用，不做改动。验证：cargo fmt、workspace clippy --release --all-targets -D warnings、cargo test -p foims-models -p foims-resource -p foims-init、gen-ts-types 无漂移
+
+v0.99.4
+2026120122045001
+修复房间编辑无法新增网段（后端 bug 修复，z 段 +1，不联动 Cargo.toml / frontend/package.json）：foims-resource room/update.rs 的解绑子网前存量 IP 校验误用 PG 的 `!= ANY` 操作符——其语义是「与数组中任一元素不等」而非「不在数组内」，房间仅绑定一个网段时设备 IP 恰好等于该网段使校验恒通过；一旦在房间编辑中追加第二个网段，保留列表变为 [旧, 新]，存量设备 IP 与新网段不等即被误判为「属于将被移除的子网」，报「该房间内仍有 N 个设备 IP 属于将被移除的子网」400，导致已被设备使用的网段所在房间无法再新增网段（任何房间保存均被拒）。修正为 `!= ALL`（subnet_id 不在保留列表内，与 mac_sync.rs 判活既有口径一致），并补注释说明两个操作符语义差异防止回归；同步排查全仓其余 `!= ANY` 用点，foims-visualization layout.rs 两处（工位/机柜布局幽灵行清理）虽同模式但「先删全部再回填保留项」最终态等价、不影响功能，保持不动。验证：cargo fmt、workspace clippy --release --all-targets -D warnings、cargo test -p foims-resource（50）。仅 dev_version z+1，Cargo.toml 与 frontend/package.json 不联动
