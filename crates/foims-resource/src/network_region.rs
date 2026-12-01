@@ -10,9 +10,11 @@ use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::DbProvider;
+use foims_common::dependencies::{DEPENDENCY_ITEM_LIMIT, DependencyItem, DependencyNode};
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{log_error, msg};
 use foims_models::{NetworkRegion, NetworkRegionCreate, NetworkRegionUpdate};
+use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -421,6 +423,59 @@ pub async fn delete_network_region<P: DbProvider>(
     .await;
 
     Ok(foims_common::ok_json((), "server.network.region_deleted"))
+}
+
+/// GET /api/resources/network-regions/{id}/dependencies：删除网络区域前的
+/// 关联资源预检（区域不存在 404；返回空数组表示无关联资源，可直接删除）。
+/// 拦截口径与 delete_network_region 一致：区域下仍有网段时拒绝。
+pub async fn get_network_region_dependencies<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let conn = state.pool()?.get_conn();
+
+    let region_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_regions WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    if !region_exists {
+        return Err(AppError::NotFound(msg("server.network.region_not_found")));
+    }
+
+    // 区域下的网段：总数 + 名称抽样
+    let network_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM network_cidrs WHERE network_region_id = $1")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    let networks: Vec<DependencyItem> = sqlx::query(
+        "SELECT name FROM network_cidrs WHERE network_region_id = $1 ORDER BY name LIMIT $2",
+    )
+    .bind(id)
+    .bind(DEPENDENCY_ITEM_LIMIT)
+    .fetch_all(&conn)
+    .await?
+    .into_iter()
+    .map(|row| DependencyItem {
+        name: row.get("name"),
+        children: Vec::new(),
+    })
+    .collect();
+
+    let nodes: Vec<DependencyNode> = [DependencyNode {
+        kind: "network".to_string(),
+        count: network_count,
+        items: networks,
+    }]
+    .into_iter()
+    .filter(|node| node.count > 0)
+    .collect();
+
+    Ok(foims_common::ok_json(
+        nodes,
+        "server.dependencies.retrieved",
+    ))
 }
 
 #[cfg(test)]

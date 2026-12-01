@@ -377,6 +377,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .delete(foims_resource::delete_network::<AppState>),
         )
         .route(
+            "/api/resources/networks/{id}/dependencies",
+            get(foims_resource::get_network_dependencies::<AppState>),
+        )
+        .route(
             "/api/resources/network-regions",
             get(foims_resource::get_network_regions::<AppState>)
                 .post(foims_resource::create_network_region::<AppState>),
@@ -392,6 +396,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(foims_resource::get_cabinets_by_network_region::<AppState>),
         )
         .route(
+            "/api/resources/network-regions/{id}/dependencies",
+            get(foims_resource::get_network_region_dependencies::<AppState>),
+        )
+        .route(
             "/api/resources/rooms",
             get(foims_resource::get_rooms::<AppState>)
                 .post(foims_resource::create_room::<AppState>),
@@ -405,6 +413,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/resources/rooms/{id}/brief",
             get(foims_resource::get_room_brief::<AppState>),
+        )
+        .route(
+            "/api/resources/rooms/{id}/dependencies",
+            get(foims_resource::get_room_dependencies::<AppState>),
         )
         .route(
             "/api/resources/rooms/{id}/networks",
@@ -436,6 +448,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/resources/cabinets/{id}/positions",
             put(foims_resource::sync_cabinet_positions::<AppState>),
+        )
+        .route(
+            "/api/resources/cabinets/{id}/dependencies",
+            get(foims_resource::get_cabinet_dependencies::<AppState>),
         )
         .route(
             "/api/resources/cabinets/{id}/patch-panels",
@@ -553,6 +569,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/resources/organizations/{id}/rooms",
             get(foims_organization::get_org_rooms::<AppState>),
+        )
+        .route(
+            "/api/resources/organizations/{id}/dependencies",
+            get(foims_organization::get_organization_dependencies::<AppState>),
         )
         // 员工管理（挂在组织节点下；GET 登录即可读供下拉使用）
         .route(

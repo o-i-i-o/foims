@@ -6,6 +6,7 @@
 //! - list：房间分页列表；
 //! - create：房间创建；
 //! - detail：房间详情与编辑回显；
+//! - dependencies：删除预检关联资源依赖树；
 //! - update：房间更新；
 //! - delete：房间删除；
 //! - networks：房间绑定网段查询；
@@ -14,6 +15,7 @@
 
 mod create;
 mod delete;
+mod dependencies;
 mod detail;
 mod list;
 mod networks;
@@ -24,6 +26,7 @@ mod validators;
 
 pub use create::*;
 pub use delete::*;
+pub use dependencies::*;
 pub use detail::*;
 pub use list::*;
 pub use networks::*;

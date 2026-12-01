@@ -8,9 +8,11 @@ use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::DbProvider;
+use foims_common::dependencies::{DEPENDENCY_ITEM_LIMIT, DependencyItem, DependencyNode};
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{log_error, log_info, msg};
 use foims_models::{Network, NetworkCreate, NetworkRegion, NetworkUpdate};
+use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -897,4 +899,87 @@ pub async fn delete_network<P: DbProvider>(
     log_info!("log.network.deleted", id = id);
 
     Ok(foims_common::ok_json((), "server.network.deleted"))
+}
+
+/// GET /api/resources/networks/{id}/dependencies：删除网段前的关联资源预检
+/// （网段不存在 404；返回空数组表示无关联资源，可直接删除）。
+/// 拦截口径与 delete_network 一致：IP 明细与房间绑定。
+pub async fn get_network_dependencies<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let conn = state.pool()?.get_conn();
+
+    let network_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_cidrs WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    if !network_exists {
+        return Err(AppError::NotFound(msg("server.network.not_found")));
+    }
+
+    // IP 明细：总数 + 抽样，明细标签 `IP @ 设备名`（与连线端点标签约定一致）
+    let ip_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM interface_ips WHERE subnet_id = $1")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    let ips: Vec<DependencyItem> = sqlx::query(
+        "SELECT ip_address || ' @ ' || device_name AS name \
+         FROM ip_with_details WHERE subnet_id = $1 ORDER BY ip_address LIMIT $2",
+    )
+    .bind(id)
+    .bind(DEPENDENCY_ITEM_LIMIT)
+    .fetch_all(&conn)
+    .await?
+    .into_iter()
+    .map(|row| DependencyItem {
+        name: row.get("name"),
+        children: Vec::new(),
+    })
+    .collect();
+
+    // 绑定该网段的房间：总数 + 名称抽样
+    let room_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM room_networks WHERE subnet_id = $1")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    let rooms: Vec<DependencyItem> = sqlx::query(
+        "SELECT r.name FROM room_networks rn \
+         JOIN rooms r ON rn.room_id = r.id \
+         WHERE rn.subnet_id = $1 ORDER BY r.name LIMIT $2",
+    )
+    .bind(id)
+    .bind(DEPENDENCY_ITEM_LIMIT)
+    .fetch_all(&conn)
+    .await?
+    .into_iter()
+    .map(|row| DependencyItem {
+        name: row.get("name"),
+        children: Vec::new(),
+    })
+    .collect();
+
+    let nodes: Vec<DependencyNode> = [
+        DependencyNode {
+            kind: "interface_ip".to_string(),
+            count: ip_count,
+            items: ips,
+        },
+        DependencyNode {
+            kind: "room".to_string(),
+            count: room_count,
+            items: rooms,
+        },
+    ]
+    .into_iter()
+    .filter(|node| node.count > 0)
+    .collect();
+
+    Ok(foims_common::ok_json(
+        nodes,
+        "server.dependencies.retrieved",
+    ))
 }

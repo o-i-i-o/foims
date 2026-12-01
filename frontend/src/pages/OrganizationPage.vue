@@ -15,7 +15,10 @@ import { resolveOrgIcon } from "../config/orgConfig";
 import type { Paged } from "../types/api";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
 import type { OrgTemplate } from "../types/api/generated/OrgTemplate";
+import type { DependencyNode } from "../types/api/generated/DependencyNode";
+import { fetchDeleteDependencies } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import OrgDetailPanel from "../components/org/OrgDetailPanel.vue";
 import OrgNodeModal from "../components/org/OrgNodeModal.vue";
 import OrgTreeNode from "../components/org/OrgTreeNode.vue";
@@ -207,8 +210,30 @@ function onAction(node: OrganizationTreeNode, action: string): void {
     orgModal.parentId = "";
     orgModal.open = true;
   } else if (action === "delete") {
-    deletingOrg.value = node;
+    void guardDeleteOrg(node);
   }
+}
+
+// 删除拦截弹窗：预检到关联资源时展示依赖树（替代单行 toast 提示）
+const blockedDelete = reactive<{ open: boolean; name: string; nodes: DependencyNode[] }>({
+  open: false,
+  name: "",
+  nodes: []
+});
+
+/**
+ * 删除预检：有关联资源时弹依赖树模态框，无关联（或预检请求失败）走
+ * 原确认框——预检失败不能阻断删除尝试，最终由服务端事务内拦截兜底。
+ */
+async function guardDeleteOrg(node: OrganizationTreeNode): Promise<void> {
+  const nodes = await fetchDeleteDependencies("organizations", node.id);
+  if (!nodes || nodes.length === 0) {
+    deletingOrg.value = node;
+    return;
+  }
+  blockedDelete.name = node.name;
+  blockedDelete.nodes = nodes;
+  blockedDelete.open = true;
 }
 
 const deleteOrgMutation = useMutation({
@@ -302,6 +327,13 @@ function handleOrgSaved() {
       danger
       @confirm="handleDeleteOrgConfirmed"
       @cancel="deletingOrg = null"
+    />
+    <!-- 删除拦截弹窗：预检到关联资源时替代确认框展示依赖树 -->
+    <DeleteBlockedModal
+      v-if="blockedDelete.open"
+      :name="blockedDelete.name"
+      :nodes="blockedDelete.nodes"
+      @close="blockedDelete.open = false"
     />
   </section>
 </template>

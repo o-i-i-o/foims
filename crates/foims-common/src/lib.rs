@@ -19,6 +19,7 @@ mod msg;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod dependencies;
 pub mod net;
 pub mod org_levels;
 pub mod pagination;

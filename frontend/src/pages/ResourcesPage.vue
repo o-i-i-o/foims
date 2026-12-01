@@ -26,7 +26,10 @@ import type { Network } from "../types/api/generated/Network";
 import type { NetworkCard } from "../types/api/generated/NetworkCard";
 import type { NetworkRegion } from "../types/api/generated/NetworkRegion";
 import type { RoomWithNetworks } from "../types/api/generated/RoomWithNetworks";
+import type { DependencyNode } from "../types/api/generated/DependencyNode";
+import { fetchDeleteDependencies, type DependencyGuardKind } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
 import ThSearch from "../components/ThSearch.vue";
@@ -259,6 +262,47 @@ const deletingRoom = ref<RoomWithNetworks | null>(null);
 const deletingCabinet = ref<CabinetWithNetworks | null>(null);
 const deletingDevice = ref<DeviceWithDetails | null>(null);
 const deletingCableLink = ref<CableLinkWithDetails | null>(null);
+
+// 删除拦截弹窗：预检到关联资源时展示依赖树（替代单行 toast 提示）
+const blockedDelete = reactive<{ open: boolean; name: string; nodes: DependencyNode[] }>({
+  open: false,
+  name: "",
+  nodes: []
+});
+
+/**
+ * 删除预检：有关联资源时弹依赖树模态框，无关联（或预检请求失败）走
+ * 原确认框——预检失败不能阻断删除尝试，最终由服务端事务内拦截兜底。
+ */
+async function guardDelete(
+  kind: DependencyGuardKind,
+  id: string,
+  name: string,
+  confirm: () => void
+): Promise<void> {
+  const nodes = await fetchDeleteDependencies(kind, id);
+  if (!nodes || nodes.length === 0) {
+    confirm();
+    return;
+  }
+  blockedDelete.name = name;
+  blockedDelete.nodes = nodes;
+  blockedDelete.open = true;
+}
+
+/** 各资源删除入口：先预检再决定弹依赖树还是确认框 */
+function deleteRegion(region: NetworkRegion): void {
+  void guardDelete("network-regions", region.id, region.name, () => (deletingRegion.value = region));
+}
+function deleteNetwork(network: Network): void {
+  void guardDelete("networks", network.id, network.name, () => (deletingNetwork.value = network));
+}
+function deleteRoom(room: RoomWithNetworks): void {
+  void guardDelete("rooms", room.id, room.name, () => (deletingRoom.value = room));
+}
+function deleteCabinet(cabinet: CabinetWithNetworks): void {
+  void guardDelete("cabinets", cabinet.id, cabinet.name, () => (deletingCabinet.value = cabinet));
+}
 
 function openRegionModal(region: NetworkRegion | null = null): void {
   regionModal.region = region;
@@ -632,7 +676,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingRegion = region"
+                    @click="deleteRegion(region)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -726,7 +770,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingNetwork = item"
+                    @click="deleteNetwork(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -841,7 +885,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingRoom = item"
+                    @click="deleteRoom(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -937,7 +981,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingCabinet = item"
+                    @click="deleteCabinet(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -1221,6 +1265,13 @@ function deviceLocationText(item: DeviceWithDetails): string {
       danger
       @confirm="deleteCabinetMutation.mutate(deletingCabinet.id)"
       @cancel="deletingCabinet = null"
+    />
+    <!-- 删除拦截弹窗：预检到关联资源时替代确认框展示依赖树 -->
+    <DeleteBlockedModal
+      v-if="blockedDelete.open"
+      :name="blockedDelete.name"
+      :nodes="blockedDelete.nodes"
+      @close="blockedDelete.open = false"
     />
 
     <!-- 设备编辑弹窗：保存成功后弹窗内先 emit("saved") 再 emit("close")，
