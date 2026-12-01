@@ -80,9 +80,13 @@ async fn exec_pool<R: crate::core::SnmpReader>(
                 .await
                 .map_err(CandidateFailure::Error)?
         };
+        // 按响应 OID 反查角色位置：角色列 OID 各不相同且顺序不保证与
+        // 响应一致，位置 zip 会在代理重排时把 used/free/total 错配
         let mut values: Vec<Option<Value>> = vec![None; roles.len()];
-        for (pos, vb) in positions.into_iter().zip(binds) {
-            values[pos] = varbind_value(&vb);
+        for vb in binds {
+            if let Some(pos_idx) = oids.iter().position(|oid| oid == &vb.oid) {
+                values[positions[pos_idx]] = varbind_value(&vb);
+            }
         }
         return match compute_pool(&roles, &values) {
             Some(reading) => Ok((vec![reading], None)),

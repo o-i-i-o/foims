@@ -98,11 +98,16 @@ async fn exec_counters<R: crate::core::SnmpReader>(
         .get_many(&oids)
         .await
         .map_err(CandidateFailure::Error)?;
+    // 按响应 OID 反查计数器下标：不依赖响应顺序，同时消除异常响应
+    // 行数超过 6 时按下标写入的越界 panic
     let mut values = [0u64; 6];
     let mut any = false;
-    for (i, vb) in binds.iter().enumerate() {
+    for vb in binds.iter() {
+        let Some(pos) = oids.iter().position(|oid| oid == &vb.oid) else {
+            continue;
+        };
         if let Some(v) = numeric_u64(&vb.value) {
-            values[i] = v;
+            values[pos] = v;
             any = true;
         }
     }

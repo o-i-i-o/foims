@@ -8,7 +8,7 @@ use async_snmp::{Oid, Value};
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric, transform,
-    varbind_text, walk_single_arc,
+    varbind_text, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, Column, SensorKind};
 
@@ -106,13 +106,16 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
         return Ok((readings, None));
     }
 
-    let types = walk_single_arc(args.reader, &col_oid(COL_TYPE)).await;
+    // 主列（Type 决定行集合、Value 决定读数）用校验版：采集失败应中止
+    // 该族而非被当成空表/无效值静默降级；标定列与名称列属辅助列，缺失
+    // 只降级对应行
+    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
     let scales = walk_single_arc(args.reader, &col_oid(COL_SCALE)).await;
     let precisions = walk_single_arc(args.reader, &col_oid(COL_PRECISION)).await;
-    let values = walk_single_arc(args.reader, &col_oid(COL_VALUE)).await;
+    let values = walk_single_arc_checked(args.reader, &col_oid(COL_VALUE)).await?;
     let statuses = walk_single_arc(args.reader, &col_oid(COL_STATUS)).await;
     // 名称：entPhysicalName 与传感器同 entPhysicalIndex 索引
     let names = walk_single_arc(args.reader, &physical_name_oid()).await;

@@ -12,7 +12,7 @@
 //! Error（超时/不可达，中止该族——防止一次失败把所有候选探一遍）。
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_snmp::{Oid, Value, VarBind};
 use futures_util::future::join_all;
@@ -107,7 +107,9 @@ pub(super) struct FamilySelection {
 /// 内部可变：所有采集走 &self。
 #[derive(Debug, Default)]
 pub struct IndexCache {
-    families: Mutex<BTreeMap<Family, FamilySelection>>,
+    /// 行缓存以 `Arc` 共享：实时路径每轮每族都会取用，克隆整族 BTreeMap
+    /// 的行数级分配不可接受，`Arc` 克隆为 O(1)。
+    families: Mutex<BTreeMap<Family, Arc<FamilySelection>>>,
     /// CPU 计数器差值候选的写回状态（下一轮 diff 的基准，仅趋势路径消费）。
     cpu_counters: Mutex<Option<cpu::CpuCounters>>,
 }
@@ -117,13 +119,13 @@ impl IndexCache {
         Self::default()
     }
 
-    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<Family, FamilySelection>> {
+    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<Family, Arc<FamilySelection>>> {
         self.families.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 取指定候选命中的行缓存：一次加锁内完成比对与克隆，避免旧实现
-    /// 「先整族克隆再过滤」在每个候选上重复深拷贝。
-    pub(super) fn get_for(&self, family: Family, candidate: usize) -> Option<FamilySelection> {
+    /// 取指定候选命中的行缓存：一次加锁内完成比对，命中仅克隆 `Arc`，
+    /// 不再深拷贝整族行表。
+    pub(super) fn get_for(&self, family: Family, candidate: usize) -> Option<Arc<FamilySelection>> {
         self.lock_families()
             .get(&family)
             .filter(|sel| sel.candidate == candidate)
@@ -131,7 +133,7 @@ impl IndexCache {
     }
 
     pub(super) fn put(&self, family: Family, selection: FamilySelection) {
-        self.lock_families().insert(family, selection);
+        self.lock_families().insert(family, Arc::new(selection));
     }
 
     pub(super) fn drop_family(&self, family: Family) {
@@ -208,7 +210,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Cpu);
-            match cpu::exec(self.args(candidate, cached.as_ref())).await {
+            match cpu::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Cpu, idx, cached_rows);
                     return aggregate(resolved.pick, rows, |r| r.usage_pct);
@@ -231,7 +233,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Mem);
-            match mem::exec(self.args(candidate, cached.as_ref())).await {
+            match mem::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((mut readings, cached_rows)) => {
                     self.store(Family::Mem, idx, cached_rows);
                     readings.sort_by(|a, b| {
@@ -259,7 +261,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Temp);
-            match temp::exec(self.args(candidate, cached.as_ref())).await {
+            match temp::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Temp, idx, cached_rows);
                     return aggregate(resolved.pick, rows, |r| r.celsius);
@@ -282,7 +284,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Storage);
-            match storage::exec(self.args(candidate, cached.as_ref())).await {
+            match storage::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Storage, idx, cached_rows);
                     return rows;
@@ -305,7 +307,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Sensors);
-            match sensors::exec(self.args(candidate, cached.as_ref())).await {
+            match sensors::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Sensors, idx, cached_rows);
                     return rows;
@@ -356,7 +358,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             || (candidate.require_prev && self.prev_cpu.is_none())
     }
 
-    fn cached(&self, idx: usize, family: Family) -> Option<FamilySelection> {
+    fn cached(&self, idx: usize, family: Family) -> Option<Arc<FamilySelection>> {
         self.cache.get_for(family, idx)
     }
 
@@ -586,13 +588,16 @@ pub(super) async fn get_rows<R: SnmpReader>(
                         .get_many(&oids)
                         .await
                         .map_err(CandidateFailure::Error)?;
-                    Ok::<_, CandidateFailure>(
-                        chunk
-                            .iter()
-                            .map(|(key, _)| *key)
-                            .zip(binds)
-                            .collect::<Vec<_>>(),
-                    )
+                    // 按响应 OID 反查实例键：async-snmp 明确不保证响应与
+                    // 请求的位置对应（只保留收到顺序），位置 zip 会在多列
+                    // 或代理重排时把值错配到其他列/行。
+                    let mut out = Vec::with_capacity(binds.len());
+                    for vb in binds {
+                        if let Some((key, _)) = chunk.iter().find(|(_, oid)| oid == &vb.oid) {
+                            out.push((*key, vb));
+                        }
+                    }
+                    Ok::<_, CandidateFailure>(out)
                 }
             }),
     )

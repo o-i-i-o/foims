@@ -8,7 +8,7 @@ use async_snmp::{Oid, Value};
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric_u64,
-    varbind_text, walk_single_arc,
+    varbind_text, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, StorageType};
 
@@ -81,14 +81,16 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
     }
 
     // 全量发现：walk 五列（type/descr/units/size/used），按索引 join
-    let types = walk_single_arc(args.reader, &col_oid(COL_TYPE)).await;
+    // 主列（Type/Units/Size/Used）用校验版，采集失败中止该族；Descr 仅
+    // 行名，失败只降级名称
+    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
     let descrs = walk_single_arc(args.reader, &col_oid(COL_DESCR)).await;
-    let units = walk_single_arc(args.reader, &col_oid(COL_UNITS)).await;
-    let sizes = walk_single_arc(args.reader, &col_oid(COL_SIZE)).await;
-    let useds = walk_single_arc(args.reader, &col_oid(COL_USED)).await;
+    let units = walk_single_arc_checked(args.reader, &col_oid(COL_UNITS)).await?;
+    let sizes = walk_single_arc_checked(args.reader, &col_oid(COL_SIZE)).await?;
+    let useds = walk_single_arc_checked(args.reader, &col_oid(COL_USED)).await?;
 
     let mut cached = SelectionRows::new();
     let mut readings = Vec::new();

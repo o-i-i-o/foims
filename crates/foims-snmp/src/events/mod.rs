@@ -249,11 +249,12 @@ pub async fn record_events(
     let pending: Vec<&ObsEvent> = events
         .iter()
         .filter(|ev| {
-            seen_keys.insert((
-                ev.event_type.to_string(),
-                ev.interface.clone().unwrap_or_default(),
-                ev.detail.to_string(),
-            ))
+            // 抑制键必须与入库值同口径（interface 入库前会按列宽截断），
+            // 否则超宽接口名每轮都与库中截断值不相等，导致事件重复落库
+            let interface = ev.interface.as_deref().map_or_else(String::new, |i| {
+                truncate_to_column_width(i, EVENT_INTERFACE_MAX_CHARS)
+            });
+            seen_keys.insert((ev.event_type.to_string(), interface, ev.detail.to_string()))
         })
         .collect();
     if pending.is_empty() {
