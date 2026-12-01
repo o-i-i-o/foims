@@ -11,10 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use async_snmp::{Oid, Value, oid};
+use async_snmp::{Oid, Value};
 use thiserror::Error;
 
-use super::{DeviceProfile, MAX_LIVE_PORTS, PortMeta};
+use super::{DeviceProfile, PortMeta};
 use crate::collect::resource::IndexCache;
 use crate::core::{SnmpReader, probe_oid_values};
 use crate::vendor;
@@ -27,36 +27,38 @@ pub enum ProbeError {
 }
 
 // OID 常量（公共 MIB；资源组 OID 全部由 profile 注册表声明）
-
-fn sys_object_id() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 1, 2, 0)
-}
-
-fn sys_descr() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)
-}
-
-// IF-MIB（ifTable 与 ifXTable 列）
-fn if_name() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1)
-}
-fn if_descr() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2)
-}
-fn if_type() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 3)
-}
-fn if_high_speed() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15)
-}
-fn if_speed() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 5)
-}
-fn if_hc_in() -> Oid {
-    oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6)
-}
+use crate::core::oids::{
+    if_descr, if_hc_in_octets as if_hc_in, if_high_speed, if_name, if_speed, if_type, sys_descr,
+    sys_object_id,
+};
 
 // 探测入口
+
+/// 设备识别单一入口（实时探测与趋势轮询共用）：静态双通道优先，全未命中
+/// 时预取注册表探测 OID 走探测通道。识别失败回落 generic。
+pub async fn identify_with_probe<R: SnmpReader>(
+    reader: &R,
+    object_id: Option<&Oid>,
+    descr: Option<&str>,
+) -> vendor::Identity {
+    let identity = vendor::identify(object_id, descr, None);
+    if identity.profile.id != vendor::registry::GENERIC_ID {
+        return identity;
+    }
+    let probe_oids = vendor::registry().probe_oids();
+    if probe_oids.is_empty() {
+        return identity;
+    }
+    let values = probe_oid_values(reader, probe_oids).await;
+    let lookup = |oid: &Oid| values.get(oid).cloned();
+    let probed = vendor::identify(object_id, descr, Some(&lookup));
+    if probed.profile.id != vendor::registry::GENERIC_ID {
+        tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);
+        probed
+    } else {
+        identity
+    }
+}
 
 /// 探测设备实时画像：系统组 GET + 识别 + 端口清单 walk。
 ///
@@ -80,27 +82,7 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
     // 识别：先静态双通道（前缀/关键词/正则）；全未命中且注册表存在探测
     // 规则时，预取探测 OID 值后走探测通道（LibreNMS snmpget 语义，
     // 每探测周期仅此一次 GET 批）
-    let mut identity = vendor::identify(object_id.as_ref(), descr, None);
-    if identity.profile.id == "generic" {
-        let probe_oids = vendor::registry().probe_oids();
-        if !probe_oids.is_empty() {
-            let mut oids = Vec::with_capacity(probe_oids.len());
-            for s in probe_oids {
-                match Oid::parse(s) {
-                    Ok(parsed) => oids.push(parsed),
-                    // 注册表探测 OID 不可解析：记错误并跳过该探测，不 panic
-                    Err(e) => tracing::error!("SNMP 探测 OID 解析失败（已跳过）: {s}: {e}"),
-                }
-            }
-            let values = probe_oid_values(reader, &oids).await;
-            let lookup = |oid: &str| values.get(oid).cloned();
-            let probed = vendor::identify(object_id.as_ref(), descr, Some(&lookup));
-            if probed.profile.id != "generic" {
-                tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);
-                identity = probed;
-            }
-        }
-    }
+    let identity = identify_with_probe(reader, object_id.as_ref(), descr).await;
 
     let ports = discover_ports(reader).await;
     let use_hc = match ports.first() {
@@ -155,7 +137,7 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
     indexes.sort_unstable();
     indexes.dedup();
 
-    let mut ports: Vec<PortMeta> = indexes
+    let ports: Vec<PortMeta> = indexes
         .into_iter()
         .filter_map(|if_index| {
             let name = names
@@ -176,14 +158,8 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
             })
         })
         .collect();
-    if ports.len() > MAX_LIVE_PORTS {
-        tracing::debug!(
-            "SNMP 实时端口数 {} 超过上限 {}，截断（按 ifIndex 排序）",
-            ports.len(),
-            MAX_LIVE_PORTS
-        );
-        ports.truncate(MAX_LIVE_PORTS);
-    }
+    // 端口上限截断在 LiveCollector::new 中执行（需先解析采集端口，
+    // 保证配置端口不被截掉）
     ports
 }
 
@@ -192,7 +168,14 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 /// walk 一列并返回 `行索引 → 值`（异常值跳过）。
 pub(crate) async fn walk_column<R: SnmpReader>(reader: &R, base: Oid) -> BTreeMap<u32, Value> {
     let mut map = BTreeMap::new();
-    for vb in reader.walk(&base).await {
+    let varbinds = match reader.walk(&base).await {
+        Ok(varbinds) => varbinds,
+        Err(e) => {
+            tracing::warn!("SNMP walk 失败，按空结果处理: oid={base}, error={e}");
+            return map;
+        }
+    };
+    for vb in varbinds {
         if vb.value.is_exception() {
             continue;
         }
@@ -244,12 +227,13 @@ mod tests {
                 .collect()
         }
 
-        async fn walk(&self, base: &Oid) -> Vec<VarBind> {
-            self.data
+        async fn walk(&self, base: &Oid) -> Result<Vec<VarBind>, String> {
+            Ok(self
+                .data
                 .iter()
                 .filter(|(o, _)| o.starts_with(base))
                 .map(|(o, v)| VarBind::new(o.clone(), v.clone()))
-                .collect()
+                .collect())
         }
     }
 

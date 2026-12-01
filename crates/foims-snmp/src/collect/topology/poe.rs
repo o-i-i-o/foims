@@ -1,26 +1,21 @@
 //! POWER-ETHERNET-MIB（RFC 3621）PoE 供电端口采集（pethPsePortTable）与
 //! 供电中断事件比对。
 //!
-//! pethPsePortTable（1.3.6.1.2.1.105.1.3.1）实例索引为
+//! pethPsePortTable（1.3.6.1.2.1.105.1.1.1）实例索引为
 //! (pethPsePortGroupIndex, pethPsePortIndex) 双弧，RFC 3621 未定义 IfIndex
 //! 列；主流厂商（Cisco/H3C 等）按 ifIndex 实例化 pethPsePortIndex，台账
 //! 直接以表内端口号作 if_index，端口名经 ifDescr 表映射。实测功率
 //! best-effort 取 Cisco `cpeExtPsePortPwrConsumption`（毫瓦），缺失为 NULL。
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use async_snmp::{Client, Value, oid};
 use tracing::debug;
 
-use foims_common::log_warn;
 use foims_models::{DevicePoePort, PoeRecord, SNMP_EVENT_POE_OFF, SNMP_SEVERITY_WARNING};
 
 use super::ports::value_as_i32;
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, format_snmp_error, snmp_target,
-    wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 use crate::events::ObsEvent;
 
 /// PoE 检测态：deliveringPower(3)。
@@ -32,43 +27,15 @@ const PSE_DELIVERING: i32 = 3;
 /// PowerClassifications(10)；越界列号显式拒绝，禁止兜底分支静默 walk 错列。
 async fn walk_poe_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
     let base = match col {
-        3 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 3, 1, 3),
-        6 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 3, 1, 6),
-        10 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 3, 1, 10),
+        3 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 3),
+        6 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 6),
+        10 => oid!(1, 3, 6, 1, 2, 1, 105, 1, 1, 1, 10),
         other => {
             tracing::debug!("未知 PoE 列号 {other}，跳过");
             return HashMap::new();
         }
     };
-    let mut map = HashMap::new();
-    let mut walk = match client.walk(base) {
-        Ok(walk) => walk,
-        Err(e) => {
-            // 留痕底层错误详情：区分"设备无 PoE 表"与"采集失败"
-            log_warn!(
-                "log.device.snmp.poe_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
-            return map;
-        }
-    };
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else { continue };
-        if vb.value.is_exception() {
-            if matches!(vb.value, Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-        let arcs = vb.oid.arcs();
-        // 前缀 12 弧 + group + port
-        if arcs.len() >= 14 {
-            let group = arcs[arcs.len() - 2];
-            let port = arcs[arcs.len() - 1];
-            map.insert((group, port), vb.value.clone());
-        }
-    }
-    map
+    crate::collect::walk::walk_pair_value_map(client, base, "log.device.snmp.poe_walk_failed").await
 }
 
 fn i32_at(map: &HashMap<(u32, u32), Value>, key: &(u32, u32)) -> Option<i32> {
@@ -79,60 +46,27 @@ fn i32_at(map: &HashMap<(u32, u32), Value>, key: &(u32, u32)) -> Option<i32> {
 /// CISCO-POWER-ETHERNET-EXT-MIB，单位毫瓦，索引双弧 (group, port)）：
 /// 非 Cisco 设备不实现该表，walk 失败只记告警并返回空映射（实测功率落 NULL）。
 async fn walk_poe_power_consumption(client: &Client) -> HashMap<(u32, u32), f64> {
-    let mut map = HashMap::new();
-    let mut walk = match client.walk(oid!(1, 3, 6, 1, 4, 1, 9, 9, 402, 1, 2, 1, 9)) {
-        Ok(walk) => walk,
-        Err(e) => {
-            // 留痕底层错误详情：区分"非 Cisco 无功率表"与"采集失败"
-            log_warn!(
-                "log.device.snmp.poe_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
-            return map;
-        }
-    };
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else { continue };
-        if vb.value.is_exception() {
-            if matches!(vb.value, Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-        let arcs = vb.oid.arcs();
-        // 前缀 13 弧 + group + port
-        if arcs.len() >= 15
-            && let Some(&port) = arcs.last()
-            && let Some(&group) = arcs.get(arcs.len() - 2)
-            && let Some(raw) = value_as_i32(Some(&vb.value))
-        {
-            map.insert((group, port), f64::from(raw) / 1000.0);
-        }
-    }
-    map
+    crate::collect::walk::walk_pair_value_map(
+        client,
+        oid!(1, 3, 6, 1, 4, 1, 9, 9, 402, 1, 2, 1, 9),
+        "log.device.snmp.poe_walk_failed",
+    )
+    .await
+    .into_iter()
+    .filter_map(|(key, value)| value_as_i32(Some(&value)).map(|raw| (key, f64::from(raw) / 1000.0)))
+    .collect()
 }
 
 /// 采集 PoE 端口：pethPsePortTable 列 3/6/10（管理态/检测态/功率类别）
 /// 逐列 walk，行由三列键并集驱动，再按 (group, port) 对齐实测功率。
 ///
 /// 错误仅来自鉴权构造与会话建立；表缺失或列缺失只降级为空值。
-pub async fn get_poe_ports_via_snmp(
-    params: &SnmpParamsLegacy,
-) -> Result<Vec<PoeRecord>, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+pub async fn get_poe_ports_via_snmp(params: &SnmpParams) -> Result<Vec<PoeRecord>, SnmpError> {
+    let client = crate::core::open_session(params).await?;
 
     let if_descr = crate::collect::walk::walk_index_value_map(
         &client,
-        oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2),
+        crate::core::oids::if_descr(),
         "log.device.snmp.poe_walk_failed",
     )
     .await;

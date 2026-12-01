@@ -9,20 +9,20 @@ use async_snmp::Value;
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_rows, numeric_u64,
-    transform, varbind_text, walk_single_arc,
+    transform, varbind_text, walk_single_arc, walk_single_arc_checked,
 };
-use model::{CandidateKind, Column, StorageType};
+use model::{CandidateKind, Column, EntityFields, PercentFields, PoolFields, StorageType};
 
 pub(super) async fn exec<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::MemReading> {
-    match &args.candidate.kind {
-        CandidateKind::Pool(_) => exec_pool(args).await,
-        CandidateKind::Entity(_) => exec_entity(args).await,
-        CandidateKind::Percent(_) => exec_percent(args).await,
+    match args.candidate.kind.clone() {
+        CandidateKind::Pool(fields) => exec_pool(args, fields).await,
+        CandidateKind::Entity(fields) => exec_entity(args, fields).await,
+        CandidateKind::Percent(fields) => exec_percent(args, fields).await,
         CandidateKind::HrStorage { storage_type } => {
-            if *storage_type == StorageType::Ram {
-                super::storage::exec_hr_storage(args, *storage_type).await
+            if storage_type == StorageType::Ram {
+                super::storage::exec_hr_storage(args, storage_type).await
             } else {
                 Err(CandidateFailure::Unsupported)
             }
@@ -37,10 +37,8 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
 /// "processor" 的行，否则首行（CISCO 池口径）。
 async fn exec_pool<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
+    fields: PoolFields,
 ) -> ExecOutput<super::MemReading> {
-    let CandidateKind::Pool(fields) = &args.candidate.kind else {
-        return Err(CandidateFailure::Unsupported);
-    };
     let roles: [(&str, &Option<Column>); 4] = [
         ("name", &fields.name),
         ("used", &fields.used),
@@ -146,9 +144,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
                     .map(|(_, v)| v.clone())
             };
             if *role == "name" {
-                name = value.as_ref().and_then(|v| {
-                    varbind_text(&async_snmp::VarBind::new(col.oid.clone(), v.clone()))
-                });
+                name = value.as_ref().and_then(varbind_text);
             }
             values.push(value);
         }
@@ -229,10 +225,8 @@ fn compute_pool(
 ///（多 DIMM 累计口径）。
 async fn exec_entity<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
+    fields: EntityFields,
 ) -> ExecOutput<super::MemReading> {
-    let CandidateKind::Entity(fields) = &args.candidate.kind else {
-        return Err(CandidateFailure::Unsupported);
-    };
     // 定向采样：usage 列 + 缓存 total
     if let Some(selection) = args.selection {
         let values = get_rows(
@@ -247,7 +241,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
             let Some(RowMeta::Total(bytes)) = selection.rows.get(&index) else {
                 continue;
             };
-            let Some(pct) = value.as_i32().map(f64::from) else {
+            let Some(pct) = value.as_u64().map(|v| v as f64) else {
                 continue;
             };
             if !(0.0..=100.0).contains(&pct) {
@@ -260,7 +254,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     }
 
     // 全量发现：walk usage + size 列，join 后过滤
-    let usage_rows = walk_single_arc(args.reader, &fields.usage.oid).await;
+    let usage_rows = walk_single_arc_checked(args.reader, &fields.usage.oid).await?;
     if usage_rows.is_empty() {
         return Err(CandidateFailure::Empty);
     }
@@ -282,7 +276,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     let mut total = 0u64;
     let mut used = 0u64;
     for (index, value) in usage_rows {
-        let Some(pct) = value.as_i32().map(f64::from) else {
+        let Some(pct) = value.as_u64().map(|v| v as f64) else {
             continue;
         };
         if !(0.0..=100.0).contains(&pct) {
@@ -308,10 +302,8 @@ async fn exec_entity<R: crate::core::SnmpReader>(
 /// 百分比候选：percent（0-100）+ 可选 total（缓存），多行求和。
 async fn exec_percent<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
+    fields: PercentFields,
 ) -> ExecOutput<super::MemReading> {
-    let CandidateKind::Percent(fields) = &args.candidate.kind else {
-        return Err(CandidateFailure::Unsupported);
-    };
     // 定向采样
     if let Some(selection) = args.selection {
         let values = get_rows(
@@ -326,7 +318,7 @@ async fn exec_percent<R: crate::core::SnmpReader>(
             let Some(RowMeta::Total(bytes)) = selection.rows.get(&index) else {
                 continue;
             };
-            let Some(pct) = value.as_i32().map(f64::from) else {
+            let Some(pct) = value.as_u64().map(|v| v as f64) else {
                 continue;
             };
             if !(0.0..=100.0).contains(&pct) {
@@ -339,7 +331,7 @@ async fn exec_percent<R: crate::core::SnmpReader>(
     }
 
     // 全量发现：walk percent 列 + total 列（表列 walk、标量 GET 共用索引 0）
-    let percent_rows = walk_single_arc(args.reader, &fields.percent.oid).await;
+    let percent_rows = walk_single_arc_checked(args.reader, &fields.percent.oid).await?;
     if percent_rows.is_empty() {
         return Err(CandidateFailure::Empty);
     }
@@ -359,7 +351,7 @@ async fn exec_percent<R: crate::core::SnmpReader>(
     let mut sum_total = 0u64;
     let mut sum_used = 0u64;
     for (index, value) in percent_rows {
-        let Some(pct) = value.as_i32().map(f64::from) else {
+        let Some(pct) = value.as_u64().map(|v| v as f64) else {
             continue;
         };
         if !(0.0..=100.0).contains(&pct) {

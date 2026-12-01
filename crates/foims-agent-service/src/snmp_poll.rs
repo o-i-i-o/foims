@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use async_snmp::transport::UdpHandle;
-use async_snmp::{Client, Oid, oid};
+use async_snmp::{Client, Oid};
 use chrono::Utc;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -23,10 +23,7 @@ use tokio::sync::Semaphore;
 
 use foims_snmp::collect::metrics as snmp_metrics;
 use foims_snmp::collect::resource::IndexCache;
-use foims_snmp::core::{
-    DeviceForSnmp, build_auth, format_snmp_error, probe_oid_values, snmp_target, snmp_tuning,
-    truncate_to_column_width,
-};
+use foims_snmp::core::{DeviceForSnmp, format_snmp_error, truncate_to_column_width};
 use foims_snmp::events::record_events;
 use foims_snmp::vendor;
 
@@ -455,29 +452,19 @@ async fn load_snmp_state(pool: &PgPool, machine_id: &str) -> Option<snmp_metrics
     row.flatten().and_then(|v| serde_json::from_value(v).ok())
 }
 
-/// 建立设备 SNMP 会话。
-///
-/// 超时/重试统一取进程级 [`snmp_tuning`]（与 `[snmp]` 配置段同源），
-/// 重传固定间隔等于单次请求超时；`retries = 0` 时只发一次。
-async fn connect_snmp(params: &foims_snmp::SnmpParamsLegacy) -> Result<Client<UdpHandle>, String> {
-    let addr = snmp_target(&params.ip, params.port);
-    let tuning = snmp_tuning();
-    let timeout = tuning.timeout();
-    let auth = build_auth(params).map_err(|m| m.log_string())?;
-    Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(tuning.retry())
-        .connect()
+/// 建立设备 SNMP 会话（统一走 [`foims_snmp::core::open_session`]，超时/重试
+/// 与 `[snmp]` 配置段同源）。
+async fn connect_snmp(params: &foims_snmp::SnmpParams) -> Result<Client<UdpHandle>, String> {
+    foims_snmp::core::open_session(params)
         .await
-        .map_err(|e| format!("创建SNMP会话失败: {}", format_snmp_error(e).log_string()))
+        .map_err(|e| format!("创建SNMP会话失败: {}", e.message().log_string()))
 }
 
 /// 读取系统组（sysObjectID/sysName/sysDescr + 开机时长，同一会话顺序
 /// 请求，缺失容忍）。
 async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     // sysObjectID → 识别入口；设备不支持该 OID 时容忍缺失
-    let object_id = match client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 2, 0)).await {
+    let object_id = match client.get(&foims_snmp::core::oids::sys_object_id()).await {
         Ok(v) => v
             .varbinds
             .first()
@@ -493,7 +480,7 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     };
 
     // sysName → 主机名；设备不支持该 OID 时容忍缺失
-    let hostname = match client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 5, 0)).await {
+    let hostname = match client.get(&foims_snmp::core::oids::sys_name()).await {
         Ok(v) => v
             .varbinds
             .first()
@@ -511,7 +498,7 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     };
 
     // sysDescr → 系统描述（os 列）；异常时容忍缺失
-    let os = match client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await {
+    let os = match client.get(&foims_snmp::core::oids::sys_descr()).await {
         Ok(v) => v
             .varbinds
             .first()
@@ -552,26 +539,7 @@ async fn identify_device(
     object_id: Option<&Oid>,
     descr: Option<&str>,
 ) -> vendor::Identity {
-    let mut identity = vendor::identify(object_id, descr, None);
-    if identity.profile.id == "generic" {
-        let probe_oids = vendor::registry().probe_oids();
-        if !probe_oids.is_empty() {
-            let mut oids = Vec::with_capacity(probe_oids.len());
-            for s in probe_oids {
-                match Oid::parse(s) {
-                    Ok(parsed) => oids.push(parsed),
-                    Err(e) => panic!("SNMP 探测 OID 解析失败（注册表不变量破坏）: {s}: {e}"),
-                }
-            }
-            let values = probe_oid_values(client, &oids).await;
-            let lookup = |oid: &str| values.get(oid).cloned();
-            let probed = vendor::identify(object_id, descr, Some(&lookup));
-            if probed.profile.id != "generic" {
-                tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);
-                identity = probed;
-            }
-        }
-    }
+    let identity = foims_snmp::live::identify_with_probe(client, object_id, descr).await;
     tracing::debug!(
         "SNMP 趋势识别: profile={}, brand={}, platform={}",
         identity.profile.id,
@@ -586,9 +554,9 @@ async fn identify_device(
 async fn read_uptime_ticks(client: &Client<UdpHandle>) -> Option<u32> {
     // hrSystemUptime 与 sysUpTime 可能同轮有效，但 hrSystemUptime 才是主机口径，
     // 命中即用；都读不到返回 None（uptime_secs 缺失，重启检测自然跳过）
-    match read_ticks(client, &oid!(1, 3, 6, 1, 2, 1, 25, 1, 1, 0)).await {
+    match read_ticks(client, &foims_snmp::core::oids::hr_system_uptime()).await {
         Some(ticks) => Some(ticks),
-        None => read_ticks(client, &oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await,
+        None => read_ticks(client, &foims_snmp::core::oids::sys_uptime()).await,
     }
 }
 

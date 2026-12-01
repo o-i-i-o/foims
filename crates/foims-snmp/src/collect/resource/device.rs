@@ -33,7 +33,7 @@ async fn read_first_text<R: crate::core::SnmpReader>(
 ) -> Option<String> {
     for col in cols {
         if let Some(value) = get_one(reader, &col.oid).await {
-            let text = varbind_text(&async_snmp::VarBind::new(col.oid.clone(), value));
+            let text = varbind_text(&value);
             if text.as_ref().is_some_and(|t| !t.is_empty()) {
                 return text;
             }

@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time;
 use tracing::debug;
+use uuid::Uuid;
 
 use crate::config::DatabaseConfig;
 use crate::{log_error, log_info, log_warn};
@@ -26,6 +27,28 @@ pub fn url_encode_component(s: &str) -> String {
         }
     }
     result
+}
+
+/// 设备探测用 IP：该设备网口的 IP 按 `created_at` 升序取首个（多地址时
+/// 口径固定为最早登记的一条，`id` 作确定性 tiebreaker），未登记返回 None。
+///
+/// SNMP / IPMI 等带外探测共用同一口径，避免各域各写一份 SQL 出现排序差异。
+pub async fn device_probe_ip(
+    pool: &PgPool,
+    device_id: &Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let ip_address: Option<String> = sqlx::query_scalar(
+        r"SELECT host(i.ip_address) FROM interface_ips i
+           JOIN device_interfaces di ON i.device_interface_id = di.id
+           WHERE di.device_id = $1
+           ORDER BY i.created_at, i.id LIMIT 1",
+    )
+    .bind(device_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+
+    Ok(ip_address.filter(|ip| !ip.is_empty()))
 }
 
 #[derive(Debug, Default)]

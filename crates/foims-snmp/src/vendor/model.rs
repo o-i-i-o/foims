@@ -37,7 +37,6 @@ pub enum Pick {
     #[default]
     Max,
     First,
-    Sum,
 }
 
 /// 识别匹配器（kind=Group 恒为 None）。
@@ -56,9 +55,11 @@ pub struct Matcher {
 /// 单条探测检查：GET `oid` 后按 `op` 比对响应值与 `value`。
 #[derive(Debug, Clone)]
 pub struct Probe {
-    pub oid: String,
+    pub oid: Oid,
     pub op: ProbeOp,
     pub value: String,
+    /// `op=regex` 时启动期编译好的正则（解析期即校验，坏正则启动失败）。
+    pub regex: Option<Regex>,
 }
 
 /// 探测/行过滤比对方式（LibreNMS snmpget 语义）。
@@ -661,7 +662,7 @@ fn parse_oid(context: &str, path: &str, s: &str) -> BuildResult<Oid> {
 }
 
 fn parse_probe(context: &str, path: &str, p: ProbeToml) -> BuildResult<Probe> {
-    parse_oid(context, &format!("{path}.oid"), &p.oid)?;
+    let oid = parse_oid(context, &format!("{path}.oid"), &p.oid)?;
     let op = match p.op.as_deref() {
         None => ProbeOp::Exists,
         Some(s) => ProbeOp::parse(s).ok_or_else(|| {
@@ -676,10 +677,23 @@ fn parse_probe(context: &str, path: &str, p: ProbeToml) -> BuildResult<Probe> {
             "该 op 需要 value",
         ));
     }
+    // 正则启动期编译：写错即构建失败，避免运行期每轮重编译且静默不命中
+    let regex = if op == ProbeOp::Regex {
+        Some(Regex::new(&value).map_err(|e| {
+            BuildError::new(
+                context,
+                &format!("{path}.value"),
+                format!("探测正则编译失败: {e}"),
+            )
+        })?)
+    } else {
+        None
+    };
     Ok(Probe {
-        oid: p.oid,
+        oid,
         op,
         value,
+        regex,
     })
 }
 
@@ -781,6 +795,23 @@ fn take_role(
     }
 }
 
+/// 取必需角色列：缺失即构建失败，返回非 Option 值。
+fn take_required_role(
+    context: &str,
+    fields: &mut Vec<(String, Column)>,
+    role: &str,
+    path: &str,
+) -> BuildResult<Column> {
+    match fields.iter().position(|(r, _)| r == role) {
+        Some(i) => Ok(fields.remove(i).1),
+        None => Err(BuildError::new(
+            context,
+            path,
+            format!("缺少 role={role} 列"),
+        )),
+    }
+}
+
 pub(super) fn build_candidate(
     context: &str,
     family: Family,
@@ -870,18 +901,18 @@ pub(super) fn build_candidate(
             }
             Some("entity") => {
                 let mut fields = build_fields(context, &path, c.field)?;
-                let usage = take_role(context, &mut fields, "usage", &path, true)?;
+                let usage = take_required_role(context, &mut fields, "usage", &path)?;
                 CandidateKind::Entity(EntityFields {
-                    usage: usage.unwrap_or_else(placeholder_column),
+                    usage,
                     size_mega: take_role(context, &mut fields, "size_mega", &path, false)?,
                     size_bytes: take_role(context, &mut fields, "size_bytes", &path, false)?,
                 })
             }
             Some("percent") => {
                 let mut fields = build_fields(context, &path, c.field)?;
-                let percent = take_role(context, &mut fields, "percent", &path, true)?;
+                let percent = take_required_role(context, &mut fields, "percent", &path)?;
                 CandidateKind::Percent(PercentFields {
-                    percent: percent.unwrap_or_else(placeholder_column),
+                    percent,
                     total: take_role(context, &mut fields, "total", &path, false)?,
                 })
             }
@@ -965,20 +996,6 @@ pub(super) fn build_candidate(
     })
 }
 
-/// take_role(required=true) 失败已提前返回错误后的占位列（不会被使用）；
-/// 不用 unreachable!（clippy 禁用），空 Oid 无副作用。
-fn placeholder_column() -> Column {
-    Column {
-        oid: Oid::new([0]),
-        indexed: false,
-        value: None,
-        unit: None,
-        precision: None,
-        divisor: 1,
-        multiplier: 1,
-    }
-}
-
 pub(super) fn build_family(
     context: &str,
     family: Family,
@@ -1001,7 +1018,6 @@ pub(super) fn build_family(
         None => Pick::Max,
         Some("max") => Pick::Max,
         Some("first") => Pick::First,
-        Some("sum") => Pick::Sum,
         Some(other) => {
             return Err(BuildError::new(
                 context,

@@ -18,9 +18,8 @@ pub mod live;
 pub mod unknown;
 pub mod vendor;
 
-pub use core::config::{SwitchConfigError, get_device_ip_address, get_device_snmp_config};
+pub use core::config::get_device_snmp_config;
 pub use core::{
-    DecryptedSnmpCredentials, DeviceForSnmp, SnmpError, SnmpParamsLegacy, build_auth,
-    format_snmp_error, parse_auth_protocol, parse_priv_protocol, snmp_target,
-    truncate_to_column_width,
+    DecryptedSnmpCredentials, DeviceForSnmp, SnmpError, SnmpParams, build_auth, format_snmp_error,
+    parse_auth_protocol, parse_priv_protocol, snmp_target, truncate_to_column_width,
 };

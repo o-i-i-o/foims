@@ -4,10 +4,7 @@
 use crate::vendor::model;
 use async_snmp::Value;
 
-use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_rows, numeric,
-    transform, walk_single_arc,
-};
+use super::{CandidateFailure, ExecArgs, ExecOutput, numeric, transform};
 use model::{CandidateKind, Column};
 
 pub(super) async fn exec<R: crate::core::SnmpReader>(
@@ -40,63 +37,14 @@ async fn exec_column<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     col: &Column,
 ) -> ExecOutput<super::TempReading> {
-    let to_c = |index: u32, value: Value, name: Option<String>| -> Option<super::TempReading> {
+    let to_c = |index: u32, value: Value| -> Option<super::TempReading> {
         let raw = numeric(&value)?;
         let celsius = transform::to_celsius(raw, col.unit, col.divisor, col.multiplier)?;
         Some(super::TempReading {
             index: index.to_string(),
-            name,
+            name: None,
             celsius,
         })
     };
-
-    // 定向采样：缓存行索引 GET（列缓存元数据 Plain；行名不重采）
-    if let Some(selection) = args.selection {
-        let values = get_rows(
-            args.reader,
-            std::slice::from_ref(&col.oid),
-            selection.rows.keys().copied(),
-        )
-        .await?;
-        let readings: Vec<_> = values
-            .into_iter()
-            .filter_map(|((_, index), value)| to_c(index, value, None))
-            .collect();
-        return Ok((readings, None));
-    }
-
-    if col.indexed {
-        let rows = walk_single_arc(args.reader, &col.oid).await;
-        if rows.is_empty() {
-            return Err(CandidateFailure::Empty);
-        }
-        let mut readings = Vec::new();
-        let mut cached = SelectionRows::new();
-        for (index, value) in rows {
-            // skip 过滤（value 维度，行名缺失）
-            if transform::skip_hit(
-                &args.candidate.skip,
-                None,
-                Some(value.to_string()).as_deref(),
-            ) {
-                continue;
-            }
-            cached.insert(index, RowMeta::Plain);
-            if let Some(reading) = to_c(index, value, None) {
-                readings.push(reading);
-            }
-        }
-        if readings.is_empty() {
-            return Err(CandidateFailure::Invalid);
-        }
-        Ok((readings, Some(cached)))
-    } else {
-        let Some(value) = get_one(args.reader, &col.oid).await else {
-            return Err(CandidateFailure::Unsupported);
-        };
-        let Some(reading) = to_c(0, value, None) else {
-            return Err(CandidateFailure::Invalid);
-        };
-        Ok((vec![reading], None))
-    }
+    super::exec_value_column(args, col, to_c).await
 }

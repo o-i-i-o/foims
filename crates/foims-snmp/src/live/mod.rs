@@ -19,7 +19,7 @@ use crate::collect::resource::IndexCache;
 
 pub use crate::core::{SnmpReader, get_many_tolerant};
 pub use collector::LiveCollector;
-pub use profile::{ProbeError, probe};
+pub use profile::{ProbeError, identify_with_probe, probe};
 
 /// 单请求 OID 上限：20 个 OID × 约 30B + v3 authPriv 头约 150B ≈ 750B，
 /// 低于 IPv6 最小 MTU 1280 对应的 UDP 安全载荷 1232B。

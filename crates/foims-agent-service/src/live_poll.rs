@@ -38,7 +38,7 @@ use uuid::Uuid;
 use foims_common::config::IpmiLiveConfig;
 use foims_common::config::SnmpLiveConfig;
 use foims_ipmi::{IpmiLiveSnapshot, IpmiParams};
-use foims_snmp::core::{SnmpParamsLegacy, build_auth, format_snmp_error, snmp_target, snmp_tuning};
+use foims_snmp::core::SnmpParams;
 use foims_snmp::live::{LiveCollector, LiveSampleSpec, LiveSnapshot, MAX_OIDS_PER_REQUEST, probe};
 
 use crate::alert_episode::{AlertRuntime, HostRef};
@@ -148,7 +148,6 @@ struct WorkerState {
     client: Option<Client<UdpHandle>>,
     collector: Option<LiveCollector>,
     last_probe: Option<Instant>,
-    endpoint: String,
     timeout: Duration,
 }
 
@@ -161,7 +160,7 @@ struct WorkerContext {
     ip: String,
     /// 实时流量采集端口名（未配置时采集器回落首端口）
     monitor_if: Option<String>,
-    params: SnmpParamsLegacy,
+    params: SnmpParams,
     config: SnmpLiveConfig,
     registry: Arc<LiveRegistry>,
     alerts: Arc<AlertRuntime>,
@@ -174,7 +173,7 @@ struct WorkerContext {
 
 /// 已启动 worker 的句柄：凭据/地址变化时用于比对与重启。
 struct WorkerHandle {
-    params: SnmpParamsLegacy,
+    params: SnmpParams,
     monitor_if: Option<String>,
     task: JoinHandle<()>,
 }
@@ -373,7 +372,6 @@ async fn run_device_worker(context: WorkerContext) {
         client: None,
         collector: None,
         last_probe: None,
-        endpoint: snmp_target(&context.ip, context.params.port),
         timeout,
     };
     let mut backoff = baseline;
@@ -446,7 +444,7 @@ fn live_spec(demand: LiveDemand) -> LiveSampleSpec {
 /// 执行一轮：按需建连/探测，再按 `spec` 采样并写入注册表；返回本轮是否成功。
 async fn run_cycle(context: &WorkerContext, state: &mut WorkerState, spec: LiveSampleSpec) -> bool {
     if state.client.is_none() {
-        match connect_live(&state.endpoint, &context.params, state.timeout).await {
+        match connect_live(&context.params, state.timeout).await {
             Ok(client) => {
                 tracing::debug!(
                     "SNMP 实时会话已建立: 设备 {}（{}，{}）",
@@ -580,25 +578,10 @@ async fn run_cycle(context: &WorkerContext, state: &mut WorkerState, spec: LiveS
 /// 建立实时采集会话：超时取实时配置（默认 2s），重传次数与间隔沿用
 /// `[snmp].retries`（间隔等于本路径超时，避免拖慢采样周期），
 /// 单请求 OID 上限与采集器分块口径一致（IPv6 载荷安全）。
-async fn connect_live(
-    endpoint: &str,
-    params: &SnmpParamsLegacy,
-    timeout: Duration,
-) -> Result<Client<UdpHandle>, String> {
-    let auth = build_auth(params).map_err(|m| m.log_string())?;
-    Client::builder(endpoint, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(snmp_tuning().retry_with_timeout(timeout))
-        .max_oids_per_request(MAX_OIDS_PER_REQUEST)
-        .connect()
+async fn connect_live(params: &SnmpParams, timeout: Duration) -> Result<Client<UdpHandle>, String> {
+    foims_snmp::core::open_session_with(params, timeout, Some(MAX_OIDS_PER_REQUEST))
         .await
-        .map_err(|e| {
-            format!(
-                "创建SNMP实时会话失败: {}",
-                format_snmp_error(e).log_string()
-            )
-        })
+        .map_err(|e| format!("创建SNMP实时会话失败: {}", e.message().log_string()))
 }
 
 // ============================ IPMI 实时采集 ============================

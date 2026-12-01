@@ -35,15 +35,19 @@ use foims_models::{
     SNMP_SEVERITY_WARNING,
 };
 
+/// 温度传感器类型契约词：与 agent 上报 / ingest / 前端筛温度口径一致。
+const SENSOR_KIND_TEMP: &str = "temp";
+
 // 上一轮状态（raw_metrics 私有键 _snmp_state）
 
 // UCD CPU 计数器快照（total/idle）：解释器 UCD 计数器候选执行后写回缓存，
 // 趋势路径每轮 take 消费进 [`SnmpState`]。
-pub use crate::collect::resource::cpu::CpuCounters;
+use crate::collect::resource::cpu::CpuCounters;
 
-// 流量类型与聚合（契约归属 collect/topology/traffic，本模块 re-export
-// 保持趋势编排入口统一）
-pub use crate::collect::topology::traffic::{IfaceCounters, NetRate, net_sums};
+// 流量类型与聚合（契约归属 collect/topology/traffic）；仅 net_sums 供下游
+// 趋势路径具名调用，类型经字段类型原地可达，不在本模块重复导出。
+pub use crate::collect::topology::traffic::net_sums;
+use crate::collect::topology::traffic::{IfaceCounters, NetRate};
 
 /// 上一轮 SNMP 采集状态（monitored_hosts.raw_metrics 私有键 `_snmp_state`）。
 ///
@@ -68,8 +72,8 @@ pub struct SnmpState {
 
 /// 单磁盘/文件系统条目（字节；SNMP 无 IOPS/繁忙度）
 pub struct DiskRow {
-    pub device: String,
-    pub mount: String,
+    /// 磁盘/挂载点显示名（SNMP 侧无独立 mount 概念，二者同源）
+    pub name: String,
     pub total: u64,
     pub used: u64,
 }
@@ -151,14 +155,12 @@ pub async fn read_resources<R: SnmpReader>(
         .storage()
         .await
         .into_iter()
-        .map(|d| {
+        .filter_map(|d| {
             let name = d.name.clone().unwrap_or_else(|| d.index.clone());
-            DiskRow {
-                device: name.clone(),
-                mount: name,
-                total: d.total.unwrap_or(0),
-                used: d.used.unwrap_or(0),
-            }
+            // used 缺失时整行丢弃：按 0 计会让面板显示虚假的 0% 使用率
+            let total = d.total?;
+            let used = d.used?;
+            (total > 0).then_some(DiskRow { name, total, used })
         })
         .collect();
     let mut sensors: Vec<SensorRow> = reader
@@ -175,7 +177,7 @@ pub async fn read_resources<R: SnmpReader>(
     // generic 的 sensors 已含温度类型，同标签不重复追加
     let mut seen_temp: std::collections::BTreeSet<String> = sensors
         .iter()
-        .filter(|s| s.kind == "temp")
+        .filter(|s| s.kind == SENSOR_KIND_TEMP)
         .map(|s| s.label.clone())
         .collect();
     for t in reader.temp().await {
@@ -183,7 +185,7 @@ pub async fn read_resources<R: SnmpReader>(
         if seen_temp.insert(label.clone()) {
             sensors.push(SensorRow {
                 label,
-                kind: "temp".to_string(),
+                kind: SENSOR_KIND_TEMP.to_string(),
                 value: t.celsius,
             });
         }
@@ -202,7 +204,7 @@ pub async fn read_resources<R: SnmpReader>(
 /// ingest/前端按该值筛温度），其余取解释器类型键。
 fn sensor_kind_key(kind: SensorKind) -> String {
     if kind == SensorKind::Temperature {
-        "temp".to_string()
+        SENSOR_KIND_TEMP.to_string()
     } else {
         kind.key().to_string()
     }
@@ -282,7 +284,7 @@ pub fn disk_usage_pct(disks: &[DiskRow]) -> Option<f64> {
 pub fn max_temp(sensors: &[SensorRow]) -> Option<f64> {
     sensors
         .iter()
-        .filter(|s| s.kind == "temp")
+        .filter(|s| s.kind == SENSOR_KIND_TEMP)
         .map(|s| s.value)
         .filter(|v| v.is_finite())
         .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))))
@@ -291,6 +293,13 @@ pub fn max_temp(sensors: &[SensorRow]) -> Option<f64> {
 /// 重启判定的最小上机时长（秒）：上一轮 uptime 低于此值时不据此判重启
 /// （刚上线/采集初期满载时钟不具参考性）。
 const REBOOT_MIN_PREV_UPTIME_SECS: i64 = 300;
+
+/// TimeTicks 32 位回绕上限（秒）：`u32::MAX` 百分之一秒 ≈ 497 天。
+/// 回绕时本轮 uptime 会远小于上轮，若上轮已接近该上限则按回绕忽略，
+/// 不误报重启（审计一 低-#）。
+const SYSUPTIME_WRAP_SECS: i64 = u32::MAX as i64 / 100;
+/// 判定回绕的容差：上轮 uptime 距回绕点不足一个轮询间隔量级时即视为回绕。
+const SYSUPTIME_WRAP_MARGIN_SECS: i64 = 3600;
 
 /// 基于上一轮与本轮 ifOperStatus 比对，检出链路翻动（up↔down）事件（纯函数）。
 ///
@@ -305,7 +314,9 @@ pub fn detect_link_flips(
     cur_admin: &BTreeMap<String, i32>,
 ) -> Vec<ObsEvent> {
     let mut events = Vec::new();
-    if prev.if_status.is_empty() {
+    // 空集表示本轮 ifTable 未采到数据（walk 抖动/设备异常），与「接口全部
+    // 消失」不可区分；此时跳过 vanished 补报，避免整表误报 down
+    if prev.if_status.is_empty() || cur_status.is_empty() {
         return events;
     }
     for (iface, &cur) in cur_status {
@@ -362,6 +373,10 @@ pub fn detect_reboot(
         _ => return None,
     };
     if cur >= prev || prev <= REBOOT_MIN_PREV_UPTIME_SECS {
+        return None;
+    }
+    // 32 位 TimeTicks 回绕：上轮接近上限、本轮回到小值，属正常回绕而非重启
+    if prev >= SYSUPTIME_WRAP_SECS - SYSUPTIME_WRAP_MARGIN_SECS {
         return None;
     }
     let downtime = (gap_secs - cur).max(0);
@@ -514,8 +529,8 @@ pub fn build_report_json(
             "swap_used": snap.swap_used,
         },
         "disks": snap.disks.iter().map(|d| json!({
-            "device": d.device,
-            "mount": d.mount,
+            "device": d.name,
+            "mount": d.name,
             "total": d.total,
             "used": d.used,
             "read_iops": Value::Null,
@@ -557,20 +572,17 @@ mod tests {
         assert_eq!(mem_usage_pct(Some((1000, 2000))), Some(100.0), "越界钳制");
         let disks = vec![
             DiskRow {
-                device: "a".into(),
-                mount: "/a".into(),
+                name: "a".into(),
                 total: 1000,
                 used: 100,
             },
             DiskRow {
-                device: "b".into(),
-                mount: "/b".into(),
+                name: "b".into(),
                 total: 2000,
                 used: 1000,
             },
             DiskRow {
-                device: "c".into(),
-                mount: "/c".into(),
+                name: "c".into(),
                 total: 0,
                 used: 500,
             },
@@ -622,8 +634,7 @@ mod tests {
             swap_total: None,
             swap_used: None,
             disks: vec![DiskRow {
-                device: "/".into(),
-                mount: "/".into(),
+                name: "/".into(),
                 total: 1000,
                 used: 100,
             }],
@@ -734,6 +745,8 @@ mod tests {
         assert_eq!(ev.detail["downtime_secs"], 240);
         let ev = detect_reboot(Some(3600), Some(300), 100).unwrap_or_else(|| panic!("应检出重启"));
         assert_eq!(ev.detail["downtime_secs"], 0);
+        // 32 位 TimeTicks 回绕：上轮接近 497 天上限、本轮回到小值 → 非重启
+        assert!(detect_reboot(Some(SYSUPTIME_WRAP_SECS - 10), Some(60), 300).is_none());
     }
 
     #[test]

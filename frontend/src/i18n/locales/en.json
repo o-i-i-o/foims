@@ -2318,7 +2318,8 @@
         "ports_retrieved": "Switch port info retrieved successfully",
         "switch_ports_fetch_failed": "Failed to fetch switch port info: {{error}}",
         "test_failed": "SNMP connection test failed: {{error}}",
-        "test_success": "SNMP connection test succeeded"
+        "test_success": "SNMP connection test succeeded",
+        "test_success_no_descr": "SNMP connection test succeeded, but the device did not provide sysDescr"
       },
       "type_invalid": "Device type must be one of: {{types}}",
       "updated": "Device updated successfully",

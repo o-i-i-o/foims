@@ -17,9 +17,7 @@ use foims_models::SnmpTestRequest;
 
 use crate::collect::sysinfo::get_device_info_via_snmp;
 use crate::collect::topology::ports::get_device_ports_via_snmp;
-use crate::core::{
-    DecryptedSnmpCredentials, SnmpParamsLegacy, get_device_snmp_config, snmp_tuning, test_snmp,
-};
+use crate::core::{build_probe_params, get_device_snmp_config, test_snmp};
 
 /// POST /api/resources/devices/{id}/test-snmp：按设备库已存配置发起连通性
 /// 探测；路径 `id` 覆盖请求体的 `device_id`，其余口径同
@@ -51,85 +49,61 @@ pub async fn test_snmp_connection<P: DbProvider>(
         version = version_label
     );
 
-    let (ip, version, community, username, auth_proto, auth_pass, priv_proto, priv_pass, port) =
-        if let Some(device_id) = req.device_id {
-            let conn = state.pool()?.get_conn();
-            let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
-
-            let creds = DecryptedSnmpCredentials::from_device_snmp_async(&switch).await?;
-
-            (
-                req.ip_address.or(ip_address),
-                req.snmp_version
-                    .or(switch.snmp_version)
-                    .unwrap_or_else(|| "v2c".to_string()),
-                req.snmp_community.or(creds.community),
-                req.snmp_username.or(switch.snmp_username),
-                req.snmp_auth_protocol.or(switch.snmp_auth_protocol),
-                req.snmp_auth_password.or(creds.auth_password),
-                req.snmp_priv_protocol.or(switch.snmp_priv_protocol),
-                req.snmp_priv_password.or(creds.priv_password),
-                req.snmp_port.or(switch.snmp_port).unwrap_or(161),
-            )
-        } else {
-            (
-                req.ip_address,
-                req.snmp_version.unwrap_or_else(|| "v2c".to_string()),
-                req.snmp_community,
-                req.snmp_username,
-                req.snmp_auth_protocol,
-                req.snmp_auth_password,
-                req.snmp_priv_protocol,
-                req.snmp_priv_password,
-                req.snmp_port.unwrap_or(161),
-            )
-        };
-
-    let ip = match ip {
-        Some(s) if !s.is_empty() => s,
-        _ => return Err(AppError::Validation(msg("server.device.snmp.ip_required"))),
+    let device = if let Some(device_id) = req.device_id {
+        let conn = state.pool()?.get_conn();
+        Some(get_device_snmp_config(&conn, &device_id).await?)
+    } else {
+        None
     };
+    let snmp_params = build_probe_params(&req, device.as_ref()).await?;
+
+    if snmp_params.ip.is_empty() {
+        return Err(AppError::Validation(msg("server.device.snmp.ip_required")));
+    }
 
     // 拒绝组播/链路本地地址防止 SSRF；回环与私有地址属机房管理正常目标
     // （本机 snmpd 联调、环回对照设备），仅告警放行。SSRF 口径与 ping/端口探测
     // 共用 foims_common::net::guard_probe_ip，避免多处重复实现
-    ip.parse::<std::net::IpAddr>()
-        .map_err(|_| AppError::Validation(msg("server.device.snmp.ip_invalid").with("ip", &ip)))
+    snmp_params
+        .ip
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| {
+            AppError::Validation(msg("server.device.snmp.ip_invalid").with("ip", &snmp_params.ip))
+        })
         .and_then(foims_common::net::guard_probe_ip)?;
 
-    let snmp_params = SnmpParamsLegacy {
-        ip: ip.clone(),
-        port,
-        version: version.clone(),
-        community: community.clone(),
-        username: username.clone(),
-        auth_proto: auth_proto.clone(),
-        auth_pass: auth_pass.clone(),
-        priv_proto: priv_proto.clone(),
-        priv_pass: priv_pass.clone(),
-        // 连通性探测固定短超时，不沿用设备侧周期采集的超时配置；
-        // 重传次数仍与全局 [snmp].retries 一致
-        timeout_secs: 5,
-        retries: snmp_tuning().retries,
-    };
-
     // 凭据属敏感物料，日志只记是否设置、不落明文
-    let community_label = community.as_ref().map(|_| "set").unwrap_or("none");
-    let username_label = username.clone().unwrap_or_default();
+    let community_label = snmp_params
+        .community
+        .as_ref()
+        .map(|_| "set")
+        .unwrap_or("none");
+    let username_label = snmp_params
+        .username
+        .as_ref()
+        .map(|_| "set")
+        .unwrap_or("none");
     log_info!(
         "log.device.snmp.test_params",
-        ip = ip,
-        port = port,
-        version = version,
+        ip = snmp_params.ip,
+        port = snmp_params.port,
+        version = snmp_params.version,
         community = community_label,
         username = username_label
     );
 
     match test_snmp(&snmp_params).await {
-        Ok(sys_descr) => Ok(foims_common::ok_json(
-            serde_json::json!({ "sysDescr": sys_descr }),
-            "server.device.snmp.test_success",
-        )),
+        Ok(sys_descr) => {
+            let message = if sys_descr.is_some() {
+                "server.device.snmp.test_success"
+            } else {
+                "server.device.snmp.test_success_no_descr"
+            };
+            Ok(foims_common::ok_json(
+                serde_json::json!({ "sysDescr": sys_descr }),
+                message,
+            ))
+        }
         Err(e) => Err(AppError::Snmp(
             msg("server.device.snmp.test_failed").with("error", e.message().log_string()),
         )),

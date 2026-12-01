@@ -25,17 +25,7 @@ impl From<SwitchConfigError> for AppError {
     }
 }
 
-impl From<SwitchConfigError> for super::SnmpError {
-    fn from(e: SwitchConfigError) -> Self {
-        match e {
-            SwitchConfigError::NotFound(m) | SwitchConfigError::Database(m) => {
-                super::SnmpError::Message(m)
-            }
-        }
-    }
-}
-
-/// 读设备 SNMP 配置行与探测用 IP（IP 口径见 [`get_device_ip_address`]）。
+/// 读设备 SNMP 配置行与探测用 IP（IP 口径见 [`foims_common::db::device_probe_ip`]）。
 pub async fn get_device_snmp_config(
     pool: &sqlx::PgPool,
     device_id: &Uuid,
@@ -54,28 +44,9 @@ pub async fn get_device_snmp_config(
     .map_err(|e| SwitchConfigError::Database(msg("server.error.database").with("error", e)))?
     .ok_or_else(|| SwitchConfigError::NotFound(msg("server.device.not_found")))?;
 
-    let ip_address = get_device_ip_address(pool, device_id).await?;
+    let ip_address = foims_common::db::device_probe_ip(pool, device_id)
+        .await
+        .map_err(|e| SwitchConfigError::Database(msg("server.error.database").with("error", e)))?;
 
     Ok((switch, ip_address))
-}
-
-/// 设备探测用 IP：该设备网口的 IP 按 `created_at` 升序取首个（多地址时
-/// 口径固定为最早登记的一条），未登记返回 None。
-pub async fn get_device_ip_address(
-    pool: &sqlx::PgPool,
-    device_id: &Uuid,
-) -> Result<Option<String>, SwitchConfigError> {
-    let ip_address: Option<String> = sqlx::query_scalar(
-        r"SELECT host(i.ip_address) FROM interface_ips i
-           JOIN device_interfaces di ON i.device_interface_id = di.id
-           WHERE di.device_id = $1
-           ORDER BY i.created_at LIMIT 1",
-    )
-    .bind(device_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| SwitchConfigError::Database(msg("server.error.database").with("error", e)))?
-    .flatten();
-
-    Ok(ip_address.filter(|ip| !ip.is_empty()))
 }

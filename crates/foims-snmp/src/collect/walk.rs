@@ -365,53 +365,122 @@ fn is_bulk_retryable(err: &async_snmp::Error) -> bool {
     )
 }
 
+/// 单步请求（GETNEXT 或一页 GETBULK）并施加可选的 stall 上限。
+///
+/// stall 中止：GETBULK 阶段内某请求超过阈值仍无响应（含重传等待）即合成
+/// 超时错误返回，调用方降级小重复数档；合成 Timeout 属
+/// [`is_bulk_retryable`] 可降级错误。取消请求仅废弃在途报文（async-snmp
+/// 请求注册随 Future 取消清理）。GETNEXT 兜底不启用（None）——兜底档必须
+/// 允许慢响应推进到底，否则降级链尽头变成必然失败。
+async fn walk_step(
+    client: &Client,
+    cursor: &async_snmp::Oid,
+    use_bulk: bool,
+    max_repetitions: u32,
+    stall: Option<Duration>,
+) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
+    let fut = async {
+        if use_bulk {
+            client
+                .get_bulk(std::slice::from_ref(cursor), 0, max_repetitions)
+                .await
+        } else {
+            Ok(client.get_next(cursor).await?.varbinds)
+        }
+    };
+
+    match stall {
+        Some(limit) => match tokio::time::timeout(limit, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(Box::new(async_snmp::Error::Timeout {
+                target: client.peer_addr(),
+                elapsed: limit,
+                retries: 0,
+            })),
+        },
+        None => fut.await,
+    }
+}
+
+/// 自行驱动 walk 循环，不依赖库层 `walk_with`。
+///
+/// 库层把任一异常值（含 `NoSuchObject`/`NoSuchInstance`）视为 walk 终止且
+/// 不下发，稀疏表中间行缺失会连带丢弃同批后续有效行，且与正常收齐不可
+/// 区分（审计一 #22）。此处按 varbind 粒度处理：
+/// - `EndOfMibView` 或越出子树 → 正常结束；
+/// - `NoSuchObject`/`NoSuchInstance` → 跳过该行，同批后续 varbind 继续；
+/// - 正常 varbind → 严格递增校验后收下并推进游标。
+///
+/// 整批仅含异常、游标无法推进时结束（无更多可遍历数据）。v1 GETNEXT 在表
+/// 尾返回 `noSuchName` 错误，按正常结束处理（与库层口径一致）。
 async fn walk_collect(
     client: &Client,
     target: &async_snmp::Oid,
     options: WalkOptions,
     stall: Option<Duration>,
 ) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
-    let mut walk = client.walk_with(target.clone(), options)?;
+    let use_bulk = match options.method {
+        WalkMethod::GetBulk => true,
+        WalkMethod::GetNext => false,
+        WalkMethod::Auto => client.version() != Version::V1,
+    };
 
+    let mut cursor = target.clone();
     let mut varbinds = Vec::new();
 
     loop {
-        // 单请求 stall 中止：GETBULK 阶段内某请求超过阈值仍无响应（含重传
-        // 等待）即合成超时错误返回，调用方降级小重复数档；合成 Timeout 属
-        // [`is_bulk_retryable`] 可降级错误。取消请求仅废弃在途报文（async-snmp
-        // 请求注册随 Future 取消清理）。GETNEXT 兜底不启用（None）——兜底档
-        // 必须允许慢响应推进到底，否则降级链尽头变成必然失败。
-        let next = if let Some(limit) = stall {
-            match tokio::time::timeout(limit, walk.next()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return Err(Box::new(async_snmp::Error::Timeout {
-                        target: client.peer_addr(),
-                        elapsed: limit,
-                        retries: 0,
-                    }));
-                }
+        let batch = match walk_step(client, &cursor, use_bulk, options.max_repetitions, stall).await
+        {
+            Ok(batch) => batch,
+            // v1 GETNEXT 表尾：noSuchName 表示无后继实例，按正常结束
+            Err(e)
+                if !use_bulk
+                    && client.version() == Version::V1
+                    && matches!(
+                        &*e,
+                        async_snmp::Error::Snmp {
+                            status: async_snmp::ErrorStatus::NoSuchName,
+                            ..
+                        }
+                    ) =>
+            {
+                return Ok(varbinds);
             }
-        } else {
-            walk.next().await
+            Err(e) => return Err(e),
         };
 
-        let vb = match next {
-            Some(item) => item?,
-            None => break,
-        };
-
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
+        if batch.is_empty() {
+            return Ok(varbinds);
         }
 
-        varbinds.push(vb);
-    }
+        let mut advanced = false;
+        for vb in batch {
+            if vb.value.is_exception() {
+                if matches!(vb.value, Value::EndOfMibView) {
+                    return Ok(varbinds);
+                }
+                // NoSuchObject/NoSuchInstance：稀疏表该行缺失，跳过继续同批后续行
+                continue;
+            }
+            if !vb.oid.starts_with(target) {
+                return Ok(varbinds);
+            }
+            if vb.oid <= cursor {
+                return Err(Box::new(async_snmp::Error::WalkAborted {
+                    target: client.peer_addr(),
+                    reason: async_snmp::WalkAbortReason::NonIncreasing,
+                }));
+            }
+            cursor = vb.oid.clone();
+            advanced = true;
+            varbinds.push(vb);
+        }
 
-    Ok(varbinds)
+        // 整批均为异常值且未推进游标：没有可继续遍历的位置
+        if !advanced {
+            return Ok(varbinds);
+        }
+    }
 }
 
 /// walk 单弧索引标量表并聚合为（实例尾弧 → 值）映射。
@@ -450,6 +519,33 @@ pub(crate) async fn walk_index_value_map_checked(
         .map_err(WalkError::into_snmp_error)?;
 
     Ok(index_value_map(varbinds))
+}
+
+/// walk 双弧索引表列并聚合为（实例末 2 弧 → 值）映射。
+///
+/// 适用于 CDP/PoE 等以 `(group, port)` / `(ifIndex, cacheIndex)` 双弧
+/// 实例化的表。与 [`walk_index_value_map`] 同口径：walk 失败告警并返回空
+/// 映射，由调用方把字段降级为缺失。
+pub(crate) async fn walk_pair_value_map(
+    client: &Client,
+    base: async_snmp::Oid,
+    warn_key: &'static str,
+) -> HashMap<(u32, u32), Value> {
+    match walk_varbinds(client, &base).await {
+        Ok(varbinds) => {
+            let mut map = HashMap::new();
+            for vb in varbinds {
+                if let [.., a, b] = vb.oid.arcs() {
+                    map.insert((*a, *b), vb.value);
+                }
+            }
+            map
+        }
+        Err(e) => {
+            log_warn!(warn_key, error = e.log_detail());
+            HashMap::new()
+        }
+    }
 }
 
 /// 把 walk 结果聚合为（实例尾弧 → 值）映射。

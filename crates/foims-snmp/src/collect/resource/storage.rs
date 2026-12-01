@@ -63,6 +63,7 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
             if let (Some(total), Some(used)) = (size, used)
                 && total > 0
             {
+                let used = used.min(total);
                 readings.push(super::MemReading {
                     index: index.to_string(),
                     name: None,
@@ -72,6 +73,9 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
                     usage_percent: Some(100.0 * used as f64 / total as f64),
                 });
             }
+        }
+        if readings.is_empty() {
+            return Err(CandidateFailure::Empty);
         }
         return Ok((readings, None));
     }
@@ -108,15 +112,14 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
         let Some(used_raw) = useds.get(&index).and_then(numeric_u64) else {
             continue;
         };
-        let name = descrs
-            .get(&index)
-            .and_then(|v| varbind_text(&async_snmp::VarBind::new(col_oid(COL_DESCR), v.clone())));
+        let name = descrs.get(&index).and_then(varbind_text);
         // skip 过滤（descr 行名）
         if super::transform::skip_hit(&args.candidate.skip, name.as_deref(), None) {
             continue;
         }
         let total = size_raw.saturating_mul(units);
-        let used = used_raw.saturating_mul(units);
+        // 部分设备 used 可短暂超过 size（统计口径差异），钳制避免入库 >100%
+        let used = used_raw.saturating_mul(units).min(total);
         if total == 0 {
             continue;
         }

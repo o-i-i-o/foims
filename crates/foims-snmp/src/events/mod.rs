@@ -76,28 +76,102 @@ impl ObsEvent {
     }
 }
 
-/// 是否需要发站内通知（仅关键事件；arp_added/arp_removed/cdp_* 只落表不通知）。
-fn should_notify(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        SNMP_EVENT_LINK_FLIP
-            | SNMP_EVENT_DEVICE_REBOOT
-            | SNMP_EVENT_UNKNOWN_DEVICE
-            | SNMP_EVENT_ARP_CONFLICT
-            | SNMP_EVENT_POE_OFF
-    )
+/// 通知参数构造：`device`/`iface` 由调用方注入，其余取自事件 detail。
+type NotifyParams = fn(&ObsEvent, &str, &str) -> Vec<(&'static str, String)>;
+
+/// 关键事件通知元数据：正文 i18n key + 插值参数构造。表外事件只落表不通知
+///（arp_added/arp_removed/cdp_*），新增关键事件只改本表一处。
+struct EventNotifyMeta {
+    event_type: &'static str,
+    body_key: &'static str,
+    params: NotifyParams,
 }
 
-/// 该事件对应的通知正文 i18n key（无匹配返回 None）。
-fn notification_body_key(event_type: &str) -> Option<&'static str> {
-    match event_type {
-        SNMP_EVENT_LINK_FLIP => Some("server.notification.snmp_event.body_link_flip"),
-        SNMP_EVENT_DEVICE_REBOOT => Some("server.notification.snmp_event.body_reboot"),
-        SNMP_EVENT_UNKNOWN_DEVICE => Some("server.notification.snmp_event.body_unknown_device"),
-        SNMP_EVENT_ARP_CONFLICT => Some("server.notification.snmp_event.body_arp_conflict"),
-        SNMP_EVENT_POE_OFF => Some("server.notification.snmp_event.body_poe_off"),
-        _ => None,
-    }
+const EVENT_NOTIFY_META: &[EventNotifyMeta] = &[
+    EventNotifyMeta {
+        event_type: SNMP_EVENT_LINK_FLIP,
+        body_key: "server.notification.snmp_event.body_link_flip",
+        params: link_flip_params,
+    },
+    EventNotifyMeta {
+        event_type: SNMP_EVENT_DEVICE_REBOOT,
+        body_key: "server.notification.snmp_event.body_reboot",
+        params: device_reboot_params,
+    },
+    EventNotifyMeta {
+        event_type: SNMP_EVENT_UNKNOWN_DEVICE,
+        body_key: "server.notification.snmp_event.body_unknown_device",
+        params: unknown_device_params,
+    },
+    EventNotifyMeta {
+        event_type: SNMP_EVENT_ARP_CONFLICT,
+        body_key: "server.notification.snmp_event.body_arp_conflict",
+        params: arp_conflict_params,
+    },
+    EventNotifyMeta {
+        event_type: SNMP_EVENT_POE_OFF,
+        body_key: "server.notification.snmp_event.body_poe_off",
+        params: poe_off_params,
+    },
+];
+
+/// 按事件类型查通知元数据（表中不存在即不通知）。
+fn notify_meta(event_type: &str) -> Option<&'static EventNotifyMeta> {
+    EVENT_NOTIFY_META
+        .iter()
+        .find(|m| m.event_type == event_type)
+}
+
+/// 是否需要发站内通知（仅关键事件；arp_added/arp_removed/cdp_* 只落表不通知）。
+fn should_notify(event_type: &str) -> bool {
+    notify_meta(event_type).is_some()
+}
+
+fn link_flip_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("device", device.to_string()),
+        ("interface", iface.to_string()),
+        ("direction", ev.str_field("direction")),
+    ]
+}
+
+fn device_reboot_params(ev: &ObsEvent, device: &str, _iface: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("device", device.to_string()),
+        ("downtime", ev.str_field("downtime")),
+    ]
+}
+
+fn unknown_device_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("device", device.to_string()),
+        ("interface", iface.to_string()),
+        ("ip", ev.str_field("ip")),
+        ("mac", ev.str_field("mac")),
+    ]
+}
+
+fn arp_conflict_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("device", device.to_string()),
+        ("interface", iface.to_string()),
+        ("ip", ev.str_field("ip")),
+        ("mac", ev.macs_field()),
+    ]
+}
+
+fn poe_off_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'static str, String)> {
+    let class = ev
+        .detail
+        .get("power_class")
+        .and_then(|v| v.as_i64())
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    vec![
+        ("device", device.to_string()),
+        ("interface", iface.to_string()),
+        ("class", class),
+    ]
 }
 
 /// snmp_events.interface 列宽（VARCHAR(100)，与建表契约一致）
@@ -141,7 +215,16 @@ pub async fn record_events(
             }
         };
 
-    // 抑制过滤：命中窗口内已落库事件或本批重复键的条目丢弃
+    // 抑制过滤 + 落库在同一事务内，并用按设备的事务级咨询锁串行化：
+    // 「查询 → 过滤 → 插入」在并发任务间保持原子，避免同设备两轮采集各自
+    // 读到旧快照后双双落库重复通知（审计一 #26）。锁按 device_id 取键，
+    // 不同设备之间互不阻塞。
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(device_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
     let window_start =
         chrono::Utc::now() - chrono::Duration::minutes(EVENT_SUPPRESSION_WINDOW_MINUTES);
     let recent: Vec<(String, Option<String>, serde_json::Value)> = sqlx::query_as(
@@ -149,7 +232,7 @@ pub async fn record_events(
     )
     .bind(device_id)
     .bind(window_start)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let mut seen_keys: HashSet<(String, String, String)> = recent
         .into_iter()
@@ -196,13 +279,16 @@ pub async fn record_events(
     .bind(&interfaces)
     .bind(&severities)
     .bind(&details)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     log_info!(
         "log.snmp.event_recorded",
         device_id = device_id,
         count = rows.rows_affected()
     );
+
+    // 先提交事务再发通知：通知/邮件失败不回滚已落库事件
+    tx.commit().await?;
 
     // 通知只发抑制后的集合，逐条降级不回滚已落库事件
     if pending.iter().any(|e| should_notify(e.event_type)) {
@@ -217,51 +303,13 @@ pub async fn record_events(
 
 /// 对单条关键事件发站内通知（全体管理员各一条），`unknown_device` 另发邮件。
 async fn notify_event(pool: &PgPool, device_name: &str, ev: &ObsEvent, admin_ids: &[Uuid]) {
-    let Some(body_key) = notification_body_key(ev.event_type) else {
+    let Some(meta) = notify_meta(ev.event_type) else {
         return;
     };
     let iface = ev.interface.clone().unwrap_or_default();
-    let params: Vec<(String, String)> = match ev.event_type {
-        SNMP_EVENT_LINK_FLIP => vec![
-            ("device".to_string(), device_name.to_string()),
-            ("interface".to_string(), iface.clone()),
-            ("direction".to_string(), ev.str_field("direction")),
-        ],
-        SNMP_EVENT_DEVICE_REBOOT => vec![
-            ("device".to_string(), device_name.to_string()),
-            ("downtime".to_string(), ev.str_field("downtime")),
-        ],
-        SNMP_EVENT_UNKNOWN_DEVICE => vec![
-            ("device".to_string(), device_name.to_string()),
-            ("interface".to_string(), iface.clone()),
-            ("ip".to_string(), ev.str_field("ip")),
-            ("mac".to_string(), ev.str_field("mac")),
-        ],
-        SNMP_EVENT_ARP_CONFLICT => vec![
-            ("device".to_string(), device_name.to_string()),
-            ("interface".to_string(), iface.clone()),
-            ("ip".to_string(), ev.str_field("ip")),
-            ("mac".to_string(), ev.macs_field()),
-        ],
-        SNMP_EVENT_POE_OFF => vec![
-            ("device".to_string(), device_name.to_string()),
-            ("interface".to_string(), iface.clone()),
-            (
-                "class".to_string(),
-                ev.detail
-                    .get("power_class")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-            ),
-        ],
-        _ => vec![("device".to_string(), device_name.to_string())],
-    };
-    let param_refs: Vec<(&str, &str)> = params
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let content = encode_notification_content(body_key, &param_refs);
+    let params = (meta.params)(ev, device_name, &iface);
+    let param_refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let content = encode_notification_content(meta.body_key, &param_refs);
 
     for admin_id in admin_ids {
         if let Err(e) = create_notification(
@@ -347,10 +395,10 @@ mod tests {
     #[test]
     fn notification_body_key_matches_types() {
         assert_eq!(
-            notification_body_key(SNMP_EVENT_LINK_FLIP),
+            notify_meta(SNMP_EVENT_LINK_FLIP).map(|m| m.body_key),
             Some("server.notification.snmp_event.body_link_flip")
         );
-        assert_eq!(notification_body_key("arp_added"), None);
+        assert!(notify_meta("arp_added").is_none());
     }
 
     #[test]

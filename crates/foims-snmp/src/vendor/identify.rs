@@ -189,12 +189,13 @@ fn effective_caps(rule: Option<&PlatformRule>, agent_enterprise: Option<u32>) ->
     caps
 }
 
-/// 该企业号是否属于平台 agent（不作为硬件厂商证据）。
+/// 该企业号是否属于纯平台 agent（不作为硬件厂商证据）。
+///
+/// 仅 net-snmp 与 bsnmpd 这类跨厂商 agent 软件企业号；Microsoft/IBM/Oracle/
+/// VMware 等企业号同时登记硬件设备，不能整体屏蔽（否则其 sysObjectID
+/// profile 永不命中）。
 fn is_platform_agent(enterprise: u32) -> bool {
-    enterprise == NET_SNMP_ENTERPRISE
-        || PLATFORM_RULES
-            .iter()
-            .any(|r| r.agent_enterprise_ids.contains(&enterprise))
+    matches!(enterprise, NET_SNMP_ENTERPRISE | 12325)
 }
 
 // 版本解析（无正则依赖，示例格式需实测校准）
@@ -350,13 +351,25 @@ pub fn identify(
 
     // —— 聚合：双通道一致 → 该 profile；
     //   同品牌（前缀命中父族/品牌级、描述词命中其 OS 级细分或反之）
-    //   视为包含关系而非冲突，前缀更具体者胜出（华为深前缀 + Huawei 描述词
-    //   → 云山细分，不被品牌级描述词截胡）；
+    //   视为包含关系而非冲突，比较具体度（已命中前缀弧长 vs 描述词
+    //   profile 声明的最长前缀弧长）取更具体者；
     //   跨品牌才是真冲突 → 描述词胜出（OEM 设备 sysObjectID 不可信，
     //   沿用 11 + comware → H3C 语义）——
     let matched = match (prefix_match, descr_match) {
         (Some((a, _)), Some(b)) if a.id == b.id => Some(a),
-        (Some((a, _)), Some(b)) if a.brand == b.brand => Some(a),
+        (Some((a, prefix)), Some(b)) if a.brand == b.brand => {
+            if profile_depth(b) > prefix.len() {
+                tracing::debug!(
+                    "SNMP 识别同品牌细化: 前缀 {} 命中 {}，描述词命中更具体的 {}",
+                    a.id,
+                    prefix.len(),
+                    b.id
+                );
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
         (Some((a, _)), Some(b)) => {
             tracing::info!(
                 "SNMP 识别冲突: 前缀指向 {}（{}），描述词指向 {}（{}），描述词胜出",
@@ -398,6 +411,15 @@ pub fn identify(
 /// 内部借用即 'static（§5.3 所有权模型），无需任何不安全代码。
 fn brand_of(profile: &'static OsProfile) -> &'static str {
     profile.brand.as_str()
+}
+
+/// profile 的识别具体度：声明的最长 sysObjectID 前缀弧长（无前缀为 0）。
+fn profile_depth(profile: &'static OsProfile) -> usize {
+    profile
+        .matcher
+        .as_ref()
+        .and_then(|m| m.sysobjectid.iter().map(Vec::len).max())
+        .unwrap_or(0)
 }
 
 /// sysObjectID → IANA 企业号（第 7 弧，须位于 1.3.6.1.4.1 之下）。
@@ -495,7 +517,7 @@ fn descr_profile(descr: &str) -> Option<&'static OsProfile> {
 
 /// 探测取值闭包（oid → 响应值文本）：GET 执行在采集层完成，识别层只做
 /// 给定结果后的裁决（§5.1，vendor 无 IO）。
-type ProbeValues<'a> = &'a dyn Fn(&str) -> Option<String>;
+type ProbeValues<'a> = &'a dyn Fn(&Oid) -> Option<String>;
 
 /// 探测通道：按注册表顺序逐条评估带探测规则的 profile（多条 AND），
 /// 首个全命中者生效。
@@ -537,7 +559,7 @@ fn probe_hit(probe: &Probe, get_value: ProbeValues<'_>) -> bool {
         ProbeOp::Ne => value != probe.value,
         ProbeOp::Has => value.contains(&probe.value),
         ProbeOp::Starts => value.starts_with(&probe.value),
-        ProbeOp::Regex => Regex::new(&probe.value).is_ok_and(|re| re.is_match(&value)),
+        ProbeOp::Regex => probe.regex.as_ref().is_some_and(|re| re.is_match(&value)),
     }
 }
 
@@ -661,13 +683,14 @@ mod tests {
     #[test]
     fn 识别_探测通道() {
         // 静态证据全未命中 → 探测裁决（abbups：has "ABB"）
-        let values = |oid: &str| {
-            (oid == "1.3.6.1.4.1.53973.1.1.1.1.1.1.0").then(|| "ABB UPS agent v1".to_string())
+        let values = |probe: &Oid| {
+            (probe == &oid("1.3.6.1.4.1.53973.1.1.1.1.1.1.0"))
+                .then(|| "ABB UPS agent v1".to_string())
         };
         let id = identify(None, None, Some(&values));
         assert_eq!(id.profile.id, "abbups");
         // 值不命中 → generic
-        let miss = |_oid: &str| None::<String>;
+        let miss = |_oid: &Oid| None::<String>;
         let id = identify(None, None, Some(&miss));
         assert_eq!(id.profile.id, "generic");
         // 无探测闭包 → generic（静态识别调用方口径）

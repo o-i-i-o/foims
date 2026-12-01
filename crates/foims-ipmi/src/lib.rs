@@ -22,6 +22,6 @@ pub use collect::{IpmiReading, SensorValue, collect};
 pub use core::{
     DecryptedIpmiCredentials, DeviceForIpmi, DeviceIdInfo, IPMI_AUTH_SHA1, IPMI_AUTH_SHA256,
     IPMI_LAN_PORT, IpmiConfigError, IpmiErrorExt, IpmiParams, format_ipmi_error,
-    get_device_ip_address, get_device_ipmi_config, open_session, test_ipmi, truncate_ipmi_text,
+    get_device_ipmi_config, open_session, test_ipmi, truncate_ipmi_text,
 };
 pub use live::IpmiLiveSnapshot;

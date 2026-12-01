@@ -29,8 +29,9 @@ pub fn to_bytes(raw: u64, unit: Option<Unit>, precision: Option<i32>) -> u64 {
 }
 
 /// 温度列换算：raw × multiplier / divisor → 单位 → 摄氏度。
-/// 0 与负温为合法读数；仅剔除 >200℃ 与哨兵值（-127℃ 为不可用占位，
-/// raw=-1000000000 为 ENTITY-SENSOR 哨兵；口径参考 LibreNMS EntitySensorMib）。
+/// 0 与负温为合法读数；剔除 >200℃、< -273.15℃（绝对零度以下）与哨兵值
+///（-127℃ 为不可用占位，raw=-1000000000 为 ENTITY-SENSOR 哨兵；
+/// 口径参考 LibreNMS EntitySensorMib）。
 pub fn to_celsius(raw: f64, unit: Option<Unit>, divisor: u64, multiplier: u64) -> Option<f64> {
     if divisor == 0 || raw == -1_000_000_000.0 {
         return None;
@@ -42,7 +43,8 @@ pub fn to_celsius(raw: f64, unit: Option<Unit>, divisor: u64, multiplier: u64) -
         Some(Unit::Micro) => scaled / 1_000_000.0,
         Some(Unit::Fahrenheit) => (scaled - 32.0) * 5.0 / 9.0,
     };
-    (celsius.is_finite() && celsius <= 200.0 && celsius != -127.0).then_some(celsius)
+    (celsius.is_finite() && (-273.15..=200.0).contains(&celsius) && celsius != -127.0)
+        .then_some(celsius)
 }
 
 /// 传感器值换算：unit 口径归一（温度类换算到摄氏度，其余原值透传）。
@@ -88,14 +90,6 @@ pub fn map_state(states: &std::collections::BTreeMap<i64, String>, raw: i64) -> 
     states.get(&raw).cloned().unwrap_or_else(|| raw.to_string())
 }
 
-/// 数值提取：i32（温度可能为负）优先，其次 u64。
-pub fn numeric(value: &Value) -> Option<f64> {
-    value
-        .as_i32()
-        .map(f64::from)
-        .or_else(|| value.as_u64().map(|v| v as f64))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +121,7 @@ mod tests {
         assert_eq!(to_celsius(0.0, None, 1, 1), Some(0.0));
         assert_eq!(to_celsius(-5.0, None, 1, 1), Some(-5.0));
         assert_eq!(to_celsius(500.0, None, 1, 1), None);
+        assert_eq!(to_celsius(-300.0, None, 1, 1), None, "绝对零度以下不合法");
         assert_eq!(to_celsius(-127.0, None, 1, 1), None, "-127 不可用占位");
         assert_eq!(
             to_celsius(-1_000_000_000.0, None, 1, 1),

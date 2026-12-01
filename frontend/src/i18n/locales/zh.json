@@ -2318,7 +2318,8 @@
         "ports_retrieved": "获取交换机端口信息成功",
         "switch_ports_fetch_failed": "获取交换机端口信息失败: {{error}}",
         "test_failed": "SNMP连接测试失败: {{error}}",
-        "test_success": "SNMP连接测试成功"
+        "test_success": "SNMP连接测试成功",
+        "test_success_no_descr": "SNMP连接测试成功，但设备未提供 sysDescr"
       },
       "type_invalid": "设备类型必须是以下之一: {{types}}",
       "updated": "设备更新成功",

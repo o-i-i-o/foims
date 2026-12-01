@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::LazyLock;
 
+use async_snmp::Oid;
+
 use super::model::{
     self, ALL_FAMILIES, BuildError, Candidate, CollectMode, Family, OsProfile, Pick, ProfileKind,
     ProfilesFile,
@@ -23,7 +25,7 @@ use super::profiles::FILES;
 const PROFILE_DIRS: [&str; 2] = ["/etc/foims/snmp-profiles.d", "./snmp-profiles.d"];
 
 /// generic 为保留 id：常驻兜底 profile，现场文件不得覆盖/停用（§5.5）。
-const GENERIC_ID: &str = "generic";
+pub const GENERIC_ID: &str = "generic";
 
 /// 单 profile 候选数上限（超过告警，§6.4）。
 const MAX_CANDIDATES_PER_PROFILE: usize = 16;
@@ -56,12 +58,6 @@ impl ResolvedCollectPlan {
     }
 }
 
-/// 空计划：仅用于注册表不变量破坏时的降级（避免运行期 panic）。
-fn empty_plan() -> &'static ResolvedCollectPlan {
-    static EMPTY: LazyLock<ResolvedCollectPlan> = LazyLock::new(ResolvedCollectPlan::default);
-    &EMPTY
-}
-
 // ───────────────────────── 注册表 ─────────────────────────
 
 /// 冻结的全量注册表：profiles 顺序 = 描述通道识别优先级
@@ -72,7 +68,7 @@ pub struct Registry {
     plans: HashMap<String, ResolvedCollectPlan>,
     generic_index: usize,
     /// 全部探测 OID（去重，识别预取用）。
-    probe_oids: Vec<String>,
+    probe_oids: Vec<Oid>,
 }
 
 /// 进程级注册表（启动期一次性加载、只读冻结）。
@@ -93,21 +89,19 @@ impl Registry {
     }
 
     /// profile 对应的解析后采集计划（未登记 id 返回 None）。
+    #[cfg(test)]
     pub fn plan(&self, id: &str) -> Option<&ResolvedCollectPlan> {
         self.plans.get(id)
     }
 
-    /// 识别结果对应的采集计划：正常情况必命中；id 未登记属注册表不变量破坏，
-    /// 记错误日志后回退 generic/空计划，避免运行期 panic（§P3-4）。
+    /// 识别结果对应的采集计划：加载期已为每条 profile（含 generic）建链，
+    /// 未命中属注册表不变量破坏，记错误后直接回退 generic 计划。
     pub fn plan_or_generic(&self, id: &str) -> &ResolvedCollectPlan {
         if let Some(plan) = self.plans.get(id) {
             return plan;
         }
         tracing::error!("SNMP profile {id} 采集计划缺失（注册表不变量破坏），回退 generic 计划");
-        match self.plans.get(self.generic().id.as_str()) {
-            Some(plan) => plan,
-            None => empty_plan(),
-        }
+        &self.plans[self.generic().id.as_str()]
     }
 
     /// 全部 profile（描述通道顺序）。
@@ -116,7 +110,7 @@ impl Registry {
     }
 
     /// 全部探测 OID（去重；识别层预取 GET 用）。
-    pub fn probe_oids(&self) -> &[String] {
+    pub fn probe_oids(&self) -> &[Oid] {
         &self.probe_oids
     }
 
@@ -408,7 +402,7 @@ fn resolve_profile(profile: &OsProfile, groups: &HashMap<&str, &OsProfile>) -> R
 }
 
 /// 收集全部探测 OID（去重，保序）。
-fn collect_probe_oids(profiles: &[OsProfile]) -> Vec<String> {
+fn collect_probe_oids(profiles: &[OsProfile]) -> Vec<Oid> {
     let mut oids = Vec::new();
     for profile in profiles {
         let Some(matcher) = &profile.matcher else {
@@ -686,7 +680,7 @@ custom = "not_registered_fn"
         let reg = registry();
         let oids = reg.probe_oids();
         assert!(!oids.is_empty(), "存量导入含 31 条探测检查");
-        let unique: std::collections::HashSet<&String> = oids.iter().collect();
+        let unique: std::collections::HashSet<_> = oids.iter().collect();
         assert_eq!(unique.len(), oids.len(), "探测 OID 应去重");
     }
 }

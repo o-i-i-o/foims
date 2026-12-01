@@ -18,7 +18,7 @@ use async_snmp::{Oid, Value, VarBind};
 
 use crate::core::SnmpReader;
 use crate::vendor::PlatformCaps;
-use crate::vendor::model::{Candidate, Family, Pick, SensorKind};
+use crate::vendor::model::{Candidate, Column, Family, Pick, SensorKind};
 use crate::vendor::registry::ResolvedCollectPlan;
 
 pub mod cpu;
@@ -188,7 +188,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             candidate,
             selection,
             prev_cpu: self.prev_cpu,
-            cache: Some(self.cache),
+            cache: self.cache,
         }
     }
 
@@ -377,6 +377,11 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     ) -> bool {
         match failure {
             CandidateFailure::Error(msg) => {
+                if was_cached {
+                    // 定向采样失败说明缓存行索引已失效（行被删/v1 noSuchName），
+                    // 丢弃缓存以便下轮重新发现，避免该族永久卡在失效索引上
+                    self.cache.drop_family(family);
+                }
                 tracing::warn!(
                     "SNMP 采集 {} 候选 {idx} 失败（{msg}），本族中止",
                     family.key()
@@ -401,11 +406,10 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     }
 }
 
-/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First；Sum 仅对可加读数有意义，
-/// CPU/温度族退化按 Max）。
+/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First）。
 fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     match pick {
-        Pick::Max | Pick::Sum => rows
+        Pick::Max => rows
             .into_iter()
             .max_by(|a, b| score(a).total_cmp(&score(b)))
             .into_iter()
@@ -445,21 +449,17 @@ pub(super) struct ExecArgs<'r, 'c, R: SnmpReader> {
     /// 上一轮 UCD 计数器（counters 候选用）
     pub prev_cpu: Option<&'r cpu::CpuCounters>,
     /// 缓存句柄（counters 候选写回新计数器）
-    pub cache: Option<&'r IndexCache>,
+    pub cache: &'r IndexCache,
 }
 
 /// 响应值过滤：异常值（noSuchObject/noSuchInstance 等）视为无数据。
 pub(super) fn varbind_value(vb: &VarBind) -> Option<Value> {
-    match &vb.value {
-        Value::NoSuchObject | Value::NoSuchInstance => None,
-        value if value.is_exception() => None,
-        _ => Some(vb.value.clone()),
-    }
+    (!vb.value.is_exception()).then(|| vb.value.clone())
 }
 
 /// 响应值文本（探测比对 / 行名 / 状态映射用）。
-pub(super) fn varbind_text(vb: &VarBind) -> Option<String> {
-    match &vb.value {
+pub(super) fn varbind_text(value: &Value) -> Option<String> {
+    match value {
         Value::OctetString(s) => Some(String::from_utf8_lossy(s).trim().to_string()),
         Value::Integer(i) => Some(i.to_string()),
         Value::Counter32(v) | Value::Gauge32(v) | Value::UInteger32(v) | Value::TimeTicks(v) => {
@@ -487,10 +487,28 @@ pub(super) fn numeric_u64(value: &Value) -> Option<u64> {
 
 // ───────────────────────── 共享 IO 原语 ─────────────────────────
 
-/// 单弧索引 walk：base 为列基 OID，返回「索引 → 响应值」。
+/// 单弧索引 walk（容错版）：walk 失败记告警并返回空映射，供辅助列使用
+/// （辅助列缺失只降级对应字段，不中止候选）。
 pub(super) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
+    match walk_single_arc_checked(reader, base).await {
+        Ok(rows) => rows,
+        Err(CandidateFailure::Error(e)) => {
+            tracing::warn!("SNMP walk 失败，按空结果处理: oid={base}, error={e}");
+            BTreeMap::new()
+        }
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// 单弧索引 walk（校验版）：walk 失败返回 [`CandidateFailure::Error`]，
+/// 供主值列使用——区分「空表」与「采集失败」，避免截断/失败被当作空集。
+pub(super) async fn walk_single_arc_checked<R: SnmpReader>(
+    reader: &R,
+    base: &Oid,
+) -> Result<BTreeMap<u32, Value>, CandidateFailure> {
+    let varbinds = reader.walk(base).await.map_err(CandidateFailure::Error)?;
     let mut rows = BTreeMap::new();
-    for vb in reader.walk(base).await {
+    for vb in varbinds {
         let Some(value) = varbind_value(&vb) else {
             continue;
         };
@@ -499,7 +517,7 @@ pub(super) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BT
         };
         rows.insert(index, value);
     }
-    rows
+    Ok(rows)
 }
 
 /// 标量 GET（OID 已含实例后缀）。
@@ -552,6 +570,73 @@ pub(super) async fn get_rows<R: SnmpReader>(
         }
     }
     Ok(out)
+}
+
+/// 值列执行骨架：定向 GET 缓存行 → 全量 walk / 标量 GET，产出读数。
+///
+/// cpu / temp / sensors 共用同一骨架，`to_reading` 只负责列语义变换
+///（百分比/摄氏度/传感器换算）。skip 过滤按值文本维度（值列无行名）。
+pub(super) async fn exec_value_column<R, T, F>(
+    args: ExecArgs<'_, '_, R>,
+    col: &Column,
+    to_reading: F,
+) -> ExecOutput<T>
+where
+    R: SnmpReader,
+    F: Fn(u32, Value) -> Option<T>,
+{
+    // 定向采样：缓存行索引 GET（行名不重采）
+    if let Some(selection) = args.selection {
+        let values = get_rows(
+            args.reader,
+            std::slice::from_ref(&col.oid),
+            selection.rows.keys().copied(),
+        )
+        .await?;
+        let readings: Vec<_> = values
+            .into_iter()
+            .filter_map(|((_, index), value)| to_reading(index, value))
+            .collect();
+        if readings.is_empty() {
+            return Err(CandidateFailure::Empty);
+        }
+        return Ok((readings, None));
+    }
+
+    if col.indexed {
+        let rows = walk_single_arc_checked(args.reader, &col.oid).await?;
+        if rows.is_empty() {
+            return Err(CandidateFailure::Empty);
+        }
+        let mut readings = Vec::new();
+        let mut cached = SelectionRows::new();
+        for (index, value) in rows {
+            // skip 过滤（value 维度，值列无行名）
+            if transform::skip_hit(
+                &args.candidate.skip,
+                None,
+                Some(value.to_string()).as_deref(),
+            ) {
+                continue;
+            }
+            cached.insert(index, RowMeta::Plain);
+            if let Some(reading) = to_reading(index, value) {
+                readings.push(reading);
+            }
+        }
+        if readings.is_empty() {
+            return Err(CandidateFailure::Invalid);
+        }
+        Ok((readings, Some(cached)))
+    } else {
+        let Some(value) = get_one(args.reader, &col.oid).await else {
+            return Err(CandidateFailure::Unsupported);
+        };
+        let Some(reading) = to_reading(0, value) else {
+            return Err(CandidateFailure::Invalid);
+        };
+        Ok((vec![reading], None))
+    }
 }
 
 #[cfg(test)]

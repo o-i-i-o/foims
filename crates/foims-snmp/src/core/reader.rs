@@ -19,8 +19,9 @@ use crate::live::MAX_OIDS_PER_REQUEST;
 pub trait SnmpReader {
     /// 多 OID 精确 GET：请求/响应等长有序，任一 OID 失败即整体 Err。
     fn get_many(&self, oids: &[Oid]) -> impl Future<Output = Result<Vec<VarBind>, String>> + Send;
-    /// walk 子树：返回 base 子树内全部 varbind，空子树返回空集。
-    fn walk(&self, base: &Oid) -> impl Future<Output = Vec<VarBind>> + Send;
+    /// walk 子树：返回 base 子树内全部 varbind；空子树返回空集，底层失败
+    ///（超时/网络/协议/截断）返回 Err，供调用方区分「无数据」与「采集失败」。
+    fn walk(&self, base: &Oid) -> impl Future<Output = Result<Vec<VarBind>, String>> + Send;
 }
 
 impl SnmpReader for Client<UdpHandle> {
@@ -31,8 +32,10 @@ impl SnmpReader for Client<UdpHandle> {
             .map_err(|e| format_snmp_error(e).log_string())
     }
 
-    async fn walk(&self, base: &Oid) -> Vec<VarBind> {
-        crate::collect::topology::traffic::walk_all(self, base.clone()).await
+    async fn walk(&self, base: &Oid) -> Result<Vec<VarBind>, String> {
+        crate::collect::walk::walk_varbinds(self, base)
+            .await
+            .map_err(|e| e.log_detail())
     }
 }
 
@@ -62,12 +65,12 @@ pub async fn get_many_tolerant<R: SnmpReader>(reader: &R, oids: &[Oid]) -> Vec<V
     out
 }
 
-/// 预取识别探测 OID 值（分块容忍 GET，响应文本化 → OID 串键表）。
+/// 预取识别探测 OID 值（分块容忍 GET，响应文本化 → OID 键表）。
 ///
 /// 探测通道（§5.4）的 GET 执行在采集层完成：静态证据全未命中时由调用方
 /// 取 [`crate::vendor::registry().probe_oids()`] 预取后注入 `identify()`。
 /// 实时探测（live/profile.rs）与趋势轮询共用本函数。
-pub async fn probe_oid_values<R: SnmpReader>(reader: &R, oids: &[Oid]) -> HashMap<String, String> {
+pub async fn probe_oid_values<R: SnmpReader>(reader: &R, oids: &[Oid]) -> HashMap<Oid, String> {
     let mut out = HashMap::new();
     for chunk in oids.chunks(MAX_OIDS_PER_REQUEST) {
         for vb in get_many_tolerant(reader, chunk).await {
@@ -81,7 +84,7 @@ pub async fn probe_oid_values<R: SnmpReader>(reader: &R, oids: &[Oid]) -> HashMa
                 Value::Counter64(v) => v.to_string(),
                 _ => continue,
             };
-            out.insert(vb.oid.to_string(), text);
+            out.insert(vb.oid, text);
         }
     }
     out

@@ -10,15 +10,20 @@ use tracing::debug;
 use foims_common::log_warn;
 use foims_models::ArpEntry;
 
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, format_snmp_error, snmp_target,
-    wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text, format_snmp_error, wrap_snmp_error};
 use crate::events::ObsEvent;
 
 fn parse_vlan_from_interface(iface: &str) -> Option<i32> {
     let iface_lower = iface.to_lowercase();
-    let prefixes = ["vlan-interface", "vlan", "ve", "bvi", "irb", "svi"];
+    let prefixes = [
+        "vlan-interface",
+        "vlanif",
+        "vlan",
+        "ve",
+        "bvi",
+        "irb",
+        "svi",
+    ];
     for prefix in prefixes {
         if let Some(rest) = iface_lower.strip_prefix(prefix)
             && let Ok(vlan) = rest.parse::<i32>()
@@ -30,7 +35,7 @@ fn parse_vlan_from_interface(iface: &str) -> Option<i32> {
 }
 
 async fn walk_if_name_map(client: &Client) -> HashMap<u32, String> {
-    let if_name_oid = oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1);
+    let if_name_oid = crate::core::oids::if_name();
     let mut map = HashMap::new();
 
     let mut walk = match client.walk(if_name_oid) {
@@ -68,8 +73,44 @@ async fn walk_if_name_map(client: &Client) -> HashMap<u32, String> {
     map
 }
 
+/// Q-BRIDGE dot1qVlanFdbId（1.3.6.1.2.1.17.7.1.4.2.1.3）：
+/// 返回 FdbId → VLAN id。dot1qTpFdbPort 的首索引是 FdbId 而非 VLAN id，
+/// 多数实现两者恰好相等但无规范保证，须经本表映射。
+async fn walk_vlan_fdb_map(client: &Client) -> HashMap<u32, i32> {
+    let oid = crate::core::oids::dot1q_vlan_fdb_id();
+    let mut map = HashMap::new();
+    let mut walk = match client.walk(oid) {
+        Ok(walk) => walk,
+        Err(e) => {
+            log_warn!(
+                "log.device.snmp.vlan_walk_failed",
+                error = format_snmp_error(e).log_string()
+            );
+            return map;
+        }
+    };
+    while let Some(result) = walk.next().await {
+        let Ok(vb) = result else { continue };
+        if vb.value.is_exception() {
+            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
+                break;
+            }
+            continue;
+        }
+        let Some(&vlan_id) = vb.oid.arcs().last() else {
+            continue;
+        };
+        let Some(fdb_id) = vb.value.as_u32() else {
+            continue;
+        };
+        map.insert(fdb_id, vlan_id as i32);
+    }
+    map
+}
+
 async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
-    let dot1q_tp_fdb_port_oid = oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2);
+    let dot1q_tp_fdb_port_oid = crate::core::oids::dot1q_tp_fdb_port();
+    let fdb_to_vlan = walk_vlan_fdb_map(client).await;
     let mut map = HashMap::new();
 
     let mut walk = match client.walk(dot1q_tp_fdb_port_oid) {
@@ -102,13 +143,15 @@ async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
         let n = oid_parts.len();
         // 最小合法实例：13 前缀弧 + 1 VLAN 弧 + 6 MAC 弧 = 20
         if n >= 20 {
-            let vlan_id = oid_parts[13] as i32;
+            let fdb_id = oid_parts[13];
+            let vlan_id = fdb_to_vlan.get(&fdb_id).copied().unwrap_or(fdb_id as i32);
             let mac_parts = &oid_parts[n - 6..];
             let mac = format!(
                 "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
                 mac_parts[0], mac_parts[1], mac_parts[2], mac_parts[3], mac_parts[4], mac_parts[5]
             );
-            map.insert(mac, vlan_id);
+            // 同 MAC 多 VLAN 时保留首次观测，避免后写覆盖造成归属漂移
+            map.entry(mac).or_insert(vlan_id);
         }
     }
 
@@ -145,10 +188,9 @@ fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
             addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]
         ),
         16 => {
-            let parts: Vec<String> = (0..8)
-                .map(|i| format!("{:02x}{:02x}", addr_bytes[i * 2], addr_bytes[i * 2 + 1]))
-                .collect();
-            simplify_ipv6(&parts.join(":"))
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&addr_bytes);
+            std::net::Ipv6Addr::from(octets).to_string()
         }
         _ => return None,
     };
@@ -160,19 +202,8 @@ fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
 ///
 /// 任一 walk 迭代出错即整体失败（区别于 [`walk_if_name_map`] 等辅助表的
 /// 缺失降级），避免半张 ARP 表被当成完整快照参与差异比对。
-pub async fn get_arp_table_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<ArpEntry>, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = std::time::Duration::from_secs(params.timeout_secs);
-
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>, SnmpError> {
+    let client = crate::core::open_session(params).await?;
 
     let if_name_map = walk_if_name_map(&client).await;
     let vlan_map = walk_vlan_map(&client).await;
@@ -222,11 +253,11 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<Arp
                     && seen_pairs.insert((ip_addr.clone(), mac_addr.clone()))
                 {
                     let interface = if_name_map.get(&if_index).cloned();
-                    let vlan_id = vlan_map.get(&mac_addr).copied().or_else(|| {
-                        interface
-                            .as_ref()
-                            .and_then(|i| parse_vlan_from_interface(i))
-                    });
+                    // 接口名中的 VLAN 信息（Vlanif10 等）比 FDB 表归属更可靠，优先采用
+                    let vlan_id = interface
+                        .as_ref()
+                        .and_then(|i| parse_vlan_from_interface(i))
+                        .or_else(|| vlan_map.get(&mac_addr).copied());
                     entries.push(ArpEntry {
                         ip_address: ip_addr,
                         mac_address: mac_addr,
@@ -270,11 +301,10 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<Arp
                 && seen_pairs.insert((ip_addr.clone(), mac_addr.clone()))
             {
                 let interface = if_name_map.get(&if_index).cloned();
-                let vlan_id = vlan_map.get(&mac_addr).copied().or_else(|| {
-                    interface
-                        .as_ref()
-                        .and_then(|i| parse_vlan_from_interface(i))
-                });
+                let vlan_id = interface
+                    .as_ref()
+                    .and_then(|i| parse_vlan_from_interface(i))
+                    .or_else(|| vlan_map.get(&mac_addr).copied());
                 entries.push(ArpEntry {
                     ip_address: ip_addr,
                     mac_address: mac_addr,
@@ -289,17 +319,11 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParamsLegacy) -> Result<Vec<Arp
     Ok(entries)
 }
 
-fn simplify_ipv6(ip: &str) -> String {
-    ip.parse::<std::net::Ipv6Addr>()
-        .map(|addr| addr.to_string())
-        .unwrap_or_else(|_| ip.to_string())
-}
-
 /// 比对上一轮与本轮 ARP/FDB 条目，产出新增/移除/冲突/未知设备观测事件（纯函数）。
 ///
 /// - `old`：设备现有 snmp_arp_entries 行（`(ip_host, mac)` 列表）；
 /// - `new`：本轮 SNMP 采集条目；
-/// - `known_macs`：已登记设备网口 MAC（[`crate::core::normalize_mac`] 归一集，
+/// - `known_macs`：已登记设备网口 MAC（[`foims_common::net::normalize_mac`] 归一集，
 ///   MAC 为物理实体、IP 为虚拟实体：未知与否按 MAC 判定，不看不登记的 IP）；
 /// - `baseline`：设备此前无任何条目（首轮同步）为 true——仅逐条落 `arp_added`
 ///   （severity=info），不发未知设备/冲突事件，避免首次全量同步造成通知风暴。
@@ -329,7 +353,10 @@ pub fn diff_arp_entries(
         return events;
     }
 
-    let old_ips: HashSet<&str> = old.iter().map(|(ip, _)| ip.as_str()).collect();
+    let old_by_ip: HashMap<&str, &str> = old
+        .iter()
+        .map(|(ip, mac)| (ip.as_str(), mac.as_str()))
+        .collect();
     let new_ips: HashSet<&str> = new.iter().map(|e| e.ip_address.as_str()).collect();
 
     // 应管尽管：未登记设备接入才报未知，已登记 MAC 的漂移 IP 归 arp_added，
@@ -337,12 +364,17 @@ pub fn diff_arp_entries(
     // 同一新增 MAC 多 IP 时仅按首个条目产出一条事件，避免风暴（冲突另有专门事件）
     let mut handled_new_macs: HashSet<&str> = HashSet::new();
     for entry in new {
-        if old_ips.contains(entry.ip_address.as_str())
-            || !handled_new_macs.insert(entry.mac_address.as_str())
-        {
+        // 已登记 IP 换 MAC（接管）同样需要判定：MAC 未变才视为无变化
+        let mac_changed = old_by_ip
+            .get(entry.ip_address.as_str())
+            .is_none_or(|old_mac| {
+                foims_common::net::normalize_mac(old_mac)
+                    != foims_common::net::normalize_mac(&entry.mac_address)
+            });
+        if !mac_changed || !handled_new_macs.insert(entry.mac_address.as_str()) {
             continue;
         }
-        if known_macs.contains(&crate::core::normalize_mac(&entry.mac_address)) {
+        if known_macs.contains(&foims_common::net::normalize_mac(&entry.mac_address)) {
             events.push(ObsEvent::new(
                 SNMP_EVENT_ARP_ADDED,
                 entry.interface.clone(),
@@ -479,7 +511,7 @@ mod tests {
         ];
         let known: HashSet<String> = ["AA:01", "AA:02"]
             .iter()
-            .map(|s| crate::core::normalize_mac(s))
+            .map(|s| foims_common::net::normalize_mac(s))
             .collect();
         let events = diff_arp_entries(&old, &new, &known, false);
         let types: Vec<&str> = events.iter().map(|e| e.event_type).collect();
@@ -503,7 +535,9 @@ mod tests {
             arp_entry("10.0.0.1", "AA:01"),
             arp_entry("10.0.0.2", "AA:01"),
         ];
-        let known: HashSet<String> = [crate::core::normalize_mac("AA:01")].into_iter().collect();
+        let known: HashSet<String> = [foims_common::net::normalize_mac("AA:01")]
+            .into_iter()
+            .collect();
         let events = diff_arp_entries(&old, &new, &known, false);
         assert!(
             events.iter().all(|e| e.event_type != "unknown_device"),
@@ -524,7 +558,9 @@ mod tests {
             arp_entry("10.0.0.1", "AA:01"),
             arp_entry("10.0.0.1", "BB:02"),
         ];
-        let known: HashSet<String> = [crate::core::normalize_mac("AA:01")].into_iter().collect();
+        let known: HashSet<String> = [foims_common::net::normalize_mac("AA:01")]
+            .into_iter()
+            .collect();
         let events = diff_arp_entries(&old, &new, &known, false);
         assert!(
             events

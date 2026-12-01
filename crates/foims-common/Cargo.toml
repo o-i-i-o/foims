@@ -46,6 +46,9 @@ config = { workspace = true }
 # 数据库连接池管理
 arc-swap = { workspace = true }
 
+# 设备探测 IP 查询（跨域共用）
+uuid = { workspace = true }
+
 # 限流并发表
 dashmap = { workspace = true }
 
