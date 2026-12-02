@@ -23,7 +23,7 @@ pub fn record_if_unknown(
     sys_object_id: Option<&Oid>,
     sys_descr: Option<&str>,
 ) {
-    if identity.profile.id != "generic" {
+    if identity.profile.id != crate::vendor::registry::GENERIC_ID {
         return;
     }
     let object_id = sys_object_id.map_or(String::new(), |o| o.to_string());

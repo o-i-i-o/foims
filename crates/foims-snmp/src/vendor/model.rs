@@ -37,7 +37,6 @@ pub enum Pick {
     #[default]
     Max,
     First,
-    Sum,
 }
 
 /// 识别匹配器（kind=Group 恒为 None）。
@@ -56,9 +55,11 @@ pub struct Matcher {
 /// 单条探测检查：GET `oid` 后按 `op` 比对响应值与 `value`。
 #[derive(Debug, Clone)]
 pub struct Probe {
-    pub oid: String,
+    pub oid: Oid,
     pub op: ProbeOp,
     pub value: String,
+    /// `op=regex` 时启动期编译好的正则（解析期即校验，坏正则启动失败）。
+    pub regex: Option<Regex>,
 }
 
 /// 探测/行过滤比对方式（LibreNMS snmpget 语义）。
@@ -165,6 +166,21 @@ pub const ALL_FAMILIES: [Family; 6] = [
 ];
 
 impl Family {
+    /// 在 [`ALL_FAMILIES`] 中的下标。
+    ///
+    /// 与枚举判别式解耦的显式映射：`ResolvedCollectPlan` 按此下标存族，
+    /// 新增变体时编译器会强制补全分支，不再靠运行期线性查找 + 静默兜底。
+    pub const fn index(self) -> usize {
+        match self {
+            Family::Cpu => 0,
+            Family::Mem => 1,
+            Family::Temp => 2,
+            Family::Storage => 3,
+            Family::Sensors => 4,
+            Family::Device => 5,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Family::Cpu => "cpu",
@@ -661,7 +677,7 @@ fn parse_oid(context: &str, path: &str, s: &str) -> BuildResult<Oid> {
 }
 
 fn parse_probe(context: &str, path: &str, p: ProbeToml) -> BuildResult<Probe> {
-    parse_oid(context, &format!("{path}.oid"), &p.oid)?;
+    let oid = parse_oid(context, &format!("{path}.oid"), &p.oid)?;
     let op = match p.op.as_deref() {
         None => ProbeOp::Exists,
         Some(s) => ProbeOp::parse(s).ok_or_else(|| {
@@ -676,10 +692,23 @@ fn parse_probe(context: &str, path: &str, p: ProbeToml) -> BuildResult<Probe> {
             "该 op 需要 value",
         ));
     }
+    // 正则启动期编译：写错即构建失败，避免运行期每轮重编译且静默不命中
+    let regex = if op == ProbeOp::Regex {
+        Some(Regex::new(&value).map_err(|e| {
+            BuildError::new(
+                context,
+                &format!("{path}.value"),
+                format!("探测正则编译失败: {e}"),
+            )
+        })?)
+    } else {
+        None
+    };
     Ok(Probe {
-        oid: p.oid,
+        oid,
         op,
         value,
+        regex,
     })
 }
 
@@ -781,6 +810,23 @@ fn take_role(
     }
 }
 
+/// 取必需角色列：缺失即构建失败，返回非 Option 值。
+fn take_required_role(
+    context: &str,
+    fields: &mut Vec<(String, Column)>,
+    role: &str,
+    path: &str,
+) -> BuildResult<Column> {
+    match fields.iter().position(|(r, _)| r == role) {
+        Some(i) => Ok(fields.remove(i).1),
+        None => Err(BuildError::new(
+            context,
+            path,
+            format!("缺少 role={role} 列"),
+        )),
+    }
+}
+
 pub(super) fn build_candidate(
     context: &str,
     family: Family,
@@ -870,18 +916,18 @@ pub(super) fn build_candidate(
             }
             Some("entity") => {
                 let mut fields = build_fields(context, &path, c.field)?;
-                let usage = take_role(context, &mut fields, "usage", &path, true)?;
+                let usage = take_required_role(context, &mut fields, "usage", &path)?;
                 CandidateKind::Entity(EntityFields {
-                    usage: usage.unwrap_or_else(placeholder_column),
+                    usage,
                     size_mega: take_role(context, &mut fields, "size_mega", &path, false)?,
                     size_bytes: take_role(context, &mut fields, "size_bytes", &path, false)?,
                 })
             }
             Some("percent") => {
                 let mut fields = build_fields(context, &path, c.field)?;
-                let percent = take_role(context, &mut fields, "percent", &path, true)?;
+                let percent = take_required_role(context, &mut fields, "percent", &path)?;
                 CandidateKind::Percent(PercentFields {
-                    percent: percent.unwrap_or_else(placeholder_column),
+                    percent,
                     total: take_role(context, &mut fields, "total", &path, false)?,
                 })
             }
@@ -965,20 +1011,6 @@ pub(super) fn build_candidate(
     })
 }
 
-/// take_role(required=true) 失败已提前返回错误后的占位列（不会被使用）；
-/// 不用 unreachable!（clippy 禁用），空 Oid 无副作用。
-fn placeholder_column() -> Column {
-    Column {
-        oid: Oid::new([0]),
-        indexed: false,
-        value: None,
-        unit: None,
-        precision: None,
-        divisor: 1,
-        multiplier: 1,
-    }
-}
-
 pub(super) fn build_family(
     context: &str,
     family: Family,
@@ -1001,7 +1033,6 @@ pub(super) fn build_family(
         None => Pick::Max,
         Some("max") => Pick::Max,
         Some("first") => Pick::First,
-        Some("sum") => Pick::Sum,
         Some(other) => {
             return Err(BuildError::new(
                 context,
@@ -1076,6 +1107,15 @@ pub(super) fn build_profile(context: &str, p: ProfileToml) -> BuildResult<OsProf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Family::index 必须与 ALL_FAMILIES 的声明顺序一致：ResolvedCollectPlan
+    /// 按 index() 存取族，两者漂移会导致族数据错位（曾用运行期线性查找兜底）。
+    #[test]
+    fn family_index_与_all_families_对齐() {
+        for (idx, family) in ALL_FAMILIES.iter().enumerate() {
+            assert_eq!(family.index(), idx);
+        }
+    }
 
     #[test]
     fn schema_列候选解析() {

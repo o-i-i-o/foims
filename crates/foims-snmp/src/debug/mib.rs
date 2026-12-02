@@ -166,13 +166,20 @@ pub fn lookup(query: &str) -> Vec<MibEntry> {
 
 /// 反查：给定 OID 文本（可带前导点），命中表项则返回符号名，否则空串。
 ///
-/// 供 SNMP GET/WALK 结果标注符号名（点分精确匹配）。
+/// 供 SNMP GET/WALK 结果标注符号名：响应 OID 必带实例后缀（`.0`、`.idx`），
+/// 故按最长前缀匹配（整弧边界），未命中返回空串。
 #[must_use]
 pub fn name_of(oid: &str) -> String {
     let stripped = oid.trim().trim_start_matches('.');
     MIB_TABLE
         .iter()
-        .find(|(table_oid, _, _)| *table_oid == stripped)
+        .filter(|(table_oid, _, _)| {
+            stripped == *table_oid
+                || stripped
+                    .strip_prefix(*table_oid)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .max_by_key(|(table_oid, _, _)| table_oid.len())
         .map(|(_, name, _)| (*name).to_string())
         .unwrap_or_default()
 }
@@ -212,6 +219,10 @@ mod tests {
     fn name_of_strips_leading_dot() {
         assert_eq!(name_of(".1.3.6.1.2.1.1.1"), "sysDescr");
         assert_eq!(name_of("1.3.6.1.2.1.1.1"), "sysDescr");
-        assert_eq!(name_of("1.2.3.4.999"), "");
+        // 实例后缀（.0/.idx）按最长前缀匹配到所属对象
+        assert_eq!(name_of("1.3.6.1.2.1.1.1.0"), "sysDescr");
+        // 未知 OID 命中已知祖先（iso），完全无关的根返回空串
+        assert_eq!(name_of("1.2.3.4.999"), "iso");
+        assert_eq!(name_of("2.999.1"), "");
     }
 }

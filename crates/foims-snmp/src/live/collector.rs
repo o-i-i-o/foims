@@ -8,12 +8,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use async_snmp::transport::UdpHandle;
-use async_snmp::{Client, Oid, Value, oid};
+use async_snmp::{Client, ErrorStatus, Oid, Value, Version};
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 
 use super::{
-    DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSnapshot,
+    DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSnapshot, MAX_LIVE_PORTS,
     MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
 use crate::collect::resource::ResourceReader;
@@ -45,8 +45,22 @@ pub struct LiveCollector {
 }
 
 impl LiveCollector {
-    pub fn new(profile: DeviceProfile, monitor_if: Option<&str>) -> Self {
+    pub fn new(mut profile: DeviceProfile, monitor_if: Option<&str>) -> Self {
+        // 先在完整端口清单中解析采集端口，再截断，保证配置端口不会因
+        // ifIndex 排序落在上限之外而被丢弃（否则会静默回落到首端口）
         let target = resolve_target(&profile.ports, monitor_if);
+        if profile.ports.len() > MAX_LIVE_PORTS {
+            profile.ports.truncate(MAX_LIVE_PORTS);
+            if let Some(target) = &target
+                && !profile
+                    .ports
+                    .iter()
+                    .any(|port| port.if_index == target.if_index)
+            {
+                profile.ports.pop();
+                profile.ports.push(target.clone());
+            }
+        }
         Self {
             profile,
             target,
@@ -225,18 +239,18 @@ impl LiveCollector {
         // 端口状态 2×N + 采集端口 2（64 位计数器）+ uptime
         let mut items = Vec::with_capacity(4 + self.profile.ports.len() * 2);
         items.push(ReadItem {
-            oid: oid!(1, 3, 6, 1, 2, 1, 1, 3, 0),
+            oid: crate::core::oids::sys_uptime(),
             kind: ReadKind::Uptime,
         });
         for port in &self.profile.ports {
             let idx = port.if_index;
             if spec.ports {
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 7).child(idx),
+                    oid: crate::core::oids::if_admin_status().child(idx),
                     kind: ReadKind::Admin(idx),
                 });
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 8).child(idx),
+                    oid: crate::core::oids::if_oper_status().child(idx),
                     kind: ReadKind::Oper(idx),
                 });
             }
@@ -245,20 +259,20 @@ impl LiveCollector {
             }
             if self.profile.use_hc {
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6).child(idx),
+                    oid: crate::core::oids::if_hc_in_octets().child(idx),
                     kind: ReadKind::HcIn(idx),
                 });
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10).child(idx),
+                    oid: crate::core::oids::if_hc_out_octets().child(idx),
                     kind: ReadKind::HcOut(idx),
                 });
             } else {
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 10).child(idx),
+                    oid: crate::core::oids::if_in_octets().child(idx),
                     kind: ReadKind::In32(idx),
                 });
                 items.push(ReadItem {
-                    oid: oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 16).child(idx),
+                    oid: crate::core::oids::if_out_octets().child(idx),
                     kind: ReadKind::Out32(idx),
                 });
             }
@@ -280,29 +294,56 @@ async fn fetch(
     let batches = join_all(items.chunks(MAX_OIDS_PER_REQUEST).map(|chunk| {
         let oids: Vec<Oid> = chunk.iter().map(|item| item.oid.clone()).collect();
         let len = oids.len();
-        async move { (len, client.get_many(&oids).await) }
+        async move {
+            match client.get_many(&oids).await {
+                Ok(response) => (len, response.varbinds, false),
+                Err(e) => {
+                    // 仅 SNMPv1 的 noSuchName 需要逐 OID 回退：v1 下块内任一
+                    // OID 缺失会让整包失败，逐条 GET 可保住其余在线数据。
+                    // 其余错误（超时/网络/认证/v2c-v3 协议错误）直接按分块
+                    // 失败计——否则离线设备会退化成 N 次串行单 OID 超时，
+                    // 单轮耗时被放大数十倍，采样节拍与退避判定同时失效。
+                    let v1_no_such_name = client.version() == Version::V1
+                        && matches!(
+                            &*e,
+                            async_snmp::Error::Snmp {
+                                status: ErrorStatus::NoSuchName,
+                                ..
+                            }
+                        );
+                    if !v1_no_such_name {
+                        tracing::debug!(
+                            "SNMP 实时分块 GET 失败（{len} 个 OID）: {}",
+                            crate::core::format_snmp_error(e).log_string()
+                        );
+                        return (len, Vec::new(), true);
+                    }
+                    let mut varbinds = Vec::new();
+                    let mut any_ok = false;
+                    for oid in &oids {
+                        if let Ok(response) = client.get_many(std::slice::from_ref(oid)).await {
+                            any_ok = true;
+                            varbinds.extend(response.varbinds);
+                        }
+                    }
+                    (len, varbinds, !any_ok)
+                }
+            }
+        }
     }))
     .await;
 
     let mut values = HashMap::with_capacity(items.len());
     let mut responded = false;
     let mut failed = 0usize;
-    for (len, result) in batches {
-        match result {
-            Ok(response) => {
-                for vb in response.varbinds {
-                    if !vb.value.is_exception() {
-                        values.insert(vb.oid, vb.value);
-                        responded = true;
-                    }
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                tracing::debug!(
-                    "SNMP 实时分块 GET 失败（{len} 个 OID）: {}",
-                    crate::core::format_snmp_error(e).log_string()
-                );
+    for (_, varbinds, is_failed) in batches {
+        if is_failed {
+            failed += 1;
+        }
+        for vb in varbinds {
+            if !vb.value.is_exception() {
+                values.insert(vb.oid, vb.value);
+                responded = true;
             }
         }
     }

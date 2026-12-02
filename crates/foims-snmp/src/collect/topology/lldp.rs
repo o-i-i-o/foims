@@ -8,9 +8,7 @@ use async_snmp::{Client, VarBind, oid};
 use tracing::debug;
 
 use crate::collect::walk::{WalkError, walk_varbinds};
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, snmp_target, wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 
 /// 收齐单表全部变量：GETBULK 失败降级 GETNEXT 与总预算约束的统一口径见
 /// [`crate::collect::walk`]，此处仅归一错误类型。
@@ -23,16 +21,11 @@ async fn collect_varbinds(
         .map_err(WalkError::into_snmp_error)
 }
 
-/// 对收齐的表变量逐条执行 `process`：迭代错误冒泡。
-fn for_each(
-    varbinds: &[VarBind],
-    mut process: impl FnMut(&VarBind) -> Result<(), SnmpError>,
-) -> Result<(), SnmpError> {
+/// 对收齐的表变量逐条执行 `process`。
+fn for_each(varbinds: &[VarBind], mut process: impl FnMut(&VarBind)) {
     for vb in varbinds {
-        process(vb)?;
+        process(vb);
     }
-
-    Ok(())
 }
 
 /// 采集 LLDP 邻居：逐表 walk ifName、lldpLocPort 与 lldpRemTable，按
@@ -40,31 +33,20 @@ fn for_each(
 ///
 /// 任一表 walk 出错即整体失败；表内缺列只作字段缺失或端口名回退处理。
 pub async fn get_lldp_neighbors_via_snmp(
-    params: &SnmpParamsLegacy,
+    params: &SnmpParams,
 ) -> Result<Vec<foims_models::LldpNeighbor>, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = std::time::Duration::from_secs(params.timeout_secs);
-
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+    let client = crate::core::open_session(params).await?;
 
     debug!("开始获取LLDP邻居信息");
 
     // 五张表互不依赖，同会话并发收齐；处理仍按依赖顺序执行
-    let if_name_oid = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2);
+    let if_descr_oid = crate::core::oids::if_descr();
     let loc_sub_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 2);
     let loc_id_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3);
     let loc_desc_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4);
     let rem_table_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1);
     let (if_name_vbs, loc_sub_vbs, loc_id_vbs, loc_desc_vbs, rem_vbs) = tokio::join!(
-        collect_varbinds(&client, &if_name_oid),
+        collect_varbinds(&client, &if_descr_oid),
         collect_varbinds(&client, &loc_sub_oid),
         collect_varbinds(&client, &loc_id_oid),
         collect_varbinds(&client, &loc_desc_oid),
@@ -91,8 +73,7 @@ pub async fn get_lldp_neighbors_via_snmp(
                 if_name_map.insert(if_index, name);
             }
         }
-        Ok(())
-    })?;
+    });
 
     let mut loc_port_subtype_map: HashMap<String, u8> = HashMap::new();
 
@@ -100,17 +81,11 @@ pub async fn get_lldp_neighbors_via_snmp(
         let oid_parts = vb.oid.arcs();
         if oid_parts.len() >= 12 {
             let port_num = oid_parts[11].to_string();
-            let subtype = if let Some(s) = vb.value.as_u32() {
-                s as u8
-            } else if let Some(bytes) = vb.value.as_bytes() {
-                if bytes.is_empty() { 0 } else { bytes[0] }
-            } else {
-                0
-            };
+            // lldpLocPortIdSubtype 是整型列，非整型即视为缺失
+            let subtype = vb.value.as_u32().map_or(0, |s| s as u8);
             loc_port_subtype_map.insert(port_num, subtype);
         }
-        Ok(())
-    })?;
+    });
 
     let mut port_id_map: HashMap<String, String> = HashMap::new();
 
@@ -120,12 +95,11 @@ pub async fn get_lldp_neighbors_via_snmp(
             let port_num = oid_parts[11].to_string();
             if let Some(port_id) = vb.value.as_bytes() {
                 let subtype = loc_port_subtype_map.get(&port_num).copied().unwrap_or(0);
-                let port_id_str = format_lldp_id(port_id, subtype);
+                let port_id_str = format_port_id(port_id, subtype);
                 port_id_map.insert(port_num, port_id_str);
             }
         }
-        Ok(())
-    })?;
+    });
 
     let mut port_desc_map: HashMap<String, String> = HashMap::new();
 
@@ -145,8 +119,7 @@ pub async fn get_lldp_neighbors_via_snmp(
                 }
             }
         }
-        Ok(())
-    })?;
+    });
 
     let mut neighbor_data: HashMap<(String, String), foims_models::LldpNeighbor> = HashMap::new();
     let mut chassis_subtype_map: HashMap<(String, String), u8> = HashMap::new();
@@ -154,10 +127,18 @@ pub async fn get_lldp_neighbors_via_snmp(
 
     for_each(&rem_vbs, |vb| {
         let oid_parts = vb.oid.arcs();
-        if oid_parts.len() >= 14 {
+        // 索引按 INDEX 子句顺序：timeMark? . localPortNum . remIndex。
+        // 部分设备省略 lldpRemTimeMark，此时实例为 13 弧（无 TimeMark），
+        // 有 TimeMark 为 14 弧；两种形态分别取 local/rem 位置。
+        let (local_pos, rem_pos) = match oid_parts.len() {
+            14.. => (12, 13),
+            13 => (11, 12),
+            _ => return,
+        };
+        {
             let field_type = oid_parts[10];
-            let local_port_num = oid_parts[12].to_string();
-            let rem_index = oid_parts[13].to_string();
+            let local_port_num = oid_parts[local_pos].to_string();
+            let rem_index = oid_parts[rem_pos].to_string();
             let key = (local_port_num.clone(), rem_index);
 
             let entry = neighbor_data.entry(key.clone()).or_insert_with(|| {
@@ -190,7 +171,7 @@ pub async fn get_lldp_neighbors_via_snmp(
                 5 => {
                     if let Some(chassis_id) = vb.value.as_bytes() {
                         let subtype = chassis_subtype_map.get(&key).copied().unwrap_or(0);
-                        let chassis_id_str = format_lldp_id(chassis_id, subtype);
+                        let chassis_id_str = format_chassis_id(chassis_id, subtype);
                         entry.neighbor_chassis_id = Some(chassis_id_str);
                     }
                 }
@@ -206,7 +187,7 @@ pub async fn get_lldp_neighbors_via_snmp(
                 7 => {
                     if let Some(port_id) = vb.value.as_bytes() {
                         let subtype = port_subtype_map.get(&key).copied().unwrap_or(1);
-                        let port_id_str = format_lldp_id(port_id, subtype);
+                        let port_id_str = format_port_id(port_id, subtype);
                         // C6：日志只出格式化结果，避免邻居原始字节（含 MAC）落盘
                         debug!(
                             "邻居端口 {:?} subtype={} formatted={}",
@@ -251,8 +232,7 @@ pub async fn get_lldp_neighbors_via_snmp(
                 _ => {}
             }
         }
-        Ok(())
-    })?;
+    });
 
     let neighbors: Vec<foims_models::LldpNeighbor> = neighbor_data
         .into_values()
@@ -301,23 +281,59 @@ fn is_mac_address(s: &str) -> bool {
         .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// 按 LLDP 子类型渲染端口/机箱 ID：1/2/5/6/7 为文本，3/4 为 MAC，
-/// 其余子类型（含未知 0）按字节可打印性回退为文本或逐字节 MAC。
-fn format_lldp_id(bytes: &[u8], subtype: u8) -> String {
+/// 按 lldpChassisIdSubtype 渲染机箱 ID（IEEE 802.1AB）：
+/// 1 chassisComponent / 2 interfaceAlias / 3 portComponent / 6 interfaceName /
+/// 7 local 为文本；4 为 MAC；5 networkAddress 按首字节地址族渲染。
+fn format_chassis_id(bytes: &[u8], subtype: u8) -> String {
     if bytes.is_empty() {
         return String::new();
     }
+    match subtype {
+        1 | 2 | 3 | 6 | 7 => String::from_utf8_lossy(bytes).to_string(),
+        4 => format_mac_address(bytes),
+        5 => format_network_address(bytes),
+        _ => format_fallback_id(bytes),
+    }
+}
 
+/// 按 lldpPortIdSubtype 渲染端口 ID（IEEE 802.1AB）：
+/// 1 interfaceAlias / 2 portComponent / 5 interfaceName / 6 agentCircuitId /
+/// 7 local 为文本；3 为 MAC；4 networkAddress 按首字节地址族渲染。
+fn format_port_id(bytes: &[u8], subtype: u8) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
     match subtype {
         1 | 2 | 5 | 6 | 7 => String::from_utf8_lossy(bytes).to_string(),
-        3 | 4 => format_mac_address(bytes),
-        _ => {
-            if is_printable_string(bytes) {
-                String::from_utf8_lossy(bytes).to_string()
-            } else {
-                format_mac_address(bytes)
-            }
+        3 => format_mac_address(bytes),
+        4 => format_network_address(bytes),
+        _ => format_fallback_id(bytes),
+    }
+}
+
+/// 未知子类型：可打印按文本，否则逐字节 MAC。
+fn format_fallback_id(bytes: &[u8]) -> String {
+    if is_printable_string(bytes) {
+        String::from_utf8_lossy(bytes).to_string()
+    } else {
+        format_mac_address(bytes)
+    }
+}
+
+/// LLDP networkAddress：首字节为 IANA AddressFamilyNumbers（1=IPv4、2=IPv6），
+/// 其余为地址本体；未知族按逐字节十六进制回退。
+fn format_network_address(bytes: &[u8]) -> String {
+    let Some((family, addr)) = bytes.split_first() else {
+        return String::new();
+    };
+    match (family, addr.len()) {
+        (1, 4) => format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]),
+        (2, 16) => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(addr);
+            std::net::Ipv6Addr::from(octets).to_string()
         }
+        _ => format_mac_address(bytes),
     }
 }
 
@@ -375,12 +391,40 @@ mod tests {
     }
 
     #[test]
-    fn format_lldp_id_按子类型分派() {
-        assert_eq!(format_lldp_id(&[], 1), "");
-        assert_eq!(format_lldp_id(b"Gi0/1", 1), "Gi0/1");
-        assert_eq!(format_lldp_id(&[0x0A, 0x0B], 4), "0A:0B");
-        assert_eq!(format_lldp_id(b"host", 8), "host");
-        assert_eq!(format_lldp_id(&[0x01, 0x02, 0x03], 8), "01:02:03");
+    fn format_chassis_port_id_按各自子类型分派() {
+        // 机箱：3=portComponent 文本、4=MAC、5=networkAddress
+        assert_eq!(format_chassis_id(&[], 4), "");
+        assert_eq!(format_chassis_id(b"chassis-1", 1), "chassis-1");
+        assert_eq!(format_chassis_id(b"Gi0/1", 3), "Gi0/1");
+        assert_eq!(
+            format_chassis_id(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF], 4),
+            "AA:BB:CC:DD:EE:FF"
+        );
+        assert_eq!(
+            format_chassis_id(&[1, 192, 0, 2, 1], 5),
+            "192.0.2.1",
+            "机箱 networkAddress 应渲染为 IPv4 而非乱码"
+        );
+        // 端口：3=MAC、4=networkAddress（旧实现把端口 4 当 MAC）
+        assert_eq!(
+            format_port_id(&[0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F], 3),
+            "0A:0B:0C:0D:0E:0F"
+        );
+        assert_eq!(
+            format_port_id(&[1, 10, 0, 0, 1], 4),
+            "10.0.0.1",
+            "端口 networkAddress 不应渲染成假 MAC"
+        );
+        // 未知子类型按可打印性回退
+        assert_eq!(format_port_id(b"host", 8), "host");
+        assert_eq!(format_port_id(&[0x01, 0x02, 0x03], 8), "01:02:03");
+    }
+
+    #[test]
+    fn format_network_address_ipv6() {
+        let mut bytes = vec![2];
+        bytes.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(format_network_address(&bytes), "::1");
     }
 
     #[test]

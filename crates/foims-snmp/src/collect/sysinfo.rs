@@ -3,15 +3,11 @@
 //! 品牌识别走 [`crate::vendor::identify`]（双证据纯函数，sysObjectID
 //! 企业号 + sysDescr 词边界关键词），本模块只负责取数与调用。
 
-use std::time::Duration;
-
-use async_snmp::{Client, Oid, oid};
+use async_snmp::Oid;
 
 use foims_common::msg;
 
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, snmp_target, wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 use crate::vendor;
 
 /// 经 SNMP 获取的设备识别信息（识别结果推导 + sysName 主机名）。
@@ -29,22 +25,11 @@ pub struct DeviceSnmpInfo {
 ///
 /// sysDescr 缺失即整体失败；sysObjectID/sysName 部分设备不实现，
 /// 异常响应容忍为单证据识别/None。
-pub async fn get_device_info_via_snmp(
-    params: &SnmpParamsLegacy,
-) -> Result<DeviceSnmpInfo, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+pub async fn get_device_info_via_snmp(params: &SnmpParams) -> Result<DeviceSnmpInfo, SnmpError> {
+    let client = crate::core::open_session(params).await?;
 
-    let sys_descr_oid = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
-    let sys_object_id_oid = oid!(1, 3, 6, 1, 2, 1, 1, 2, 0);
+    let sys_descr_oid = crate::core::oids::sys_descr();
+    let sys_object_id_oid = crate::core::oids::sys_object_id();
     // SNMPv1 对任一不存在 OID 返回整包错误：逐 OID 回退，避免 sysObjectID
     // 缺失连带丢掉 sysDescr。
     let response = crate::live::get_many_tolerant(
@@ -72,7 +57,7 @@ pub async fn get_device_info_via_snmp(
     let identity = vendor::identify(object_id.as_ref(), Some(&sys_descr), None);
 
     // sysName（1.3.6.1.2.1.1.5.0）：部分设备不实现，异常响应时容忍为 None
-    let hostname = match client.get(&oid!(1, 3, 6, 1, 2, 1, 1, 5, 0)).await {
+    let hostname = match client.get(&crate::core::oids::sys_name()).await {
         Ok(v) => v
             .varbinds
             .first()
@@ -88,12 +73,12 @@ pub async fn get_device_info_via_snmp(
     })
 }
 
-/// 型号取 sysDescr 中前两个含数字的词直接拼接（无分隔符，如
-/// 「S5720 5700EI」→ `S57205700EI`）；无数字词时返回原描述，超 50 字符截断。
+/// 型号取 sysDescr 中的型号词直接拼接（无分隔符，如「S5720 5700EI」→
+/// `S57205700EI`）；无型号词时返回原描述，超 50 字符截断。
 fn extract_model(sys_descr: &str) -> String {
     let model: String = sys_descr
         .split_whitespace()
-        .filter(|word| word.chars().any(|c| c.is_ascii_digit()))
+        .filter(|word| is_model_token(word))
         .take(2)
         .collect();
 
@@ -108,6 +93,15 @@ fn extract_model(sys_descr: &str) -> String {
     }
 }
 
+/// 型号词判定：同时含字母与数字，且不含版本/路径分隔符（`.`/`_`/`/`/括号），
+/// 避免把内核版本（`7.3.0-10-generic`）、架构（`x86_64`）、版本号
+///（`12.2(55)SE`）误当型号。
+fn is_model_token(word: &str) -> bool {
+    let has_alpha = word.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = word.chars().any(|c| c.is_ascii_digit());
+    has_alpha && has_digit && !word.contains(['.', '_', '/', '(', ')'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +111,13 @@ mod tests {
         // 两个含数字词无分隔符拼接
         assert_eq!(extract_model("Huawei S5720 5700EI"), "S57205700EI");
         assert_eq!(extract_model("Cisco IOS C2960 Software"), "C2960");
+    }
+
+    #[test]
+    fn test_extract_model_skips_kernel_version() {
+        // Linux 主机：内核版本/架构不是型号，无型号词时回退原描述而非垃圾拼接
+        let descr = "Linux 5.15.0-91-generic x86_64";
+        assert_eq!(extract_model(descr), descr);
     }
 
     #[test]

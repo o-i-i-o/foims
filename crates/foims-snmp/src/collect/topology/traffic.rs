@@ -3,7 +3,7 @@
 //!
 //! - 计数器差值速率纯函数 [`iface_rate_bps`]：32/64 位计数器分道回绕校正
 //!   + 链路速率合理性校验，实时路径（live/collector.rs）与趋势路径共用；
-//! - [`walk_all`]：bulk walk 原语（单条错误中断、保留已收条目）；
+//! - [`walk_all`]：统一 walk 原语的容错包装（失败返回空集并告警）；
 //! - [`collect_nets`]：ifTable + ifXTable 差值编排（趋势路径专用，
 //!   上一轮状态由调用方从 raw_metrics._snmp_state 注入）。
 //!
@@ -26,12 +26,11 @@ const MIN_KNOWN_SPEED_BPS: u64 = 1_000_000;
 /// 速率计算所需的最小轮询间隔（秒）：间隔过短时差值抖动过大，不出速率
 /// （状态仍更新）
 const MIN_RATE_ELAPSED_SECS: i64 = 30;
+/// ifType 24 = softwareLoopback（RFC 2863，环回口不参与流量与状态统计）。
+const IF_TYPE_SOFTWARE_LOOPBACK: u64 = 24;
 /// 网卡上报条数上限：按接口名排序后截断，防异常设备返回巨量虚拟接口
 /// （48/96 口交换机需完整覆盖，取 128 兼顾保护与常见端口规模）
-const MAX_NET_IFACES: usize = 128;
-/// 报文聚合请求的 max-repetitions（bulk walk 单次批量大小）
-const WALK_MAX_REPETITIONS: u32 = 20;
-
+const MAX_TREND_IFACES: usize = 128;
 /// 单网卡收发字节与错误/丢弃计数器快照（差值算速率与本轮错误增量）
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfaceCounters {
@@ -99,7 +98,12 @@ pub(crate) async fn collect_nets(
     let mut out_err: BTreeMap<u32, u64> = BTreeMap::new();
     let mut in_disc: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_disc: BTreeMap<u32, u64> = BTreeMap::new();
-    for vb in &walk_all(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)).await {
+    // ifTable / ifXTable 两次全表 walk 互不依赖：并发下发
+    let (if_table, ifx_table) = tokio::join!(
+        walk_all(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)),
+        walk_all(client, oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1)),
+    );
+    for vb in &if_table {
         let Some((col, idx)) = table_parts(&vb.oid, 9) else {
             continue;
         };
@@ -123,7 +127,7 @@ pub(crate) async fn collect_nets(
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut hc_in: BTreeMap<u32, u64> = BTreeMap::new();
     let mut hc_out: BTreeMap<u32, u64> = BTreeMap::new();
-    for vb in &walk_all(client, oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1)).await {
+    for vb in &ifx_table {
         let Some((col, idx)) = table_parts(&vb.oid, 10) else {
             continue;
         };
@@ -147,7 +151,7 @@ pub(crate) async fn collect_nets(
     let mut if_status: BTreeMap<String, i32> = BTreeMap::new();
     let mut if_admin: BTreeMap<String, i32> = BTreeMap::new();
     for idx in opers.keys() {
-        if types.get(idx) == Some(&24) {
+        if types.get(idx) == Some(&IF_TYPE_SOFTWARE_LOOPBACK) {
             continue;
         }
         let Some(name) = name_of(idx) else {
@@ -167,7 +171,7 @@ pub(crate) async fn collect_nets(
         .keys()
         .filter(|idx| {
             opers.get(idx) == Some(&1)
-                && types.get(idx) != Some(&24)
+                && types.get(idx) != Some(&IF_TYPE_SOFTWARE_LOOPBACK)
                 && (names.contains_key(idx) || descrs.contains_key(idx))
         })
         .copied()
@@ -176,7 +180,7 @@ pub(crate) async fn collect_nets(
 
     let mut nets = Vec::new();
     let mut state_ifaces = BTreeMap::new();
-    for idx in idxs.into_iter().take(MAX_NET_IFACES) {
+    for idx in idxs.into_iter().take(MAX_TREND_IFACES) {
         let Some(name) = name_of(&idx) else {
             continue;
         };
@@ -302,30 +306,23 @@ pub fn net_sums(nets: &[NetRate]) -> (Option<f64>, Option<f64>) {
     (rx, tx)
 }
 
-/// bulk walk 全量收集（单条 walk 错误即中断，保留已收条目；
-/// 流建立失败返回空，由调用方按"该类缺失"处理）
+/// 统一 walk 原语的容错包装：走 [`crate::collect::walk::walk_varbinds`] 的
+/// 探针/降级/预算链，失败（含截断）返回空集并告警，由调用方按"该类缺失"
+/// 处理。禁止在此直连 bulk_walk 另立口径。
 pub(crate) async fn walk_all(
     client: &Client<UdpHandle>,
     base: async_snmp::Oid,
 ) -> Vec<async_snmp::VarBind> {
-    let mut stream = match client.bulk_walk(base, WALK_MAX_REPETITIONS) {
-        Ok(s) => s,
+    match crate::collect::walk::walk_varbinds(client, &base).await {
+        Ok(varbinds) => varbinds,
         Err(e) => {
-            tracing::debug!("SNMP walk 流建立失败: {e}");
-            return Vec::new();
-        }
-    };
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(vb) => out.push(vb),
-            Err(e) => {
-                tracing::debug!("SNMP walk 提前终止（保留部分结果）: {e}");
-                break;
-            }
+            tracing::warn!(
+                "SNMP walk 失败，按空结果处理: oid={base}, error={}",
+                e.log_detail()
+            );
+            Vec::new()
         }
     }
-    out
 }
 
 /// 表行列号提取：`oid` 长于 base（hrStorage/ifXTable 10 分量、ifTable

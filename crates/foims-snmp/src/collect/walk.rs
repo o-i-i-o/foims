@@ -55,6 +55,28 @@ const WALK_MEMORY_TTL_SECS: u64 = 1800;
 static WALK_DEGRADED_MEMORY: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Cr10 档「可用」正向记忆 TTL：健康设备首轮探针通过后记忆其大重复数
+/// 可用性，TTL 内后续 walk 直接走 Cr10 整段采集，跳过每列必付的探针 RTT
+/// （多列表采集的主要固定开销）。取值覆盖一次趋势轮询间隔，过期后重新
+/// 探针（设备可能已拥塞），避免长期沿用过期能力观测。
+const WALK_BULK_OK_TTL_SECS: u64 = 600;
+
+/// 记忆表容量上限：插入前若超过上限则惰性清理过期项，避免设备下线后
+/// 「设备地址|OID」键无界增长（降级记忆与正向记忆同口径）。
+const WALK_MEMORY_MAX_ENTRIES: usize = 4096;
+
+/// Cr10 可用正向记忆表：键同降级记忆，值为最近一次 Cr10 档采集成功时刻。
+static WALK_BULK_OK_MEMORY: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记忆表超限时清理过期项（惰性周期清理，避免无界增长）。
+fn purge_if_large(map: &mut HashMap<String, Instant>, ttl: Duration) {
+    if map.len() < WALK_MEMORY_MAX_ENTRIES {
+        return;
+    }
+    map.retain(|_, confirmed_at| confirmed_at.elapsed() <= ttl);
+}
+
 /// 单个 GETBULK 阶段内单请求无响应的中止阈值。
 ///
 /// 实测华为 CE12800 在 lldpRemTable 上对 Cr10「慢而不死」——每请求重传 1-2 次
@@ -127,6 +149,7 @@ pub(crate) async fn walk_varbinds(
             return match walk_bulk_stage(client, target, WALK_DEGRADED_REPETITIONS).await {
                 BulkStage::Done(varbinds) => {
                     walk_memory_confirm(&memory_key);
+                    walk_bulk_ok_evict(&memory_key);
                     Ok(varbinds)
                 }
                 BulkStage::Retry(detail) => {
@@ -135,7 +158,27 @@ pub(crate) async fn walk_varbinds(
                         target, detail
                     );
                     walk_memory_evict(&memory_key);
+                    walk_bulk_ok_evict(&memory_key);
                     walk_getnext(client, target).await
+                }
+                BulkStage::Fatal(err) => Err(*err),
+            };
+        }
+        // Cr10 正向记忆命中：该列近期已确认大重复数可用，直接整段采集，
+        // 跳过每列必付的探针 RTT（健康设备多列表采集的主要固定开销）
+        if walk_bulk_ok_hit(&memory_key) {
+            return match walk_bulk_stage(client, target, WALK_MAX_REPETITIONS).await {
+                BulkStage::Done(varbinds) => {
+                    walk_bulk_ok_confirm(&memory_key);
+                    Ok(varbinds)
+                }
+                BulkStage::Retry(detail) => {
+                    warn!(
+                        "SNMP walk GETBULK 失败，降重复数重试: oid={}, error={}",
+                        target, detail
+                    );
+                    walk_bulk_ok_evict(&memory_key);
+                    walk_degraded(&memory_key, client, target).await
                 }
                 BulkStage::Fatal(err) => Err(*err),
             };
@@ -149,8 +192,9 @@ pub(crate) async fn walk_varbinds(
             BulkProbe::Ok => {
                 match walk_bulk_stage(client, target, WALK_MAX_REPETITIONS).await {
                     BulkStage::Done(varbinds) => {
-                        // Cr10 档采集成功：清除该 OID 的降级记忆（若设备曾
-                        // 拥塞现已恢复）
+                        // Cr10 档采集成功：记住其可用性（供后续跳过探针），
+                        // 并清除降级记忆（若设备曾拥塞现已恢复）
+                        walk_bulk_ok_confirm(&memory_key);
                         walk_memory_evict(&memory_key);
                         Ok(varbinds)
                     }
@@ -210,15 +254,52 @@ fn walk_memory_hit(key: &str) -> bool {
 
 /// 记录/刷新降级记忆。
 fn walk_memory_confirm(key: &str) {
-    WALK_DEGRADED_MEMORY
+    let mut map = WALK_DEGRADED_MEMORY
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.to_string(), Instant::now());
+        .unwrap_or_else(PoisonError::into_inner);
+    purge_if_large(&mut map, Duration::from_secs(WALK_MEMORY_TTL_SECS));
+    map.insert(key.to_string(), Instant::now());
 }
 
 /// 清除降级记忆（Cr10 档恢复或该档位彻底不可用需重走探针链）。
 fn walk_memory_evict(key: &str) {
     WALK_DEGRADED_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(key);
+}
+
+/// Cr10 可用正向记忆命中判定（TTL 内即命中，过期惰性清理）。
+fn walk_bulk_ok_hit(key: &str) -> bool {
+    let mut map = WALK_BULK_OK_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match map.get(key) {
+        Some(confirmed_at)
+            if confirmed_at.elapsed() <= Duration::from_secs(WALK_BULK_OK_TTL_SECS) =>
+        {
+            true
+        }
+        Some(_) => {
+            map.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// 记录 Cr10 档可用。
+fn walk_bulk_ok_confirm(key: &str) {
+    let mut map = WALK_BULK_OK_MEMORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    purge_if_large(&mut map, Duration::from_secs(WALK_BULK_OK_TTL_SECS));
+    map.insert(key.to_string(), Instant::now());
+}
+
+/// 清除 Cr10 可用记忆（设备已降级或出现失败）。
+fn walk_bulk_ok_evict(key: &str) {
+    WALK_BULK_OK_MEMORY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(key);
@@ -234,6 +315,8 @@ async fn walk_degraded(
     match walk_bulk_stage(client, target, WALK_DEGRADED_REPETITIONS).await {
         BulkStage::Done(varbinds) => {
             walk_memory_confirm(memory_key);
+            // 设备当前不能走 Cr10，清除正向记忆避免下次误判
+            walk_bulk_ok_evict(memory_key);
             Ok(varbinds)
         }
         // 小重复数仍失败：设备 bulk 实现异常或单条响应即超限，
@@ -244,6 +327,7 @@ async fn walk_degraded(
                 target, detail
             );
             walk_memory_evict(memory_key);
+            walk_bulk_ok_evict(memory_key);
             walk_getnext(client, target).await
         }
         BulkStage::Fatal(err) => Err(*err),
@@ -365,53 +449,122 @@ fn is_bulk_retryable(err: &async_snmp::Error) -> bool {
     )
 }
 
+/// 单步请求（GETNEXT 或一页 GETBULK）并施加可选的 stall 上限。
+///
+/// stall 中止：GETBULK 阶段内某请求超过阈值仍无响应（含重传等待）即合成
+/// 超时错误返回，调用方降级小重复数档；合成 Timeout 属
+/// [`is_bulk_retryable`] 可降级错误。取消请求仅废弃在途报文（async-snmp
+/// 请求注册随 Future 取消清理）。GETNEXT 兜底不启用（None）——兜底档必须
+/// 允许慢响应推进到底，否则降级链尽头变成必然失败。
+async fn walk_step(
+    client: &Client,
+    cursor: &async_snmp::Oid,
+    use_bulk: bool,
+    max_repetitions: u32,
+    stall: Option<Duration>,
+) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
+    let fut = async {
+        if use_bulk {
+            client
+                .get_bulk(std::slice::from_ref(cursor), 0, max_repetitions)
+                .await
+        } else {
+            Ok(client.get_next(cursor).await?.varbinds)
+        }
+    };
+
+    match stall {
+        Some(limit) => match tokio::time::timeout(limit, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(Box::new(async_snmp::Error::Timeout {
+                target: client.peer_addr(),
+                elapsed: limit,
+                retries: 0,
+            })),
+        },
+        None => fut.await,
+    }
+}
+
+/// 自行驱动 walk 循环，不依赖库层 `walk_with`。
+///
+/// 库层把任一异常值（含 `NoSuchObject`/`NoSuchInstance`）视为 walk 终止且
+/// 不下发，稀疏表中间行缺失会连带丢弃同批后续有效行，且与正常收齐不可
+/// 区分（审计一 #22）。此处按 varbind 粒度处理：
+/// - `EndOfMibView` 或越出子树 → 正常结束；
+/// - `NoSuchObject`/`NoSuchInstance` → 跳过该行，同批后续 varbind 继续；
+/// - 正常 varbind → 严格递增校验后收下并推进游标。
+///
+/// 整批仅含异常、游标无法推进时结束（无更多可遍历数据）。v1 GETNEXT 在表
+/// 尾返回 `noSuchName` 错误，按正常结束处理（与库层口径一致）。
 async fn walk_collect(
     client: &Client,
     target: &async_snmp::Oid,
     options: WalkOptions,
     stall: Option<Duration>,
 ) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
-    let mut walk = client.walk_with(target.clone(), options)?;
+    let use_bulk = match options.method {
+        WalkMethod::GetBulk => true,
+        WalkMethod::GetNext => false,
+        WalkMethod::Auto => client.version() != Version::V1,
+    };
 
+    let mut cursor = target.clone();
     let mut varbinds = Vec::new();
 
     loop {
-        // 单请求 stall 中止：GETBULK 阶段内某请求超过阈值仍无响应（含重传
-        // 等待）即合成超时错误返回，调用方降级小重复数档；合成 Timeout 属
-        // [`is_bulk_retryable`] 可降级错误。取消请求仅废弃在途报文（async-snmp
-        // 请求注册随 Future 取消清理）。GETNEXT 兜底不启用（None）——兜底档
-        // 必须允许慢响应推进到底，否则降级链尽头变成必然失败。
-        let next = if let Some(limit) = stall {
-            match tokio::time::timeout(limit, walk.next()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return Err(Box::new(async_snmp::Error::Timeout {
-                        target: client.peer_addr(),
-                        elapsed: limit,
-                        retries: 0,
-                    }));
-                }
+        let batch = match walk_step(client, &cursor, use_bulk, options.max_repetitions, stall).await
+        {
+            Ok(batch) => batch,
+            // v1 GETNEXT 表尾：noSuchName 表示无后继实例，按正常结束
+            Err(e)
+                if !use_bulk
+                    && client.version() == Version::V1
+                    && matches!(
+                        &*e,
+                        async_snmp::Error::Snmp {
+                            status: async_snmp::ErrorStatus::NoSuchName,
+                            ..
+                        }
+                    ) =>
+            {
+                return Ok(varbinds);
             }
-        } else {
-            walk.next().await
+            Err(e) => return Err(e),
         };
 
-        let vb = match next {
-            Some(item) => item?,
-            None => break,
-        };
-
-        if vb.value.is_exception() {
-            if matches!(vb.value, async_snmp::Value::EndOfMibView) {
-                break;
-            }
-            continue;
+        if batch.is_empty() {
+            return Ok(varbinds);
         }
 
-        varbinds.push(vb);
-    }
+        let mut advanced = false;
+        for vb in batch {
+            if vb.value.is_exception() {
+                if matches!(vb.value, Value::EndOfMibView) {
+                    return Ok(varbinds);
+                }
+                // NoSuchObject/NoSuchInstance：稀疏表该行缺失，跳过继续同批后续行
+                continue;
+            }
+            if !vb.oid.starts_with(target) {
+                return Ok(varbinds);
+            }
+            if vb.oid <= cursor {
+                return Err(Box::new(async_snmp::Error::WalkAborted {
+                    target: client.peer_addr(),
+                    reason: async_snmp::WalkAbortReason::NonIncreasing,
+                }));
+            }
+            cursor = vb.oid.clone();
+            advanced = true;
+            varbinds.push(vb);
+        }
 
-    Ok(varbinds)
+        // 整批均为异常值且未推进游标：没有可继续遍历的位置
+        if !advanced {
+            return Ok(varbinds);
+        }
+    }
 }
 
 /// walk 单弧索引标量表并聚合为（实例尾弧 → 值）映射。
@@ -450,6 +603,33 @@ pub(crate) async fn walk_index_value_map_checked(
         .map_err(WalkError::into_snmp_error)?;
 
     Ok(index_value_map(varbinds))
+}
+
+/// walk 双弧索引表列并聚合为（实例末 2 弧 → 值）映射。
+///
+/// 适用于 CDP/PoE 等以 `(group, port)` / `(ifIndex, cacheIndex)` 双弧
+/// 实例化的表。与 [`walk_index_value_map`] 同口径：walk 失败告警并返回空
+/// 映射，由调用方把字段降级为缺失。
+pub(crate) async fn walk_pair_value_map(
+    client: &Client,
+    base: async_snmp::Oid,
+    warn_key: &'static str,
+) -> HashMap<(u32, u32), Value> {
+    match walk_varbinds(client, &base).await {
+        Ok(varbinds) => {
+            let mut map = HashMap::new();
+            for vb in varbinds {
+                if let [.., a, b] = vb.oid.arcs() {
+                    map.insert((*a, *b), vb.value);
+                }
+            }
+            map
+        }
+        Err(e) => {
+            log_warn!(warn_key, error = e.log_detail());
+            HashMap::new()
+        }
+    }
 }
 
 /// 把 walk 结果聚合为（实例尾弧 → 值）映射。

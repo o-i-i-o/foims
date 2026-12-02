@@ -1,6 +1,7 @@
 //! SNMP 协议参数层：设备凭据解密、参数构造、鉴权组装、目标地址与错误文案。
 
 pub mod config;
+pub mod oids;
 pub mod reader;
 
 pub use reader::{SnmpReader, get_many_tolerant, probe_oid_values};
@@ -9,7 +10,7 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use async_snmp::{
-    Auth, Client, Error, MAX_RETRIES, Retry, UsmConfig, oid,
+    Auth, Client, Error, MAX_RETRIES, Retry, UsmConfig,
     v3::{AuthProtocol, PrivProtocol},
 };
 use thiserror::Error;
@@ -22,7 +23,14 @@ use foims_common::crypto::decrypt_credential_async;
 use foims_common::log_info;
 use foims_common::msg;
 
-pub use config::{SwitchConfigError, get_device_ip_address, get_device_snmp_config};
+pub use config::{SwitchConfigError, get_device_snmp_config};
+
+/// SNMP 默认端口（161，RFC 3411）。
+pub const DEFAULT_PORT: i32 = 161;
+/// SNMP 默认版本（v2c：兼容性与可用性的工程默认）。
+pub const DEFAULT_VERSION: &str = "v2c";
+/// 连通性探测固定超时（秒）：不沿用设备侧周期采集的超时配置。
+pub const PROBE_TIMEOUT_SECS: u64 = 5;
 
 /// SNMP 运行期可调参数，与 `[snmp]` 配置段同源。
 ///
@@ -135,20 +143,17 @@ pub struct DeviceForSnmp {
 impl DeviceForSnmp {
     /// 设备行转 SNMP 连接参数：community 类凭据解密后注入，`snmp_port`
     /// 缺省 161、`snmp_version` 缺省 v2c。
-    pub async fn to_snmp_params_async(
-        &self,
-        ip_address: &str,
-    ) -> Result<SnmpParamsLegacy, AppError> {
+    pub async fn to_snmp_params_async(&self, ip_address: &str) -> Result<SnmpParams, AppError> {
         let creds = DecryptedSnmpCredentials::from_device_snmp_async(self).await?;
         // 超时/重试统一取进程级配置，设备侧不再各写常量
         let tuning = snmp_tuning();
-        Ok(SnmpParamsLegacy {
+        Ok(SnmpParams {
             ip: ip_address.to_string(),
-            port: self.snmp_port.unwrap_or(161),
+            port: self.snmp_port.unwrap_or(DEFAULT_PORT),
             version: self
                 .snmp_version
                 .clone()
-                .unwrap_or_else(|| "v2c".to_string()),
+                .unwrap_or_else(|| DEFAULT_VERSION.to_string()),
             community: creds.community,
             username: self.snmp_username.clone(),
             auth_proto: self.snmp_auth_protocol.clone(),
@@ -159,6 +164,72 @@ impl DeviceForSnmp {
             retries: tuning.retries,
         })
     }
+}
+
+/// 探测参数组装：请求字段优先、设备行兜底，凭据解密与版本/端口默认值
+/// 与 [`DeviceForSnmp::to_snmp_params_async`] 同源；探测超时固定
+/// [`PROBE_TIMEOUT_SECS`]、重试沿用全局 `[snmp].retries`。
+///
+/// `device` 为 `None` 时按请求字段直连（缺失凭据即匿名）；目标 IP 由调用方
+/// 校验后使用。返回的 `ip` 可能为空串，由调用方给出「IP 必填」错误。
+pub async fn build_probe_params(
+    req: &foims_models::SnmpTestRequest,
+    device: Option<&(DeviceForSnmp, Option<String>)>,
+) -> Result<SnmpParams, AppError> {
+    let mut ip = req.ip_address.clone();
+    let mut version = req.snmp_version.clone();
+    let mut community = req.snmp_community.clone();
+    let mut username = req.snmp_username.clone();
+    let mut auth_proto = req.snmp_auth_protocol.clone();
+    let mut auth_pass = req.snmp_auth_password.clone();
+    let mut priv_proto = req.snmp_priv_protocol.clone();
+    let mut priv_pass = req.snmp_priv_password.clone();
+    let mut port = req.snmp_port;
+
+    if let Some((switch, db_ip)) = device {
+        let creds = DecryptedSnmpCredentials::from_device_snmp_async(switch).await?;
+        if ip.is_none() {
+            ip = db_ip.clone();
+        }
+        if version.is_none() {
+            version = switch.snmp_version.clone();
+        }
+        if community.is_none() {
+            community = creds.community;
+        }
+        if username.is_none() {
+            username = switch.snmp_username.clone();
+        }
+        if auth_proto.is_none() {
+            auth_proto = switch.snmp_auth_protocol.clone();
+        }
+        if auth_pass.is_none() {
+            auth_pass = creds.auth_password;
+        }
+        if priv_proto.is_none() {
+            priv_proto = switch.snmp_priv_protocol.clone();
+        }
+        if priv_pass.is_none() {
+            priv_pass = creds.priv_password;
+        }
+        if port.is_none() {
+            port = switch.snmp_port;
+        }
+    }
+
+    Ok(SnmpParams {
+        ip: ip.unwrap_or_default(),
+        port: port.unwrap_or(DEFAULT_PORT),
+        version: version.unwrap_or_else(|| DEFAULT_VERSION.to_string()),
+        community,
+        username,
+        auth_proto,
+        auth_pass,
+        priv_proto,
+        priv_pass,
+        timeout_secs: PROBE_TIMEOUT_SECS,
+        retries: snmp_tuning().retries,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +299,7 @@ pub(crate) fn wrap_snmp_error(key: &'static str, e: Box<Error>) -> SnmpError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnmpParamsLegacy {
+pub struct SnmpParams {
     pub ip: String,
     pub port: i32,
     pub version: String,
@@ -243,7 +314,7 @@ pub struct SnmpParamsLegacy {
     pub retries: u32,
 }
 
-impl SnmpParamsLegacy {
+impl SnmpParams {
     /// 本参数的会话重试策略：固定间隔与单次请求超时一致。
     #[must_use]
     pub fn retry(&self) -> Retry {
@@ -275,9 +346,42 @@ pub fn parse_priv_protocol(proto: &str) -> Result<PrivProtocol, AppMessage> {
     }
 }
 
+/// 按 `params` 构造并建立 SNMP 会话（统一超时/重试/错误文案口径）。
+///
+/// 所有采集/探测入口共用本函数，禁止各自拼 `Client::builder`（审计二 B-1）。
+pub async fn open_session(
+    params: &SnmpParams,
+) -> Result<Client<async_snmp::transport::UdpHandle>, SnmpError> {
+    open_session_with(params, Duration::from_secs(params.timeout_secs), None).await
+}
+
+/// [`open_session`] 的可调版本：用于实时采集等自定义超时/分块上限的场景。
+///
+/// `max_oids_per_request` 为 `None` 时沿用客户端默认；重试间隔与本次超时
+/// 对齐，避免实时短超时路径沿用周期采集的长重试间隔。
+pub async fn open_session_with(
+    params: &SnmpParams,
+    timeout: Duration,
+    max_oids_per_request: Option<usize>,
+) -> Result<Client<async_snmp::transport::UdpHandle>, SnmpError> {
+    let addr = snmp_target(&params.ip, params.port);
+    let auth = build_auth(params).map_err(SnmpError::Message)?;
+    let mut builder = Client::builder(&addr, auth)
+        .construction_timeout(timeout)
+        .request_timeout(timeout)
+        .retry(build_retry(params.retries, timeout));
+    if let Some(max) = max_oids_per_request {
+        builder = builder.max_oids_per_request(max);
+    }
+    builder
+        .connect()
+        .await
+        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))
+}
+
 /// 按 `params.version` 构造 v1/v2c/v3 鉴权配置，错误为 i18n key。
 /// v3 凭据半配置组合（协议与密码缺一）显式报错，不静默降级安全级别。
-pub fn build_auth(params: &SnmpParamsLegacy) -> Result<Auth, AppMessage> {
+pub fn build_auth(params: &SnmpParams) -> Result<Auth, AppMessage> {
     match params.version.as_str() {
         "v1" => {
             let community = params
@@ -432,43 +536,24 @@ pub fn clean_snmp_text(value: Option<&str>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// 归一 MAC：剔除 `:`/`-`/`.`/空格并转大写，返回十六进制串（比较用，分隔符无关）。
-///
-/// 权威实现在 `foims_common::net::normalize_mac`（台账写入侧同源使用），
-/// 本函数仅保留历史调用点别名。
-#[must_use]
-pub fn normalize_mac(mac: &str) -> String {
-    foims_common::net::normalize_mac(mac)
-}
-
 /// 连通性探测：GET sysDescr，超时取 `params.timeout_secs`（单一超时口径，
-/// 禁止调用侧再传第二超时参数造成双源）
-pub async fn test_snmp(params: &SnmpParamsLegacy) -> Result<String, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-
+/// 禁止调用侧再传第二超时参数造成双源）。
+///
+/// 返回 `Some(sysDescr)` 为正常响应；连接成功但设备不支持/实例缺失/视图
+/// 结束时返回 `None`（由调用方用消息 key 表达，不拼接面向用户的文案）。
+pub async fn test_snmp(params: &SnmpParams) -> Result<Option<String>, SnmpError> {
     log_info!(
         "log.device.snmp.test_connecting",
-        addr = addr,
+        addr = snmp_target(&params.ip, params.port),
         timeout = params.timeout_secs
     );
 
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
+    let client = open_session(params).await?;
 
-    log_info!("log.device.snmp.auth_built");
-
-    debug!("连接SNMP设备: {} (版本: {})", addr, params.version);
-
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+    debug!("连接SNMP设备: {} (版本: {})", params.ip, params.version);
 
     let result = client
-        .get(&oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
+        .get(&oids::sys_descr())
         .await
         .map_err(|e| wrap_snmp_error("server.snmp.error.request_failed", e))?;
 
@@ -483,31 +568,22 @@ pub async fn test_snmp(params: &SnmpParamsLegacy) -> Result<String, SnmpError> {
         match value {
             async_snmp::Value::NoSuchObject => {
                 debug!("SNMP响应: NoSuchObject (OID存在但无值)");
-                Ok(format!(
-                    "SNMP连接成功 ({}:{})，但设备不支持sysDescr OID",
-                    params.ip, params.port
-                ))
+                Ok(None)
             }
             async_snmp::Value::NoSuchInstance => {
                 debug!("SNMP响应: NoSuchInstance (实例不存在)");
-                Ok(format!(
-                    "SNMP连接成功 ({}:{})，但sysDescr实例不存在",
-                    params.ip, params.port
-                ))
+                Ok(None)
             }
             async_snmp::Value::EndOfMibView => {
                 debug!("SNMP响应: EndOfMibView (MIB视图末尾)");
-                Ok(format!(
-                    "SNMP连接成功 ({}:{})，已到达MIB视图末尾",
-                    params.ip, params.port
-                ))
+                Ok(None)
             }
             _ => Err(SnmpError::Message(
                 msg("server.snmp.error.abnormal_value").with("detail", format!("{value:?}")),
             )),
         }
     } else if let Some(s) = value.as_str() {
-        Ok(s.to_string())
+        Ok(Some(s.to_string()))
     } else {
         Err(SnmpError::Message(msg(
             "server.snmp.error.response_malformed",
@@ -523,8 +599,8 @@ mod tests {
     use async_snmp::{CommunityVersion, ErrorStatus, WalkAbortReason};
     use std::net::SocketAddr;
 
-    fn v2c_params(community: Option<&str>) -> SnmpParamsLegacy {
-        SnmpParamsLegacy {
+    fn v2c_params(community: Option<&str>) -> SnmpParams {
+        SnmpParams {
             ip: "192.0.2.1".to_string(),
             port: 161,
             version: "v2c".to_string(),
@@ -543,8 +619,8 @@ mod tests {
         username: Option<&str>,
         auth_proto: Option<&str>,
         priv_proto: Option<&str>,
-    ) -> SnmpParamsLegacy {
-        SnmpParamsLegacy {
+    ) -> SnmpParams {
+        SnmpParams {
             ip: "192.0.2.1".to_string(),
             port: 161,
             version: "v3".to_string(),
@@ -744,14 +820,6 @@ mod tests {
             normalize_blank(Some("public".to_string())).as_deref(),
             Some("public")
         );
-    }
-
-    #[test]
-    fn test_normalize_mac_strips_separators_and_uppercases() {
-        assert_eq!(normalize_mac("aa:bb:cc:dd:ee:ff"), "AABBCCDDEEFF");
-        assert_eq!(normalize_mac("AA-BB-CC-DD-EE-FF"), "AABBCCDDEEFF");
-        assert_eq!(normalize_mac("aa.bb.cc.dd.ee.ff"), "AABBCCDDEEFF");
-        assert_eq!(normalize_mac("  aabbccddeeFF "), "AABBCCDDEEFF");
     }
 
     #[test]

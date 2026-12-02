@@ -1,17 +1,15 @@
 //! 设备端口表采集（IF-MIB ifTable/ifXTable + BRIDGE/Q-BRIDGE VLAN 判定）。
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use async_snmp::{Client, Value, oid};
+use async_snmp::Value;
 use tracing::debug;
 
 use foims_models::SnmpPort;
 
+use super::vlan::{VLAN_ID_MAX, VLAN_ID_MIN};
 use crate::collect::walk::walk_index_value_map;
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, snmp_target, wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 
 /// SNMP Integer/Gauge32 值统一取 i32（其余类型返回 None）
 pub(crate) fn value_as_i32(value: Option<&Value>) -> Option<i32> {
@@ -87,7 +85,7 @@ fn aggregate_vlan_members(
     let mut members: HashMap<u32, HashSet<i32>> = HashMap::new();
     for (vlan, value) in egress {
         // dot1qVlanStaticTable 以 dot1qVlanIndex（即 VLAN ID）为实例索引
-        if !(1..=4094).contains(&vlan) {
+        if !(VLAN_ID_MIN..=VLAN_ID_MAX).contains(&vlan) {
             continue;
         }
         if let Value::OctetString(bytes) = value {
@@ -106,32 +104,19 @@ fn aggregate_vlan_members(
 ///
 /// 错误仅来自鉴权构造与会话建立；MIB 缺失的字段一律降级为 NULL
 ///（walk 失败在 [`walk_index_value_map`] 内降级为空映射，不阻断同步）。
-pub async fn get_device_ports_via_snmp(
-    params: &SnmpParamsLegacy,
-) -> Result<Vec<SnmpPort>, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPort>, SnmpError> {
+    let client = crate::core::open_session(params).await?;
 
     // IF-MIB 基础表：名称/管理态/运营态/高速率/速率 + BRIDGE/Q-BRIDGE
     // VLAN 判定各列，同会话并发下发（列间互不依赖）
-    let if_descr_oid = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2);
-    let if_admin_oid = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 7);
-    let if_oper_oid = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 8);
-    let if_high_speed_oid = oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15);
-    let if_speed_oid = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 5);
-    let bp_if_oid = oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2);
-    let pvid_oid = oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 5, 1, 1);
-    let vlan_egress_oid = oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 3, 1, 2);
+    let if_descr_oid = crate::core::oids::if_descr();
+    let if_admin_oid = crate::core::oids::if_admin_status();
+    let if_oper_oid = crate::core::oids::if_oper_status();
+    let if_high_speed_oid = crate::core::oids::if_high_speed();
+    let if_speed_oid = crate::core::oids::if_speed();
+    let bp_if_oid = crate::core::oids::dot1d_base_port_if_index();
+    let pvid_oid = crate::core::oids::dot1q_pvid();
+    let vlan_egress_oid = crate::core::oids::dot1q_vlan_static_egress_ports();
     let (if_descr, if_admin, if_oper, if_high_speed, if_speed, bp_if_raw, pvid, vlan_egress) = tokio::join!(
         walk_index_value_map(&client, if_descr_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, if_admin_oid, "log.device.snmp.ports_walk_failed"),
@@ -165,7 +150,7 @@ pub async fn get_device_ports_via_snmp(
     let mut pvid_by_if: HashMap<u32, i32> = HashMap::new();
     for (bp, value) in pvid {
         if let (Some(&if_index), Some(vlan)) = (bp_to_if.get(&bp), value_as_i32(Some(&value)))
-            && (1..=4094).contains(&vlan)
+            && (VLAN_ID_MIN as i32..=VLAN_ID_MAX as i32).contains(&vlan)
         {
             pvid_by_if.insert(if_index, vlan);
         }

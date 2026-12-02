@@ -15,8 +15,6 @@ use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{AppError, msg};
 use foims_models::{DeviceLocateResult, SnmpEvent, SnmpEventQuery};
 
-use crate::core::normalize_mac;
-
 use foims_common::log_info;
 
 /// GET /api/snmp/events：分页查询观测事件（device_id/event_type/severity
@@ -74,7 +72,7 @@ pub async fn list_snmp_events<P: DbProvider>(
         end,
     );
     rows_builder
-        .push(" ORDER BY occurred_at DESC LIMIT ")
+        .push(" ORDER BY occurred_at DESC, id DESC LIMIT ")
         .push_bind(pagination.page_size)
         .push(" OFFSET ")
         .push_bind(pagination.offset);
@@ -163,7 +161,7 @@ pub async fn locate_device<P: DbProvider>(
     let mac_norm = q
         .mac
         .as_deref()
-        .map(normalize_mac)
+        .map(foims_common::net::normalize_mac)
         .filter(|m| !m.is_empty());
     let ip =
         q.ip.as_deref()

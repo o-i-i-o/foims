@@ -9,10 +9,7 @@ use async_snmp::{Oid, Value};
 
 use super::ExecOutput;
 use super::transform;
-use super::{
-    CandidateFailure, ExecArgs, RowMeta, SelectionRows, get_one, get_rows, numeric_u64,
-    walk_single_arc,
-};
+use super::{CandidateFailure, ExecArgs, numeric_u64};
 use model::{CandidateKind, Column};
 
 /// UCD-SNMP-MIB ssCpuRaw 计数器（1.3.6.1.4.1.2021.11），标量带 .0 实例后缀；
@@ -75,49 +72,7 @@ async fn exec_column<R: crate::core::SnmpReader>(
         })
     };
 
-    // 定向采样：缓存行索引 GET
-    if let Some(selection) = args.selection {
-        let values = get_rows(
-            args.reader,
-            std::slice::from_ref(&col.oid),
-            selection.rows.keys().copied(),
-        )
-        .await?;
-        let readings: Vec<_> = values
-            .into_iter()
-            .filter_map(|((_, index), value)| to_pct(index, value))
-            .collect();
-        return Ok((readings, None));
-    }
-
-    if col.indexed {
-        // 全量发现：walk 列
-        let rows = walk_single_arc(args.reader, &col.oid).await;
-        if rows.is_empty() {
-            return Err(CandidateFailure::Empty);
-        }
-        let mut readings = Vec::new();
-        let mut cached = SelectionRows::new();
-        for (index, value) in rows {
-            cached.insert(index, RowMeta::Plain);
-            if let Some(reading) = to_pct(index, value) {
-                readings.push(reading);
-            }
-        }
-        if readings.is_empty() {
-            return Err(CandidateFailure::Invalid);
-        }
-        Ok((readings, Some(cached)))
-    } else {
-        // 标量（OID 含实例后缀）：单 GET，无需缓存
-        let Some(value) = get_one(args.reader, &col.oid).await else {
-            return Err(CandidateFailure::Unsupported);
-        };
-        let Some(reading) = to_pct(0, value) else {
-            return Err(CandidateFailure::Invalid);
-        };
-        Ok((vec![reading], None))
-    }
+    super::exec_value_column(args, col, to_pct).await
 }
 
 /// UCD 计数器候选：GET 六个计数器 → 差值算使用率；新计数器写回缓存
@@ -128,7 +83,7 @@ async fn exec_counters<R: crate::core::SnmpReader>(
     let Some(prev) = args.prev_cpu else {
         return Err(CandidateFailure::Unsupported);
     };
-    let base = Oid::new([1, 3, 6, 1, 4, 1, 2021, 11]);
+    let base = crate::core::oids::ucd_cpu_base();
     let oids: Vec<Oid> = UCD_CPU_ARCS
         .iter()
         .map(|arc| {
@@ -143,11 +98,16 @@ async fn exec_counters<R: crate::core::SnmpReader>(
         .get_many(&oids)
         .await
         .map_err(CandidateFailure::Error)?;
+    // 按响应 OID 反查计数器下标：不依赖响应顺序，同时消除异常响应
+    // 行数超过 6 时按下标写入的越界 panic
     let mut values = [0u64; 6];
     let mut any = false;
-    for (i, vb) in binds.iter().enumerate() {
+    for vb in binds.iter() {
+        let Some(pos) = oids.iter().position(|oid| oid == &vb.oid) else {
+            continue;
+        };
         if let Some(v) = numeric_u64(&vb.value) {
-            values[i] = v;
+            values[pos] = v;
             any = true;
         }
     }
@@ -163,9 +123,7 @@ async fn exec_counters<R: crate::core::SnmpReader>(
     let Some(pct) = cpu_usage_pct(*prev, cur) else {
         return Err(CandidateFailure::Invalid);
     };
-    if let Some(cache) = args.cache {
-        cache.set_cpu_counters(cur);
-    }
+    args.cache.set_cpu_counters(cur);
     Ok((
         vec![super::CpuReading {
             index: "ucd".to_string(),

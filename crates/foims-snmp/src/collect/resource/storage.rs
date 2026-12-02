@@ -8,7 +8,7 @@ use async_snmp::{Oid, Value};
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric_u64,
-    varbind_text, walk_single_arc,
+    varbind_text, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, StorageType};
 
@@ -63,6 +63,7 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
             if let (Some(total), Some(used)) = (size, used)
                 && total > 0
             {
+                let used = used.min(total);
                 readings.push(super::MemReading {
                     index: index.to_string(),
                     name: None,
@@ -73,18 +74,23 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
                 });
             }
         }
+        if readings.is_empty() {
+            return Err(CandidateFailure::Empty);
+        }
         return Ok((readings, None));
     }
 
     // 全量发现：walk 五列（type/descr/units/size/used），按索引 join
-    let types = walk_single_arc(args.reader, &col_oid(COL_TYPE)).await;
+    // 主列（Type/Units/Size/Used）用校验版，采集失败中止该族；Descr 仅
+    // 行名，失败只降级名称
+    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
     let descrs = walk_single_arc(args.reader, &col_oid(COL_DESCR)).await;
-    let units = walk_single_arc(args.reader, &col_oid(COL_UNITS)).await;
-    let sizes = walk_single_arc(args.reader, &col_oid(COL_SIZE)).await;
-    let useds = walk_single_arc(args.reader, &col_oid(COL_USED)).await;
+    let units = walk_single_arc_checked(args.reader, &col_oid(COL_UNITS)).await?;
+    let sizes = walk_single_arc_checked(args.reader, &col_oid(COL_SIZE)).await?;
+    let useds = walk_single_arc_checked(args.reader, &col_oid(COL_USED)).await?;
 
     let mut cached = SelectionRows::new();
     let mut readings = Vec::new();
@@ -108,15 +114,14 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
         let Some(used_raw) = useds.get(&index).and_then(numeric_u64) else {
             continue;
         };
-        let name = descrs
-            .get(&index)
-            .and_then(|v| varbind_text(&async_snmp::VarBind::new(col_oid(COL_DESCR), v.clone())));
+        let name = descrs.get(&index).and_then(varbind_text);
         // skip 过滤（descr 行名）
         if super::transform::skip_hit(&args.candidate.skip, name.as_deref(), None) {
             continue;
         }
         let total = size_raw.saturating_mul(units);
-        let used = used_raw.saturating_mul(units);
+        // 部分设备 used 可短暂超过 size（统计口径差异），钳制避免入库 >100%
+        let used = used_raw.saturating_mul(units).min(total);
         if total == 0 {
             continue;
         }

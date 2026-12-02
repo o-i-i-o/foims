@@ -15,8 +15,9 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::SnmpMac;
 
+use foims_common::net::normalize_mac;
 use foims_snmp::collect::topology::arp::{diff_arp_entries, get_arp_table_via_snmp};
-use foims_snmp::core::{get_device_snmp_config, normalize_mac, truncate_to_column_width};
+use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 use foims_snmp::events::record_events;
 
 /// snmp_arp_entries.interface 列宽（VARCHAR(50)，与建表契约一致）

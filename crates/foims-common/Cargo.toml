@@ -1,6 +1,6 @@
 [package]
 name = "foims-common"
-version = "0.3.25"
+version = "0.3.26"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Common - shared infra: responses, errors, config, crypto, db pool, net utils, rate limiting"
@@ -45,6 +45,9 @@ config = { workspace = true }
 
 # 数据库连接池管理
 arc-swap = { workspace = true }
+
+# 设备探测 IP 查询（跨域共用）
+uuid = { workspace = true }
 
 # 限流并发表
 dashmap = { workspace = true }

@@ -1,66 +1,31 @@
-//! CISCO-CDP-MIB 邻居采集（cdpCacheTable 1.3.6.1.4.1.9.9.23.1.1.1.1）与
+//! CISCO-CDP-MIB 邻居采集（cdpCacheTable 1.3.6.1.4.1.9.9.23.1.2.1.1）与
 //! 邻居增删事件比对。
 //!
 //! 非 Cisco 设备不实现 CDP：单列 walk 建立失败只记告警并返回空映射，整体
 //! 采集照常成功（与 LLDP 的 walk 硬失败口径相反）。
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use async_snmp::{Client, Value, oid};
+use async_snmp::{Client, Value};
 use tracing::debug;
 
-use foims_common::log_warn;
 use foims_models::{CdpRecord, DeviceCdp, SNMP_EVENT_CDP_ADDED, SNMP_EVENT_CDP_REMOVED};
 
-use crate::core::{
-    SnmpError, SnmpParamsLegacy, build_auth, clean_snmp_text, format_snmp_error,
-    is_exception_literal, snmp_target, wrap_snmp_error,
-};
+use crate::core::{SnmpError, SnmpParams, clean_snmp_text, is_exception_literal};
 use crate::events::ObsEvent;
+
+/// cdpCacheTable 表基（entry 前 12 弧），列号另拼。
+const CDP_CACHE_TABLE: [u32; 12] = [1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1];
 
 /// walk cdpCacheTable 单列，返回 `(本地 ifIndex, 缓存条目) → 值` 映射。
 async fn walk_cdp_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
-    let base = match col {
-        4 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 1, 1, 1, 4),
-        6 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 1, 1, 1, 6),
-        7 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 1, 1, 1, 7),
-        8 => oid!(1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 1, 1, 1, 8),
-        // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
-        other => {
-            tracing::debug!("未知 CDP 列号 {other}，跳过");
-            return HashMap::new();
-        }
-    };
-    let mut map = HashMap::new();
-    let mut walk = match client.walk(base) {
-        Ok(walk) => walk,
-        Err(e) => {
-            // 留痕底层错误详情：区分"设备无 CDP 表"与"采集失败"
-            log_warn!(
-                "log.device.snmp.cdp_walk_failed",
-                error = format_snmp_error(e).log_string()
-            );
-            return map;
-        }
-    };
-    while let Some(result) = walk.next().await {
-        let Ok(vb) = result else { continue };
-        if vb.value.is_exception() {
-            if matches!(vb.value, Value::EndOfMibView) {
-                break;
-            }
-            continue;
-        }
-        let arcs = vb.oid.arcs();
-        // 前缀 13 弧 + ifIndex + cacheIndex
-        if arcs.len() >= 15 {
-            let if_index = arcs[arcs.len() - 2];
-            let cache_index = arcs[arcs.len() - 1];
-            map.insert((if_index, cache_index), vb.value.clone());
-        }
+    // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
+    if !matches!(col, 3 | 4 | 6 | 7 | 8) {
+        tracing::debug!("未知 CDP 列号 {col}，跳过");
+        return HashMap::new();
     }
-    map
+    let base = crate::core::oids::column_oid(&CDP_CACHE_TABLE, 1, col);
+    crate::collect::walk::walk_pair_value_map(client, base, "log.device.snmp.cdp_walk_failed").await
 }
 
 /// 值列取字符串：优先 as_str，回退字节按 UTF-8 lossy 转码，去内嵌 NUL 与
@@ -79,36 +44,59 @@ fn column_str(map: &HashMap<(u32, u32), Value>, key: &(u32, u32)) -> Option<Stri
     }
 }
 
+/// CDP 邻居地址：cdpCacheAddress 为二进制，首字节可能是协议类型；
+/// 按 cdpCacheAddressType(ip=1) 解出点分 IPv4，非 IP 协议按十六进制渲染，
+/// 避免 UTF-8 lossy 把二进制地址转成乱码。
+fn cdp_address(
+    map: &HashMap<(u32, u32), Value>,
+    types: &HashMap<(u32, u32), Value>,
+    key: &(u32, u32),
+) -> Option<String> {
+    let bytes = map.get(key)?.as_bytes()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let is_ip = types.get(key).and_then(Value::as_i32) == Some(1);
+    if is_ip {
+        // 部分实现前置 1 字节协议号（1=IPv4），其余为 4 字节地址
+        let addr = match bytes {
+            [1, a, b, c, d] => [*a, *b, *c, *d],
+            [a, b, c, d] => [*a, *b, *c, *d],
+            _ => return Some(hex_bytes(bytes)),
+        };
+        return Some(format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]));
+    }
+    Some(hex_bytes(bytes))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// 采集 CDP 邻居：ifDescr 与 cdpCacheTable 列 4/6/7/8（邻居地址/设备 ID/
 /// 端口/平台）逐列 walk 后按 (ifIndex, 缓存条目) 组装。
 ///
 /// 错误仅来自鉴权构造与会话建立；表缺失或列缺失只降级为空值。
-pub async fn get_cdp_neighbors_via_snmp(
-    params: &SnmpParamsLegacy,
-) -> Result<Vec<CdpRecord>, SnmpError> {
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-    let auth = build_auth(params).map_err(SnmpError::Message)?;
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| wrap_snmp_error("server.snmp.error.session_create_failed", e))?;
+pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRecord>, SnmpError> {
+    let client = crate::core::open_session(params).await?;
 
-    // 本地端口名（ifDescr：1.3.6.1.2.1.2.2.1.2，单弧索引 ifIndex）
-    let if_descr = crate::collect::walk::walk_index_value_map(
-        &client,
-        oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2),
-        "log.device.snmp.cdp_walk_failed",
-    )
-    .await;
-
-    let address = walk_cdp_column(&client, 4).await;
-    let device_id = walk_cdp_column(&client, 6).await;
-    let device_port = walk_cdp_column(&client, 7).await;
-    let platform = walk_cdp_column(&client, 8).await;
+    // 本地端口名 + 五列互不依赖：并发下发
+    let (if_descr, address_type, address, device_id, device_port, platform) = tokio::join!(
+        crate::collect::walk::walk_index_value_map(
+            &client,
+            crate::core::oids::if_descr(),
+            "log.device.snmp.cdp_walk_failed",
+        ),
+        walk_cdp_column(&client, 3),
+        walk_cdp_column(&client, 4),
+        walk_cdp_column(&client, 6),
+        walk_cdp_column(&client, 7),
+        walk_cdp_column(&client, 8),
+    );
 
     let mut neighbors = Vec::new();
     // C1：四列索引取并集驱动并排序，保证输出确定、不因 walk 到达顺序漏行
@@ -134,7 +122,7 @@ pub async fn get_cdp_neighbors_via_snmp(
             local_port,
             neighbor_device_id: Some(neighbor_device_id),
             neighbor_port: column_str(&device_port, key),
-            neighbor_address: column_str(&address, key),
+            neighbor_address: cdp_address(&address, &address_type, key),
             neighbor_platform: column_str(&platform, key),
         });
     }
@@ -224,6 +212,34 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn cdp_address_按类型解析二进制地址() {
+        let key = (1u32, 2u32);
+        let mut addr = HashMap::new();
+        addr.insert(key, Value::OctetString(vec![10, 0, 0, 1].into()));
+        let mut types = HashMap::new();
+        types.insert(key, Value::Integer(1));
+        assert_eq!(
+            cdp_address(&addr, &types, &key).as_deref(),
+            Some("10.0.0.1")
+        );
+
+        // 前置 1 字节协议号
+        addr.insert(key, Value::OctetString(vec![1, 192, 168, 1, 1].into()));
+        assert_eq!(
+            cdp_address(&addr, &types, &key).as_deref(),
+            Some("192.168.1.1")
+        );
+
+        // 非 IP 协议按十六进制，不做 UTF-8 lossy
+        types.insert(key, Value::Integer(3));
+        addr.insert(key, Value::OctetString(vec![0x00, 0x1A, 0x2B].into()));
+        assert_eq!(
+            cdp_address(&addr, &types, &key).as_deref(),
+            Some("00:1A:2B")
+        );
     }
 
     #[test]

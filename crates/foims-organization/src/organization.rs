@@ -9,6 +9,7 @@ use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::DbProvider;
+use foims_common::dependencies::{DEPENDENCY_ITEM_LIMIT, DependencyItem, DependencyNode};
 use foims_common::log_warn;
 use foims_common::msg;
 use foims_common::org_levels::{MAX_ORG_DEPTH, resolve_type_name};
@@ -18,6 +19,7 @@ use foims_models::{
     RoomSummary,
 };
 use serde_json::json;
+use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -812,6 +814,107 @@ pub async fn delete_organization<P: DbProvider>(
     .await;
 
     Ok(foims_common::ok_json((), "server.organization.deleted"))
+}
+
+/// GET /api/resources/organizations/{id}/dependencies：删除组织节点前的
+/// 关联资源预检（节点不存在 404；返回空数组表示无关联资源，可直接删除）。
+/// 拦截口径与 delete_organization 一致：子组织、挂靠房间与员工。
+pub async fn get_organization_dependencies<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let conn = state.pool()?.get_conn();
+
+    let org_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    if !org_exists {
+        return Err(AppError::NotFound(msg("server.organization.not_found")));
+    }
+
+    // 子组织：总数 + 名称抽样
+    let child_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE parent_id = $1")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    let children: Vec<DependencyItem> =
+        sqlx::query("SELECT name FROM organizations WHERE parent_id = $1 ORDER BY name LIMIT $2")
+            .bind(id)
+            .bind(DEPENDENCY_ITEM_LIMIT)
+            .fetch_all(&conn)
+            .await?
+            .into_iter()
+            .map(|row| DependencyItem {
+                name: row.get("name"),
+                children: Vec::new(),
+            })
+            .collect();
+
+    // 挂靠房间：总数 + 名称抽样
+    let room_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE org_id = $1")
+        .bind(id)
+        .fetch_one(&conn)
+        .await?;
+    let rooms: Vec<DependencyItem> =
+        sqlx::query("SELECT name FROM rooms WHERE org_id = $1 ORDER BY name LIMIT $2")
+            .bind(id)
+            .bind(DEPENDENCY_ITEM_LIMIT)
+            .fetch_all(&conn)
+            .await?
+            .into_iter()
+            .map(|row| DependencyItem {
+                name: row.get("name"),
+                children: Vec::new(),
+            })
+            .collect();
+
+    // 挂靠员工：总数 + 姓名抽样（delete_organization 拦截 ON DELETE CASCADE 静默销毁）
+    let employee_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE org_id = $1")
+            .bind(id)
+            .fetch_one(&conn)
+            .await?;
+    let employees: Vec<DependencyItem> =
+        sqlx::query("SELECT name FROM employees WHERE org_id = $1 ORDER BY name LIMIT $2")
+            .bind(id)
+            .bind(DEPENDENCY_ITEM_LIMIT)
+            .fetch_all(&conn)
+            .await?
+            .into_iter()
+            .map(|row| DependencyItem {
+                name: row.get("name"),
+                children: Vec::new(),
+            })
+            .collect();
+
+    let nodes: Vec<DependencyNode> = [
+        DependencyNode {
+            kind: "organization".to_string(),
+            count: child_count,
+            items: children,
+        },
+        DependencyNode {
+            kind: "room".to_string(),
+            count: room_count,
+            items: rooms,
+        },
+        DependencyNode {
+            kind: "employee".to_string(),
+            count: employee_count,
+            items: employees,
+        },
+    ]
+    .into_iter()
+    .filter(|node| node.count > 0)
+    .collect();
+
+    Ok(foims_common::ok_json(
+        nodes,
+        "server.dependencies.retrieved",
+    ))
 }
 
 /// GET /api/resources/organizations/{id}/allowed-child-types：按节点模板给出可新建的

@@ -242,15 +242,15 @@ export function useLiveDevicePorts(
     { immediate: true }
   );
   // 会话恢复后立即重连（保留上一帧明细，重连期间弹窗数据不闪空）
-  function handleSessionRestored(): void {
+  function handleDetailSessionRestored(): void {
     if (source && enabledRef.value && idRef.value) {
       close();
       openFor(idRef.value);
     }
   }
-  window.addEventListener("foims:session-restored", handleSessionRestored);
+  window.addEventListener("foims:session-restored", handleDetailSessionRestored);
   onUnmounted(() => {
-    window.removeEventListener("foims:session-restored", handleSessionRestored);
+    window.removeEventListener("foims:session-restored", handleDetailSessionRestored);
     close();
   });
 

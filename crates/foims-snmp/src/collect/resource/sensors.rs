@@ -7,42 +7,31 @@ use std::collections::BTreeMap;
 use async_snmp::{Oid, Value};
 
 use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_rows, numeric,
-    transform, varbind_text, walk_single_arc,
+    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric, transform,
+    varbind_text, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, Column, SensorKind};
 
-/// entPhySensorTable 列基 OID（RFC 3433：table=1.3.6.1.2.1.99.1.1，
-/// entry=.1，列号另拼）：Type(1)/Scale(2)/Precision(3)/Value(4)/OperStatus(5)。
-const SENSOR_TABLE: [u32; 9] = [1, 3, 6, 1, 2, 1, 99, 1, 1];
-const COL_TYPE: usize = 1;
-const COL_SCALE: usize = 2;
-const COL_PRECISION: usize = 3;
-const COL_VALUE: usize = 4;
-const COL_STATUS: usize = 5;
+/// entPhySensorTable 列号（RFC 3433）：Type(1)/Scale(2)/Precision(3)/
+/// Value(4)/OperStatus(5)。列 OID 构造与拓扑侧共用 `core::oids`。
+const COL_TYPE: u32 = 1;
+const COL_SCALE: u32 = 2;
+const COL_PRECISION: u32 = 3;
+const COL_VALUE: u32 = 4;
+const COL_STATUS: u32 = 5;
 
-fn col_oid(col: usize) -> Oid {
-    let mut arcs = SENSOR_TABLE.to_vec();
-    arcs.push(1);
-    arcs.push(col as u32);
-    Oid::new(arcs)
+fn col_oid(col: u32) -> Oid {
+    crate::core::oids::ent_phy_sensor_column(col)
 }
 
-/// entPhysicalName（1.3.6.1.2.1.47.1.1.1.1.7）：与 ENTITY-SENSOR 共用
-/// entPhysicalIndex 索引，用于给传感器行补名称（§P2-5）。
-const PHYSICAL_NAME: [u32; 12] = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7];
-
 fn physical_name_oid() -> Oid {
-    Oid::new(PHYSICAL_NAME.to_vec())
+    crate::core::oids::ent_physical_name()
 }
 
 /// 按实体索引取 entPhysicalName 文本（缺失/不可读返回 None）。
 fn sensor_name(names: &BTreeMap<u32, Value>, index: u32) -> Option<String> {
     let value = names.get(&index)?;
-    varbind_text(&async_snmp::VarBind::new(
-        physical_name_oid(),
-        value.clone(),
-    ))
+    varbind_text(value)
 }
 
 /// entPhySensorType 枚举（IANA-ENTITY-MIB）→ 传感器类型映射。
@@ -87,13 +76,14 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             selection.rows.keys().copied(),
         )
         .await?;
-        let names = walk_single_arc(args.reader, &physical_name_oid()).await;
+        // 行名已在发现期缓存，定向采样不再重走 entPhysicalName 全表
         let mut readings = Vec::new();
         for ((_, index), value) in values {
             let Some(RowMeta::Sensor {
                 kind,
                 scale,
                 precision,
+                name,
             }) = selection.rows.get(&index)
             else {
                 continue;
@@ -104,27 +94,28 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
             {
                 continue;
             }
-            if let Some(reading) = sensor_reading(
-                index,
-                sensor_name(&names, index),
-                *kind,
-                &value,
-                *scale,
-                *precision,
-            ) {
+            if let Some(reading) =
+                sensor_reading(index, name.clone(), *kind, &value, *scale, *precision)
+            {
                 readings.push(reading);
             }
+        }
+        if readings.is_empty() {
+            return Err(CandidateFailure::Empty);
         }
         return Ok((readings, None));
     }
 
-    let types = walk_single_arc(args.reader, &col_oid(COL_TYPE)).await;
+    // 主列（Type 决定行集合、Value 决定读数）用校验版：采集失败应中止
+    // 该族而非被当成空表/无效值静默降级；标定列与名称列属辅助列，缺失
+    // 只降级对应行
+    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
     let scales = walk_single_arc(args.reader, &col_oid(COL_SCALE)).await;
     let precisions = walk_single_arc(args.reader, &col_oid(COL_PRECISION)).await;
-    let values = walk_single_arc(args.reader, &col_oid(COL_VALUE)).await;
+    let values = walk_single_arc_checked(args.reader, &col_oid(COL_VALUE)).await?;
     let statuses = walk_single_arc(args.reader, &col_oid(COL_STATUS)).await;
     // 名称：entPhysicalName 与传感器同 entPhysicalIndex 索引
     let names = walk_single_arc(args.reader, &physical_name_oid()).await;
@@ -144,34 +135,36 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
         {
             continue;
         }
-        if statuses
-            .get(&index)
-            .and_then(|v| v.as_i32())
-            .is_none_or(|status| status != 1)
+        // OperStatus 列整体缺失（部分设备不实现）时不做状态过滤，避免
+        // 整个候选被误判为空；列存在但非 ok(1) 才剔除该行
+        if let Some(status) = statuses.get(&index).and_then(|v| v.as_i32())
+            && status != 1
         {
             continue;
         }
         let Some(value) = values.get(&index) else {
             continue;
         };
-        let scale = scales.get(&index).and_then(|v| v.as_i32()).unwrap_or(9);
+        let scale = match scales.get(&index).and_then(|v| v.as_i32()) {
+            Some(scale) => scale,
+            None => {
+                tracing::debug!("ENTITY-SENSOR 行 {index} 缺 entPhySensorScale，按 units(9) 处理");
+                9
+            }
+        };
         let precision = precisions.get(&index).and_then(|v| v.as_i32()).unwrap_or(0);
+        // 行名一次性取出：既用于本轮读数，也缓存供后续定向采样复用
+        let name = sensor_name(&names, index);
         cached.insert(
             index,
             RowMeta::Sensor {
                 kind,
                 scale,
                 precision,
+                name: name.clone(),
             },
         );
-        if let Some(reading) = sensor_reading(
-            index,
-            sensor_name(&names, index),
-            kind,
-            value,
-            scale,
-            precision,
-        ) {
+        if let Some(reading) = sensor_reading(index, name, kind, value, scale, precision) {
             readings.push(reading);
         }
     }
@@ -191,7 +184,13 @@ fn sensor_reading(
     precision: i32,
 ) -> Option<super::SensorReading> {
     let raw = numeric(value)?;
-    let scale = transform::entity_scale_factor(scale).unwrap_or(1.0);
+    let scale = match transform::entity_scale_factor(scale) {
+        Some(factor) => factor,
+        None => {
+            tracing::debug!("ENTITY-SENSOR 行 {index} 的 scale={scale} 超出范围，按 units 处理");
+            1.0
+        }
+    };
     let precision = 10f64.powi(-precision.clamp(-9, 9));
     let value = raw * scale * precision;
     let value = if kind == SensorKind::Temperature {
@@ -223,12 +222,10 @@ async fn exec_column<R: crate::core::SnmpReader>(
             // 状态类：states 数值映射（未命中回退原值十进制）
             let raw = numeric(&value)?;
             let text = match value {
-                Value::OctetString(_) => {
-                    varbind_text(&async_snmp::VarBind::new(col.oid.clone(), value.clone()))?
-                }
+                Value::OctetString(_) => varbind_text(&value)?,
                 _ => transform::map_state(&args.candidate.states, raw as i64),
             };
-            let value = text.parse::<f64>().unwrap_or(0.0);
+            let value = text.parse::<f64>().ok()?;
             return Some(super::SensorReading {
                 index: index.to_string(),
                 kind,
@@ -247,46 +244,7 @@ async fn exec_column<R: crate::core::SnmpReader>(
         })
     };
 
-    if let Some(selection) = args.selection {
-        let values = get_rows(
-            args.reader,
-            std::slice::from_ref(&col.oid),
-            selection.rows.keys().copied(),
-        )
-        .await?;
-        let readings: Vec<_> = values
-            .into_iter()
-            .filter_map(|((_, index), value)| to_reading(index, value))
-            .collect();
-        return Ok((readings, None));
-    }
-
-    if col.indexed {
-        let rows = walk_single_arc(args.reader, &col.oid).await;
-        if rows.is_empty() {
-            return Err(CandidateFailure::Empty);
-        }
-        let mut readings = Vec::new();
-        let mut cached = SelectionRows::new();
-        for (index, value) in rows {
-            cached.insert(index, RowMeta::Plain);
-            if let Some(reading) = to_reading(index, value) {
-                readings.push(reading);
-            }
-        }
-        if readings.is_empty() {
-            return Err(CandidateFailure::Invalid);
-        }
-        Ok((readings, Some(cached)))
-    } else {
-        let Some(value) = get_one(args.reader, &col.oid).await else {
-            return Err(CandidateFailure::Unsupported);
-        };
-        let Some(reading) = to_reading(0, value) else {
-            return Err(CandidateFailure::Invalid);
-        };
-        Ok((vec![reading], None))
-    }
+    super::exec_value_column(args, col, to_reading).await
 }
 
 #[cfg(test)]

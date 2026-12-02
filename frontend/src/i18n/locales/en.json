@@ -1406,6 +1406,8 @@
       "device_network_config": "Device Network Config",
       "device_template": "Device Template",
       "net_outlet": "Network Outlet",
+      "interface_ip": "IP Detail",
+      "patch_panel": "Patch Panel",
       "org_template": "Org Template",
       "organization": "Organization",
       "certificate": "Certificate",
@@ -1677,6 +1679,11 @@
     "print_count": "{{cables}} cables selected, {{labels}} labels in total",
     "print_none_selected": "Select at least one cable",
     "print_empty": "No cable data available to print"
+  },
+  "dependency": {
+    "title": "Cannot delete: related resources exist",
+    "intro": "\"{{name}}\" still has the following related resources. Clean them up before deleting:",
+    "sample_hint": "{{count}} in total, showing first {{shown}}"
   },
   "device_type": {
     "desktop": "Desktop",
@@ -2187,6 +2194,9 @@
       "operation_failed": "Database operation failed, please try again later",
       "timeout": "Database operation timed out, please try again later"
     },
+    "dependencies": {
+      "retrieved": "Related resource check completed"
+    },
     "device": {
       "created": "Device created successfully",
       "cdp": {
@@ -2300,7 +2310,8 @@
         "ports_retrieved": "Switch port info retrieved successfully",
         "switch_ports_fetch_failed": "Failed to fetch switch port info: {{error}}",
         "test_failed": "SNMP connection test failed: {{error}}",
-        "test_success": "SNMP connection test succeeded"
+        "test_success": "SNMP connection test succeeded",
+        "test_success_no_descr": "SNMP connection test succeeded, but the device did not provide sysDescr"
       },
       "type_invalid": "Device type must be one of: {{types}}",
       "updated": "Device updated successfully",

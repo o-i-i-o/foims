@@ -14,7 +14,7 @@ use foims_common::crypto::decrypt_credential_async;
 use foims_common::log_info;
 use foims_common::msg;
 
-pub use config::{IpmiConfigError, get_device_ip_address, get_device_ipmi_config};
+pub use config::{IpmiConfigError, get_device_ipmi_config};
 
 /// IPMI LANplus 会话端口：ruipmi `IPMI_LANPLUS_PORT` 硬编码 623，不可配置。
 /// `devices.ipmi_port` 列仅承载展示语义，采集/探测侧一律用本常量。

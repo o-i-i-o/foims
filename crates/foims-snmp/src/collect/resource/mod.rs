@@ -12,13 +12,14 @@
 //! Error（超时/不可达，中止该族——防止一次失败把所有候选探一遍）。
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_snmp::{Oid, Value, VarBind};
+use futures_util::future::join_all;
 
 use crate::core::SnmpReader;
 use crate::vendor::PlatformCaps;
-use crate::vendor::model::{Candidate, Family, Pick, SensorKind};
+use crate::vendor::model::{Candidate, Column, Family, Pick, SensorKind};
 use crate::vendor::registry::ResolvedCollectPlan;
 
 pub mod cpu;
@@ -85,11 +86,13 @@ pub(super) enum RowMeta {
     Total(u64),
     /// 该行分配单元（hrStorage units 列缓存）
     Units(u64),
-    /// 该行传感器标定（ENTITY-SENSOR kind/scale/precision 缓存）
+    /// 该行传感器标定（ENTITY-SENSOR kind/scale/precision 与静态行名缓存；
+    /// 名称缓存避免实时路径每轮重走 entPhysicalName 全表）
     Sensor {
         kind: SensorKind,
         scale: i32,
         precision: i32,
+        name: Option<String>,
     },
 }
 
@@ -104,7 +107,9 @@ pub(super) struct FamilySelection {
 /// 内部可变：所有采集走 &self。
 #[derive(Debug, Default)]
 pub struct IndexCache {
-    families: Mutex<BTreeMap<Family, FamilySelection>>,
+    /// 行缓存以 `Arc` 共享：实时路径每轮每族都会取用，克隆整族 BTreeMap
+    /// 的行数级分配不可接受，`Arc` 克隆为 O(1)。
+    families: Mutex<BTreeMap<Family, Arc<FamilySelection>>>,
     /// CPU 计数器差值候选的写回状态（下一轮 diff 的基准，仅趋势路径消费）。
     cpu_counters: Mutex<Option<cpu::CpuCounters>>,
 }
@@ -114,16 +119,21 @@ impl IndexCache {
         Self::default()
     }
 
-    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<Family, FamilySelection>> {
+    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<Family, Arc<FamilySelection>>> {
         self.families.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn get(&self, family: Family) -> Option<FamilySelection> {
-        self.lock_families().get(&family).cloned()
+    /// 取指定候选命中的行缓存：一次加锁内完成比对，命中仅克隆 `Arc`，
+    /// 不再深拷贝整族行表。
+    pub(super) fn get_for(&self, family: Family, candidate: usize) -> Option<Arc<FamilySelection>> {
+        self.lock_families()
+            .get(&family)
+            .filter(|sel| sel.candidate == candidate)
+            .cloned()
     }
 
     pub(super) fn put(&self, family: Family, selection: FamilySelection) {
-        self.lock_families().insert(family, selection);
+        self.lock_families().insert(family, Arc::new(selection));
     }
 
     pub(super) fn drop_family(&self, family: Family) {
@@ -188,7 +198,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             candidate,
             selection,
             prev_cpu: self.prev_cpu,
-            cache: Some(self.cache),
+            cache: self.cache,
         }
     }
 
@@ -200,7 +210,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Cpu);
-            match cpu::exec(self.args(candidate, cached.as_ref())).await {
+            match cpu::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Cpu, idx, cached_rows);
                     return aggregate(resolved.pick, rows, |r| r.usage_pct);
@@ -223,7 +233,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Mem);
-            match mem::exec(self.args(candidate, cached.as_ref())).await {
+            match mem::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((mut readings, cached_rows)) => {
                     self.store(Family::Mem, idx, cached_rows);
                     readings.sort_by(|a, b| {
@@ -251,7 +261,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Temp);
-            match temp::exec(self.args(candidate, cached.as_ref())).await {
+            match temp::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Temp, idx, cached_rows);
                     return aggregate(resolved.pick, rows, |r| r.celsius);
@@ -274,7 +284,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Storage);
-            match storage::exec(self.args(candidate, cached.as_ref())).await {
+            match storage::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Storage, idx, cached_rows);
                     return rows;
@@ -297,7 +307,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 continue;
             }
             let cached = self.cached(idx, Family::Sensors);
-            match sensors::exec(self.args(candidate, cached.as_ref())).await {
+            match sensors::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Sensors, idx, cached_rows);
                     return rows;
@@ -348,8 +358,8 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             || (candidate.require_prev && self.prev_cpu.is_none())
     }
 
-    fn cached(&self, idx: usize, family: Family) -> Option<FamilySelection> {
-        self.cache.get(family).filter(|sel| sel.candidate == idx)
+    fn cached(&self, idx: usize, family: Family) -> Option<Arc<FamilySelection>> {
+        self.cache.get_for(family, idx)
     }
 
     /// 缓存写回：仅发现模式产出行缓存的候选入缓存（标量/计数器候选无需缓存，
@@ -377,6 +387,11 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     ) -> bool {
         match failure {
             CandidateFailure::Error(msg) => {
+                if was_cached {
+                    // 定向采样失败说明缓存行索引已失效（行被删/v1 noSuchName），
+                    // 丢弃缓存以便下轮重新发现，避免该族永久卡在失效索引上
+                    self.cache.drop_family(family);
+                }
                 tracing::warn!(
                     "SNMP 采集 {} 候选 {idx} 失败（{msg}），本族中止",
                     family.key()
@@ -390,22 +405,30 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 }
                 true
             }
-            CandidateFailure::Invalid | CandidateFailure::Unsupported => {
+            CandidateFailure::Invalid => {
+                if was_cached {
+                    // 定向采样值长期无效（如行索引漂移/值域变化）：丢弃缓存
+                    // 以便下轮重新发现，避免每轮都带着同一份失效索引重试
+                    self.cache.drop_family(family);
+                }
                 tracing::debug!(
-                    "SNMP 采集 {} 候选 {idx} 无效/不支持，尝试下一候选",
+                    "SNMP 采集 {} 候选 {idx} 数值无效，尝试下一候选",
                     family.key()
                 );
+                true
+            }
+            CandidateFailure::Unsupported => {
+                tracing::debug!("SNMP 采集 {} 候选 {idx} 不支持，尝试下一候选", family.key());
                 true
             }
         }
     }
 }
 
-/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First；Sum 仅对可加读数有意义，
-/// CPU/温度族退化按 Max）。
+/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First）。
 fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     match pick {
-        Pick::Max | Pick::Sum => rows
+        Pick::Max => rows
             .into_iter()
             .max_by(|a, b| score(a).total_cmp(&score(b)))
             .into_iter()
@@ -445,21 +468,17 @@ pub(super) struct ExecArgs<'r, 'c, R: SnmpReader> {
     /// 上一轮 UCD 计数器（counters 候选用）
     pub prev_cpu: Option<&'r cpu::CpuCounters>,
     /// 缓存句柄（counters 候选写回新计数器）
-    pub cache: Option<&'r IndexCache>,
+    pub cache: &'r IndexCache,
 }
 
 /// 响应值过滤：异常值（noSuchObject/noSuchInstance 等）视为无数据。
 pub(super) fn varbind_value(vb: &VarBind) -> Option<Value> {
-    match &vb.value {
-        Value::NoSuchObject | Value::NoSuchInstance => None,
-        value if value.is_exception() => None,
-        _ => Some(vb.value.clone()),
-    }
+    (!vb.value.is_exception()).then(|| vb.value.clone())
 }
 
 /// 响应值文本（探测比对 / 行名 / 状态映射用）。
-pub(super) fn varbind_text(vb: &VarBind) -> Option<String> {
-    match &vb.value {
+pub(super) fn varbind_text(value: &Value) -> Option<String> {
+    match value {
         Value::OctetString(s) => Some(String::from_utf8_lossy(s).trim().to_string()),
         Value::Integer(i) => Some(i.to_string()),
         Value::Counter32(v) | Value::Gauge32(v) | Value::UInteger32(v) | Value::TimeTicks(v) => {
@@ -487,10 +506,28 @@ pub(super) fn numeric_u64(value: &Value) -> Option<u64> {
 
 // ───────────────────────── 共享 IO 原语 ─────────────────────────
 
-/// 单弧索引 walk：base 为列基 OID，返回「索引 → 响应值」。
-pub(super) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
+/// 单弧索引 walk（容错版）：walk 失败记告警并返回空映射，供辅助列使用
+/// （辅助列缺失只降级对应字段，不中止候选）。
+pub(crate) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
+    match walk_single_arc_checked(reader, base).await {
+        Ok(rows) => rows,
+        Err(CandidateFailure::Error(e)) => {
+            tracing::warn!("SNMP walk 失败，按空结果处理: oid={base}, error={e}");
+            BTreeMap::new()
+        }
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// 单弧索引 walk（校验版）：walk 失败返回 [`CandidateFailure::Error`]，
+/// 供主值列使用——区分「空表」与「采集失败」，避免截断/失败被当作空集。
+pub(super) async fn walk_single_arc_checked<R: SnmpReader>(
+    reader: &R,
+    base: &Oid,
+) -> Result<BTreeMap<u32, Value>, CandidateFailure> {
+    let varbinds = reader.walk(base).await.map_err(CandidateFailure::Error)?;
     let mut rows = BTreeMap::new();
-    for vb in reader.walk(base).await {
+    for vb in varbinds {
         let Some(value) = varbind_value(&vb) else {
             continue;
         };
@@ -499,11 +536,11 @@ pub(super) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BT
         };
         rows.insert(index, value);
     }
-    rows
+    Ok(rows)
 }
 
 /// 标量 GET（OID 已含实例后缀）。
-pub(super) async fn get_one<R: SnmpReader>(reader: &R, oid: &Oid) -> Option<Value> {
+pub(crate) async fn get_one<R: SnmpReader>(reader: &R, oid: &Oid) -> Option<Value> {
     let binds = reader.get_many(std::slice::from_ref(oid)).await.ok()?;
     binds.first().and_then(varbind_value)
 }
@@ -533,25 +570,114 @@ pub(super) async fn get_rows<R: SnmpReader>(
     columns: &[Oid],
     indexes: impl Iterator<Item = u32>,
 ) -> Result<BTreeMap<(usize, u32), Value>, CandidateFailure> {
-    let mut oids = Vec::new();
-    let mut keys = Vec::new();
+    let mut pairs: Vec<((usize, u32), Oid)> = Vec::new();
     for index in indexes {
         for (ci, base) in columns.iter().enumerate() {
-            oids.push(child_oid(base, index));
-            keys.push((ci, index));
+            pairs.push(((ci, index), child_oid(base, index)));
         }
     }
-    let binds = reader
-        .get_many(&oids)
-        .await
-        .map_err(CandidateFailure::Error)?;
+    // 分块并发：库层 get_many 会按单请求上限把 OID 串行切片，行数多时
+    // 单轮采样被拖到秒级。按实时采集同口径分块并并发下发（各块不相交）。
+    let batches = join_all(
+        pairs
+            .chunks(crate::live::MAX_OIDS_PER_REQUEST)
+            .map(|chunk| {
+                let oids: Vec<Oid> = chunk.iter().map(|(_, oid)| oid.clone()).collect();
+                async move {
+                    let binds = reader
+                        .get_many(&oids)
+                        .await
+                        .map_err(CandidateFailure::Error)?;
+                    // 按响应 OID 反查实例键：async-snmp 明确不保证响应与
+                    // 请求的位置对应（只保留收到顺序），位置 zip 会在多列
+                    // 或代理重排时把值错配到其他列/行。
+                    let mut out = Vec::with_capacity(binds.len());
+                    for vb in binds {
+                        if let Some((key, _)) = chunk.iter().find(|(_, oid)| oid == &vb.oid) {
+                            out.push((*key, vb));
+                        }
+                    }
+                    Ok::<_, CandidateFailure>(out)
+                }
+            }),
+    )
+    .await;
     let mut out = BTreeMap::new();
-    for (key, vb) in keys.into_iter().zip(binds) {
-        if let Some(value) = varbind_value(&vb) {
-            out.insert(key, value);
+    for batch in batches {
+        for (key, vb) in batch? {
+            if let Some(value) = varbind_value(&vb) {
+                out.insert(key, value);
+            }
         }
     }
     Ok(out)
+}
+
+/// 值列执行骨架：定向 GET 缓存行 → 全量 walk / 标量 GET，产出读数。
+///
+/// cpu / temp / sensors 共用同一骨架，`to_reading` 只负责列语义变换
+///（百分比/摄氏度/传感器换算）。skip 过滤按值文本维度（值列无行名）。
+pub(super) async fn exec_value_column<R, T, F>(
+    args: ExecArgs<'_, '_, R>,
+    col: &Column,
+    to_reading: F,
+) -> ExecOutput<T>
+where
+    R: SnmpReader,
+    F: Fn(u32, Value) -> Option<T>,
+{
+    // 定向采样：缓存行索引 GET（行名不重采）
+    if let Some(selection) = args.selection {
+        let values = get_rows(
+            args.reader,
+            std::slice::from_ref(&col.oid),
+            selection.rows.keys().copied(),
+        )
+        .await?;
+        let readings: Vec<_> = values
+            .into_iter()
+            .filter_map(|((_, index), value)| to_reading(index, value))
+            .collect();
+        if readings.is_empty() {
+            return Err(CandidateFailure::Empty);
+        }
+        return Ok((readings, None));
+    }
+
+    if col.indexed {
+        let rows = walk_single_arc_checked(args.reader, &col.oid).await?;
+        if rows.is_empty() {
+            return Err(CandidateFailure::Empty);
+        }
+        let mut readings = Vec::new();
+        let mut cached = SelectionRows::new();
+        for (index, value) in rows {
+            // skip 过滤（value 维度，值列无行名）
+            if transform::skip_hit(
+                &args.candidate.skip,
+                None,
+                Some(value.to_string()).as_deref(),
+            ) {
+                continue;
+            }
+            cached.insert(index, RowMeta::Plain);
+            if let Some(reading) = to_reading(index, value) {
+                readings.push(reading);
+            }
+        }
+        if readings.is_empty() {
+            return Err(CandidateFailure::Invalid);
+        }
+        Ok((readings, Some(cached)))
+    } else {
+        let Some(value) = get_one(args.reader, &col.oid).await else {
+            return Err(CandidateFailure::Unsupported);
+        };
+        let Some(reading) = to_reading(0, value) else {
+            return Err(CandidateFailure::Invalid);
+        };
+        Ok((vec![reading], None))
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,6 @@
 pub mod mib;
 
 use std::str::FromStr;
-use std::time::Duration;
 
 use async_snmp::Client;
 use axum::response::Response;
@@ -18,14 +17,15 @@ use foims_common::{AppError, AppJson, msg, ok_json};
 use foims_models::{MibEntry, MibQueryRequest, SnmpDebugRequest, SnmpDebugRow};
 
 use crate::collect::walk::walk_varbinds;
-use crate::core::{SnmpParamsLegacy, build_auth, format_snmp_error, snmp_target, snmp_tuning};
+use crate::core::{
+    DEFAULT_PORT, DEFAULT_VERSION, PROBE_TIMEOUT_SECS, SnmpParams, format_snmp_error, open_session,
+    snmp_tuning,
+};
 
 /// GET 单次最大 OID 数：防御异常输入放大请求规模。
 const MAX_GET_OIDS: usize = 60;
 /// WALK 单次最大返回行数：有界遍历，避免超大表把响应撑爆。
 const MAX_WALK_ROWS: usize = 500;
-/// 调试探测固定短超时（秒），与 test-snmp 口径一致，不读设备侧周期采集超时。
-const DEBUG_TIMEOUT_SECS: u64 = 5;
 
 /// POST /api/agents/debug/snmp：对目标执行一次性 SNMP GET 或 WALK。
 ///
@@ -35,6 +35,12 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
     let ip = resolve_probe_ip(&req.target).await?;
 
     let op = req.op.trim().to_ascii_lowercase();
+    // 操作合法性先于建连校验：非法 op 不应白付一次 SNMP 会话建立/超时
+    if op != "get" && op != "walk" {
+        return Err(AppError::Validation(
+            msg("server.debug.snmp.op_invalid").with("op", op),
+        ));
+    }
     let oids: Vec<async_snmp::Oid> = parse_oids(&req.oids)?;
     if oids.is_empty() {
         return Err(AppError::Validation(msg("server.debug.snmp.oids_empty")));
@@ -43,10 +49,10 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
     let version = req
         .snmp_version
         .clone()
-        .unwrap_or_else(|| "v2c".to_string());
-    let params = SnmpParamsLegacy {
+        .unwrap_or_else(|| DEFAULT_VERSION.to_string());
+    let params = SnmpParams {
         ip: ip.to_string(),
-        port: req.snmp_port.unwrap_or(161),
+        port: req.snmp_port.unwrap_or(DEFAULT_PORT),
         version: version.clone(),
         community: req.snmp_community.clone(),
         username: req.snmp_username.clone(),
@@ -54,7 +60,7 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
         auth_pass: req.snmp_auth_password.clone(),
         priv_proto: req.snmp_priv_protocol.clone(),
         priv_pass: req.snmp_priv_password.clone(),
-        timeout_secs: DEBUG_TIMEOUT_SECS,
+        timeout_secs: PROBE_TIMEOUT_SECS,
         retries: snmp_tuning().retries,
     };
 
@@ -65,32 +71,15 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
         version = version
     );
 
-    let auth = build_auth(&params).map_err(|e| {
-        AppError::Snmp(msg("server.debug.snmp.failed").with("error", e.log_string()))
+    let client = open_session(&params).await.map_err(|e| {
+        AppError::Snmp(
+            msg("server.debug.snmp.session_failed").with("error", e.message().log_string()),
+        )
     })?;
-    let addr = snmp_target(&params.ip, params.port);
-    let timeout = Duration::from_secs(params.timeout_secs);
-    let client = Client::builder(&addr, auth)
-        .construction_timeout(timeout)
-        .request_timeout(timeout)
-        .retry(params.retry())
-        .connect()
-        .await
-        .map_err(|e| {
-            AppError::Snmp(
-                msg("server.debug.snmp.session_failed")
-                    .with("error", format_snmp_error(e).log_string()),
-            )
-        })?;
 
     let rows = match op.as_str() {
-        "get" => run_get(&client, &oids).await?,
         "walk" => run_walk(&client, oids[0].clone()).await?,
-        other => {
-            return Err(AppError::Validation(
-                msg("server.debug.snmp.op_invalid").with("op", other),
-            ));
-        }
+        _ => run_get(&client, &oids).await?,
     };
 
     Ok(ok_json(rows, "server.debug.snmp.success"))

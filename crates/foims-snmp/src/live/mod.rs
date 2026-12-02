@@ -19,7 +19,7 @@ use crate::collect::resource::IndexCache;
 
 pub use crate::core::{SnmpReader, get_many_tolerant};
 pub use collector::LiveCollector;
-pub use profile::{ProbeError, probe};
+pub use profile::{ProbeError, identify_with_probe, probe};
 
 /// 单请求 OID 上限：20 个 OID × 约 30B + v3 authPriv 头约 150B ≈ 750B，
 /// 低于 IPv6 最小 MTU 1280 对应的 UDP 安全载荷 1232B。
@@ -64,6 +64,8 @@ impl LiveSampleSpec {
         traffic: false,
     };
     /// 主机列表观察：列表只展示资源组，不读端口状态与流量。
+    /// 与 [`Self::BASELINE`] 当前取值相同，但语义是两种独立采集需求
+    /// （无人观察 vs 列表观察），后续任一需求变化不应牵连另一方。
     pub const WATCH: Self = Self {
         ports: false,
         traffic: false,
