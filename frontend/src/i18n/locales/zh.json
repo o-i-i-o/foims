@@ -1063,11 +1063,7 @@
     "invalid_port": "端口 {port} 不合法：仅非特权端口 1025-65534",
     "save_success": "Agent 配置保存成功",
     "save_failed": "Agent 配置保存失败",
-    "save_error": "保存 Agent 配置失败",
-    "effective_bind": "实际监听",
-    "reload_ok": "已生效",
-    "reload_disabled": "未启用",
-    "reload_pending_retry": "重载失败，保留旧监听并重试"
+    "save_error": "保存 Agent 配置失败"
   },
   "snmp_trap": {
     "title": "SNMP Trap 接收",
@@ -1100,10 +1096,6 @@
     "save_success": "SNMP Trap 配置保存成功",
     "save_failed": "SNMP Trap 配置保存失败",
     "save_error": "保存 SNMP Trap 配置失败",
-    "effective_bind": "实际监听",
-    "reload_ok": "已生效",
-    "reload_disabled": "未启用",
-    "reload_pending_retry": "重载失败，保留旧监听并重试",
     "invalid_bind_addr": "监听地址 {host} 不合法：须为 IPv4、主机名或方括号 IPv6",
     "invalid_port": "端口 {port} 不合法：仅标准 162 或非特权端口 1025-65534",
     "community_required": "团体名不能为空",
