@@ -223,24 +223,6 @@ async fn read_agent(pool: &PgPool) -> Result<Option<AgentConfig>, AppError> {
     Ok(Some(stored.into_config()))
 }
 
-/// 读取 Trap 配置；行缺失视为配置损坏（启动合并阶段由 [`load_into`] 负责初始化）。
-pub async fn load_trap(pool: &PgPool) -> Result<SnmpTrapConfig, AppError> {
-    read_trap(pool).await?.ok_or_else(|| {
-        AppError::Internal(
-            msg("server.system.config_load_failed").with("error", "snmp_trap/config 行缺失"),
-        )
-    })
-}
-
-/// 读取 Agent 配置；行缺失视为配置损坏（不含注册令牌）。
-pub async fn load_agent(pool: &PgPool) -> Result<AgentConfig, AppError> {
-    read_agent(pool).await?.ok_or_else(|| {
-        AppError::Internal(
-            msg("server.system.config_load_failed").with("error", "agent_service/config 行缺失"),
-        )
-    })
-}
-
 /// 保存 Trap 配置：先把回传的掩码密码按用户名还原为 DB 现值，再加密落库。
 ///
 /// 返回还原后的明文配置——调用方随后要刷新共享配置槽，若直接使用请求体
@@ -322,11 +304,11 @@ pub async fn load_effective(pool: Option<&PgPool>) -> Result<Config, AppError> {
             AppError::Internal(msg("server.system.config_load_failed").with("error", e))
         })?;
 
-    match pool {
-        Some(pool) => load_into(&mut config, pool).await?,
-        None => config.validate_runtime().map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?,
+    // pool = None（初始化模式）时 `Config::load` 内部已含同口径运行时校验，
+    // 不做 DB 覆盖也不重复校验；pool = Some 时 DB 值覆盖 trap/agent 后
+    // 必须重新校验（数据库为唯一事实源，手工改库可能引入非法监听参数）
+    if let Some(pool) = pool {
+        load_into(&mut config, pool).await?;
     }
     Ok(config)
 }

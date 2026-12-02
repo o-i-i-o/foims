@@ -222,7 +222,7 @@ impl Default for RateLimitConfig {
 ///
 /// `auth_protocol` 为空表示 noAuth，`priv_protocol` 为空表示 noPriv；
 /// 配置加密协议时必须同时配置认证协议。
-#[derive(Debug, Deserialize, Clone, Serialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct SnmpTrapUsmUser {
     pub username: String,
     #[serde(default)]
@@ -237,7 +237,7 @@ pub struct SnmpTrapUsmUser {
 
 /// v1/v2c community 白名单条目：`community` 为团体字本身（参与接收鉴权），
 /// `username` 为可选备注名（仅前端表格展示，不参与接收鉴权）。
-#[derive(Debug, Deserialize, Clone, Serialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct SnmpTrapCommunity {
     pub community: String,
     #[serde(default)]
@@ -250,7 +250,7 @@ pub struct SnmpTrapCommunity {
 ///   通知（防伪造来源注入站内通知）；
 /// - `users`：v3 USM 用户表，为空时拒绝全部 v3 通知；
 /// - `cooldown_secs`：同一来源地址的通知冷却窗口，窗口内只记服务日志不重复写站内通知。
-#[derive(Debug, Deserialize, Clone, Serialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct SnmpTrapConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -572,7 +572,7 @@ pub struct Config {
 }
 
 /// Agent 采集（foims-agent 分发/接收）配置段（docs/agent-design.md）。
-#[derive(Debug, Deserialize, Clone, Serialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct AgentConfig {
     /// 注册令牌（64 位十六进制明文，与 jwt.secret 同级敏感）：agent 上报
     /// Bearer 令牌与配置包内 token 共用该值，首报自动注册按 machine_id
@@ -677,6 +677,45 @@ pub type SharedConfig = std::sync::Arc<ArcSwap<Config>>;
 
 pub use arc_swap::ArcSwap;
 
+/// 配置变更通知器。
+///
+/// [`SharedConfig`] 只保证「新值可即时读取」，不提供变更订阅能力；Trap
+/// `NotificationReceiver`、Agent `quinn::Endpoint` 这类启动时一次性构建的
+/// 资源需要显式信号才会重建。计数器只承担唤醒语义，值本身无业务含义。
+///
+/// 仅覆盖进程内保存路径（`AppState::store_config`）；直接改库不经 API 不会
+/// 触发重载（当前单实例架构，多实例时再引入 DB 轮询或 LISTEN/NOTIFY）。
+#[derive(Clone)]
+pub struct ConfigNotifier {
+    tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl ConfigNotifier {
+    #[must_use]
+    pub fn new() -> Self {
+        // 保留一个接收端没有意义，Sender 允许无接收者时继续 send_modify
+        let (tx, _rx) = tokio::sync::watch::channel(0u64);
+        Self { tx }
+    }
+
+    /// 订阅变更：每次 `bump` 后接收端 `changed()` 被唤醒。
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    /// 标记配置已刷新。
+    pub fn bump(&self) {
+        self.tx.send_modify(|value| *value = value.wrapping_add(1));
+    }
+}
+
+impl Default for ConfigNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Config {
     /// 加载配置：按 [`CONFIG_PATHS`] 命中文件 → `FOIMS_*` 环境变量覆盖 →
     /// 缺段归一（[snmp.live] 补默认）→ 关键项校验（database.host 非空、
@@ -739,24 +778,47 @@ impl Config {
 
         // 监听端口与运行身份约束对齐（普通用户 foims 运行，仅 trap 标准端口
         // 162 有 cap_net_bind_service 授权）：非法端口落盘会让对应监听
-        // 绑定失败静默失效，启动即拒绝以便及时发现
-        if !is_valid_trap_port(config.snmp.trap.port) {
+        // 绑定失败静默失效，启动即拒绝以便及时发现。`[snmp.trap]` 与
+        // `[agent]` 以数据库为唯一事实源，文件段仅用于一次性导入，此处校验
+        // 的文件值会在 DB 合并后由 [`Config::validate_runtime`] 再次校验
+        config.validate_runtime()?;
+
+        Ok(config)
+    }
+
+    /// 运行时监听参数校验（文件加载、以及 DB 值合并后调用）。
+    ///
+    /// 服务以普通用户 foims 运行，仅 trap 标准端口 162 有
+    /// `cap_net_bind_service` 授权：非法端口/空监听地址会让监听绑定
+    /// 失败静默失效，必须在启动合并配置后立即拒绝，而不是带着无效
+    /// 配置继续运行。
+    pub fn validate_runtime(&self) -> Result<(), config::ConfigError> {
+        if self.snmp.trap.bind_addr.trim().is_empty() {
+            return Err(config::ConfigError::Message(
+                "SNMP trap bind_addr must not be empty".to_string(),
+            ));
+        }
+        if !is_valid_trap_port(self.snmp.trap.port) {
             return Err(config::ConfigError::Message(format!(
                 "SNMP trap port must be {} or in {}-{}, got {}",
                 SNMP_TRAP_STANDARD_PORT,
                 UNPRIVILEGED_PORT_MIN,
                 UNPRIVILEGED_PORT_MAX,
-                config.snmp.trap.port
+                self.snmp.trap.port
             )));
         }
-        if !is_valid_agent_port(config.agent.port) {
+        if self.agent.bind_addr.trim().is_empty() {
+            return Err(config::ConfigError::Message(
+                "Agent bind_addr must not be empty".to_string(),
+            ));
+        }
+        if !is_valid_agent_port(self.agent.port) {
             return Err(config::ConfigError::Message(format!(
                 "Agent report port must be in {}-{} (non-privileged), got {}",
-                UNPRIVILEGED_PORT_MIN, UNPRIVILEGED_PORT_MAX, config.agent.port
+                UNPRIVILEGED_PORT_MIN, UNPRIVILEGED_PORT_MAX, self.agent.port
             )));
         }
-
-        Ok(config)
+        Ok(())
     }
 }
 
