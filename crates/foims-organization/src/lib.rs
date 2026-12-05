@@ -12,6 +12,3 @@ pub mod organization;
 pub use employee::*;
 pub use org_template::*;
 pub use organization::*;
-
-// 员工与组织模块共用的空串归一化辅助（保持 `crate::blank_to_none` 路径）
-pub(crate) use organization::blank_to_none;

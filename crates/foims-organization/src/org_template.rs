@@ -12,6 +12,46 @@ use std::sync::Arc;
 use uuid::Uuid;
 use validator::Validate;
 
+use crate::organization::normalize_name;
+
+/// 校验存量 levels 并收集其中全部类型名（父类型 key 与子类型引用）。
+/// 损坏的对象、children 或 child 一律报错，不能在 available-types 中静默遗漏。
+fn collect_level_type_names(
+    template: &OrgTemplate,
+) -> Result<std::collections::HashSet<String>, AppError> {
+    foims_common::org_levels::validate_levels_mapping(&template.levels).map_err(|error| {
+        AppError::Internal(
+            error
+                .with("template_id", template.id)
+                .with("template", &template.name),
+        )
+    })?;
+
+    let levels_map = template
+        .levels
+        .as_object()
+        .ok_or_else(|| AppError::Internal(msg("server.org_template.levels_format_invalid")))?;
+    let mut names = std::collections::HashSet::new();
+    for (parent_type, children) in levels_map {
+        names.insert(parent_type.clone());
+        let children = children.as_array().ok_or_else(|| {
+            AppError::Internal(
+                msg("server.org_template.validation.children_not_array").with("name", parent_type),
+            )
+        })?;
+        for child in children {
+            let child_name = child.as_str().ok_or_else(|| {
+                AppError::Internal(
+                    msg("server.org_template.validation.child_not_string")
+                        .with("name", parent_type),
+                )
+            })?;
+            names.insert(child_name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// GET /api/resources/org-templates/available-types：汇总全部模板中可选的组织类型
 /// 配置，供新建组织时选类型；icons 结构或取值非法 400，存量 levels 数据损坏 500。
 pub async fn get_available_org_types<P: DbProvider>(
@@ -28,20 +68,9 @@ pub async fn get_available_org_types<P: DbProvider>(
     let mut all_icons: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
 
     for template in &templates {
-        if let Some(levels_obj) = template.levels.as_object() {
-            for parent_type in levels_obj.keys() {
-                all_types.insert(parent_type.clone());
-            }
-            for children in levels_obj.values() {
-                if let Some(children_arr) = children.as_array() {
-                    for child in children_arr {
-                        if let Some(child_str) = child.as_str() {
-                            all_types.insert(child_str.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        // 存量模板必须满足完整 levels 契约；遇到损坏数据直接返回 Internal，
+        // 防止保存新模板时拿到一份静默缺少类型的 available-types 清单。
+        all_types.extend(collect_level_type_names(template)?);
 
         if let Some(icons_obj) = template.icons.as_object() {
             for (type_name, icon) in icons_obj {
@@ -264,8 +293,9 @@ pub async fn get_org_template<P: DbProvider>(
 pub async fn create_org_template<P: DbProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<OrgTemplateCreate>,
+    AppJson(mut req): AppJson<OrgTemplateCreate>,
 ) -> Result<Response, AppError> {
+    normalize_name(&mut req.name);
     req.validate()?;
 
     // 校验 levels 映射格式（返回值仅用于校验，无需保留）
@@ -337,8 +367,11 @@ pub async fn update_org_template<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(id): Path<Uuid>,
     meta: RequestMeta,
-    AppJson(req): AppJson<OrgTemplateUpdate>,
+    AppJson(mut req): AppJson<OrgTemplateUpdate>,
 ) -> Result<Response, AppError> {
+    if let Some(name) = &mut req.name {
+        normalize_name(name);
+    }
     req.validate()?;
 
     if let Some(ref levels_val) = req.levels {
@@ -438,14 +471,15 @@ pub async fn update_org_template<P: DbProvider>(
          name = COALESCE($1, name),
          levels = COALESCE($2, levels),
          icons = $3,
-         description = COALESCE($4, description),
-         updated_at = $5
-         WHERE id = $6",
+         description = CASE WHEN $4::boolean THEN $5::text ELSE description END,
+         updated_at = $6
+         WHERE id = $7",
     )
     .bind(&req.name)
     .bind(&req.levels)
     .bind(&effective_icons)
-    .bind(&req.description)
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
     .bind(now)
     .bind(id)
     .execute(&mut *tx)
@@ -576,5 +610,48 @@ mod tests {
         let old_levels = serde_json::json!({ "a": ["b", "c"], "b": [], "c": [] });
         let added = serde_json::json!({ "a": ["b", "c", "d"], "b": [], "c": [], "d": [] });
         assert!(compute_type_name_mapping(&old_levels, &added).is_none());
+    }
+
+    fn template_with_levels(levels: serde_json::Value) -> OrgTemplate {
+        OrgTemplate {
+            id: Uuid::new_v4(),
+            name: "测试模板".to_string(),
+            levels,
+            icons: serde_json::json!({}),
+            description: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn available_types_完整收集正常多类型() {
+        let template = template_with_levels(serde_json::json!({
+            "公司": ["部门", "科室"],
+            "部门": [],
+            "科室": []
+        }));
+        let names = collect_level_type_names(&template).expect("合法 levels 应可解析");
+        assert!(names.contains("公司"));
+        assert!(names.contains("部门"));
+        assert!(names.contains("科室"));
+    }
+
+    #[test]
+    fn available_types_损坏_levels_明确报错() {
+        // children 不是数组：旧实现会跳过该父类型并返回残缺清单。
+        let template = template_with_levels(serde_json::json!({ "公司": null }));
+        assert!(collect_level_type_names(&template).is_err());
+
+        // child 不是字符串：旧实现会静默忽略该子类型。
+        let template = template_with_levels(serde_json::json!({
+            "公司": [1],
+            "1": []
+        }));
+        assert!(collect_level_type_names(&template).is_err());
+
+        // levels 根本不是对象。
+        let template = template_with_levels(serde_json::json!([]));
+        assert!(collect_level_type_names(&template).is_err());
     }
 }

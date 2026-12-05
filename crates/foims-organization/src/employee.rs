@@ -20,8 +20,7 @@ use foims_common::DbProvider;
 use foims_common::{AppError, msg};
 use foims_models::{Employee, EmployeeCreate, EmployeeUpdate, is_valid_phone};
 
-// 空串转 None：唯一定义在 organization.rs，经 lib.rs 再导出为 crate::blank_to_none
-use crate::blank_to_none;
+use crate::organization::{blank_to_none, lock_organization_for_update, normalize_name};
 
 /// 员工基础查询列（含组织名联表）
 const EMPLOYEE_COLUMNS: &str = "e.id, e.org_id,
@@ -123,8 +122,9 @@ pub async fn get_employee<P: DbProvider>(
 pub async fn create_employee<P: DbProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<EmployeeCreate>,
+    AppJson(mut req): AppJson<EmployeeCreate>,
 ) -> Result<Response, AppError> {
+    normalize_name(&mut req.name);
     req.validate()?;
     let phone = blank_to_none(req.phone.clone());
     let email = blank_to_none(req.email.clone());
@@ -132,12 +132,10 @@ pub async fn create_employee<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let org_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)")
-            .bind(req.org_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !org_exists {
+    // 与组织删除锁同一父行：删除事务若先持锁，本插入等待后会看到父行不存在；
+    // 本事务先持锁并提交员工后，删除事务的 EXISTS 检查必然能看到该员工。
+    let org_id = lock_organization_for_update(&mut tx, req.org_id).await?;
+    if org_id.is_none() {
         return Err(AppError::NotFound(msg("server.organization.not_found")));
     }
 
@@ -205,8 +203,11 @@ pub async fn update_employee<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(id): Path<Uuid>,
     meta: RequestMeta,
-    AppJson(req): AppJson<EmployeeUpdate>,
+    AppJson(mut req): AppJson<EmployeeUpdate>,
 ) -> Result<Response, AppError> {
+    if let Some(name) = &mut req.name {
+        normalize_name(name);
+    }
     req.validate()?;
     // 三态语义：字段缺省（None）不修改、JSON null（Some(None)）清空、
     // 提交值（Some(Some(v))）设置新值；文本值先经 blank_to_none 规范化，

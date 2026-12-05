@@ -10,7 +10,6 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::DbProvider;
 use foims_common::dependencies::{DEPENDENCY_ITEM_LIMIT, DependencyItem, DependencyNode};
-use foims_common::log_warn;
 use foims_common::msg;
 use foims_common::org_levels::{MAX_ORG_DEPTH, resolve_type_name};
 use foims_common::pagination::{Pagination, paged_response};
@@ -20,7 +19,7 @@ use foims_models::{
 };
 use serde_json::json;
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 use validator::Validate;
@@ -34,30 +33,6 @@ use validator::Validate;
 /// 例如父节点 type_path="0.1"，子节点索引为2，则子节点 type_path="0.1.2"
 pub fn child_type_path(parent_type_path: &str, child_index: usize) -> String {
     format!("{parent_type_path}.{child_index}")
-}
-
-/// 从 type_path 获取父 type_path
-///
-/// 例如 "0.1.2" → "0.1"，"0" → None（根节点无父路径）
-pub fn parent_type_path(type_path: &str) -> Option<String> {
-    let last_dot = type_path.rfind('.')?;
-    Some(type_path[..last_dot].to_string())
-}
-
-/// 从 type_path 获取子节点在父级子列表中的索引
-///
-/// 例如 "0.1" → 1，"0.1.2" → 2
-pub fn type_path_index(type_path: &str) -> Result<usize, AppError> {
-    let last_segment = type_path.rsplit('.').next().ok_or_else(|| {
-        AppError::Validation(
-            msg("server.organization.validation.type_path_format").with("path", type_path),
-        )
-    })?;
-    last_segment.parse::<usize>().map_err(|_| {
-        AppError::Validation(
-            msg("server.organization.validation.type_path_format").with("path", type_path),
-        )
-    })
 }
 
 /// 根据 type_path 获取允许的子类型列表（带 type_path）
@@ -75,21 +50,40 @@ pub fn get_allowed_children_with_path(
     Ok(result)
 }
 
+/// 从已批量加载的模板 levels 解析单个节点类型。
+/// 模板缺失、模板行缺失或 levels/type_path 损坏均返回明确错误，
+/// 不再把 type_path 当作 org_type 静默展示。
+fn resolve_org_type_from_levels(
+    org: &Organization,
+    template_levels_map: &HashMap<Uuid, serde_json::Value>,
+) -> Result<String, AppError> {
+    let template_id = org
+        .template_id
+        .ok_or_else(|| AppError::Internal(msg("server.organization.template_missing")))?;
+    let levels = template_levels_map.get(&template_id).ok_or_else(|| {
+        AppError::Internal(msg("server.org_template.not_found").with("id", template_id))
+    })?;
+    resolve_type_name(levels, &org.type_path)
+}
+
+/// 批量解析一组组织的类型名称，列表与组织树共用同一错误口径。
+fn resolve_org_types(
+    orgs: &[Organization],
+    template_levels_map: &HashMap<Uuid, serde_json::Value>,
+) -> Result<Vec<String>, AppError> {
+    orgs.iter()
+        .map(|org| resolve_org_type_from_levels(org, template_levels_map))
+        .collect()
+}
+
 /// 将 Organization 的 type_path 解析为 org_type（类型名称），
-/// 需要查询模板的 levels
+/// 需要查询模板的 levels；数据库错误与模板缺失分别向上传播。
 async fn resolve_org_type(pool: &sqlx::PgPool, org: &Organization) -> Result<String, AppError> {
     let template_id = org
         .template_id
         .ok_or_else(|| AppError::Internal(msg("server.organization.template_missing")))?;
-
-    let levels: serde_json::Value =
-        sqlx::query_scalar("SELECT levels FROM org_templates WHERE id = $1")
-            .bind(template_id)
-            .fetch_one(pool)
-            .await
-            .map_err(|_| AppError::Internal(msg("server.org_template.not_found")))?;
-
-    resolve_type_name(&levels, &org.type_path)
+    let template_levels_map = load_template_levels_batch(pool, &[template_id]).await?;
+    resolve_org_type_from_levels(org, &template_levels_map)
 }
 
 /// 批量加载模板 levels（单条查询，避免逐模板 N+1）；
@@ -110,12 +104,59 @@ async fn load_template_levels_batch(
     Ok(rows.into_iter().collect())
 }
 
-/// 空串规范化为 None（crate 内可空文本字段统一处理，唯一定义：
+/// 名称先去除首尾空白，再进入长度校验、查重和写入，避免 `"a"` 与 `"a "` 并存。
+pub(crate) fn normalize_name(name: &mut String) {
+    *name = name.trim().to_string();
+}
+
+/// 空串规范化为 None（组织描述与员工可空文本共用，唯一定义：
 /// 前端未填写的可空字段提交空串，规范化为 NULL 即清空）
 pub(crate) fn blank_to_none(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// 更新请求的描述三态归一：外层 None 仍表示缺省，Some(None) 表示清空，
+/// Some(Some(text)) 则 trim，空白文本按既有口径写为 NULL。
+pub(crate) fn normalize_description_patch(
+    description: Option<Option<String>>,
+) -> Option<Option<String>> {
+    description.map(blank_to_none)
+}
+
+/// 组织父行锁：删除、员工创建以及后续房间/子组织挂靠必须使用同一语句。
+/// 行锁将“检查依赖后删除”与“插入新引用”串行化，消除检查后的并发窗口。
+pub(crate) const LOCK_ORGANIZATION_SQL: &str =
+    "SELECT id FROM organizations WHERE id = $1 FOR UPDATE";
+const CHILDREN_EXIST_SQL: &str = "SELECT EXISTS(SELECT 1 FROM organizations WHERE parent_id = $1)";
+const ROOMS_EXIST_SQL: &str = "SELECT EXISTS(SELECT 1 FROM rooms WHERE org_id = $1)";
+const EMPLOYEES_EXIST_SQL: &str = "SELECT EXISTS(SELECT 1 FROM employees WHERE org_id = $1)";
+
+/// 锁定并返回组织 id；None 表示组织不存在。
+pub(crate) async fn lock_organization_for_update(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(LOCK_ORGANIZATION_SQL)
+        .bind(org_id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// PostgreSQL 23503：删除时仍有并发引用，或 FK 阻止删除。
+fn is_foreign_key_violation_code(code: Option<&str>) -> bool {
+    code == Some("23503")
+}
+
+/// 删除组织时，并发房间/子组织写入若仍撞上 FK，则转为可解释的 409，而非 500。
+fn map_delete_organization_error(error: sqlx::Error) -> AppError {
+    if let sqlx::Error::Database(db_err) = &error
+        && is_foreign_key_violation_code(db_err.code().as_deref())
+    {
+        return AppError::Conflict(msg("server.db.fk_violation"));
+    }
+    AppError::from(error)
 }
 
 // API 处理函数
@@ -241,7 +282,7 @@ pub async fn get_organization_tree<P: DbProvider>(
     let template_levels_map =
         load_template_levels_batch(&state.pool()?.get_conn(), &template_ids).await?;
 
-    let tree = build_tree(&all_orgs, &template_levels_map);
+    let tree = build_tree(&all_orgs, &template_levels_map)?;
     Ok(foims_common::ok_json(
         tree,
         "server.organization.tree_fetched",
@@ -252,7 +293,7 @@ pub async fn get_organization_tree<P: DbProvider>(
 fn build_tree(
     all_orgs: &[Organization],
     template_levels_map: &HashMap<Uuid, serde_json::Value>,
-) -> Vec<OrganizationTreeNode> {
+) -> Result<Vec<OrganizationTreeNode>, AppError> {
     let mut children_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     let mut node_map: HashMap<Uuid, &Organization> = HashMap::new();
 
@@ -270,18 +311,16 @@ fn build_tree(
         children_map: &HashMap<Uuid, Vec<Uuid>>,
         template_levels_map: &HashMap<Uuid, serde_json::Value>,
         depth: usize,
-    ) -> Option<OrganizationTreeNode> {
-        let org = node_map.get(&org_id)?;
+    ) -> Result<Option<OrganizationTreeNode>, AppError> {
+        let Some(org) = node_map.get(&org_id) else {
+            return Ok(None);
+        };
 
-        let org_type = org
-            .template_id
-            .and_then(|tid| template_levels_map.get(&tid))
-            .and_then(|levels| resolve_type_name(levels, &org.type_path).ok())
-            .unwrap_or_else(|| org.type_path.clone());
+        let org_type = resolve_org_type_from_levels(org, template_levels_map)?;
 
         // 超深降级：保留节点本身但不再展开子级，避免整棵树构建中断
         if depth > MAX_ORG_DEPTH {
-            return Some(OrganizationTreeNode {
+            return Ok(Some(OrganizationTreeNode {
                 id: org.id,
                 name: org.name.clone(),
                 org_type,
@@ -292,22 +331,25 @@ fn build_tree(
                 children: vec![],
                 created_at: org.created_at,
                 updated_at: org.updated_at,
-            });
+            }));
         }
 
-        let children: Vec<OrganizationTreeNode> = children_map
-            .get(&org_id)
-            .map(|child_ids| {
-                child_ids
-                    .iter()
-                    .filter_map(|id| {
-                        build_node(*id, node_map, children_map, template_levels_map, depth + 1)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut children = Vec::new();
+        if let Some(child_ids) = children_map.get(&org_id) {
+            for child_id in child_ids {
+                if let Some(child) = build_node(
+                    *child_id,
+                    node_map,
+                    children_map,
+                    template_levels_map,
+                    depth + 1,
+                )? {
+                    children.push(child);
+                }
+            }
+        }
 
-        Some(OrganizationTreeNode {
+        Ok(Some(OrganizationTreeNode {
             id: org.id,
             name: org.name.clone(),
             org_type,
@@ -318,14 +360,16 @@ fn build_tree(
             children,
             created_at: org.created_at,
             updated_at: org.updated_at,
-        })
+        }))
     }
 
-    all_orgs
-        .iter()
-        .filter(|org| org.parent_id.is_none())
-        .filter_map(|org| build_node(org.id, &node_map, &children_map, template_levels_map, 0))
-        .collect()
+    let mut roots = Vec::new();
+    for org in all_orgs.iter().filter(|org| org.parent_id.is_none()) {
+        if let Some(root) = build_node(org.id, &node_map, &children_map, template_levels_map, 0)? {
+            roots.push(root);
+        }
+    }
+    Ok(roots)
 }
 
 /// GET /api/resources/organizations/{id}：获取单个组织节点（含直接子节点、父节点名
@@ -396,8 +440,9 @@ pub async fn get_organization<P: DbProvider>(
 pub async fn create_organization<P: DbProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<OrganizationCreate>,
+    AppJson(mut req): AppJson<OrganizationCreate>,
 ) -> Result<Response, AppError> {
+    normalize_name(&mut req.name);
     req.validate()?;
 
     // 名称禁止包含 '/'：组织树以路径引用名称（导入/导出的 parent_path
@@ -471,8 +516,9 @@ pub async fn create_organization<P: DbProvider>(
             ));
         }
 
-        let depth = get_depth(&mut tx, parent_id).await?;
-        if depth >= MAX_ORG_DEPTH {
+        // level_index 由数据库触发器沿父链维护，直接复用父节点深度，
+        // 避免创建每个节点时最多 10 次串行父链 SELECT；上限判断保持不变。
+        if parent_level >= MAX_ORG_DEPTH as i32 {
             return Err(AppError::Validation(
                 msg("server.organization.depth_exceeded").with("max", MAX_ORG_DEPTH),
             ));
@@ -570,13 +616,7 @@ pub async fn create_organization<P: DbProvider>(
             updated_at: now,
         },
     )
-    .await
-    .unwrap_or_else(|e| {
-        // 展示回退合理，但 DB/解析错误必须留痕（模板层级与存量
-        // type_path 不一致等问题否则完全不可见）
-        log_warn!("log.organization.org_type_resolve_failed", error = e);
-        req.type_path.clone()
-    });
+    .await?;
 
     let details = serde_json::json!({
         "name": req.name,
@@ -622,9 +662,13 @@ pub async fn update_organization<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(id): Path<Uuid>,
     meta: RequestMeta,
-    AppJson(req): AppJson<OrganizationUpdate>,
+    AppJson(mut req): AppJson<OrganizationUpdate>,
 ) -> Result<Response, AppError> {
+    if let Some(name) = &mut req.name {
+        normalize_name(name);
+    }
     req.validate()?;
+    req.description = normalize_description_patch(req.description);
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
@@ -667,19 +711,19 @@ pub async fn update_organization<P: DbProvider>(
         }
     }
 
-    // 描述三态：缺省（None）保留旧值；空串清空（NULLIF 置 NULL）；
-    // 有值更新。部分更新请求不再因未携带 description 被意外清空
+    // 描述三态：缺省（None）保留旧值；null/空白串清空；非空文本覆盖。
     let now = Utc::now();
 
     sqlx::query(
         "UPDATE organizations SET
          name = COALESCE($1, name),
-         description = CASE WHEN $2 IS NULL THEN description ELSE NULLIF($2, '') END,
-         updated_at = $3
-         WHERE id = $4",
+         description = CASE WHEN $2::boolean THEN $3::text ELSE description END,
+         updated_at = $4
+         WHERE id = $5",
     )
     .bind(&req.name)
-    .bind(req.description.as_deref().map(str::trim))
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
     .bind(now)
     .bind(id)
     .execute(&mut *tx)
@@ -749,56 +793,54 @@ pub async fn delete_organization<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // 事务开始即锁目标组织行：员工创建及其他挂靠写入须使用同一父行锁，
+    // 从而使下方依赖检查与 DELETE 对并发引用具有一致的串行化边界。
+    let existing = lock_organization_for_update(&mut tx, id).await?;
     if existing.is_none() {
         return Err(AppError::NotFound(msg("server.organization.not_found")));
     }
 
-    let child_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE parent_id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if child_count > 0 {
-        return Err(AppError::Validation(
-            msg("server.organization.has_children").with("count", child_count),
-        ));
-    }
-
-    let room_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE org_id = $1")
+    // 删除拦截只需判断是否存在，EXISTS 命中首行即停止；展示完整数量的
+    // GET dependencies / 组织详情仍保留各自的 COUNT 查询。
+    let has_children: bool = sqlx::query_scalar(CHILDREN_EXIST_SQL)
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    if room_count > 0 {
+    if has_children {
         return Err(AppError::Validation(
-            msg("server.organization.has_rooms").with("count", room_count),
+            msg("server.organization.has_children").with("count", "1+"),
         ));
     }
 
-    // 挂在该节点下的员工随 ON DELETE CASCADE 静默销毁，必须与子组织/
-    // 房间一样显式拦截，提示先转移员工。能走到这里说明上方子组织检查
-    // 已通过（本节点为叶子节点，无子孙），直接按 org_id 计数即可，
-    // 无需递归 CTE 收集子树
-    let employee_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE org_id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if employee_count > 0 {
+    let has_rooms: bool = sqlx::query_scalar(ROOMS_EXIST_SQL)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if has_rooms {
         return Err(AppError::Validation(
-            msg("server.organization.has_employees").with("count", employee_count),
+            msg("server.organization.has_rooms").with("count", "1+"),
+        ));
+    }
+
+    // 员工外键为 ON DELETE CASCADE，必须显式拦截，避免静默销毁。
+    // 上方子组织检查已通过，因此只需检查直属员工，无需递归收集子树。
+    let has_employees: bool = sqlx::query_scalar(EMPLOYEES_EXIST_SQL)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if has_employees {
+        return Err(AppError::Validation(
+            msg("server.organization.has_employees").with("count", "1+"),
         ));
     }
 
     sqlx::query("DELETE FROM organizations WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_delete_organization_error)?;
 
-    tx.commit().await?;
+    tx.commit().await.map_err(map_delete_organization_error)?;
 
     let details = serde_json::json!({
         "organization_id": id.to_string()
@@ -1016,27 +1058,22 @@ async fn resolve_org_list_types<P: DbProvider>(
     state: &Arc<P>,
     orgs: &[Organization],
 ) -> Result<Vec<serde_json::Value>, AppError> {
-    let template_ids: Vec<Uuid> = {
-        let mut ids = std::collections::HashSet::new();
-        for org in orgs {
-            if let Some(tid) = org.template_id {
-                ids.insert(tid);
-            }
-        }
-        ids.into_iter().collect()
-    };
+    let template_ids: Vec<Uuid> = orgs
+        .iter()
+        .filter_map(|org| org.template_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let template_levels_map =
         load_template_levels_batch(&state.pool()?.get_conn(), &template_ids).await?;
 
-    let items: Vec<serde_json::Value> = orgs
+    // 先完整解析再构造响应：任一节点的模板/type_path 损坏都会使请求明确失败，
+    // 避免返回一份看似成功但 org_type 已退化为路径的残缺清单。
+    let org_types = resolve_org_types(orgs, &template_levels_map)?;
+    let items = orgs
         .iter()
-        .map(|org| {
-            let org_type = org
-                .template_id
-                .and_then(|tid| template_levels_map.get(&tid))
-                .and_then(|levels| resolve_type_name(levels, &org.type_path).ok())
-                .unwrap_or_else(|| org.type_path.clone());
-
+        .zip(org_types)
+        .map(|(org, org_type)| {
             json!({
                 "id": org.id,
                 "name": org.name,
@@ -1053,38 +1090,6 @@ async fn resolve_org_list_types<P: DbProvider>(
         .collect();
 
     Ok(items)
-}
-
-/// 获取节点深度（从根到该节点的层数），上溯父链时检出环并报错。
-async fn get_depth(conn: &mut sqlx::PgConnection, node_id: Uuid) -> Result<usize, AppError> {
-    let mut depth = 0usize;
-    let mut current_id = node_id;
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(current_id);
-
-    for _ in 0..=MAX_ORG_DEPTH {
-        let parent_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT parent_id FROM organizations WHERE id = $1")
-                .bind(current_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
-
-        match parent_id {
-            Some(pid) => {
-                if !visited.insert(pid) {
-                    return Err(AppError::Internal(
-                        msg("server.organization.cycle_detected").with("id", pid),
-                    ));
-                }
-                depth += 1;
-                current_id = pid;
-            }
-            None => break,
-        }
-    }
-
-    Ok(depth)
 }
 
 /// GET /api/resources/organizations/{id}/rooms：获取组织节点下（含全部下级组织）
@@ -1138,7 +1143,7 @@ mod tests {
 
     #[test]
     fn test_build_tree_empty() {
-        let tree = build_tree(&[], &HashMap::new());
+        let tree = build_tree(&[], &HashMap::new()).expect("空树应构建成功");
         assert!(tree.is_empty());
     }
 
@@ -1155,7 +1160,13 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let tree = build_tree(std::slice::from_ref(&root), &HashMap::new());
+        let levels = serde_json::json!({ "公司": [] });
+        let template_id = Uuid::new_v4();
+        let mut root = root;
+        root.template_id = Some(template_id);
+        let template_levels_map = HashMap::from([(template_id, levels)]);
+        let tree = build_tree(std::slice::from_ref(&root), &template_levels_map)
+            .expect("合法根节点应构建成功");
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].name, "总部");
         assert!(tree[0].children.is_empty());
@@ -1164,13 +1175,14 @@ mod tests {
     #[test]
     fn test_build_tree_with_children() {
         let root_id = Uuid::new_v4();
+        let template_id = Uuid::new_v4();
         let root = Organization {
             id: root_id,
             name: "总部".to_string(),
             type_path: "0".to_string(),
             parent_id: None,
             description: None,
-            template_id: None,
+            template_id: Some(template_id),
             level_index: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1181,7 +1193,7 @@ mod tests {
             type_path: "0.0".to_string(),
             parent_id: Some(root_id),
             description: None,
-            template_id: None,
+            template_id: Some(template_id),
             level_index: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1192,15 +1204,31 @@ mod tests {
             type_path: "0.1".to_string(),
             parent_id: Some(root_id),
             description: None,
-            template_id: None,
+            template_id: Some(template_id),
             level_index: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
 
-        let tree = build_tree(&[root, child1, child2], &HashMap::new());
+        let levels =
+            serde_json::json!({ "公司": ["一号楼", "二号楼"], "一号楼": [], "二号楼": [] });
+        let template_levels_map = HashMap::from([(template_id, levels)]);
+        let tree = build_tree(&[root, child1, child2], &template_levels_map)
+            .expect("多兄弟节点应按索引正常解析");
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].children.len(), 2);
+        assert!(
+            tree[0]
+                .children
+                .iter()
+                .any(|node| node.org_type == "一号楼")
+        );
+        assert!(
+            tree[0]
+                .children
+                .iter()
+                .any(|node| node.org_type == "二号楼")
+        );
     }
 
     #[test]
@@ -1218,16 +1246,43 @@ mod tests {
     }
 
     #[test]
-    fn test_parent_type_path() {
-        assert_eq!(parent_type_path("0.1"), Some("0".to_string()));
-        assert_eq!(parent_type_path("0.1.2"), Some("0.1".to_string()));
-        assert_eq!(parent_type_path("0"), None);
+    fn 名称与描述归一化() {
+        let mut name = "  研发部\t".to_string();
+        normalize_name(&mut name);
+        assert_eq!(name, "研发部");
+        assert_eq!(blank_to_none(Some("  ".to_string())), None);
+        assert_eq!(
+            blank_to_none(Some(" 描述 ".to_string())),
+            Some("描述".to_string())
+        );
+
+        // 缺省、null、空串和文本分别保持更新 SQL 所需的三态语义。
+        assert_eq!(normalize_description_patch(None), None);
+        assert_eq!(normalize_description_patch(Some(None)), Some(None));
+        assert_eq!(
+            normalize_description_patch(Some(Some("  ".to_string()))),
+            Some(None)
+        );
+        assert_eq!(
+            normalize_description_patch(Some(Some(" 说明 ".to_string()))),
+            Some(Some("说明".to_string()))
+        );
     }
 
     #[test]
-    fn test_type_path_index() {
-        assert_eq!(type_path_index("0.1").unwrap(), 1);
-        assert_eq!(type_path_index("0.1.2").unwrap(), 2);
-        assert_eq!(type_path_index("0").unwrap(), 0);
+    fn 删除锁与存在性检查使用预期_sql() {
+        assert!(LOCK_ORGANIZATION_SQL.contains("SELECT id FROM organizations"));
+        assert!(LOCK_ORGANIZATION_SQL.contains("FOR UPDATE"));
+        for sql in [CHILDREN_EXIST_SQL, ROOMS_EXIST_SQL, EMPLOYEES_EXIST_SQL] {
+            assert!(sql.starts_with("SELECT EXISTS(SELECT 1 FROM"));
+            assert!(!sql.contains("COUNT(*)"));
+        }
+        assert!(is_foreign_key_violation_code(Some("23503")));
+        assert!(!is_foreign_key_violation_code(Some("23505")));
+        assert!(!is_foreign_key_violation_code(None));
+        assert_eq!(
+            map_delete_organization_error(sqlx::Error::RowNotFound).status_code(),
+            axum::http::StatusCode::NOT_FOUND
+        );
     }
 }
