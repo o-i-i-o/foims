@@ -7,7 +7,7 @@
 use ruipmi::{IpmiClient, SdrRecord, calc_sensor_reading, parse_sdr_header, parse_sdr_record};
 use serde::Serialize;
 
-use foims_common::{log_warn, msg};
+use foims_common::msg;
 
 use crate::core::{DeviceIdInfo, IpmiErrorExt, read_device_id, take_response};
 
@@ -87,19 +87,13 @@ pub fn max_of_temps(temps: &[SensorValue]) -> Option<f64> {
 /// 会话建立/关闭由调用方管理（agent-service 侧的实时 worker 复用会话）。
 pub async fn collect(client: &mut IpmiClient) -> Result<IpmiReading, IpmiErrorExt> {
     let device = read_device_id(client).await?;
-    // 电源状态读取失败按"关机"降级并留痕（IpmiReading 无"未知"态，改模型影响
-    // 面过大）：留痕后运维可区分"确实关机"与"读取失败"，温度/风扇采集不因此中断
-    let power_on = match read_power_status(client).await {
-        Ok(value) => value,
-        Err(e) => {
-            log_warn!(
-                "log.device.ipmi.power_status_read_failed",
-                error = e.message().log_string()
-            );
-            false
-        }
-    };
-    let (temps, fans, volts) = read_sensors(client).await?;
+    // 电源状态只有 true/false 两种有效读数；读取失败必须让本轮采集失败并保留
+    // 上一份成功快照，绝不能降级成确定的 false（关机可能触发错误业务判断）。
+    let power_on = read_power_status(client).await?;
+    let (temps, fans, volts, incomplete) = read_sensors(client).await?;
+    // 达到记录上限仍未到链尾时，本轮传感器清单不完整。返回错误让调用方保留
+    // 上一份完整快照，不能把残缺清单当成当前状态覆盖告警与展示数据。
+    reject_incomplete_sdr(incomplete)?;
     let max_temp = max_of_temps(&temps);
     Ok(IpmiReading {
         device,
@@ -111,11 +105,33 @@ pub async fn collect(client: &mut IpmiClient) -> Result<IpmiReading, IpmiErrorEx
     })
 }
 
+/// SDR 链未完整遍历时拒绝生成快照；错误 key 由前端/集成层补文案。
+fn reject_incomplete_sdr(incomplete: bool) -> Result<(), IpmiErrorExt> {
+    if !incomplete {
+        return Ok(());
+    }
+    tracing::warn!(
+        max_records = SDR_MAX_RECORDS,
+        "IPMI SDR 枚举达到上限仍未到末条记录，丢弃本轮不完整快照"
+    );
+    Err(IpmiErrorExt::Message(msg(
+        "server.ipmi.error.sdr_incomplete",
+    )))
+}
+
 /// Get Chassis Status（Chassis netfn 0x00, cmd 0x01）：data[0] bit0=系统电源开启。
 async fn read_power_status(client: &mut IpmiClient) -> Result<bool, IpmiErrorExt> {
     let resp = client.get_chassis_status().await?;
     let data = take_response(&resp)?;
-    Ok(data.first().is_some_and(|b| b & 0x01 != 0))
+    parse_power_status(data)
+}
+
+/// Chassis Status 首个数据字节的 bit0 表示系统电源；缺少状态字节属于无效响应，
+/// 返回错误（未知），不能按 bit 缺省为 0 解释成关机。
+fn parse_power_status(data: &[u8]) -> Result<bool, IpmiErrorExt> {
+    data.first()
+        .map(|status| status & 0x01 != 0)
+        .ok_or_else(|| IpmiErrorExt::Message(msg("server.ipmi.error.empty_response")))
 }
 
 /// 枚举 SDR 仓库并读取温度/风扇/电压传感器读数。
@@ -125,7 +141,7 @@ async fn read_power_status(client: &mut IpmiClient) -> Result<bool, IpmiErrorExt
 /// 对应的温度/风扇不取值（v1 限制，已在 crate 说明中记录）。
 async fn read_sensors(
     client: &mut IpmiClient,
-) -> Result<(Vec<SensorValue>, Vec<SensorValue>, Vec<SensorValue>), IpmiErrorExt> {
+) -> Result<(Vec<SensorValue>, Vec<SensorValue>, Vec<SensorValue>, bool), IpmiErrorExt> {
     let reservation = reserve_sdr_repository(client).await?;
     let mut temps = Vec::new();
     let mut fans = Vec::new();
@@ -176,7 +192,8 @@ async fn read_sensors(
         }
     }
 
-    Ok((temps, fans, volts))
+    let incomplete = guard >= SDR_MAX_RECORDS && record_id != SDR_LAST_RECORD;
+    Ok((temps, fans, volts, incomplete))
 }
 
 /// Reserve SDR Repository：返回 2 字节 reservation_id（后续 Get SDR 需携带）。
@@ -258,13 +275,26 @@ async fn read_sdr_record(
     Ok(Some((next_id, record)))
 }
 
-/// Get Sensor Reading（SE netfn 0x04, cmd 0x2D）：返回原始读数字节（data[0]）。
+/// Get Sensor Reading：data[0] 为原始读数，data[1] 的 bit5 为
+/// “reading unavailable”。不可读、无读数或状态字节缺失均按采集失败跳过，
+/// 不能把默认 0 当成真实温度/电压。
 async fn read_sensor_value(client: &mut IpmiClient, sensor_number: u8) -> Result<u8, IpmiErrorExt> {
     let resp = client.get_sensor_reading(sensor_number).await?;
     let data = take_response(&resp)?;
-    data.first()
+    let value = data
+        .first()
         .copied()
-        .ok_or_else(|| IpmiErrorExt::Message(msg("server.ipmi.error.sensor_empty_response")))
+        .ok_or_else(|| IpmiErrorExt::Message(msg("server.ipmi.error.sensor_empty_response")))?;
+    let status = data
+        .get(1)
+        .copied()
+        .ok_or_else(|| IpmiErrorExt::Message(msg("server.ipmi.error.sensor_empty_response")))?;
+    if status & 0x20 != 0 {
+        return Err(IpmiErrorExt::Message(msg(
+            "server.ipmi.error.sensor_reading_unavailable",
+        )));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -324,8 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn power_status_distinguishes_on_off_and_unknown() {
+        assert!(parse_power_status(&[0x01]).unwrap_or_else(|e| panic!("开机状态应可解析: {e}")));
+        assert!(!parse_power_status(&[0x02]).unwrap_or_else(|e| panic!("关机状态应可解析: {e}")));
+        // 空 data 表示未知，必须报错而不是误判为 bit0=0（关机）。
+        let error = parse_power_status(&[])
+            .err()
+            .unwrap_or_else(|| panic!("缺少电源状态字节应失败，不能返回确定的关机状态"));
+        assert_eq!(error.message().key(), "server.ipmi.error.empty_response");
+    }
+
+    #[test]
     fn to_report_max_temp_null_when_no_thermal_sensor() {
         let report = reading(vec![]).to_report();
         assert_eq!(report["temp"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn incomplete_sdr_rejects_snapshot_with_dedicated_error() {
+        let error = reject_incomplete_sdr(true)
+            .err()
+            .unwrap_or_else(|| panic!("SDR 不完整时必须返回错误，保留上一份完整快照"));
+        assert_eq!(error.message().key(), "server.ipmi.error.sdr_incomplete");
+        reject_incomplete_sdr(false).unwrap_or_else(|e| panic!("完整 SDR 不应报错: {e}"));
     }
 }

@@ -16,10 +16,6 @@ use foims_common::msg;
 
 pub use config::{IpmiConfigError, get_device_ipmi_config};
 
-/// IPMI LANplus 会话端口：ruipmi `IPMI_LANPLUS_PORT` 硬编码 623，不可配置。
-/// `devices.ipmi_port` 列仅承载展示语义，采集/探测侧一律用本常量。
-pub const IPMI_LAN_PORT: i32 = 623;
-
 /// IPMI 认证算法（对应 RAKP 完整性/加密套件）：sha256=套件 17（默认），
 /// sha1=套件 3（老固件兼容回落）。白名单与 DB CHECK 同口径。
 pub const IPMI_AUTH_SHA256: &str = "sha256";
@@ -37,38 +33,56 @@ pub struct DeviceForIpmi {
 }
 
 impl DeviceForIpmi {
-    /// 设备行转 IPMI 会话参数：口令解密后注入；username 与解密后 password
-    /// 均非空才视为「已配置」（返回 Some），任一缺失/空白返回 None（未配置）。
+    /// 读取设备侧逐项会话参数；用户名与口令分别保留，供测试端点与请求字段
+    /// 逐项覆盖后再统一校验，避免缺少一项时丢掉另一项已配置值。
+    pub(crate) async fn to_ipmi_param_options_async(&self) -> Result<IpmiParamOptions, AppError> {
+        let creds = DecryptedIpmiCredentials::from_device_ipmi_async(self).await?;
+        Ok(IpmiParamOptions {
+            username: creds.username,
+            password: creds.password,
+            auth_algo: self.ipmi_auth_algo.clone(),
+        })
+    }
+
+    /// 设备行转完整 IPMI 会话参数：仅采集轮询在两项凭据都存在时使用；
+    /// 任一缺失/空白返回 None。测试端点应改用逐项读取后合并请求覆盖值。
     pub async fn to_ipmi_params_async(
         &self,
         ip_address: &str,
     ) -> Result<Option<IpmiParams>, AppError> {
-        let creds = DecryptedIpmiCredentials::from_device_ipmi_async(self).await?;
-        let username = creds.username.filter(|v| !v.trim().is_empty());
-        let password = creds.password.filter(|v| !v.trim().is_empty());
-        match (username, password) {
-            (Some(username), Some(password)) => Ok(Some(IpmiParams {
-                ip: ip_address.to_string(),
-                username,
-                password,
-                auth_algo: self
-                    .ipmi_auth_algo
-                    .clone()
-                    .unwrap_or_else(|| IPMI_AUTH_SHA256.to_string()),
-            })),
-            _ => Ok(None),
-        }
+        let options = self.to_ipmi_param_options_async().await?;
+        let (Some(username), Some(password)) = (options.username, options.password) else {
+            return Ok(None);
+        };
+        let auth_algo = options
+            .auth_algo
+            .unwrap_or_else(|| IPMI_AUTH_SHA256.to_string());
+        validate_auth_algo(&auth_algo)?;
+        Ok(Some(IpmiParams {
+            ip: ip_address.to_string(),
+            username,
+            password,
+            auth_algo,
+        }))
     }
 }
 
+/// 设备侧可覆盖的 IPMI 会话参数片段；口令已解密，仅在本 crate 内流转。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IpmiParamOptions {
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) auth_algo: Option<String>,
+}
+
 #[derive(Debug, Clone)]
-pub struct DecryptedIpmiCredentials {
-    pub username: Option<String>,
-    pub password: Option<String>,
+struct DecryptedIpmiCredentials {
+    username: Option<String>,
+    password: Option<String>,
 }
 
 impl DecryptedIpmiCredentials {
-    pub async fn from_device_ipmi_async(device: &DeviceForIpmi) -> Result<Self, AppError> {
+    async fn from_device_ipmi_async(device: &DeviceForIpmi) -> Result<Self, AppError> {
         // username 明文存储，仅做空白归一；password 为 AES-GCM 密文，解密后归一
         let username = device
             .ipmi_username
@@ -130,24 +144,39 @@ pub struct IpmiParams {
     pub auth_algo: String,
 }
 
+/// 认证算法白名单校验；仅未提供（None）时缺省 sha256，
+/// 空串、大小写变体及其他值均明确拒绝，不做静默回退。
+pub(crate) fn normalize_auth_algo(algo: Option<String>) -> Result<String, AppError> {
+    let algo = algo.unwrap_or_else(|| IPMI_AUTH_SHA256.to_string());
+    validate_auth_algo(&algo)?;
+    Ok(algo)
+}
+
+/// 校验 sha1/sha256 白名单，复用设备模型已有规则与 i18n 错误 key。
+fn validate_auth_algo(algo: &str) -> Result<(), AppError> {
+    let value = algo.to_string();
+    foims_models::validate_ipmi_auth_algo_option(&&value)
+        .map_err(|_| AppError::Validation(msg("server.device.validation.ipmi_auth_algo_invalid")))
+}
+
 impl IpmiParams {
     /// 按 `auth_algo` 构造 RMCP+ 密码套件：sha256 → 套件 17（HMAC-SHA256 +
-    /// HMAC-SHA256-128 + AES-CBC-128），其余（含 sha1）→ 套件 3 风格
-    ///（HMAC-SHA1 + HMAC-SHA1-96 + AES-CBC-128）。
-    #[must_use]
-    pub fn cipher_suite(&self) -> CipherSuite {
+    /// HMAC-SHA256-128 + AES-CBC-128），sha1 → 套件 3（HMAC-SHA1 +
+    /// HMAC-SHA1-96 + AES-CBC-128）。非法值返回参数错误，不做静默回退。
+    pub fn cipher_suite(&self) -> Result<CipherSuite, AppError> {
+        validate_auth_algo(&self.auth_algo)?;
         if self.auth_algo == IPMI_AUTH_SHA1 {
-            CipherSuite {
+            Ok(CipherSuite {
                 authentication: AuthAlg::HmacSha1,
                 integrity: IntegrityAlg::HmacSha1_96,
                 confidentiality: CryptAlg::AesCbc128,
-            }
+            })
         } else {
-            CipherSuite {
+            Ok(CipherSuite {
                 authentication: AuthAlg::HmacSha256,
                 integrity: IntegrityAlg::HmacSha256_128,
                 confidentiality: CryptAlg::AesCbc128,
-            }
+            })
         }
     }
 }
@@ -170,12 +199,13 @@ pub fn format_ipmi_error(e: &IpmiError) -> AppMessage {
 }
 
 /// 建立 RMCP+ 会话（Open Session + RAKP1-4 握手）。调用方负责结束后 `close`。
-pub async fn open_session(params: &IpmiParams) -> Result<IpmiClient, IpmiError> {
+pub async fn open_session(params: &IpmiParams) -> Result<IpmiClient, IpmiErrorExt> {
+    let cipher_suite = params.cipher_suite()?;
     let mut client = IpmiClient::new(
         &params.ip,
         &params.username,
         &params.password,
-        Some(params.cipher_suite()),
+        Some(cipher_suite),
         None,
         None,
     )
@@ -259,8 +289,9 @@ impl DeviceIdInfo {
     }
 }
 
-/// 连通性探测：建会话 → Get Device ID → 关闭。成功返回设备 ID 摘要文本。
-pub async fn test_ipmi(params: &IpmiParams) -> Result<String, IpmiErrorExt> {
+/// 连通性探测：建会话 → Get Device ID → 关闭。成功仅表示协议与凭据可用。
+pub async fn test_ipmi(params: &IpmiParams) -> Result<(), IpmiErrorExt> {
+    validate_auth_algo(&params.auth_algo)?;
     log_info!(
         "log.device.ipmi.test_connecting",
         ip = params.ip.clone(),
@@ -268,21 +299,11 @@ pub async fn test_ipmi(params: &IpmiParams) -> Result<String, IpmiErrorExt> {
     );
     // 会话建立失败统一包为 session_create_failed，原始变体进 detail 诊断串
     let mut client = open_session(params).await.map_err(|e| {
-        IpmiErrorExt::Message(
-            msg("server.ipmi.error.session_create_failed")
-                .with("detail", format_ipmi_error(&e).log_string()),
-        )
+        let detail = e.message().log_string();
+        IpmiErrorExt::Message(msg("server.ipmi.error.session_create_failed").with("detail", detail))
     })?;
-    let result = async {
-        let resp = client.get_device_id().await?;
-        let data = take_response(&resp)?.to_vec();
-        let info = parse_device_id(&data);
-        Ok::<String, IpmiErrorExt>(format!(
-            "IPMI 连接成功 ({}), Device ID 0x{:02X}, 厂商 0x{:06X}, 产品 0x{:04X}, 固件 {}, IPMI 版本 0x{:02X}",
-            params.ip, info.device_id, info.manuf_id, info.product_id, info.fw_revision, info.ipmi_version
-        ))
-    }
-    .await;
+    // 只验证 Get Device ID 可读，不向前端生成硬编码中文摘要。
+    let result = read_device_id(&mut client).await.map(drop);
     let _ = client.close().await;
     result
 }
@@ -309,7 +330,9 @@ mod tests {
 
     #[test]
     fn cipher_suite_sha256_maps_to_suite_17() {
-        let suite = params("sha256").cipher_suite();
+        let suite = params("sha256")
+            .cipher_suite()
+            .unwrap_or_else(|e| panic!("sha256 应有效: {e}"));
         assert!(matches!(suite.authentication, AuthAlg::HmacSha256));
         assert!(matches!(suite.integrity, IntegrityAlg::HmacSha256_128));
         assert!(matches!(suite.confidentiality, CryptAlg::AesCbc128));
@@ -317,9 +340,25 @@ mod tests {
 
     #[test]
     fn cipher_suite_sha1_maps_to_suite_3_style() {
-        let suite = params("sha1").cipher_suite();
+        let suite = params("sha1")
+            .cipher_suite()
+            .unwrap_or_else(|e| panic!("sha1 应有效: {e}"));
         assert!(matches!(suite.authentication, AuthAlg::HmacSha1));
         assert!(matches!(suite.integrity, IntegrityAlg::HmacSha1_96));
+    }
+
+    #[test]
+    fn cipher_suite_rejects_unknown_algo_without_fallback() {
+        for invalid in ["md5", "SHA256", "", "sha-256"] {
+            let error = params(invalid)
+                .cipher_suite()
+                .err()
+                .unwrap_or_else(|| panic!("非法算法 {invalid:?} 必须拒绝"));
+            assert_eq!(
+                error.message().key(),
+                "server.device.validation.ipmi_auth_algo_invalid"
+            );
+        }
     }
 
     #[test]

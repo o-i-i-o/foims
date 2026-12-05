@@ -19,7 +19,7 @@ pub struct IpmiLiveSnapshot {
     pub max_temp: Option<f64>,
     pub fans: Vec<SensorValue>,
     pub volts: Vec<SensorValue>,
-    /// 系统电源是否开启（Get Chassis Status）
+    /// 系统电源是否开启（Get Chassis Status）；采集成功时必有确定值
     pub power_on: bool,
     /// BMC 厂商可读串（写入 monitored_hosts.os 的同一口径）
     pub vendor: String,
@@ -37,20 +37,6 @@ impl IpmiLiveSnapshot {
             volts: reading.volts.clone(),
             power_on: reading.power_on,
             vendor: reading.device.vendor_label(),
-        }
-    }
-
-    /// 采集失败占位快照（responded=false，指标列置空，供前端渲染 "-"）。
-    #[must_use]
-    pub fn failure(collected_at: DateTime<Utc>) -> Self {
-        Self {
-            collected_at,
-            responded: false,
-            max_temp: None,
-            fans: Vec::new(),
-            volts: Vec::new(),
-            power_on: false,
-            vendor: String::new(),
         }
     }
 }
