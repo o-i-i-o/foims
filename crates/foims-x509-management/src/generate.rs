@@ -7,10 +7,7 @@
 use std::path::PathBuf;
 
 use foims_common::msg;
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
-};
+use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::CertPurpose;
@@ -116,11 +113,11 @@ pub async fn generate_certificate(
         .clamp(1, MAX_VALIDITY_DAYS);
 
     // CA 物料在阻塞线程外读取，避免阻塞异步运行时；缺失即拒绝生成
-    let ca_material = match crate::ca::load_ca_material_by_id(req.ca_id.as_deref()).await {
+    let ca_material = match crate::ca::load_ca_material_by_id(req.ca_id.as_deref()).await? {
         Some(material) => material,
         None => {
-            // 区分"CA 不存在"与"CA 无私钥"给出准确错误
-            if crate::ca::ca_cert_exists(req.ca_id.as_deref()).await {
+            // 区分"CA 不存在"与"CA 无私钥"给出准确错误；IO 错误已向上传播。
+            if crate::ca::ca_cert_exists(req.ca_id.as_deref()).await? {
                 return Err(CertManagerError::Validation(msg(
                     "server.certificate.ca_key_missing",
                 )));
@@ -189,6 +186,20 @@ pub async fn generate_certificate(
 /// 文件名冲突重试上限（毫秒时间戳下冲突概率极低，仅作有界保护）
 const MAX_FILENAME_RETRIES: u64 = 100;
 
+#[cfg(test)]
+thread_local! {
+    // 测试可在线程内固定时间戳，避免全局时钟修改影响其他并行用例。
+    static TEST_TIMESTAMP: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_timestamp_millis() -> i64 {
+    #[cfg(test)]
+    if let Some(timestamp) = TEST_TIMESTAMP.with(|value| value.get()) {
+        return timestamp;
+    }
+    chrono::Utc::now().timestamp_millis()
+}
+
 /// 以毫秒时间戳候选名独占创建证书/私钥文件对（生成与导入共用）。
 ///
 /// 私钥先以 create_new(0600) 独占创建；证书再以 create_new 写入。
@@ -200,7 +211,7 @@ pub(crate) async fn write_cert_pair_exclusive(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<PathBuf, CertManagerError> {
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = current_timestamp_millis();
     let mut seq: u64 = 0;
     loop {
         let stem = crate::cert_stem_for(prefix, timestamp, seq);
@@ -276,49 +287,14 @@ fn build_leaf_cert(
     params.not_before = now;
     params.not_after = now + time::Duration::days(validity_days);
 
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, common_name);
-    if let Some(org) = req
-        .organization
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::OrganizationName, org);
-    }
-    if let Some(ou) = req
-        .organizational_unit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::OrganizationalUnitName, ou);
-    }
-    if let Some(country) = req
-        .country
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::CountryName, country);
-    }
-    if let Some(state) = req
-        .state
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::StateOrProvinceName, state);
-    }
-    if let Some(locality) = req
-        .locality
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::LocalityName, locality);
-    }
-    params.distinguished_name = dn;
+    params.distinguished_name = crate::ca::build_dn_fields(
+        common_name,
+        req.organization.as_deref(),
+        req.organizational_unit.as_deref(),
+        req.country.as_deref(),
+        req.state.as_deref(),
+        req.locality.as_deref(),
+    );
 
     // SAN：请求条目 + 调用方注入（public_url 主机），去重；均为空时回退 CN。
     // 现代浏览器（含 HTTP/3 over QUIC 的 RFC 9525 主机名匹配）只认 SAN、忽略 CN，
@@ -484,6 +460,7 @@ pub(crate) async fn write_key_file(path: &PathBuf, content: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{DistinguishedName, DnType};
 
     #[test]
     fn san解析_ipv4与ipv6优先按地址处理() {
@@ -831,40 +808,77 @@ mod tests {
         }
     }
 
-    /// 同名冲突时 unique_cert_stem_with_timestamp 追加递增序号（固定时间戳保证确定性）
+    /// 真实独占写入路径遇到证书或私钥冲突时，使用 cert_stem_for 追加序号，
+    /// 并清理冲突尝试中已创建的另一半文件。
     #[test]
-    fn 唯一基础名_冲突时追加序号() {
+    fn 证书对写入_冲突时通过真实函数追加序号() {
         let dir = std::env::temp_dir().join(format!(
-            "foims_x509_stem_test_{}_{:?}",
+            "foims_x509_stem_test_{}_{}",
             std::process::id(),
-            std::thread::current().id()
+            uuid_like_test_suffix()
         ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("创建临时目录失败: {e}"));
         let dir_str = dir.to_string_lossy().to_string();
-        let fixed_ts = 1761234567890i64;
+        let timestamp = 1_761_234_567_890i64;
+        TEST_TIMESTAMP.with(|value| value.set(Some(timestamp)));
+        let prefix = "nginx_";
+        let first_stem = crate::cert_stem_for(prefix, timestamp, 0);
+        let second_stem = crate::cert_stem_for(prefix, timestamp, 1);
 
-        let first = with_runtime(crate::unique_cert_stem_with_timestamp(
-            &dir_str, "create_", fixed_ts,
-        ));
-        assert_eq!(first, format!("create_{fixed_ts}_cert"));
-        // 占用 first 的 .pem，同一时间戳内再次生成应追加递增序号
-        std::fs::write(dir.join(format!("{first}.pem")), b"x")
-            .unwrap_or_else(|e| panic!("占位写入失败: {e}"));
-        let second = with_runtime(crate::unique_cert_stem_with_timestamp(
-            &dir_str, "create_", fixed_ts,
-        ));
-        assert_eq!(second, format!("create_{fixed_ts}_1_cert"));
+        // 预占首个私钥，真实写入函数应跳过该 stem 并使用序号 1。
+        std::fs::write(dir.join(format!("{first_stem}.key")), b"old-key")
+            .unwrap_or_else(|e| panic!("占位私钥写入失败: {e}"));
 
-        // 仅 .key 被占用同样视为冲突
-        let _ = std::fs::remove_file(dir.join(format!("{first}.pem")));
-        std::fs::write(dir.join(format!("{first}.key")), b"x")
-            .unwrap_or_else(|e| panic!("占位写入失败: {e}"));
-        let third = with_runtime(crate::unique_cert_stem_with_timestamp(
-            &dir_str, "create_", fixed_ts,
-        ));
-        assert_eq!(third, format!("create_{fixed_ts}_1_cert"));
+        let first_path = with_runtime(write_cert_pair_exclusive(
+            &dir_str, prefix, "CERT-A", "KEY-A",
+        ))
+        .unwrap_or_else(|e| panic!("首次真实写入失败: {e}"));
+        assert_eq!(
+            first_path.file_stem().and_then(|name| name.to_str()),
+            Some(second_stem.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(first_path.with_extension("key"))
+                .unwrap_or_else(|e| panic!("读取第一把私钥失败: {e}")),
+            "KEY-A"
+        );
 
+        // 同时间戳再次写入时序号 1 已占用，应重试到序号 2 且不覆盖旧物料。
+        let second_path = with_runtime(write_cert_pair_exclusive(
+            &dir_str, prefix, "CERT-B", "KEY-B",
+        ))
+        .unwrap_or_else(|e| panic!("第二次真实写入失败: {e}"));
+        assert_ne!(first_path, second_path);
+        assert_eq!(
+            std::fs::read_to_string(first_path.with_extension("key"))
+                .unwrap_or_else(|e| panic!("重读第一把私钥失败: {e}")),
+            "KEY-A"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second_path.with_extension("key"))
+                .unwrap_or_else(|e| panic!("读取第二把私钥失败: {e}")),
+            "KEY-B"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(format!("{first_stem}.key")))
+                .unwrap_or_else(|e| panic!("读取占位私钥失败: {e}")),
+            "old-key",
+            "冲突文件不得被覆盖"
+        );
+
+        TEST_TIMESTAMP.with(|value| value.set(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 测试目录唯一后缀，避免并行测试线程 ID 复用造成互相干扰。
+    fn uuid_like_test_suffix() -> u128 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        nanos + u128::from(SEQ.fetch_add(1, Ordering::Relaxed))
     }
 
     #[test]

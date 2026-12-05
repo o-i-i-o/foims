@@ -128,10 +128,9 @@ pub(crate) struct CertMetadata {
 
 /// 解析证书 PEM 的元数据；失败返回 None（由调用方决定是否视为无效文件）
 pub(crate) fn parse_cert_metadata(cert_pem: &[u8]) -> Option<CertMetadata> {
-    let pems = pem::parse_many(cert_pem).ok()?;
-    let cert_pem_block = pems.iter().find(|p| p.tag() == "CERTIFICATE")?;
-
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_pem_block.contents()).ok()?;
+    // 列表清点对单张坏证书降级为无元数据，但 IO 错误仍由扫描层记录。
+    let der = crate::first_certificate_der(cert_pem).ok()?;
+    let cert = crate::parse_certificate_der(&der)?;
 
     let subject_cn = cert
         .subject()
@@ -257,8 +256,8 @@ pub async fn list_certificates() -> Result<CertificateInventory, CertManagerErro
     Ok(CertificateInventory {
         generated: scan_dir(GENERATED_CERTS_DIR).await?,
         imported: scan_dir(IMPORTED_CERTS_DIR).await?,
-        ca: crate::ca::ca_status().await,
-        cas: crate::ca::list_cas().await,
+        ca: crate::ca::ca_status().await?,
+        cas: crate::ca::list_cas().await?,
     })
 }
 

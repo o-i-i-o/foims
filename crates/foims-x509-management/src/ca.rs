@@ -11,6 +11,8 @@
 //!
 //! CA 证书本身是公开数据，私钥绝不允许通过任何接口外发。
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use foims_common::msg;
@@ -79,81 +81,8 @@ pub struct CaInfo {
     pub days_remaining: Option<i64>,
 }
 
-fn ca_cert_path() -> PathBuf {
+pub(crate) fn root_ca_cert_path() -> PathBuf {
     Path::new(CA_DIR).join(CA_CERT_FILE)
-}
-
-/// CA 证书原子写入：先写同目录临时文件（create_new 独占 + fsync），
-/// 再 rename 覆盖目标文件。
-///
-/// ca.pem 在程序运行期被签发路径与 list_cas 清点并发读取，直接
-/// 截断写（tokio::fs::write）会让读者拿到半截 PEM；临时文件 + rename
-/// 保证任意时刻读到的都是完整的旧版或新版内容（与 foims-init
-/// config.rs 的原子写法同口径）。私钥不走此路径——write_key_file
-/// 已有 create_new(0600) 独占语义。
-async fn write_ca_cert_atomic(target: &Path, cert_pem: &[u8]) -> Result<(), CertManagerError> {
-    use tokio::io::AsyncWriteExt;
-
-    let write_err = |e: std::io::Error| {
-        CertManagerError::Internal(msg("server.certificate.write_failed").with("error", e))
-    };
-
-    let mut seq: u64 = 0;
-    loop {
-        // 临时文件名 = 目标名 + 进程号 + 微秒时间戳 + 序号（create_new 独占）
-        let stamp = chrono::Utc::now().timestamp_micros();
-        let tmp_path = PathBuf::from(format!(
-            "{}.{}.{}.{}.tmp",
-            target.display(),
-            std::process::id(),
-            stamp,
-            seq
-        ));
-        let mut file = match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                seq += 1;
-                if seq > MAX_DIR_NAME_RETRIES {
-                    return Err(write_err(e));
-                }
-                continue;
-            }
-            Err(e) => return Err(write_err(e)),
-        };
-
-        // 写入并 fsync 后 rename；写失败与 rename 失败同样清理临时文件
-        let write_result: std::io::Result<()> = async {
-            file.write_all(cert_pem).await?;
-            file.sync_all().await
-        }
-        .await;
-        if let Err(e) = write_result {
-            if let Err(remove_err) = tokio::fs::remove_file(&tmp_path).await {
-                foims_common::log_warn!("log.certificate.ca_tmp_remove_failed", error = remove_err);
-            }
-            return Err(write_err(e));
-        }
-
-        // 临时文件继承目标既有权限（rename 替换后保留原访问控制，尽力而为）
-        if let Ok(meta) = tokio::fs::metadata(target).await
-            && let Err(e) = tokio::fs::set_permissions(&tmp_path, meta.permissions()).await
-        {
-            foims_common::log_warn!("log.certificate.ca_tmp_chmod_failed", error = e);
-        }
-
-        if let Err(e) = tokio::fs::rename(&tmp_path, target).await {
-            if let Err(remove_err) = tokio::fs::remove_file(&tmp_path).await {
-                foims_common::log_warn!("log.certificate.ca_tmp_remove_failed", error = remove_err);
-            }
-            return Err(write_err(e));
-        }
-        return Ok(());
-    }
 }
 
 /// 生成路径专用：create_new 独占写入目标文件。
@@ -192,7 +121,7 @@ async fn write_ca_cert_exclusive(target: &Path, cert_pem: &[u8]) -> Result<(), C
     })
 }
 
-fn ca_key_path() -> PathBuf {
+pub(crate) fn root_ca_key_path() -> PathBuf {
     Path::new(CA_DIR).join(CA_KEY_FILE)
 }
 
@@ -209,16 +138,21 @@ fn valid_ca_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// 读取 CA 证书 PEM；不存在时返回 None。
-/// IO/权限故障与「无 CA」不可混淆：留痕后再按无证书处理
-async fn read_ca_cert() -> Option<Vec<u8>> {
-    match tokio::fs::read(ca_cert_path()).await {
-        Ok(data) => Some(data),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            foims_common::log_warn!("log.certificate.ca_read_failed", error = e);
-            None
-        }
+/// 读取站点 CA 证书 PEM；仅 NotFound 表示无 CA，权限/IO 错误向上传播。
+async fn read_ca_cert() -> Result<Option<Vec<u8>>, CertManagerError> {
+    read_ca_cert_at(&root_ca_cert_path()).await
+}
+
+/// 按路径读取 CA 证书，供生产固定目录与临时目录测试共用。
+pub(crate) async fn read_ca_cert_at(path: &Path) -> Result<Option<Vec<u8>>, CertManagerError> {
+    match tokio::fs::read(path).await {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CertManagerError::Internal(
+            msg("server.certificate.read_failed")
+                .with("path", path.display().to_string())
+                .with("error", e),
+        )),
     }
 }
 
@@ -228,12 +162,8 @@ fn validate_ca(cert_pem: &[u8], key_pem: Option<&str>) -> Result<(), CertManager
     let invalid = || CertManagerError::Validation(msg("server.certificate.ca_invalid"));
     let unparsable = || CertManagerError::Validation(msg("server.certificate.cert_file_invalid"));
 
-    let pems = pem::parse_many(cert_pem).map_err(|_| unparsable())?;
-    let Some(block) = pems.iter().find(|p| p.tag() == "CERTIFICATE") else {
-        return Err(unparsable());
-    };
-    let (_, cert) =
-        x509_parser::parse_x509_certificate(block.contents()).map_err(|_| unparsable())?;
+    let der = crate::first_certificate_der(cert_pem).map_err(|_| unparsable())?;
+    let cert = crate::parse_certificate_der(&der).ok_or_else(unparsable)?;
 
     let is_ca = cert
         .basic_constraints()
@@ -262,7 +192,16 @@ pub(crate) fn ensure_key_matches(
     cert: &x509_parser::certificate::X509Certificate<'_>,
     key_pem: &str,
 ) -> Result<(), CertManagerError> {
-    let invalid = || CertManagerError::Validation(msg("server.certificate.ca_invalid"));
+    ensure_key_matches_with_message(cert, key_pem, "server.certificate.ca_invalid")
+}
+
+/// 按调用场景返回 CA 或证书文件错误，避免叶子私钥错配被误报为 CA 无效。
+pub(crate) fn ensure_key_matches_with_message(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+    key_pem: &str,
+    error_key: &'static str,
+) -> Result<(), CertManagerError> {
+    let invalid = || CertManagerError::Validation(msg(error_key));
     let key_pair = KeyPair::from_pem(key_pem).map_err(|_| invalid())?;
     let cert_key: &[u8] = cert
         .tbs_certificate
@@ -274,24 +213,6 @@ pub(crate) fn ensure_key_matches(
         return Err(invalid());
     }
     Ok(())
-}
-
-/// 校验证书/私钥对：两者均可解析且公钥匹配（导入叶子证书用，不要求 CA 属性）。
-/// 私钥为 "Hello" 之类的假内容在此即被拒绝。
-pub(crate) fn validate_cert_key_pair(
-    cert_pem: &[u8],
-    key_pem: &str,
-) -> Result<(), CertManagerError> {
-    let unparsable = || CertManagerError::Validation(msg("server.certificate.cert_file_invalid"));
-    let pems = pem::parse_many(cert_pem).map_err(|_| unparsable())?;
-    let Some(block) = pems.iter().find(|p| p.tag() == "CERTIFICATE") else {
-        return Err(unparsable());
-    };
-    let (_, cert) =
-        x509_parser::parse_x509_certificate(block.contents()).map_err(|_| unparsable())?;
-    // 错配（含私钥不可解析）按无效证书/私钥口径拒绝
-    ensure_key_matches(&cert, key_pem)
-        .map_err(|_| CertManagerError::Validation(msg("server.certificate.cert_file_invalid")))
 }
 
 /// 请求参数校验（等价 Validate 派生：本 crate 未依赖 validator，手写实现）：
@@ -355,49 +276,29 @@ pub(crate) fn validate_dn_fields(
     Ok(())
 }
 
-/// 组装 DN（与叶子证书共用同一套字段约定）
-fn build_dn(req: &GenerateCaRequest) -> DistinguishedName {
+/// 六个 DN 字段统一 trim、过滤空白项并按固定顺序写入。
+/// CA 与叶子证书生成共用，避免两侧的字段规范化口径漂移。
+pub(crate) fn build_dn_fields(
+    common_name: &str,
+    organization: Option<&str>,
+    organizational_unit: Option<&str>,
+    country: Option<&str>,
+    state: Option<&str>,
+    locality: Option<&str>,
+) -> DistinguishedName {
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, req.common_name.trim());
-    if let Some(org) = req
-        .organization
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::OrganizationName, org);
-    }
-    if let Some(ou) = req
-        .organizational_unit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::OrganizationalUnitName, ou);
-    }
-    if let Some(country) = req
-        .country
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::CountryName, country);
-    }
-    if let Some(state) = req
-        .state
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::StateOrProvinceName, state);
-    }
-    if let Some(locality) = req
-        .locality
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        dn.push(DnType::LocalityName, locality);
+    let fields = [
+        (DnType::CommonName, Some(common_name)),
+        (DnType::OrganizationName, organization),
+        (DnType::OrganizationalUnitName, organizational_unit),
+        (DnType::CountryName, country),
+        (DnType::StateOrProvinceName, state),
+        (DnType::LocalityName, locality),
+    ];
+    for (dn_type, value) in fields {
+        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+            dn.push(dn_type, value);
+        }
     }
     dn
 }
@@ -412,9 +313,19 @@ pub async fn generate_ca(req: GenerateCaRequest) -> Result<PathBuf, CertManagerE
     // 统一请求校验（CN/组织/国家，country 先 trim 再判长度，与叶子证书同口径）
     validate_generate_ca_request(&req)?;
 
-    // 覆盖保护（先于任何写入）：任一文件已存在即拒绝，不提供静默覆盖
-    let cert_exists = tokio::fs::try_exists(ca_cert_path()).await.unwrap_or(false);
-    let key_exists = tokio::fs::try_exists(ca_key_path()).await.unwrap_or(false);
+    // 与 cert-only 导入使用同一把路径锁，避免“生成检查通过后被导入覆盖”
+    // 或导入删钥与生成写钥交错。
+    let cert_path = root_ca_cert_path();
+    let key_path = root_ca_key_path();
+    let cert_lock = crate::file_lock(&cert_path)?;
+    let key_lock = crate::file_lock(&key_path)?;
+    let _cert_guard = cert_lock.lock().await;
+    let _key_guard = key_lock.lock().await;
+
+    // 覆盖保护（先于任何写入）：任一文件已存在即拒绝，不提供静默覆盖；
+    // 存在性检查的权限/IO 失败不能被当作“不存在”后继续写入。
+    let cert_exists = crate::path_exists(&cert_path).await?;
+    let key_exists = crate::path_exists(&key_path).await?;
     if cert_exists || key_exists {
         return Err(CertManagerError::Conflict(msg(
             "server.certificate.ca_already_exists",
@@ -443,7 +354,14 @@ pub async fn generate_ca(req: GenerateCaRequest) -> Result<PathBuf, CertManagerE
         let mut params = rcgen::CertificateParams::default();
         params.not_before = now;
         params.not_after = now + time::Duration::days(validity_days);
-        params.distinguished_name = build_dn(&req);
+        params.distinguished_name = build_dn_fields(
+            &req.common_name,
+            req.organization.as_deref(),
+            req.organizational_unit.as_deref(),
+            req.country.as_deref(),
+            req.state.as_deref(),
+            req.locality.as_deref(),
+        );
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         // 根 CA 的密钥用途：签发证书与吊销列表（RFC 5280 要求 keyCertSign）
         params.key_usages = vec![
@@ -470,10 +388,10 @@ pub async fn generate_ca(req: GenerateCaRequest) -> Result<PathBuf, CertManagerE
     // 先写证书后写私钥：create_new 独占创建使并发生成/已存在直接
     // Conflict；私钥写失败至多留下"仅证书不可签发"的一致状态
     //（cert-only），不会出现"新 key + 旧 cert"的错配
-    write_ca_cert_exclusive(&ca_cert_path(), generation.0.as_bytes()).await?;
-    write_key_file(&ca_key_path(), &generation.1).await?;
+    write_ca_cert_exclusive(&cert_path, generation.0.as_bytes()).await?;
+    write_key_file(&key_path, &generation.1).await?;
 
-    Ok(ca_cert_path())
+    Ok(cert_path)
 }
 
 /// 导入已有 CA（证书 + 私钥），写入导入 CA 池的独立子目录，返回该目录。
@@ -544,7 +462,13 @@ pub async fn import_ca(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Result<PathBuf, C
     // 证书写失败时清空本目录：目录由本流程独占创建、仅含本次物料，
     // 不清理会留下无证书的孤儿私钥；清理失败仅记 warn，不掩盖原错误
     write_key_file(&target_dir.join(CA_KEY_FILE), &key_pem).await?;
-    if let Err(e) = write_ca_cert_atomic(&target_dir.join(CA_CERT_FILE), &cert_pem).await {
+    if let Err(e) = crate::write_atomic_file(
+        target_dir.join(CA_CERT_FILE),
+        cert_pem,
+        "server.certificate.write_failed",
+    )
+    .await
+    {
         if let Err(cleanup_err) = tokio::fs::remove_dir_all(&target_dir).await {
             foims_common::log_warn!(
                 "log.certificate.import_ca_cleanup_failed",
@@ -580,28 +504,221 @@ pub async fn set_ca_cert_only(cert_pem: Vec<u8>) -> Result<(), CertManagerError>
             })?
     };
     validated?;
+    commit_ca_cert_only(cert_pem).await.map(|_| ())
+}
 
-    tokio::fs::create_dir_all(CA_DIR).await.map_err(|e| {
+/// 在站点 CA 路径锁内提交 cert-only 变更；供独立 CA 导入与叶子导入共用。
+pub(crate) async fn commit_ca_cert_only(cert_pem: Vec<u8>) -> Result<(), CertManagerError> {
+    commit_ca_files(root_ca_cert_path(), root_ca_key_path(), cert_pem, true).await
+}
+
+/// 可指定 CA 文件路径的提交实现，临时目录故障注入测试也走同一生产路径。
+pub(crate) async fn commit_ca_files(
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    cert_pem: Vec<u8>,
+    remove_old_key: bool,
+) -> Result<(), CertManagerError> {
+    let cert_lock = crate::file_lock(&cert_path)?;
+    let key_lock = crate::file_lock(&key_path)?;
+    // 固定按证书、私钥顺序加锁，避免并发提交相互死锁。
+    let _cert_guard = cert_lock.lock().await;
+    let _key_guard = key_lock.lock().await;
+
+    let Some(parent) = cert_path.parent() else {
+        return Err(CertManagerError::Internal(msg(
+            "server.certificate.write_failed",
+        )));
+    };
+    tokio::fs::create_dir_all(parent).await.map_err(|e| {
         CertManagerError::Internal(
             msg("server.certificate.write_failed").with("error", e.to_string()),
         )
     })?;
-    // 先清除可能存在的旧私钥（删除失败不能静默：残留私钥会破坏
-    // "cert-only 不可签发"的不变量），再原子写入新证书（临时文件 + rename，
-    // 避免 HTTPS/清点路径并发读到截断的半截 PEM）
-    if let Err(e) = tokio::fs::remove_file(ca_key_path()).await
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(CertManagerError::Internal(
-            msg("server.certificate.write_failed").with("error", e),
-        ));
+
+    // 先暂存旧证书/私钥内容，任一写入或删除失败都恢复旧物料。
+    let old_cert = read_ca_cert_at(&cert_path).await?;
+    let old_key = match tokio::fs::read(&key_path).await {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(CertManagerError::Internal(
+                msg("server.certificate.read_failed")
+                    .with("path", key_path.display().to_string())
+                    .with("error", e),
+            ));
+        }
+    };
+
+    // 全部校验已成功，先移除旧私钥再替换证书：若进程在两步之间崩溃，
+    // 至多回到“旧证书且不可签发”的一致状态，不会出现新证书配旧私钥。
+    // 删除失败时尚未改动证书，直接返回即可。
+    if remove_old_key {
+        remove_key_if_exists(&key_path).await?;
     }
-    write_ca_cert_atomic(&ca_cert_path(), &cert_pem).await?;
+
+    // 新 CA 证书是公开物料；common 对不存在的目标默认 0600，这里在
+    // 提交后补齐 0644。已有证书仍由 common 继承原权限。
+    let cert_existed = old_cert.is_some();
+    let commit_result: Result<(), CertManagerError> = async {
+        crate::write_atomic_file(
+            cert_path.clone(),
+            cert_pem,
+            "server.certificate.write_failed",
+        )
+        .await?;
+        if !cert_existed {
+            set_public_cert_permissions(&cert_path).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = commit_result {
+        let rollback = rollback_ca(&cert_path, &key_path, old_cert, old_key).await;
+        return Err(merge_commit_error(error, rollback));
+    }
     Ok(())
 }
 
-/// 查询 CA 状态（不存在时 available=false）
-pub async fn ca_status() -> CaStatus {
+/// 新 CA 证书保持公开读取所需的 0644；非 Unix 无 POSIX 权限位可设。
+async fn set_public_cert_permissions(path: &Path) -> Result<(), CertManagerError> {
+    #[cfg(unix)]
+    {
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .map_err(|error| {
+                CertManagerError::Internal(
+                    msg("server.certificate.write_failed").with("error", error),
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        // 非 Unix 没有 Unix 权限位可设置，路径在该平台无需使用。
+        drop(path);
+    }
+    Ok(())
+}
+
+/// 删除 CA 私钥；NotFound 是正常的 cert-only 状态。
+async fn remove_key_if_exists(path: &Path) -> Result<(), CertManagerError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CertManagerError::Internal(
+            msg("server.certificate.write_failed").with("error", error),
+        )),
+    }
+}
+
+/// 将旧 CA 证书/私钥恢复到提交前状态。恢复本身失败时把详情并入原错误。
+async fn rollback_ca(
+    cert_path: &Path,
+    key_path: &Path,
+    old_cert: Option<Vec<u8>>,
+    old_key: Option<Vec<u8>>,
+) -> Option<CertManagerError> {
+    let mut first_error = None;
+    match old_cert {
+        Some(data) => {
+            if let Err(error) = crate::write_atomic_file(
+                cert_path.to_path_buf(),
+                data,
+                "server.certificate.write_failed",
+            )
+            .await
+            {
+                first_error = Some(error);
+            }
+        }
+        None => match tokio::fs::remove_file(cert_path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                first_error = Some(CertManagerError::Internal(
+                    msg("server.certificate.write_failed").with("error", error),
+                ));
+            }
+        },
+    }
+    let key_result = match old_key {
+        Some(data) => tokio::task::spawn_blocking({
+            let path = key_path.to_path_buf();
+            move || write_private_key_new_sync(&path, &data)
+        })
+        .await
+        .map_err(|error| {
+            CertManagerError::Internal(
+                msg("server.certificate.write_failed").with("error", error.to_string()),
+            )
+        })
+        .and_then(|join_result| {
+            join_result.map_err(|error| {
+                CertManagerError::Internal(
+                    msg("server.certificate.write_failed").with("error", error),
+                )
+            })
+        }),
+        None => remove_key_if_exists(key_path).await,
+    };
+    if let Err(error) = key_result {
+        return Some(merge_rollback_errors(first_error, error));
+    }
+    first_error
+}
+
+fn merge_rollback_errors(
+    first: Option<CertManagerError>,
+    second: CertManagerError,
+) -> CertManagerError {
+    let Some(first) = first else {
+        return second;
+    };
+    CertManagerError::Internal(
+        msg("server.certificate.write_failed")
+            .with("reason", "rollback_partial")
+            .with("first", first)
+            .with("second", second),
+    )
+}
+
+fn merge_commit_error(
+    original: CertManagerError,
+    rollback: Option<CertManagerError>,
+) -> CertManagerError {
+    let Some(rollback) = rollback else {
+        return original;
+    };
+    CertManagerError::Internal(
+        msg("server.certificate.write_failed")
+            .with("reason", "ca_rollback_failed")
+            .with("original", original)
+            .with("rollback", rollback),
+    )
+}
+
+/// 回滚私钥必须恢复原内容且保持 0600；已存在的新私钥先原子替换为
+/// 仅属主读写的临时文件，避免再次出现明文权限窗口。
+fn write_private_key_new_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
+}
+
+/// 查询 CA 状态（证书不存在时 available=false；IO 故障向上传播）。
+pub async fn ca_status() -> Result<CaStatus, CertManagerError> {
     let mut status = CaStatus {
         available: false,
         has_key: false,
@@ -611,14 +728,14 @@ pub async fn ca_status() -> CaStatus {
         not_after: None,
         days_remaining: None,
     };
-    let Some(cert_pem) = read_ca_cert().await else {
-        return status;
+    let Some(cert_pem) = read_ca_cert().await? else {
+        return Ok(status);
     };
     let Some(meta) = crate::listing::parse_cert_metadata(&cert_pem) else {
-        return status;
+        return Ok(status);
     };
     status.available = true;
-    status.has_key = tokio::fs::try_exists(ca_key_path()).await.unwrap_or(false);
+    status.has_key = crate::path_exists(&root_ca_key_path()).await?;
     status.days_remaining = meta
         .not_after
         .map(|na| (na - chrono::Utc::now()).num_days());
@@ -626,22 +743,22 @@ pub async fn ca_status() -> CaStatus {
     status.issuer_cn = meta.issuer_cn;
     status.not_before = meta.not_before;
     status.not_after = meta.not_after;
-    status
+    Ok(status)
 }
 
-/// 读取 CA 证书 PEM（导出用，仅站点根 CA）；不存在返回 NotFound
+/// 读取 CA 证书 PEM（导出用，仅站点根 CA）；不存在返回 NotFound。
 pub async fn read_ca_cert_pem() -> Result<Vec<u8>, CertManagerError> {
     read_ca_cert()
-        .await
+        .await?
         .ok_or_else(|| CertManagerError::NotFound(msg("server.certificate.ca_not_found")))
 }
 
 /// CA 列表：站点根 CA（自生成）在前，导入 CA 池按目录名在后。
-/// 根 CA 不存在时列表可能只含导入 CA（或为空）。
-pub async fn list_cas() -> Vec<CaInfo> {
+/// 根 CA 不存在时列表可能只含导入 CA（或为空）；读取故障不能静默少列。
+pub async fn list_cas() -> Result<Vec<CaInfo>, CertManagerError> {
     let mut list = Vec::new();
 
-    let root = ca_status().await;
+    let root = ca_status().await?;
     if root.available {
         list.push(CaInfo {
             id: ROOT_CA_ID.to_string(),
@@ -654,25 +771,51 @@ pub async fn list_cas() -> Vec<CaInfo> {
         });
     }
 
-    let Ok(mut entries) = tokio::fs::read_dir(IMPORT_CA_DIR).await else {
-        return list;
+    let mut entries = match tokio::fs::read_dir(IMPORT_CA_DIR).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(list),
+        Err(e) => {
+            return Err(CertManagerError::Internal(
+                msg("server.certificate.read_failed")
+                    .with("path", IMPORT_CA_DIR)
+                    .with("error", e),
+            ));
+        }
     };
     let mut imported = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(e) => {
+                return Err(CertManagerError::Internal(
+                    msg("server.certificate.read_failed")
+                        .with("path", IMPORT_CA_DIR)
+                        .with("error", e),
+                ));
+            }
+        };
         let id = entry.file_name().to_string_lossy().to_string();
         if !valid_ca_id(&id) || id == ROOT_CA_ID {
             continue;
         }
         let cert_path = import_ca_dir(&id).join(CA_CERT_FILE);
-        let Some(cert_pem) = tokio::fs::read(&cert_path).await.ok() else {
-            continue;
+        let cert_pem = match tokio::fs::read(&cert_path).await {
+            Ok(data) => data,
+            // 并发删除目录时跳过已消失条目；其他 IO 错误必须返回。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(CertManagerError::Internal(
+                    msg("server.certificate.read_failed")
+                        .with("path", cert_path.display().to_string())
+                        .with("error", e),
+                ));
+            }
         };
         let Some(meta) = crate::listing::parse_cert_metadata(&cert_pem) else {
             continue;
         };
-        let has_key = tokio::fs::try_exists(import_ca_dir(&id).join(CA_KEY_FILE))
-            .await
-            .unwrap_or(false);
+        let has_key = crate::path_exists(&import_ca_dir(&id).join(CA_KEY_FILE)).await?;
         imported.push(CaInfo {
             id,
             name: meta.subject_cn,
@@ -687,35 +830,40 @@ pub async fn list_cas() -> Vec<CaInfo> {
     }
     imported.sort_by(|a, b| a.id.cmp(&b.id));
     list.extend(imported);
-    list
+    Ok(list)
 }
 
 /// 按 CA 标识读取证书与私钥 PEM（签发叶子证书用）。
 /// id 为空或 "root" 取站点根 CA；否则取导入 CA 池对应目录。
-/// 任一文件缺失返回 None（由调用方决定报错语义）。
-pub(crate) async fn load_ca_material_by_id(id: Option<&str>) -> Option<(String, String)> {
+/// 任一文件缺失返回 Ok(None)；权限/IO 故障返回 Err。
+pub(crate) async fn load_ca_material_by_id(
+    id: Option<&str>,
+) -> Result<Option<(String, String)>, CertManagerError> {
     let id = id.unwrap_or(ROOT_CA_ID).trim();
     let (cert_path, key_path) = if id.is_empty() || id == ROOT_CA_ID {
-        (ca_cert_path(), ca_key_path())
+        (root_ca_cert_path(), root_ca_key_path())
     } else if valid_ca_id(id) {
         (
             import_ca_dir(id).join(CA_CERT_FILE),
             import_ca_dir(id).join(CA_KEY_FILE),
         )
     } else {
-        return None;
+        return Ok(None);
     };
-    let cert = read_pem_or_none(&cert_path, "cert").await?;
-    let key = read_pem_or_none(&key_path, "key").await?;
-    Some((cert, key))
+    let Some(cert) = read_pem_optional(&cert_path, "cert").await? else {
+        return Ok(None);
+    };
+    let Some(key) = read_pem_optional(&key_path, "key").await? else {
+        return Ok(None);
+    };
+    Ok(Some((cert, key)))
 }
 
-/// 读取 PEM 文件：缺失返回 None；其他 IO 故障留痕后同样返回 None
-///（签发路径按「物料不可用」处理，但权限/磁盘故障不能伪装成 404）
-async fn read_pem_or_none(path: &Path, kind: &str) -> Option<String> {
+/// 读取 PEM 文件：仅 NotFound 返回 None；其他 IO 故障不得伪装成物料缺失。
+async fn read_pem_optional(path: &Path, kind: &str) -> Result<Option<String>, CertManagerError> {
     match tokio::fs::read_to_string(path).await {
-        Ok(data) => Some(data),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => {
             foims_common::log_warn!(
                 "log.certificate.ca_material_read_failed",
@@ -723,22 +871,26 @@ async fn read_pem_or_none(path: &Path, kind: &str) -> Option<String> {
                 path = path.display().to_string(),
                 error = e
             );
-            None
+            Err(CertManagerError::Internal(
+                msg("server.certificate.read_failed")
+                    .with("path", path.display().to_string())
+                    .with("error", e),
+            ))
         }
     }
 }
 
-/// 按 CA 标识检查证书文件是否存在（生成证书时区分"CA 不存在"与"无私钥"）
-pub(crate) async fn ca_cert_exists(id: Option<&str>) -> bool {
+/// 按 CA 标识检查证书文件是否存在（生成证书时区分“CA 不存在”与“无私钥”）。
+pub(crate) async fn ca_cert_exists(id: Option<&str>) -> Result<bool, CertManagerError> {
     let id = id.unwrap_or(ROOT_CA_ID).trim();
     let path = if id.is_empty() || id == ROOT_CA_ID {
-        ca_cert_path()
+        root_ca_cert_path()
     } else if valid_ca_id(id) {
         import_ca_dir(id).join(CA_CERT_FILE)
     } else {
-        return false;
+        return Ok(false);
     };
-    tokio::fs::try_exists(path).await.unwrap_or(false)
+    crate::path_exists(&path).await
 }
 
 #[cfg(test)]
@@ -908,10 +1060,102 @@ mod tests {
         assert!(validate_ca(ca_pem.as_bytes(), Some(&other_key.serialize_pem())).is_err());
     }
 
-    /// DN 组装：空可选字段被跳过
+    /// 构造临时 CA 目标与所在目录。
+    fn temp_ca_path(tag: &str) -> (PathBuf, PathBuf) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "foims_x509_ca_{tag}_{}_{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("建临时 CA 目录失败: {e}"));
+        (dir.join("missing-ca.pem"), dir)
+    }
+
+    #[tokio::test]
+    async fn ca读取_not_found与io错误分类() {
+        let (missing, dir) = temp_ca_path("read-classify");
+        let result = read_ca_cert_at(&missing)
+            .await
+            .unwrap_or_else(|e| panic!("NotFound 应映射为 Ok(None): {e}"));
+        assert!(result.is_none());
+
+        // 路径是目录时读取返回 IsADirectory，属于非 NotFound 的 IO 故障。
+        let io_error = read_ca_cert_at(&dir).await;
+        match io_error {
+            Err(CertManagerError::Internal(message)) => {
+                assert_eq!(message.key(), "server.certificate.read_failed");
+            }
+            other => panic!("IO 错误必须返回 Internal，实际 {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("清理目录失败: {e}"));
+    }
+
+    #[tokio::test]
+    async fn ca提交_原子写成功且失败清理临时文件() {
+        let (target, dir) = temp_ca_path("atomic-write");
+        std::fs::write(&target, b"old").unwrap_or_else(|e| panic!("写旧 CA 失败: {e}"));
+        crate::write_atomic_file(
+            target.clone(),
+            b"new".to_vec(),
+            "server.certificate.write_failed",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("原子写成功路径失败: {e}"));
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|e| panic!("重读 CA 失败: {e}")),
+            b"new"
+        );
+
+        // 目标为目录时 rename 必然失败，common 应清理本次临时文件。
+        let failed_target = dir.join("target-is-dir");
+        std::fs::create_dir(&failed_target).unwrap_or_else(|e| panic!("建目录失败: {e}"));
+        let result = crate::write_atomic_file(
+            failed_target,
+            b"payload".to_vec(),
+            "server.certificate.write_failed",
+        )
+        .await;
+        assert!(result.is_err());
+        let temp_files = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("扫描临时目录失败: {e}"))
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(temp_files, 0, "失败后不得残留临时文件");
+        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("清理目录失败: {e}"));
+    }
+
     #[test]
-    fn dn组装_可选字段过滤() {
-        let req = ca_request("DN Root CA");
-        let _ = build_dn(&req); // 不应 panic
+    fn dn组装_六字段trim并过滤空白() {
+        let dn = build_dn_fields(
+            "  CN  ",
+            Some("  Org  "),
+            Some("   "),
+            Some(" CN "),
+            Some(" State "),
+            Some(""),
+        );
+        let values: Vec<(DnType, String)> = dn
+            .iter()
+            .map(|(dn_type, value)| (dn_type.clone(), format!("{value:?}")))
+            .collect();
+        assert_eq!(values.len(), 4, "空白 OU 与 locality 不应写入: {values:?}");
+        assert!(values.iter().any(|(kind, value)| {
+            *kind == DnType::CommonName && value.contains("CN") && !value.contains("  CN")
+        }));
+        assert!(
+            values.iter().any(|(kind, value)| {
+                *kind == DnType::OrganizationName && value.contains("Org")
+            })
+        );
+        assert!(
+            !values
+                .iter()
+                .any(|(kind, _)| *kind == DnType::OrganizationalUnitName)
+        );
+        assert!(!values.iter().any(|(kind, _)| *kind == DnType::LocalityName));
     }
 }

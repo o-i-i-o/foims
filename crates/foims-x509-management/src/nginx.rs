@@ -23,66 +23,6 @@ pub struct NginxApplyResult {
     pub updated: Vec<PathBuf>,
 }
 
-/// 临时文件 + rename 原子写入配置：截断式直写在进程崩溃/磁盘满时会
-/// 留下半截 foims.conf，nginx 下次 reload 失败（与 ca.rs 原子写同口径）
-async fn write_conf_atomic(conf: &Path, content: &str) -> Result<(), CertManagerError> {
-    use tokio::io::AsyncWriteExt;
-
-    let tmp_path = PathBuf::from(format!(
-        "{}.{}.{}.tmp",
-        conf.display(),
-        std::process::id(),
-        chrono::Utc::now().timestamp_micros()
-    ));
-    let write_err = |e: std::io::Error| {
-        CertManagerError::Internal(
-            msg("server.certificate.nginx_conf_write_failed").with("error", e),
-        )
-    };
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
-        .map_err(write_err)?;
-
-    let write_result: std::io::Result<()> = async {
-        file.write_all(content.as_bytes()).await?;
-        file.sync_all().await
-    }
-    .await;
-
-    if let Err(e) = write_result {
-        if let Err(remove_err) = tokio::fs::remove_file(&tmp_path).await {
-            foims_common::log_warn!("log.certificate.conf_tmp_remove_failed", error = remove_err);
-        }
-        return Err(write_err(e));
-    }
-
-    // 临时文件继承目标配置既有权限后 rename（新文件默认 umask 可能过宽
-    // 或过窄，与原 conf 权限语义不一致）；目标已消失（并发被删）时兜底
-    // 0644 的常规 conf 权限，设置失败仅记 warn，不阻断替换
-    let desired = match tokio::fs::metadata(conf).await {
-        Ok(meta) => meta.permissions(),
-        Err(_) => {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::Permissions::from_mode(0o644)
-        }
-    };
-    if let Err(e) = tokio::fs::set_permissions(&tmp_path, desired).await {
-        foims_common::log_warn!("log.certificate.conf_tmp_chmod_failed", error = e);
-    }
-
-    if let Err(e) = tokio::fs::rename(&tmp_path, conf).await {
-        if let Err(remove_err) = tokio::fs::remove_file(&tmp_path).await {
-            foims_common::log_warn!("log.certificate.conf_tmp_remove_failed", error = remove_err);
-        }
-        return Err(write_err(e));
-    }
-    Ok(())
-}
-
 /// 将证书对（{stem}.pem + {stem}.key）的路径整体替换进候选 foims.conf。
 ///
 /// 仅 nginx 用途证书可应用（agent 用途证书不参与 nginx 配置，用途由
@@ -105,12 +45,12 @@ pub async fn apply_certificate_to_nginx(
 
     let cert_path = Path::new(kind.dir()).join(format!("{file_stem}.pem"));
     let key_path = Path::new(kind.dir()).join(format!("{file_stem}.key"));
-    if !path_exists(&cert_path).await {
+    if !crate::path_exists(&cert_path).await? {
         return Err(CertManagerError::NotFound(msg(
             "server.certificate.not_found",
         )));
     }
-    if !path_exists(&key_path).await {
+    if !crate::path_exists(&key_path).await? {
         return Err(CertManagerError::NotFound(msg(
             "server.certificate.key_not_found",
         )));
@@ -119,7 +59,7 @@ pub async fn apply_certificate_to_nginx(
     let mut existing = Vec::new();
     for dir in NGINX_CONF_DIRS {
         let conf = Path::new(dir).join(NGINX_CONF_NAME);
-        if path_exists(&conf).await {
+        if crate::path_exists(&conf).await? {
             existing.push(conf);
         }
     }
@@ -132,6 +72,8 @@ pub async fn apply_certificate_to_nginx(
     let mut updated = Vec::new();
     let mut replaced = 0usize;
     for conf in existing {
+        let lock = crate::file_lock(&conf)?;
+        let _guard = lock.lock().await;
         let content = tokio::fs::read_to_string(&conf).await.map_err(|e| {
             CertManagerError::Internal(
                 msg("server.certificate.nginx_conf_read_failed").with("error", e),
@@ -139,7 +81,12 @@ pub async fn apply_certificate_to_nginx(
         })?;
         let (new_content, count) = replace_cert_directives(&content, &cert_path, &key_path);
         if count > 0 {
-            write_conf_atomic(&conf, &new_content).await?;
+            crate::write_atomic_file(
+                conf.clone(),
+                new_content.into_bytes(),
+                "server.certificate.nginx_conf_write_failed",
+            )
+            .await?;
             updated.push(conf);
         }
         replaced += count;
@@ -152,10 +99,6 @@ pub async fn apply_certificate_to_nginx(
     }
 
     Ok(NginxApplyResult { updated })
-}
-
-async fn path_exists(path: &Path) -> bool {
-    tokio::fs::try_exists(path).await.unwrap_or(false)
 }
 
 /// 逐行替换 ssl_certificate / ssl_certificate_key 指令的路径参数，
