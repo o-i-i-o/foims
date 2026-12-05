@@ -169,6 +169,182 @@ pub(crate) async fn ensure_no_u_overlap(
     Ok(())
 }
 
+/// 按 UUID 顺序锁定房间行，保证所有涉及多房间的父资源迁移使用同一锁序。
+pub(crate) async fn lock_rooms_in_order(
+    conn: &mut sqlx::PgConnection,
+    room_ids: &[Uuid],
+) -> Result<(), AppError> {
+    let mut room_ids = room_ids.to_vec();
+    room_ids.sort_unstable();
+    room_ids.dedup();
+    for room_id in room_ids {
+        sqlx::query("SELECT id FROM rooms WHERE id = $1 FOR UPDATE")
+            .bind(room_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 按“房间 → 机柜”顺序锁定机柜及其房间；多个 id 均按 UUID 排序。
+///
+/// 先快照房间并排序加锁，再锁机柜；若等待机柜期间其房间被其他事务迁走，
+/// 返回 409 让调用方重试，避免在持有机柜后反向补锁房间形成死锁。
+pub(crate) async fn lock_cabinets_in_order(
+    conn: &mut sqlx::PgConnection,
+    cabinet_ids: &[Option<Uuid>],
+    extra_room_ids: &[Uuid],
+) -> Result<(), AppError> {
+    let mut cabinet_ids = cabinet_ids.iter().flatten().copied().collect::<Vec<_>>();
+    cabinet_ids.sort_unstable();
+    cabinet_ids.dedup();
+
+    let snapshots: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, room_id FROM cabinets WHERE id = ANY($1)")
+            .bind(&cabinet_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    if snapshots.len() != cabinet_ids.len() {
+        return Err(AppError::NotFound(msg("server.cabinet.not_found")));
+    }
+    let snapshot_rooms = snapshots
+        .iter()
+        .map(|(_, room_id)| *room_id)
+        .chain(extra_room_ids.iter().copied())
+        .collect::<Vec<_>>();
+    lock_rooms_in_order(conn, &snapshot_rooms).await?;
+
+    for cabinet_id in cabinet_ids {
+        let current_room: Option<Uuid> =
+            sqlx::query_scalar("SELECT room_id FROM cabinets WHERE id = $1 FOR UPDATE")
+                .bind(cabinet_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some(current_room) = current_room else {
+            return Err(AppError::NotFound(msg("server.cabinet.not_found")));
+        };
+        let snapshot_room = snapshots
+            .iter()
+            .find(|(id, _)| *id == cabinet_id)
+            .map(|(_, room_id)| *room_id);
+        if snapshot_room != Some(current_room) {
+            return Err(AppError::Conflict(msg("server.db.conflict")));
+        }
+    }
+    Ok(())
+}
+
+/// 设备空间父引用的统一加锁入口：全部房间（UUID 排序）→ 机柜（排序）→
+/// 机位（排序）→ 工位（排序）。
+///
+/// 设备更新可能同时涉及旧/新机位、旧/新工位以及旧/新房间，集成方应把
+/// 所有相关 id 一次传入，避免逐次加锁形成反向顺序。父级快照在锁后复核，
+/// 若已被并发迁移则返回 409，由调用方回滚并重试。
+pub async fn lock_device_space_parents(
+    conn: &mut sqlx::PgConnection,
+    room_ids: &[Uuid],
+    position_ids: &[Uuid],
+    workstation_ids: &[Uuid],
+) -> Result<(), AppError> {
+    let mut position_ids = position_ids.to_vec();
+    position_ids.sort_unstable();
+    position_ids.dedup();
+    let mut workstation_ids = workstation_ids.to_vec();
+    workstation_ids.sort_unstable();
+    workstation_ids.dedup();
+
+    let position_snapshots: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT p.id, p.cabinet_id, c.room_id \
+         FROM positions p LEFT JOIN cabinets c ON c.id = p.cabinet_id \
+         WHERE p.id = ANY($1)",
+    )
+    .bind(&position_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    if position_snapshots.len() != position_ids.len() {
+        return Err(AppError::NotFound(msg("server.position.not_found")));
+    }
+    let workstation_snapshots: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, room_id FROM workstations WHERE id = ANY($1)")
+            .bind(&workstation_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    if workstation_snapshots.len() != workstation_ids.len() {
+        return Err(AppError::NotFound(msg("server.workstation.not_found")));
+    }
+
+    let mut all_room_ids = room_ids.to_vec();
+    all_room_ids.extend(
+        position_snapshots
+            .iter()
+            .filter_map(|(_, _, room_id)| *room_id),
+    );
+    all_room_ids.extend(workstation_snapshots.iter().map(|(_, room_id)| *room_id));
+    lock_rooms_in_order(conn, &all_room_ids).await?;
+
+    let cabinet_ids = position_snapshots
+        .iter()
+        .map(|(_, cabinet_id, _)| *cabinet_id)
+        .collect::<Vec<_>>();
+    lock_cabinets_in_order(conn, &cabinet_ids, &[]).await?;
+
+    for position_id in position_ids {
+        let locked_parent: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT p.cabinet_id, c.room_id \
+             FROM positions p LEFT JOIN cabinets c ON c.id = p.cabinet_id \
+             WHERE p.id = $1 FOR UPDATE OF p",
+        )
+        .bind(position_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(locked_parent) = locked_parent else {
+            return Err(AppError::NotFound(msg("server.position.not_found")));
+        };
+        let snapshot_parent = position_snapshots
+            .iter()
+            .find(|(id, _, _)| *id == position_id)
+            .map(|(_, cabinet_id, room_id)| (*cabinet_id, *room_id));
+        if Some(locked_parent) != snapshot_parent {
+            return Err(AppError::Conflict(msg("server.db.conflict")));
+        }
+    }
+    for workstation_id in workstation_ids {
+        let locked_room_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1 FOR UPDATE")
+                .bind(workstation_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let snapshot_room_id = workstation_snapshots
+            .iter()
+            .find(|(id, _)| *id == workstation_id)
+            .map(|(_, room_id)| *room_id);
+        if locked_room_id != snapshot_room_id {
+            return Err(AppError::Conflict(msg("server.db.conflict")));
+        }
+    }
+    Ok(())
+}
+
+/// 单机位挂靠的便捷入口；设备更新涉及多个父引用时改用
+/// [`lock_device_space_parents`] 一次汇总加锁。
+pub async fn lock_position_for_device(
+    conn: &mut sqlx::PgConnection,
+    position_id: Uuid,
+) -> Result<(), AppError> {
+    lock_device_space_parents(conn, &[], &[position_id], &[]).await
+}
+
+/// 删除/同步路径的外键竞争统一映射为 409；23503 表示并发引用仍存在，
+/// 不能沿用通用数据库错误的 400/500 语义。
+pub(crate) fn map_parent_fk_error(error: sqlx::Error) -> AppError {
+    if let sqlx::Error::Database(db_err) = &error
+        && db_err.code().as_deref() == Some("23503")
+    {
+        return AppError::Conflict(msg("server.db.fk_violation"));
+    }
+    AppError::from(error)
+}
+
 /// POST /api/resources/positions：创建机位（机位必须隶属机柜；同机柜内名称唯一、
 /// U 位区间不得重叠，预检与写入同事务：缺机柜或区间重叠 400、机柜不存在 404、
 /// 重名 409）。
@@ -189,14 +365,9 @@ pub async fn create_cabinet_position<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let cabinet_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cabinets WHERE id = $1)")
-            .bind(cabinet_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !cabinet_exists {
-        return Err(AppError::NotFound(msg("server.cabinet.not_found")));
-    }
+    // 锁机柜行使 U 位预检、重叠触发器检查与该机柜的并发机位写入串行化；
+    // 触发器 SQL 需对 NEW.cabinet_id 锁同一父行（见交付 SQL）。
+    lock_cabinets_in_order(&mut tx, &[Some(cabinet_id)], &[]).await?;
 
     // 重名预检：同机柜内（UNIQUE(cabinet_id, name)）；cabinet_id 可空，
     // 共享预检的 IS NOT DISTINCT FROM 与更新路径口径一致
@@ -357,22 +528,24 @@ pub async fn update_cabinet_position<P: DbProvider>(
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((cur_cabinet_id, cur_start_u, cur_end_u)) = existing else {
+    let Some((snapshot_cabinet_id, _, _)) = existing else {
         return Err(AppError::NotFound(msg("server.position.not_found")));
     };
 
-    // cabinet_id 三态：缺省沿用现值；Some(Some(id)) 校验引用存在性；
-    // Some(None) 清空为 NULL（cabinet_id 可空），无需引用校验
-    if let Some(cabinet_id) = req.cabinet_id.flatten() {
-        let cabinet_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cabinets WHERE id = $1)")
-                .bind(cabinet_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !cabinet_exists {
-            return Err(AppError::NotFound(msg("server.cabinet.not_found")));
-        }
-    }
+    let target_cabinet_id = req.cabinet_id.flatten();
+    // 先锁房间/机柜，再锁机位行；换柜按 id 固定顺序锁源/目标两个父行，
+    // 避免两个反向迁移互相等待。
+    lock_cabinets_in_order(&mut tx, &[snapshot_cabinet_id, target_cabinet_id], &[]).await?;
+    let Some((cur_cabinet_id, cur_start_u, cur_end_u)) =
+        sqlx::query_as::<_, (Option<Uuid>, i32, i32)>(
+            "SELECT cabinet_id, start_u, end_u FROM positions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        return Err(AppError::NotFound(msg("server.position.not_found")));
+    };
 
     // 重名预检：以最终生效机柜为口径（UNIQUE(cabinet_id, name)，
     // NULL 与任意值互不相同，用 IS NOT DISTINCT FROM 覆盖清空后的比对）
@@ -488,16 +661,17 @@ pub async fn update_cabinet_position<P: DbProvider>(
          cabinet_id = CASE WHEN $2::boolean THEN $3::uuid ELSE cabinet_id END,
          start_u = COALESCE($4, start_u),
          end_u = COALESCE($5, end_u),
-         description = COALESCE($6, description),
-         updated_at = $7
-         WHERE id = $8",
+         description = CASE WHEN $6::boolean THEN $7::text ELSE description END,
+         updated_at = $8
+         WHERE id = $9",
     )
     .bind(&req.name)
     .bind(req.cabinet_id.is_some())
     .bind(req.cabinet_id.flatten())
     .bind(req.start_u)
     .bind(req.end_u)
-    .bind(&req.description)
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
     .bind(Utc::now())
     .bind(id)
     .execute(&mut *tx)
@@ -576,21 +750,16 @@ pub async fn delete_cabinet_position<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing_position: Option<Uuid> =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM positions WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if existing_position.is_none() {
-        return Err(AppError::NotFound(msg("server.position.not_found")));
-    }
+    // 与设备挂靠共用“房间 → 机柜 → 机位”锁及父行锁；锁后 COUNT 才能
+    // 与并发设备创建/移动串行化，避免 ON DELETE SET NULL 静默清空归属。
+    lock_position_for_device(&mut tx, id).await?;
 
-    let device_using_position: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM devices WHERE position_id = $1")
+    let device_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE position_id = $1")
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-    if device_using_position.is_some() {
+    if device_count > 0 {
         return Err(AppError::Validation(msg(
             "server.position.occupied_by_device",
         )));
@@ -599,9 +768,10 @@ pub async fn delete_cabinet_position<P: DbProvider>(
     sqlx::query("DELETE FROM positions WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_parent_fk_error)?;
 
-    tx.commit().await?;
+    tx.commit().await.map_err(map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "position_id": id.to_string()

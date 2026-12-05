@@ -5,8 +5,10 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::response::Response;
 
-use crate::helpers::{validate_ip_in_subnet, validate_network_in_room};
-use chrono::{DateTime, Utc};
+use crate::helpers::{
+    insert_active_ip, resolve_device_interface, validate_ip_in_subnet, validate_network_in_room,
+};
+use chrono::Utc;
 use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::net::detect_ip_version;
 use foims_common::{AppError, AppJson, AppMessage, DbProvider, msg};
@@ -15,59 +17,6 @@ use uuid::Uuid;
 use validator::Validate;
 
 use super::available::find_available_ips_in_cidr;
-
-/// 解析设备网卡：优先使用请求指定的（须属于该设备），否则回落到设备首个物理网卡。
-async fn resolve_device_interface(
-    conn: &mut sqlx::PgConnection,
-    device_id: Uuid,
-    requested: Option<Uuid>,
-) -> Result<Uuid, AppError> {
-    match requested {
-        Some(iid) => sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM device_interfaces WHERE id = $1 AND device_id = $2",
-        )
-        .bind(iid)
-        .bind(device_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| AppError::Validation(msg("server.ip.interface_invalid"))),
-        None => sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM device_interfaces WHERE device_id = $1 AND physical_type <> 'virtual' ORDER BY created_at LIMIT 1",
-        )
-        .bind(device_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| AppError::Validation(msg("server.ip.no_physical_interface"))),
-    }
-}
-
-/// 写入一条 active IP 明细：唯一索引冲突由调用方按各自文案映射为 409。
-async fn insert_active_ip(
-    conn: &mut sqlx::PgConnection,
-    id: Uuid,
-    interface_id: Uuid,
-    subnet_id: Uuid,
-    ip_address: &str,
-    ip_version: i16,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO interface_ips (id, device_interface_id, subnet_id, ip_address, ip_version, status, last_seen, created_at, updated_at)
-         VALUES ($1, $2, $3, CAST($4 AS INET), $5, $6, $7, $8, $9)",
-    )
-    .bind(id)
-    .bind(interface_id)
-    .bind(subnet_id)
-    .bind(ip_address)
-    .bind(ip_version)
-    .bind("active")
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .execute(conn)
-    .await
-    .map(|_| ())
-}
 
 /// 唯一冲突兜底映射为 409：预检与写入间存在并发窗口，
 /// 23505（uq_interface_ips_ip_address）统一转冲突，文案由调用方指定。
@@ -153,7 +102,14 @@ pub async fn create_device_ip<P: DbProvider>(
     let now = Utc::now();
     let ip_id = Uuid::new_v4();
 
-    let interface_id = resolve_device_interface(&mut tx, id, req.device_interface_id).await?;
+    let interface_id = resolve_device_interface(
+        &mut tx,
+        id,
+        req.device_interface_id,
+        "server.ip.interface_invalid",
+        "server.ip.no_physical_interface",
+    )
+    .await?;
 
     insert_active_ip(
         &mut tx,
@@ -286,7 +242,14 @@ pub async fn auto_assign_ip<P: DbProvider>(
     let now = Utc::now();
     let ip_version_num = detect_ip_version(&assigned_ip)?;
 
-    let interface_id = resolve_device_interface(&mut tx, device_id, device_interface_id).await?;
+    let interface_id = resolve_device_interface(
+        &mut tx,
+        device_id,
+        device_interface_id,
+        "server.ip.interface_invalid",
+        "server.ip.no_physical_interface",
+    )
+    .await?;
 
     insert_active_ip(
         &mut tx,

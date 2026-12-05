@@ -47,19 +47,8 @@ pub async fn get_lldp_neighbors(
     .await?
     .ok_or_else(|| AppError::NotFound(msg("server.device.not_found")))?;
 
-    let ip_address: Option<String> = sqlx::query_scalar(
-        r"SELECT host(i.ip_address) FROM interface_ips i
-           JOIN device_interfaces di ON i.device_interface_id = di.id
-           WHERE di.device_id = $1
-           ORDER BY i.created_at LIMIT 1",
-    )
-    .bind(device_id)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-
-    let ip_address = ip_address
-        .filter(|ip| !ip.is_empty())
+    let ip_address = foims_common::db::device_probe_ip(pool, device_id)
+        .await?
         .ok_or_else(|| AppError::Validation(msg("server.device.no_ip_configured")))?;
 
     if switch.snmp_community.is_none() && switch.snmp_username.is_none() {
@@ -111,12 +100,15 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    // 代次在首个数据库 await 前领取，SNMP await 不持锁；落库时拒绝更早批次
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
     let lldp_timeout_secs = state.config().snmp.lldp_timeout_secs;
 
     // 邻居采集失败（含设备/IP/SNMP 配置问题）已带语义化错误，直接透传
     let neighbors = get_lldp_neighbors(&conn, &device_id, lldp_timeout_secs).await?;
 
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "lldp", generation).await?;
     let now = chrono::Utc::now();
     let mut synced_count = 0usize;
     let mut failed_count = 0usize;
@@ -133,8 +125,7 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
         // 逐行 SAVEPOINT：单行 upsert 失败仅回滚该行（ROLLBACK TO + RELEASE），
         // 事务保持可用后继续处理后续行；单行失败不再令 PostgreSQL 事务
         // 进入 aborted 状态导致整单 500
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_lldps (id, device_id, local_port, neighbor_chassis_id, neighbor_port_id, neighbor_port_desc, neighbor_sys_name, neighbor_sys_desc, created_at, updated_at)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
                ON CONFLICT (device_id, local_port) DO UPDATE SET
@@ -166,23 +157,16 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
             NEIGHBOR_TEXT_MAX_CHARS,
         ))
         .bind(&neighbor.neighbor_sys_desc)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
+        .bind(now);
 
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced_count += 1;
-            }
-            Err(e) => {
-                // 回滚到 SAVEPOINT，恢复本事务可用状态后计入失败并继续
-                sp.rollback().await?;
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced_count += 1,
+            Err(error) => {
                 failed_count += 1;
                 log_error!(
                     "log.device.lldp.record_write_failed",
                     port = neighbor.local_port,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -207,6 +191,8 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
     };
 
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "lldp", generation);
+    drop(sync_guard);
 
     let saved_lldps: Vec<DeviceLldp> = sqlx::query_as::<_, DeviceLldp>(
         "SELECT * FROM device_lldps WHERE device_id = $1 ORDER BY local_port",

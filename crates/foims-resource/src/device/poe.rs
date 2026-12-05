@@ -54,6 +54,7 @@ pub async fn sync_poe_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
@@ -70,7 +71,8 @@ pub async fn sync_poe_from_snmp<P: DbProvider>(
         .await
         .map_err(|e| AppError::Snmp(msg("server.device.snmp.poe_fetch_failed").with("error", e)))?;
 
-    // 差值比对基线：upsert 前读旧行，检出供电中断（首轮 prev 空不发事件）
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "poe", generation).await?;
+    // 差值基线与写入处于同一串行区，避免交叉读取产生错误断电事件
     let prev_rows: Vec<DevicePoePort> =
         sqlx::query_as::<_, DevicePoePort>("SELECT * FROM device_poe_ports WHERE device_id = $1")
             .bind(device_id)
@@ -90,8 +92,7 @@ pub async fn sync_poe_from_snmp<P: DbProvider>(
             .if_name
             .as_deref()
             .map(|n| truncate_to_column_width(n, IF_NAME_MAX_CHARS));
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_poe_ports (id, device_id, if_index, if_name, admin_status, detection_status, power_class, measured_power_w, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
                ON CONFLICT (device_id, if_index) DO UPDATE SET
@@ -107,21 +108,15 @@ pub async fn sync_poe_from_snmp<P: DbProvider>(
         .bind(r.detection_status)
         .bind(r.power_class)
         .bind(r.measured_power_w)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.poe.record_write_failed",
                     if_index = r.if_index,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -136,6 +131,8 @@ pub async fn sync_poe_from_snmp<P: DbProvider>(
         .await?;
     }
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "poe", generation);
+    drop(sync_guard);
 
     if let Err(e) = record_events(&conn, device_id, &obs_events).await {
         log_error!(

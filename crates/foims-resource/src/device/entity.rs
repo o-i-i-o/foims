@@ -89,6 +89,7 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
@@ -101,13 +102,18 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     }
 
     let params = switch.to_snmp_params_async(&ip_address).await?;
-    let entities = get_entities_via_snmp(&params).await.map_err(|e| {
-        AppError::Snmp(msg("server.device.snmp.entity_fetch_failed").with("error", e))
-    })?;
-    let sensors = get_sensors_via_snmp(&params).await.map_err(|e| {
-        AppError::Snmp(msg("server.device.snmp.sensor_fetch_failed").with("error", e))
-    })?;
+    let entities = get_entities_via_snmp(&params, device_id)
+        .await
+        .map_err(|e| {
+            AppError::Snmp(msg("server.device.snmp.entity_fetch_failed").with("error", e))
+        })?;
+    let sensors = get_sensors_via_snmp(&params, device_id)
+        .await
+        .map_err(|e| {
+            AppError::Snmp(msg("server.device.snmp.sensor_fetch_failed").with("error", e))
+        })?;
 
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "entity", generation).await?;
     let now = chrono::Utc::now();
     let mut synced = 0usize;
     let mut failed = 0usize;
@@ -118,8 +124,7 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     let mut seen_ent: Vec<i32> = Vec::with_capacity(entities.len());
     for r in &entities {
         seen_ent.push(r.ent_index);
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_entities (id, device_id, ent_index, ent_class, name, descr, model_name, serial_num, mfg_name, hw_rev, fw_rev, sw_rev, is_fru, parent_index, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
                ON CONFLICT (device_id, ent_index) DO UPDATE SET
@@ -168,21 +173,15 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
         ))
         .bind(r.is_fru)
         .bind(r.parent_index)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.entity.record_write_failed",
                     ent_index = r.ent_index,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -200,8 +199,7 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     let mut seen_sensor_ent: Vec<i32> = Vec::with_capacity(sensors.len());
     for r in &sensors {
         seen_sensor_ent.push(r.ent_index);
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_sensors (id, device_id, ent_index, sensor_type, sensor_scale, sensor_precision, sensor_value, sensor_status, name, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
                ON CONFLICT (device_id, ent_index) DO UPDATE SET
@@ -222,21 +220,15 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
             r.name.as_deref(),
             SENSOR_NAME_MAX_CHARS,
         ))
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.entity.sensor_write_failed",
                     ent_index = r.ent_index,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -252,6 +244,8 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     }
 
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "entity", generation);
+    drop(sync_guard);
 
     let saved: Vec<DeviceEntity> = sqlx::query_as::<_, DeviceEntity>(
         "SELECT * FROM device_entities WHERE device_id = $1 ORDER BY ent_index",

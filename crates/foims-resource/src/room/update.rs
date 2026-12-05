@@ -62,19 +62,23 @@ pub async fn update_room<P: DbProvider>(
         .await?;
     }
 
-    // 换组织：目标组织必须存在，且房内工位管理人必须已属于新组织
+    // 无论是否换组织都锁定最终引用的组织行，与组织删除互斥；目标不存在
+    // 统一返回校验错误，而不是让 FK 异常落为 500。
+    let effective_org_id = req.org_id.unwrap_or(current_org_id);
+    let org_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(effective_org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if org_locked.is_none() {
+        return Err(AppError::Validation(msg("server.organization.not_found")));
+    }
+
+    // 换组织：房内工位管理人必须已属于新组织
     //（触发器只守写入侧，换组织会让既有工位瞬间变成跨组织引用）
     if let Some(org_id) = req.org_id
         && org_id != current_org_id
     {
-        let org_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)")
-                .bind(org_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !org_exists {
-            return Err(AppError::Validation(msg("server.organization.not_found")));
-        }
         let cross_org_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM workstations w \
              JOIN employees e ON e.id = w.manager_employee_id \
@@ -116,6 +120,12 @@ pub async fn update_room<P: DbProvider>(
     }
 
     if let Some(subnet_ids) = &req.subnet_ids {
+        let unique_subnets: std::collections::HashSet<_> = subnet_ids.iter().collect();
+        if unique_subnets.len() != subnet_ids.len() {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "subnet_ids"),
+            ));
+        }
         for subnet_id in subnet_ids {
             let network_exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM network_cidrs WHERE id = $1)")
@@ -136,16 +146,17 @@ pub async fn update_room<P: DbProvider>(
          room_type = COALESCE($2, room_type),
          org_id = COALESCE($3, org_id),
          total_power_watts = CASE WHEN $4::boolean THEN $5 ELSE total_power_watts END,
-         description = COALESCE($6, description),
-         updated_at = $7
-         WHERE id = $8",
+         description = CASE WHEN $6::boolean THEN $7::text ELSE description END,
+         updated_at = $8
+         WHERE id = $9",
     )
     .bind(&req.name)
     .bind(req.room_type.as_ref().map(|t| t.to_uppercase()))
     .bind(req.org_id)
     .bind(req.total_power_watts.is_some())
     .bind(req.total_power_watts.flatten())
-    .bind(&req.description)
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
     .bind(now)
     .bind(id)
     .execute(&mut *tx)

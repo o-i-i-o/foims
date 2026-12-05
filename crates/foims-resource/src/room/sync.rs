@@ -32,8 +32,10 @@ pub async fn sync_room_children<P: DbProvider>(
     // 快照读与后续写入之间出现 TOCTOU
     let mut tx = state.pool()?.get_conn().begin().await?;
 
+    // 全量同步先锁房间父行；设备挂靠工位/机位也先锁房间，因此删除项
+    // 的占用 COUNT、布局清理和 DELETE 与设备写入互斥。
     let (room_type, room_org_id): (String, Uuid) =
-        sqlx::query_as("SELECT room_type, org_id FROM rooms WHERE id = $1")
+        sqlx::query_as("SELECT room_type, org_id FROM rooms WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
@@ -63,7 +65,9 @@ pub async fn sync_room_children<P: DbProvider>(
         sync_cabinet_children(&mut tx, id, items, now).await?;
     }
 
-    tx.commit().await?;
+    tx.commit()
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "room_id": id.to_string(),
@@ -224,7 +228,8 @@ async fn sync_workstation_children(
             sqlx::query("DELETE FROM workstations WHERE id = $1")
                 .bind(existing_id)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(crate::position::map_parent_fk_error)?;
         }
     }
 
@@ -332,7 +337,8 @@ async fn sync_cabinet_children(
             sqlx::query("DELETE FROM cabinets WHERE id = $1")
                 .bind(existing_id)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(crate::position::map_parent_fk_error)?;
         }
     }
 

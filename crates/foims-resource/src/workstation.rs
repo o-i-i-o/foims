@@ -129,6 +129,34 @@ pub async fn get_workstations<P: DbProvider>(
     ))
 }
 
+/// 设备挂靠工位时的统一父行锁：房间 → 工位。
+///
+/// 与工位更新/删除、房间子项全量同步共用同一顺序；设备创建/移动应在
+/// 占用校验和写入前调用，避免删除 COUNT 后发生并发挂靠。
+pub async fn lock_workstation_for_device(
+    conn: &mut sqlx::PgConnection,
+    workstation_id: Uuid,
+) -> Result<(), AppError> {
+    let room_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1")
+            .bind(workstation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(room_id) = room_id else {
+        return Err(AppError::NotFound(msg("server.workstation.not_found")));
+    };
+    crate::position::lock_rooms_in_order(conn, &[room_id]).await?;
+    let locked_room_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1 FOR UPDATE")
+            .bind(workstation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if locked_room_id != Some(room_id) {
+        return Err(AppError::Conflict(msg("server.db.conflict")));
+    }
+    Ok(())
+}
+
 /// POST /api/resources/workstations：创建工位（房间须为允许工位的房型；同房间内
 /// 名称唯一，预检与写入同事务：房型不允许 400、重名 409）。
 pub async fn create_workstation<P: DbProvider>(
@@ -140,6 +168,8 @@ pub async fn create_workstation<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
+    // 与房间删除共用房间行锁，防止空间校验后并发删除房间。
+    crate::position::lock_rooms_in_order(&mut tx, &[req.room_id]).await?;
     // 房间空间属性（组织 + 房型）与管理人员工同组织校验：
     // 工位只能放在办公类空间；管理人可空（未指定责任人的工位不参与校验），
     // 一旦指定则必须属于房间所属组织
@@ -307,25 +337,30 @@ pub async fn update_workstation<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workstations WHERE id = $1)")
+    let old_room_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(old_room_id) = old_room_id else {
+        return Err(AppError::NotFound(msg("server.workstation.not_found")));
+    };
+    let effective_room_id = req.room_id.unwrap_or(old_room_id);
+    // 房间 → 工位固定锁序；换房同时锁源/目标房间，避免与设备挂靠、
+    // 删除及房间同步形成反向锁等待。
+    crate::position::lock_rooms_in_order(&mut tx, &[old_room_id, effective_room_id]).await?;
+    let locked_room_id: Uuid =
+        sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    if !exists {
-        return Err(AppError::NotFound(msg("server.workstation.not_found")));
+    if locked_room_id != old_room_id {
+        return Err(AppError::Conflict(msg("server.db.conflict")));
     }
-
-    // 旧房间 id：room_id 变更时用于清理工位布局（布局坐标随房间失效）
-    let old_room_id: Uuid = sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
 
     // 空间属性（缺省沿用现值）与管理人同组织校验：换房间时房型必须
     // 容纳工位；管理人三态（缺省沿用现值 / null 清空 / 值换人）中的有效值
     // 必须属于最终生效房间的组织
-    let effective_room_id = req.room_id.unwrap_or(old_room_id);
     let space = crate::helpers::load_room_space(&mut *tx, effective_room_id).await?;
     if !crate::helpers::room_allows_workstation(&space.room_type) {
         return Err(AppError::Validation(msg(
@@ -454,14 +489,8 @@ pub async fn delete_workstation<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workstations WHERE id = $1)")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !exists {
-        return Err(AppError::NotFound(msg("server.workstation.not_found")));
-    }
+    // 与设备挂靠共用“房间 → 工位”锁，锁后 COUNT 可阻止并发挂靠。
+    lock_workstation_for_device(&mut tx, id).await?;
 
     // 设备仍占用该工位时拒绝删除：FK ON DELETE SET NULL 会静默清空
     // 设备归属，与同步路径（sync_workstation_children）的删除保护口径一致
@@ -484,9 +513,12 @@ pub async fn delete_workstation<P: DbProvider>(
     sqlx::query("DELETE FROM workstations WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
-    tx.commit().await?;
+    tx.commit()
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "workstation_id": id.to_string()

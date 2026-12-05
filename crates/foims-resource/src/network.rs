@@ -40,6 +40,18 @@ fn map_network_unique_violation(e: sqlx::Error, name: &str) -> AppError {
 /// 需跨区域串行）
 const NETWORK_CIDR_WRITE_ADVISORY_LOCK_KEY: i64 = 7_132_341_928_754_110;
 
+/// 合并 CIDR 三态更新：外层 None 表示未提交并沿用当前值；
+/// Some(None) 表示显式清空；Some(Some(v)) 表示替换为新值。
+fn effective_cidr<'a>(
+    current: Option<&'a str>,
+    submitted: &'a Option<Option<String>>,
+) -> Option<&'a str> {
+    match submitted {
+        Some(value) => value.as_deref(),
+        None => current,
+    }
+}
+
 /// 网段/区域 CIDR 写路径串行化：重叠校验（CIDR && CIDR）与「网段必须
 /// 落在区域范围内」检查均无排他约束兜底，并发请求会基于各自快照同时
 /// 通过检查。以固定键咨询锁互斥所有网段写（管理端低频操作，可接受）
@@ -303,37 +315,11 @@ pub async fn create_network<P: DbProvider>(
         return Err(AppError::Conflict(msg("server.network.name_exists")));
     }
 
-    let mut ipv4_cidr_val: Option<String> = None;
-    let mut ipv6_cidr_val: Option<String> = None;
-    let mut has_valid_cidr = false;
-
-    if let Some(ipv4_cidr) = &req.ipv4_cidr {
-        if foims_common::net::validate_cidr(ipv4_cidr)
-            && foims_common::net::get_cidr_type(ipv4_cidr) == Some("ipv4")
-        {
-            ipv4_cidr_val = Some(ipv4_cidr.clone());
-            has_valid_cidr = true;
-        } else {
-            return Err(AppError::Validation(msg(
-                "server.network.ipv4_cidr_invalid",
-            )));
-        }
-    }
-
-    if let Some(ipv6_cidr) = &req.ipv6_cidr {
-        if foims_common::net::validate_cidr(ipv6_cidr)
-            && foims_common::net::get_cidr_type(ipv6_cidr) == Some("ipv6")
-        {
-            ipv6_cidr_val = Some(ipv6_cidr.clone());
-            has_valid_cidr = true;
-        } else {
-            return Err(AppError::Validation(msg(
-                "server.network.ipv6_cidr_invalid",
-            )));
-        }
-    }
-
-    if !has_valid_cidr {
+    // CIDR 格式与地址族已由 NetworkCreate 的 schema validator 统一校验；
+    // 这里直接采用规范化后的值，避免保留不可达的重复解析/错误映射。
+    let ipv4_cidr_val = req.ipv4_cidr.clone();
+    let ipv6_cidr_val = req.ipv6_cidr.clone();
+    if ipv4_cidr_val.is_none() && ipv6_cidr_val.is_none() {
         return Err(AppError::Validation(msg("server.network.cidr_required")));
     }
 
@@ -584,16 +570,9 @@ pub async fn update_network<P: DbProvider>(
     let req_ipv4_cidr: Option<&str> = req.ipv4_cidr.as_ref().and_then(|o| o.as_deref());
     let req_ipv6_cidr: Option<&str> = req.ipv6_cidr.as_ref().and_then(|o| o.as_deref());
 
-    // 提交新 IPv4 CIDR 时校验格式、重复与区域归属
+    // 提交新 IPv4 CIDR 时校验重复与区域归属；格式/地址族已由
+    // NetworkUpdate 的 schema validator 校验，不在此重复解析。
     if let Some(ipv4) = req_ipv4_cidr {
-        if !foims_common::net::validate_cidr(ipv4)
-            || foims_common::net::get_cidr_type(ipv4) != Some("ipv4")
-        {
-            return Err(AppError::Validation(msg(
-                "server.network.ipv4_cidr_invalid",
-            )));
-        }
-
         let existing_ipv4: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM network_cidrs WHERE ipv4_cidr = CAST($1 AS CIDR) AND id != $2",
         )
@@ -624,15 +603,7 @@ pub async fn update_network<P: DbProvider>(
         }
     }
 
-    if let Some(ref ipv6) = req_ipv6_cidr {
-        if !foims_common::net::validate_cidr(ipv6)
-            || foims_common::net::get_cidr_type(ipv6) != Some("ipv6")
-        {
-            return Err(AppError::Validation(msg(
-                "server.network.ipv6_cidr_invalid",
-            )));
-        }
-
+    if let Some(ipv6) = req_ipv6_cidr {
         let existing_ipv6: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM network_cidrs WHERE ipv6_cidr = CAST($1 AS CIDR) AND id != $2",
         )
@@ -666,7 +637,9 @@ pub async fn update_network<P: DbProvider>(
     // 仅修改区域而未同时提交新 CIDR 时，存量 CIDR 也必须属于目标区域
     //（v4/v6 分别校验），避免换区域后下辖网段悬空
     if req.network_region_id.is_some() {
-        if req_ipv4_cidr.is_none()
+        // 仅“未提交该字段”才复核存量 CIDR；Some(None) 是显式清空，
+        // 不能继续拿旧 CIDR 做目标区域归属检查。
+        if req.ipv4_cidr.is_none()
             && let Some(cidr) = current_network.ipv4_cidr.as_deref()
             && !foims_common::net::cidr_belongs_to_region(
                 cidr,
@@ -680,7 +653,7 @@ pub async fn update_network<P: DbProvider>(
                 "server.network.ipv4_not_in_region",
             )));
         }
-        if req_ipv6_cidr.is_none()
+        if req.ipv6_cidr.is_none()
             && let Some(cidr) = current_network.ipv6_cidr.as_deref()
             && !foims_common::net::cidr_belongs_to_region(
                 cidr,
@@ -696,13 +669,19 @@ pub async fn update_network<P: DbProvider>(
         }
     }
 
-    // 网关校验：以最终生效值（字段被提交时取提交值——含 Some(None) 清空，
-    // 否则取库中现值）与最终生效的 CIDR 核对，
-    // 确保"只改 CIDR 不改网关"等部分更新后的数据仍保持一致
-    let effective_ipv4_cidr = match &req.ipv4_cidr {
-        Some(inner) => inner.as_deref(),
-        None => current_network.ipv4_cidr.as_deref(),
-    };
+    // 最终生效 CIDR：Some(inner) 取提交值（含 Some(None) 清空），
+    // None 表示未提交、沿用库中现值。
+    let effective_ipv4_cidr = effective_cidr(current_network.ipv4_cidr.as_deref(), &req.ipv4_cidr);
+    let effective_ipv6_cidr = effective_cidr(current_network.ipv6_cidr.as_deref(), &req.ipv6_cidr);
+
+    // 无论字段未提交还是显式清空，最终双 CIDR 均为空的网段没有存在意义，
+    // 与创建路径一致返回 cidr_required；必须先于网关归属检查，避免错误文案漂移。
+    if effective_ipv4_cidr.is_none() && effective_ipv6_cidr.is_none() {
+        return Err(AppError::Validation(msg("server.network.cidr_required")));
+    }
+
+    // 网关校验：以最终生效值与最终 CIDR 核对，确保“只改 CIDR 不改网关”
+    // 等部分更新后的数据仍保持一致。
     let effective_ipv4_gateway = match &req.ipv4_gateway {
         Some(inner) => inner.as_deref(),
         None => current_network.ipv4_gateway.as_deref(),
@@ -712,11 +691,6 @@ pub async fn update_network<P: DbProvider>(
         effective_ipv4_cidr,
         "ipv4",
     )?;
-    // ipv6 同口径：Some(inner) 取提交值（含 Some(None) 清空），None 取库中现值
-    let effective_ipv6_cidr = match &req.ipv6_cidr {
-        Some(inner) => inner.as_deref(),
-        None => current_network.ipv6_cidr.as_deref(),
-    };
     let effective_ipv6_gateway = match &req.ipv6_gateway {
         Some(inner) => inner.as_deref(),
         None => current_network.ipv6_gateway.as_deref(),
@@ -773,11 +747,11 @@ pub async fn update_network<P: DbProvider>(
          ipv6_cidr = CASE WHEN $5::boolean THEN CAST($6 AS CIDR) ELSE ipv6_cidr END,
          ipv4_gateway = CASE WHEN $7::boolean THEN CAST($8 AS INET) ELSE ipv4_gateway END,
          ipv6_gateway = CASE WHEN $9::boolean THEN CAST($10 AS INET) ELSE ipv6_gateway END,
-         ipv4_dns = COALESCE($11::INET[], ipv4_dns),
-         ipv6_dns = COALESCE($12::INET[], ipv6_dns),
-         description = COALESCE($13, description),
-         updated_at = $14
-         WHERE id = $15",
+         ipv4_dns = CASE WHEN $11::boolean THEN $12::INET[] ELSE ipv4_dns END,
+         ipv6_dns = CASE WHEN $13::boolean THEN $14::INET[] ELSE ipv6_dns END,
+         description = CASE WHEN $15::boolean THEN $16::text ELSE description END,
+         updated_at = $17
+         WHERE id = $18",
     )
     .bind(&full_network_name)
     .bind(req.network_region_id)
@@ -789,9 +763,16 @@ pub async fn update_network<P: DbProvider>(
     .bind(req.ipv4_gateway.clone().flatten())
     .bind(req.ipv6_gateway.is_some())
     .bind(req.ipv6_gateway.clone().flatten())
-    .bind(&req.ipv4_dns)
-    .bind(&req.ipv6_dns)
-    .bind(&req.description)
+    .bind(req.ipv4_dns.is_some())
+    .bind(req.ipv4_dns.as_ref().and_then(|dns| dns.as_ref()))
+    .bind(req.ipv6_dns.is_some())
+    .bind(req.ipv6_dns.as_ref().and_then(|dns| dns.as_ref()))
+    .bind(req.description.is_some())
+    .bind(
+        req.description
+            .as_ref()
+            .and_then(|description| description.as_deref()),
+    )
     .bind(now)
     .bind(id)
     .execute(&mut *tx)
@@ -982,4 +963,20 @@ pub async fn get_network_dependencies<P: DbProvider>(
         nodes,
         "server.dependencies.retrieved",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_cidr;
+
+    #[test]
+    fn cidr三态合并区分未提交与显式清空() {
+        let current = Some("10.1.0.0/24");
+        assert_eq!(effective_cidr(current, &None), current);
+        assert_eq!(effective_cidr(current, &Some(None)), None);
+        let replacement = Some(Some("10.2.0.0/24".to_string()));
+        assert_eq!(effective_cidr(current, &replacement), Some("10.2.0.0/24"));
+        assert_eq!(effective_cidr(None, &None), None);
+        assert_eq!(effective_cidr(None, &Some(None)), None);
+    }
 }

@@ -2,7 +2,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::AppJson;
 use foims_common::DbProvider;
@@ -16,7 +16,67 @@ use std::sync::Arc;
 use uuid::Uuid;
 use validator::Validate;
 
+use super::sync::DEVICE_DETAIL_COLUMNS;
 use super::validate_device_type;
+
+/// 保存模板所需的设备属性，创建与更新路径共用。
+struct DeviceTemplateValues<'a> {
+    device_type: &'a str,
+    brand: Option<&'a str>,
+    model: Option<&'a str>,
+    description: Option<&'a str>,
+}
+
+/// 保存为模板：插入模板并回写设备关联，返回真实模板 id。
+async fn save_device_template(
+    tx: &mut sqlx::PgConnection,
+    device_id: Uuid,
+    template_name: &str,
+    values: DeviceTemplateValues<'_>,
+    now: DateTime<Utc>,
+) -> Result<Uuid, AppError> {
+    let template_name = template_name.trim();
+    if template_name.is_empty() {
+        return Err(AppError::Validation(msg(
+            "server.device.validation.template_name_length",
+        )));
+    }
+    let template_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO device_templates (id, name, device_type, brand, model, description, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(template_id)
+    .bind(template_name)
+    .bind(values.device_type)
+    .bind(values.brand)
+    .bind(values.model)
+    .bind(values.description)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(db_err) = &e
+            && db_err.is_unique_violation()
+        {
+            return AppError::Conflict(msg("server.device_template.name_exists"));
+        }
+        AppError::from(e)
+    })?;
+
+    sqlx::query("UPDATE devices SET template_id = $1 WHERE id = $2")
+        .bind(template_id)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(template_id)
+}
+
+/// 保存为模板后优先返回真实新模板 id，否则保留请求中的关联。
+fn effective_template_id(requested: Option<Uuid>, saved: Option<Uuid>) -> Option<Uuid> {
+    saved.or(requested)
+}
 
 /// GET /api/resources/devices：分页获取设备列表（关键字/类型/工位/机位/房间/机柜过滤与白名单排序，
 /// 响应脱敏 SNMP 凭据）。
@@ -119,23 +179,9 @@ pub async fn get_devices<P: DbProvider>(
         .fetch_one(&state.pool()?.get_conn())
         .await?;
 
-    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT d.id, d.name, d.hostname, d.device_type, d.brand, d.model, d.serial_number,
-                d.workstation_id, d.position_id, d.room_id,
-                d.template_id, d.seller,
-                d.snmp_version, d.snmp_community, d.snmp_username,
-                d.snmp_auth_protocol, d.snmp_auth_password,
-                d.snmp_priv_protocol, d.snmp_priv_password, d.snmp_port,
-                d.ipmi_username, d.ipmi_password, d.ipmi_port, d.ipmi_auth_algo,
-                d.power_watts,
-                d.description,
-                d.workstation_name, d.room_name, d.cabinet_id, d.cabinet_name,
-                d.start_u, d.end_u,
-                d.template_name,
-                d.created_at::TIMESTAMPTZ, d.updated_at::TIMESTAMPTZ
-         FROM devices_with_details d
-         WHERE 1=1",
-    );
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT {DEVICE_DETAIL_COLUMNS} FROM devices_with_details d WHERE 1=1"
+    ));
     push_device_filters(
         &mut qb,
         (!search.is_empty()).then_some(search_pattern.as_str()),
@@ -211,6 +257,15 @@ pub async fn create_device<P: DbProvider>(
     }
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+
+    // 与机位/工位/房间删除使用同一锁序，关闭“占用检查后父资源被删除”的窗口。
+    crate::position::lock_device_space_parents(
+        &mut tx,
+        &[req.room_id],
+        &req.position_id.into_iter().collect::<Vec<_>>(),
+        &req.workstation_id.into_iter().collect::<Vec<_>>(),
+    )
+    .await?;
 
     if let Some(ws_id) = req.workstation_id {
         let exists: bool =
@@ -289,35 +344,19 @@ pub async fn create_device<P: DbProvider>(
     .await?;
 
     let (final_device_type, final_brand, final_model) = if let Some(tmpl_id) = req.template_id {
-        let template_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_templates WHERE id = $1)")
-                .bind(tmpl_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !template_exists {
-            return Err(AppError::NotFound(msg("server.device_template.not_found")));
-        }
-
-        let tmpl_device_type: Option<String> =
-            sqlx::query_scalar("SELECT device_type FROM device_templates WHERE id = $1")
-                .bind(tmpl_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let tmpl_brand: Option<String> =
-            sqlx::query_scalar("SELECT brand FROM device_templates WHERE id = $1")
-                .bind(tmpl_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let tmpl_model: Option<String> =
-            sqlx::query_scalar("SELECT model FROM device_templates WHERE id = $1")
-                .bind(tmpl_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let (tmpl_type, tmpl_brand, tmpl_model) =
+            sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                "SELECT device_type, brand, model FROM device_templates WHERE id = $1",
+            )
+            .bind(tmpl_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound(msg("server.device_template.not_found")))?;
 
         let dt = req
             .device_type
             .as_deref()
-            .or(tmpl_device_type.as_deref())
+            .or(Some(tmpl_type.as_str()))
             .unwrap_or("other")
             .to_string();
         let br = req.brand.as_ref().or(tmpl_brand.as_ref()).cloned();
@@ -402,6 +441,9 @@ pub async fn create_device<P: DbProvider>(
         if let sqlx::Error::Database(ref db_err) = e
             && db_err.is_unique_violation()
         {
+            if db_err.constraint() == Some("uq_devices_position_id") {
+                return AppError::Conflict(msg("server.position.occupied_by_device"));
+            }
             return AppError::Conflict(msg("server.device.name_exists"));
         }
         AppError::from(e)
@@ -418,44 +460,27 @@ pub async fn create_device<P: DbProvider>(
         .fetch_one(&mut *tx)
         .await?;
 
+    let mut new_template_id = None;
     if req.save_as_template == Some(true) {
-        // 模板名缺省回退设备名；最终为空串（含全空白）时拒绝，不插入空名模板
+        // 模板名缺省回退设备名；空串（含全空白）由统一助手拒绝
         let template_name = req.template_name.as_deref().unwrap_or(&req.name);
-        if template_name.trim().is_empty() {
-            return Err(AppError::Validation(msg(
-                "server.device.validation.template_name_length",
-            )));
-        }
-        let tmpl_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO device_templates (id, name, device_type, brand, model, description, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(tmpl_id)
-        .bind(template_name.trim())
-        .bind(&final_device_type)
-        .bind(&final_brand)
-        .bind(&final_model)
-        .bind(&req.description)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(db_err) = &e
-                && db_err.is_unique_violation()
-            {
-                return AppError::Conflict(msg("server.device_template.name_exists"));
-            }
-            AppError::from(e)
-        })?;
-
-        sqlx::query("UPDATE devices SET template_id = $1 WHERE id = $2")
-            .bind(tmpl_id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        new_template_id = Some(
+            save_device_template(
+                &mut tx,
+                id,
+                template_name,
+                DeviceTemplateValues {
+                    device_type: &final_device_type,
+                    brand: final_brand.as_deref(),
+                    model: final_model.as_deref(),
+                    description: req.description.as_deref(),
+                },
+                now,
+            )
+            .await?,
+        );
     }
+    let response_template_id = effective_template_id(req.template_id, new_template_id);
 
     tx.commit().await?;
 
@@ -471,7 +496,7 @@ pub async fn create_device<P: DbProvider>(
         workstation_id: req.workstation_id,
         position_id: req.position_id,
         room_id: req.room_id,
-        template_id: req.template_id,
+        template_id: response_template_id,
         seller: req.seller,
         snmp_version: Some(snmp_version),
         snmp_community: encrypted_community,
@@ -524,28 +549,17 @@ pub async fn get_device<P: DbProvider>(
     Path(id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
+    let mut detail_query = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT {DEVICE_DETAIL_COLUMNS} FROM devices_with_details d WHERE d.id = "
+    ));
     // 设备行与网卡配置并行拉取；三个 SNMP 凭据解密（AES-GCM）亦并行，
     // 替代原先 1(设备)+N(网卡)+M(网口)+K(IP)+3(解密) 的串行等待
     let (device_opt, cards) = tokio::join!(
-        sqlx::query_as::<_, DeviceWithDetails>(
-            "SELECT d.id, d.name, d.hostname, d.device_type, d.brand, d.model, d.serial_number,
-                    d.workstation_id, d.position_id, d.room_id,
-                    d.template_id, d.seller,
-                    d.snmp_version, d.snmp_community, d.snmp_username,
-                    d.snmp_auth_protocol, d.snmp_auth_password,
-                    d.snmp_priv_protocol, d.snmp_priv_password, d.snmp_port,
-                    d.ipmi_username, d.ipmi_password, d.ipmi_port, d.ipmi_auth_algo,
-                    d.power_watts,
-                    d.description,
-                    d.workstation_name, d.room_name, d.cabinet_id, d.cabinet_name,
-                    d.start_u, d.end_u,
-                    d.template_name,
-                    d.created_at::TIMESTAMPTZ, d.updated_at::TIMESTAMPTZ
-             FROM devices_with_details d
-             WHERE d.id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&conn),
+        detail_query
+            .push_bind(id)
+            .build_query_as::<DeviceWithDetails>()
+            .persistent(false)
+            .fetch_optional(&conn),
         super::nic::fetch_device_network_config(&conn, id)
     );
 
@@ -577,6 +591,15 @@ pub async fn update_device<P: DbProvider>(
         validate_device_type(dt)?;
     }
 
+    // 含 cards 的设备编辑与 SNMP 落库共用设备写锁；在开启事务前等待，
+    // 避免持有数据库连接等待前一批次。人工保存提交后推进端口代次。
+    let ports_generation = req.cards.is_some().then(super::sync::next_generation);
+    let ports_sync_guard = if let Some(generation) = ports_generation {
+        Some(super::sync::lock_fresh_sync(id, super::sync::INTERFACE_SYNC_KIND, generation).await?)
+    } else {
+        None
+    };
+
     let mut tx = state.pool()?.get_conn().begin().await?;
 
     let existing: Option<Uuid> =
@@ -587,6 +610,17 @@ pub async fn update_device<P: DbProvider>(
 
     if existing.is_none() {
         return Err(AppError::NotFound(msg("server.device.not_found")));
+    }
+
+    if let Some(Some(template_id)) = req.template_id {
+        let template_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_templates WHERE id = $1)")
+                .bind(template_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !template_exists {
+            return Err(AppError::NotFound(msg("server.device_template.not_found")));
+        }
     }
 
     // room_id 引用存在性校验（None 表示不修改）
@@ -651,9 +685,25 @@ pub async fn update_device<P: DbProvider>(
         )));
     }
 
+    let old_workstation_id = current_ws_id;
+    let old_position_id = current_pos_id;
+    let resolved_room_id = req.room_id.unwrap_or(current_room_id);
+    crate::position::lock_device_space_parents(
+        &mut tx,
+        &[current_room_id, resolved_room_id],
+        &[old_position_id, resolved_position_id]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        &[old_workstation_id, resolved_workstation_id]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+
     // 房间一致性预检（与 trg_validate_device_room_consistency 同口径，
     // 预检返回 400，触发器仅兜底并发窗口）
-    let resolved_room_id = req.room_id.unwrap_or(current_room_id);
     if let Some(ws_id) = resolved_workstation_id {
         let ws_room: Uuid = sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1")
             .bind(ws_id)
@@ -747,44 +797,51 @@ pub async fn update_device<P: DbProvider>(
          name = COALESCE($1, name),
          hostname = CASE WHEN $2::boolean THEN $3 ELSE hostname END,
          device_type = COALESCE($4, device_type),
-         brand = COALESCE($5, brand),
-         model = COALESCE($6, model),
-         serial_number = COALESCE($7, serial_number),
-         workstation_id = CASE WHEN $8::boolean THEN $9 ELSE workstation_id END,
-         position_id = CASE WHEN $10::boolean THEN $11 ELSE position_id END,
-         room_id = COALESCE($12, room_id),
-         seller = COALESCE($13, seller),
-         snmp_version = COALESCE($14, snmp_version),
-         snmp_community = CASE WHEN $15::boolean THEN $16 ELSE snmp_community END,
-         snmp_username = CASE WHEN $17::boolean THEN $18 ELSE snmp_username END,
-         snmp_auth_protocol = CASE WHEN $19::boolean THEN $20 ELSE snmp_auth_protocol END,
-         snmp_auth_password = CASE WHEN $21::boolean THEN $22 ELSE snmp_auth_password END,
-         snmp_priv_protocol = CASE WHEN $23::boolean THEN $24 ELSE snmp_priv_protocol END,
-         snmp_priv_password = CASE WHEN $25::boolean THEN $26 ELSE snmp_priv_password END,
-         snmp_port = COALESCE($27, snmp_port),
-         ipmi_username = CASE WHEN $28::boolean THEN $29 ELSE ipmi_username END,
-         ipmi_password = CASE WHEN $30::boolean THEN $31 ELSE ipmi_password END,
-         ipmi_port = CASE WHEN $32::boolean THEN $33 ELSE ipmi_port END,
-         ipmi_auth_algo = CASE WHEN $34::boolean THEN $35 ELSE ipmi_auth_algo END,
-         power_watts = CASE WHEN $36::boolean THEN $37 ELSE power_watts END,
-         description = CASE WHEN $38::boolean THEN $39 ELSE description END,
-         updated_at = $40
-         WHERE id = $41",
+         brand = CASE WHEN $5::boolean THEN $6 ELSE brand END,
+         model = CASE WHEN $7::boolean THEN $8 ELSE model END,
+         serial_number = CASE WHEN $9::boolean THEN $10 ELSE serial_number END,
+         workstation_id = CASE WHEN $11::boolean THEN $12 ELSE workstation_id END,
+         position_id = CASE WHEN $13::boolean THEN $14 ELSE position_id END,
+         room_id = COALESCE($15, room_id),
+         seller = CASE WHEN $16::boolean THEN $17 ELSE seller END,
+         template_id = CASE WHEN $18::boolean THEN $19 ELSE template_id END,
+         snmp_version = COALESCE($20, snmp_version),
+         snmp_community = CASE WHEN $21::boolean THEN $22 ELSE snmp_community END,
+         snmp_username = CASE WHEN $23::boolean THEN $24 ELSE snmp_username END,
+         snmp_auth_protocol = CASE WHEN $25::boolean THEN $26 ELSE snmp_auth_protocol END,
+         snmp_auth_password = CASE WHEN $27::boolean THEN $28 ELSE snmp_auth_password END,
+         snmp_priv_protocol = CASE WHEN $29::boolean THEN $30 ELSE snmp_priv_protocol END,
+         snmp_priv_password = CASE WHEN $31::boolean THEN $32 ELSE snmp_priv_password END,
+         snmp_port = COALESCE($33, snmp_port),
+         ipmi_username = CASE WHEN $34::boolean THEN $35 ELSE ipmi_username END,
+         ipmi_password = CASE WHEN $36::boolean THEN $37 ELSE ipmi_password END,
+         ipmi_port = CASE WHEN $38::boolean THEN $39 ELSE ipmi_port END,
+         ipmi_auth_algo = CASE WHEN $40::boolean THEN $41 ELSE ipmi_auth_algo END,
+         power_watts = CASE WHEN $42::boolean THEN $43 ELSE power_watts END,
+         description = CASE WHEN $44::boolean THEN $45 ELSE description END,
+         updated_at = $46
+         WHERE id = $47",
     )
     .bind(&req.name)
-    // 双层 Option：Some(_) 时 SET（Some(None) 绑定 NULL 即清空），None 不进 SET
+    // 所有双层 Option 均为 Some(_) 时 SET（内层 None 绑定 NULL），None 保留旧值
     .bind(req.hostname.is_some())
     .bind(req.hostname.clone().flatten())
     .bind(&req.device_type)
-    .bind(&req.brand)
-    .bind(&req.model)
-    .bind(&req.serial_number)
+    .bind(req.brand.is_some())
+    .bind(req.brand.clone().flatten())
+    .bind(req.model.is_some())
+    .bind(req.model.clone().flatten())
+    .bind(req.serial_number.is_some())
+    .bind(req.serial_number.clone().flatten())
     .bind(req.workstation_id.is_some())
     .bind(resolved_workstation_id)
     .bind(req.position_id.is_some())
     .bind(resolved_position_id)
     .bind(req.room_id)
-    .bind(&req.seller)
+    .bind(req.seller.is_some())
+    .bind(req.seller.clone().flatten())
+    .bind(req.template_id.is_some())
+    .bind(req.template_id.flatten())
     .bind(&req.snmp_version)
     .bind(req.snmp_community.is_some())
     .bind(&encrypted_community)
@@ -820,6 +877,9 @@ pub async fn update_device<P: DbProvider>(
         if let sqlx::Error::Database(ref db_err) = e
             && db_err.is_unique_violation()
         {
+            if db_err.constraint() == Some("uq_devices_position_id") {
+                return AppError::Conflict(msg("server.position.occupied_by_device"));
+            }
             return AppError::Conflict(msg("server.device.name_exists"));
         }
         AppError::from(e)
@@ -831,92 +891,45 @@ pub async fn update_device<P: DbProvider>(
     }
 
     if req.save_as_template == Some(true) {
-        // 模板名缺省回退设备名；最终为空串（含全空白）时拒绝，不插入空名模板
+        // 保存的是本次更新后的设备属性；单行读取避免四次往返
+        let (current_device_type, current_brand, current_model, current_description) =
+            sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+                "SELECT device_type, brand, model, description FROM devices WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
         let template_name = req
             .template_name
             .as_deref()
             .unwrap_or(req.name.as_deref().unwrap_or(""));
-        if template_name.trim().is_empty() {
-            return Err(AppError::Validation(msg(
-                "server.device.validation.template_name_length",
-            )));
-        }
-        let tmpl_id = Uuid::new_v4();
-
-        let current_device_type: String =
-            sqlx::query_scalar("SELECT device_type FROM devices WHERE id = $1")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let current_brand: Option<String> =
-            sqlx::query_scalar("SELECT brand FROM devices WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-        let current_model: Option<String> =
-            sqlx::query_scalar("SELECT model FROM devices WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-        let current_description: Option<String> =
-            sqlx::query_scalar("SELECT description FROM devices WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-
-        sqlx::query(
-            "INSERT INTO device_templates (id, name, device_type, brand, model, description, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        save_device_template(
+            &mut tx,
+            id,
+            template_name,
+            DeviceTemplateValues {
+                device_type: &current_device_type,
+                brand: current_brand.as_deref(),
+                model: current_model.as_deref(),
+                description: current_description.as_deref(),
+            },
+            now,
         )
-        .bind(tmpl_id)
-        .bind(template_name.trim())
-        .bind(&current_device_type)
-        .bind(&current_brand)
-        .bind(&current_model)
-        .bind(&current_description)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(db_err) = &e
-                && db_err.is_unique_violation()
-            {
-                return AppError::Conflict(msg("server.device_template.name_exists"));
-            }
-            AppError::from(e)
-        })?;
-
-        sqlx::query("UPDATE devices SET template_id = $1 WHERE id = $2")
-            .bind(tmpl_id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        .await?;
     }
 
     tx.commit().await?;
+    if let Some(generation) = ports_generation {
+        super::sync::mark_sync_applied(id, super::sync::INTERFACE_SYNC_KIND, generation);
+    }
+    drop(ports_sync_guard);
 
-    let updated_device = sqlx::query_as::<_, DeviceWithDetails>(
-        "SELECT d.id, d.name, d.hostname, d.device_type, d.brand, d.model, d.serial_number,
-                d.workstation_id, d.position_id, d.room_id,
-                d.template_id, d.seller,
-                d.snmp_version, d.snmp_community, d.snmp_username,
-                d.snmp_auth_protocol, d.snmp_auth_password,
-                d.snmp_priv_protocol, d.snmp_priv_password, d.snmp_port,
-                d.ipmi_username, d.ipmi_password, d.ipmi_port, d.ipmi_auth_algo,
-                d.power_watts,
-                d.description,
-                d.workstation_name, d.room_name, d.cabinet_id, d.cabinet_name,
-                d.start_u, d.end_u,
-                d.template_name,
-                d.created_at::TIMESTAMPTZ, d.updated_at::TIMESTAMPTZ
-         FROM devices_with_details d
-         WHERE d.id = $1",
-    )
-    .bind(id)
+    let updated_device = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT {DEVICE_DETAIL_COLUMNS} FROM devices_with_details d WHERE d.id = "
+    ))
+    .push_bind(id)
+    .build_query_as::<DeviceWithDetails>()
+    .persistent(false)
     .fetch_one(&state.pool()?.get_conn())
     .await?;
 
@@ -1015,4 +1028,26 @@ pub async fn delete_device<P: DbProvider>(
     .await;
 
     Ok(foims_common::ok_json((), "server.device.deleted"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_template_id;
+    use uuid::Uuid;
+
+    #[test]
+    fn template_response_prefers_newly_saved_id() {
+        let requested = Uuid::new_v4();
+        let created = Uuid::new_v4();
+        assert_eq!(
+            effective_template_id(Some(requested), Some(created)),
+            Some(created)
+        );
+        assert_eq!(
+            effective_template_id(Some(requested), None),
+            Some(requested)
+        );
+        assert_eq!(effective_template_id(None, Some(created)), Some(created));
+        assert_eq!(effective_template_id(None, None), None);
+    }
 }

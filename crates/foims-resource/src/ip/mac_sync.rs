@@ -22,7 +22,6 @@ pub(super) struct MacSyncResult {
 /// 单网口的同步聚合状态：同一网口多 IP 时按网口去重，
 /// 仅执行一次 MAC 更新与一次变更通知。
 struct InterfaceSyncState {
-    device_id: Uuid,
     workstation_id: Option<Uuid>,
     /// 同步前的网口 MAC 快照（等价旧 ips.mac_address 语义）
     old_mac: Option<String>,
@@ -42,7 +41,6 @@ struct ObservedMacRow {
     ip_subnet_id: Option<Uuid>,
     iface_id: Uuid,
     iface_mac: Option<String>,
-    iface_device_id: Uuid,
     workstation_id: Option<Uuid>,
 }
 
@@ -91,7 +89,18 @@ pub(super) async fn sync_switch_macs(
     //（设备 ARP 表未覆盖的网段不参与判活，避免误杀无关网段地址）。
     // 范围内未被本次观测命中的 active 地址判为失活；未命中行不刷新
     // last_seen（保留真实最后在线时间）。
-    let deactivated_count = deactivate_unobserved(&mut tx, subnet_id, &observed).await?;
+    // 空观测无法区分“ARP 表确实清空”和“本轮采集不完整”，保守跳过判活；
+    // 仍继续执行变更检测，但不做任何批量 inactive 翻转。
+    let deactivated_count = if observed.is_empty() {
+        tracing::warn!(
+            device_id = %device_id,
+            subnet_id = ?subnet_id,
+            "ARP 观测为空，视为不可判定并跳过本轮 IP 判活"
+        );
+        0
+    } else {
+        deactivate_unobserved(&mut tx, subnet_id, &observed).await?
+    };
 
     // 来源设备名随通知注明；设备已删除时降级为 UUID 字符串
     let device_name: String =
@@ -108,9 +117,8 @@ pub(super) async fn sync_switch_macs(
     let pending_ip_changes = detect_ip_changes(&mut *tx, device_id, &device_name).await?;
 
     if observed.is_empty() {
-        // 事务不提交：子网级空观测时判活翻转回滚，避免整段误杀。先显式回滚，
-        // 释放判活翻转所持 interface_ips 行锁与池连接，再在事务外下发通知，
-        // 避免 SMTP 网络 I/O 期间长时间阻塞并发台账写入；只读检测结果不受回滚影响。
+        // 空观测没有 MAC/IP 写入，也未执行判活；显式回滚只读事务以尽快释放连接，
+        // 再在事务外下发通知，避免 SMTP 网络 I/O 阻塞池连接。
         tx.rollback().await?;
         let ip_change_count = dispatch_ip_change_notices(pool, pending_ip_changes).await;
         return Ok(MacSyncResult {
@@ -141,13 +149,12 @@ pub(super) async fn sync_switch_macs(
             ip_subnet_id: _,
             iface_id,
             iface_mac,
-            iface_device_id,
             workstation_id,
+            ..
         } = row;
         let entry = interfaces
             .entry(iface_id)
             .or_insert_with(|| InterfaceSyncState {
-                device_id: iface_device_id,
                 workstation_id,
                 old_mac: iface_mac,
                 new_mac: mac.clone(),
@@ -284,6 +291,10 @@ async fn deactivate_unobserved(
     subnet_id: Option<Uuid>,
     observed: &[ObservedMacRow],
 ) -> Result<usize, sqlx::Error> {
+    if observed.is_empty() {
+        // 保守不变量：空观测视为不可判定，任何调用路径都不得批量置 inactive。
+        return Ok(0);
+    }
     let observed_ip_ids: Vec<Uuid> = observed.iter().map(|r| r.ip_row_id).collect();
     // 判活范围：指定子网取该子网；全部子网模式仅取本次观测触达的子网
     //（设备 ARP 表未覆盖的网段不参与判活，避免误杀无关网段地址）。
@@ -321,7 +332,6 @@ async fn deactivate_unobserved(
 async fn write_interface_mac(
     tx: &mut sqlx::PgConnection,
     iface_id: Uuid,
-    iface: &InterfaceSyncState,
     mac_store: &str,
     mac_key: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -331,14 +341,12 @@ async fn write_interface_mac(
              AND NOT EXISTS (
                 SELECT 1 FROM device_interfaces di2
                 WHERE di2.mac_address IS NOT NULL
-                  AND translate(upper(di2.mac_address), ':-. ', '') = $4
-                  AND di2.device_id != $3
+                  AND translate(upper(di2.mac_address), ':-. ', '') = $3
                   AND di2.id != $2
              )",
     )
     .bind(mac_store)
     .bind(iface_id)
-    .bind(iface.device_id)
     .bind(mac_key)
     .execute(&mut *tx)
     .await?;
@@ -359,18 +367,17 @@ async fn apply_interface_mac(
     let mac_key = foims_common::net::normalize_mac(&iface.new_mac);
     let mac_store = foims_common::net::canonical_mac(&iface.new_mac);
 
-    // MAC 冲突检测：同一 MAC 已被其他设备的网口使用则跳过
+    // MAC 冲突检测：规范化 MAC 全表唯一，只排除当前 iface 自身；
+    // 同设备的其他网口占用同一 MAC 同样属于冲突，不能按 device_id 排除。
     let mac_conflict: Option<String> = sqlx::query_scalar(
         r"SELECT host(i.ip_address) FROM interface_ips i
            JOIN device_interfaces di ON i.device_interface_id = di.id
            WHERE di.mac_address IS NOT NULL
              AND translate(upper(di.mac_address), ':-. ', '') = $1
-             AND di.device_id != $2
-             AND di.id != $3
+             AND di.id != $2
            LIMIT 1",
     )
     .bind(&mac_key)
-    .bind(iface.device_id)
     .bind(iface_id)
     .fetch_optional(&mut *tx)
     .await?
@@ -392,7 +399,7 @@ async fn apply_interface_mac(
     let observed_count = iface.observed_ip_ids.len();
     match iface.old_mac.as_deref() {
         None | Some("") => {
-            if !write_interface_mac(&mut *tx, iface_id, iface, &mac_store, &mac_key).await? {
+            if !write_interface_mac(&mut *tx, iface_id, &mac_store, &mac_key).await? {
                 log_warn!("log.ip.mac_conflict", mac = mac_store, ip = "");
                 return Ok(MacApplyOutcome::Skipped(observed_count));
             }
@@ -406,7 +413,7 @@ async fn apply_interface_mac(
             Ok(MacApplyOutcome::Unchanged(observed_count))
         }
         Some(old) => {
-            if !write_interface_mac(&mut *tx, iface_id, iface, &mac_store, &mac_key).await? {
+            if !write_interface_mac(&mut *tx, iface_id, &mac_store, &mac_key).await? {
                 log_warn!("log.ip.mac_conflict", mac = mac_store, ip = "");
                 return Ok(MacApplyOutcome::Skipped(observed_count));
             }

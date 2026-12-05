@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 use validator::Validate;
@@ -185,6 +185,7 @@ pub async fn create_device_interface<P: DbProvider>(
     AppJson(req): AppJson<DeviceInterfaceCreate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
+    let interface_write = super::sync::lock_manual_interface_write(device_id).await?;
 
     // 显式必填：缺省值会掩盖调用方漏传字段（审计 #12），
     // 前端表单在提交前已回填默认选项
@@ -266,19 +267,8 @@ pub async fn create_device_interface<P: DbProvider>(
     .execute(&mut *tx)
     .await
     .map_err(|e| {
-        // 唯一约束撞车：MAC 表达式索引说明 MAC 已占用，其余为同设备重名
-        if let sqlx::Error::Database(ref db_err) = e
-            && db_err.is_unique_violation()
-        {
-            if db_err.constraint() == Some(crate::helpers::MAC_UNIQUE_INDEX) {
-                return AppError::Conflict(
-                    msg("server.device.interface.mac_exists")
-                        .with("mac", mac_address.clone().unwrap_or_default()),
-                );
-            }
-            return AppError::Conflict(msg("server.device.interface.name_exists"));
-        }
-        AppError::from(e)
+        super::sync::interface_unique_conflict(&e, mac_address.as_deref())
+            .unwrap_or_else(|| AppError::from(e))
     })?;
 
     let data =
@@ -288,6 +278,7 @@ pub async fn create_device_interface<P: DbProvider>(
             .await?;
 
     tx.commit().await?;
+    interface_write.mark_applied();
 
     let details = serde_json::json!({
         "device_id": device_id,
@@ -329,6 +320,7 @@ pub async fn get_device_interface<P: DbProvider>(
     qb.push_bind(interface_id);
     let data = qb
         .build_query_as::<DeviceInterfaceWithDevice>()
+        .persistent(false)
         .fetch_optional(&state.pool()?.get_conn())
         .await?
         .ok_or_else(|| AppError::NotFound(msg("server.device.interface.not_found")))?;
@@ -366,6 +358,14 @@ pub async fn update_device_interface<P: DbProvider>(
     if let Some(status) = req.status.as_deref() {
         validate_port_status(status)?;
     }
+
+    let device_id: Uuid =
+        sqlx::query_scalar("SELECT device_id FROM device_interfaces WHERE id = $1")
+            .bind(interface_id)
+            .fetch_optional(&state.pool()?.get_conn())
+            .await?
+            .ok_or_else(|| AppError::NotFound(msg("server.device.interface.not_found")))?;
+    let interface_write = super::sync::lock_manual_interface_write(device_id).await?;
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
@@ -436,19 +436,11 @@ pub async fn update_device_interface<P: DbProvider>(
         .execute(&mut *tx)
         .await
         .map_err(|e| {
-            // 并发撞唯一约束：MAC 表达式索引说明 MAC 已占用，其余为同设备重名
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.is_unique_violation()
-            {
-                if db_err.constraint() == Some(crate::helpers::MAC_UNIQUE_INDEX) {
-                    return AppError::Conflict(
-                        msg("server.device.interface.mac_exists")
-                            .with("mac", mac_update.clone().flatten().unwrap_or_default()),
-                    );
-                }
-                return AppError::Conflict(msg("server.device.interface.name_exists"));
-            }
-            AppError::from(e)
+            super::sync::interface_unique_conflict(
+                &e,
+                mac_update.as_ref().and_then(|mac| mac.as_deref()),
+            )
+            .unwrap_or_else(|| AppError::from(e))
         })?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(msg("server.device.interface.not_found")));
@@ -461,6 +453,7 @@ pub async fn update_device_interface<P: DbProvider>(
             .await?;
 
     tx.commit().await?;
+    interface_write.mark_applied();
 
     let details = serde_json::json!({
         "device_id": data.device_id,
@@ -497,6 +490,13 @@ pub async fn delete_device_interface<P: DbProvider>(
     Path(interface_id): Path<Uuid>,
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
+    let device_id: Uuid =
+        sqlx::query_scalar("SELECT device_id FROM device_interfaces WHERE id = $1")
+            .bind(interface_id)
+            .fetch_optional(&state.pool()?.get_conn())
+            .await?
+            .ok_or_else(|| AppError::NotFound(msg("server.device.interface.not_found")))?;
+    let interface_write = super::sync::lock_manual_interface_write(device_id).await?;
     let mut tx = state.pool()?.get_conn().begin().await?;
 
     let interface_exists = sqlx::query_scalar::<_, bool>(
@@ -508,12 +508,6 @@ pub async fn delete_device_interface<P: DbProvider>(
     if !interface_exists {
         return Err(AppError::NotFound(msg("server.device.interface.not_found")));
     }
-
-    let device_id: Uuid =
-        sqlx::query_scalar("SELECT device_id FROM device_interfaces WHERE id = $1")
-            .bind(interface_id)
-            .fetch_one(&mut *tx)
-            .await?;
 
     sqlx::query("DELETE FROM interface_ips WHERE device_interface_id = $1")
         .bind(interface_id)
@@ -536,19 +530,14 @@ pub async fn delete_device_interface<P: DbProvider>(
 
     // 清理不再被引用的网卡（限定本设备：全局清理会顺带影响其他设备
     // 并发操作留下的待清理网卡，作用域应收敛到本次删除的设备）
-    sqlx::query(
-        "DELETE FROM device_nics WHERE device_id = $1 AND id NOT IN (
-            SELECT nic_id FROM device_interfaces WHERE nic_id IS NOT NULL AND device_id = $1)",
-    )
-    .bind(device_id)
-    .execute(&mut *tx)
-    .await?;
+    super::sync::delete_orphan_nics(&mut tx, device_id, None).await?;
 
     // 被删网口上的地址可能正是设备的管理地址：同事务刷新主机监控
     // （SNMP 来源）行的 ip
     super::host_monitor::sync_snmp_host_ip(tx.as_mut(), device_id).await?;
 
     tx.commit().await?;
+    interface_write.mark_applied();
 
     let details = serde_json::json!({
         "interface_id": interface_id
@@ -568,6 +557,44 @@ pub async fn delete_device_interface<P: DbProvider>(
 
 /// device_interfaces.name 列宽（VARCHAR(50)，与建表契约一致）
 const INTERFACE_NAME_MAX_CHARS: usize = 50;
+
+/// 构造 SNMP 新端口批量 INSERT；空有效行返回 None，绝不调用 push_values。
+fn build_ports_insert(
+    device_id: Uuid,
+    port_rows: &[(DeviceInterfaceCreate, Uuid)],
+    now: DateTime<Utc>,
+) -> Option<QueryBuilder<Postgres>> {
+    if port_rows.is_empty() {
+        return None;
+    }
+    let mut builder = QueryBuilder::<Postgres>::new(
+        r"INSERT INTO device_interfaces (
+            id, device_id, nic_id, name, physical_type, interface_role,
+            mac_address, vlan_id, description, port_type, status, speed,
+            device_managed, sort_order, created_at, updated_at
+        )",
+    );
+    builder.push_values(port_rows.iter(), |mut row, (req, nic_id)| {
+        row.push_bind(Uuid::new_v4())
+            .push_bind(device_id)
+            .push_bind(*nic_id)
+            .push_bind(&req.name)
+            .push_bind(req.physical_type.as_deref().unwrap_or("other"))
+            .push_bind(req.interface_role.as_deref().unwrap_or("business"))
+            .push_bind(&req.mac_address)
+            .push_bind(req.vlan_id)
+            .push_bind(&req.description)
+            .push_bind(req.port_type.as_deref().unwrap_or("access"))
+            .push_bind(req.status.as_deref().unwrap_or("up"))
+            .push_bind(&req.speed)
+            .push_bind(false)
+            .push_bind(0)
+            .push_bind(now)
+            .push_bind(now);
+    });
+    builder.push(" ON CONFLICT (device_id, name) DO NOTHING");
+    Some(builder)
+}
 
 /// 将 SNMP 拉取的端口映射为统一接口写入参数（未指定网卡前缀）。
 fn snmp_port_to_create(port: &SnmpPort) -> DeviceInterfaceCreate {
@@ -615,6 +642,7 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let switch_data = sqlx::query_as::<_, DeviceForSnmp>(
         r"SELECT
             id, name, snmp_version, snmp_community,
@@ -628,24 +656,11 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     .await?
     .ok_or_else(|| AppError::NotFound(msg("server.device.not_found")))?;
 
-    let ip_address: Option<String> = sqlx::query_scalar(
-        r"SELECT host(i.ip_address) FROM interface_ips i
-           JOIN device_interfaces di ON i.device_interface_id = di.id
-           WHERE di.device_id = $1
-           ORDER BY i.created_at LIMIT 1",
-    )
-    .bind(device_id)
-    .fetch_optional(&state.pool()?.get_conn())
-    .await?;
+    let ip_address = foims_common::db::device_probe_ip(&state.pool()?.get_conn(), &device_id)
+        .await?
+        .ok_or_else(|| AppError::Validation(msg("server.device.no_ip_configured")))?;
 
-    let ip_address = match ip_address {
-        Some(ref ip) if !ip.is_empty() => ip,
-        _ => {
-            return Err(AppError::Validation(msg("server.device.no_ip_configured")));
-        }
-    };
-
-    let snmp_params = switch_data.to_snmp_params_async(ip_address).await?;
+    let snmp_params = switch_data.to_snmp_params_async(&ip_address).await?;
 
     let ports = get_device_ports_via_snmp(&snmp_params).await.map_err(|e| {
         AppError::Snmp(msg("server.device.snmp.ports_fetch_failed").with("error", e))
@@ -656,6 +671,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     let mut updated_count = 0usize;
     let mut skipped_count = 0usize;
     if !ports.is_empty() {
+        let sync_guard =
+            super::sync::lock_fresh_sync(device_id, super::sync::INTERFACE_SYNC_KIND, generation)
+                .await?;
         let mut tx = state.pool()?.get_conn().begin().await?;
 
         // 按分组前缀预先创建板卡网卡，避免逐端口重复查询
@@ -723,40 +741,24 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             );
             updated_count = update_builder
                 .build()
+                .persistent(false)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected() as usize;
         }
 
-        let mut builder = QueryBuilder::<Postgres>::new(
-            r"INSERT INTO device_interfaces (
-                id, device_id, nic_id, name, physical_type, interface_role,
-                mac_address, vlan_id, description, port_type, status, speed,
-                device_managed, sort_order, created_at, updated_at
-            )",
-        );
-        builder.push_values(port_rows.iter(), |mut row, (req, nic_id)| {
-            row.push_bind(Uuid::new_v4())
-                .push_bind(device_id)
-                .push_bind(*nic_id)
-                .push_bind(&req.name)
-                .push_bind(req.physical_type.as_deref().unwrap_or("other"))
-                .push_bind(req.interface_role.as_deref().unwrap_or("business"))
-                .push_bind(&req.mac_address)
-                .push_bind(req.vlan_id)
-                .push_bind(&req.description)
-                .push_bind(req.port_type.as_deref().unwrap_or("access"))
-                .push_bind(req.status.as_deref().unwrap_or("up"))
-                .push_bind(&req.speed)
-                .push_bind(false)
-                .push_bind(0)
-                .push_bind(now)
-                .push_bind(now);
-        });
-        builder.push(" ON CONFLICT (device_id, name) DO NOTHING");
-
-        saved_count = builder.build().execute(&mut *tx).await?.rows_affected() as usize;
+        // 全部采集行校验失败时返回 None，不调用 push_values。
+        if let Some(mut builder) = build_ports_insert(device_id, &port_rows, now) {
+            saved_count = builder
+                .build()
+                .persistent(false)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as usize;
+        }
         tx.commit().await?;
+        super::sync::mark_sync_applied(device_id, super::sync::INTERFACE_SYNC_KIND, generation);
+        drop(sync_guard);
     }
 
     let saved_interfaces = sqlx::query_as::<_, DeviceInterface>(
@@ -784,4 +786,41 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     };
 
     Ok(foims_common::ok_json(saved_interfaces, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_port_rows_do_not_build_values_insert() {
+        let rows: Vec<(DeviceInterfaceCreate, Uuid)> = Vec::new();
+        assert!(build_ports_insert(Uuid::new_v4(), &rows, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn nonempty_port_rows_build_values_insert() {
+        let request = DeviceInterfaceCreate {
+            name: "G1/0/1".to_string(),
+            nic_id: None,
+            physical_type: Some("other".to_string()),
+            interface_role: Some("business".to_string()),
+            mac_address: None,
+            vlan_id: None,
+            description: None,
+            port_type: Some("access".to_string()),
+            status: Some("up".to_string()),
+            speed: None,
+            native_vlan_id: None,
+            device_managed: Some(false),
+        };
+        let rows = vec![(request, Uuid::new_v4())];
+        let builder = build_ports_insert(Uuid::new_v4(), &rows, Utc::now());
+        let Some(builder) = builder else {
+            panic!("非空端口行应生成 INSERT");
+        };
+        let sql = builder.sql().as_str().to_string();
+        assert!(sql.contains("VALUES"));
+        assert!(sql.contains("ON CONFLICT (device_id, name)"));
+    }
 }

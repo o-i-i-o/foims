@@ -27,7 +27,7 @@ pub async fn sync_snmp_host_ip(conn: &mut PgConnection, device_id: Uuid) -> Resu
                           FROM interface_ips i
                           JOIN device_interfaces di ON i.device_interface_id = di.id
                          WHERE di.device_id = d.id
-                         ORDER BY i.created_at
+                         ORDER BY i.created_at, i.id
                          LIMIT 1) AS ip
                   FROM devices d
                  WHERE d.id = $1

@@ -105,6 +105,12 @@ pub async fn sync_device_network_config<P: DbProvider>(
 ) -> Result<Response, AppError> {
     req.validate()?;
 
+    // 人工配置同样走代次门闸：等待期间若已有更新批次提交，本次旧表单
+    // 放弃覆盖；成功提交后推进代次，使更早的 SNMP 批次失效。
+    let generation = super::sync::next_generation();
+    let sync_guard =
+        super::sync::lock_fresh_sync(device_id, super::sync::INTERFACE_SYNC_KIND, generation)
+            .await?;
     let mut tx = state.pool()?.get_conn().begin().await?;
 
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = $1)")
@@ -124,6 +130,8 @@ pub async fn sync_device_network_config<P: DbProvider>(
     apply_network_config(&mut tx, device_id, room_id, &req.cards, now).await?;
 
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, super::sync::INTERFACE_SYNC_KIND, generation);
+    drop(sync_guard);
 
     let details = serde_json::json!({
         "device_id": device_id,
@@ -233,14 +241,16 @@ pub async fn apply_network_config(
             .execute(&mut *tx)
             .await?;
     }
-    // 仅删除不再被任何网口引用的网卡（自动板卡仍被非托管端口引用则保留）
-    sqlx::query(
-        "DELETE FROM device_nics WHERE device_id = $1 AND id NOT IN (
-            SELECT nic_id FROM device_interfaces WHERE device_id = $1 AND nic_id IS NOT NULL)",
-    )
-    .bind(device_id)
-    .execute(&mut *tx)
-    .await?;
+    // 先清理已无任何网口的网卡；端口迁移到新网卡后还需在末尾再清理一次，
+    // 否则旧网卡会在本轮 UPDATE 后变成孤儿。
+    super::sync::delete_orphan_nics(&mut *tx, device_id, None).await?;
+    // 记录首轮清理后仍存在的旧网卡：末尾只二次清理这些 id，避免误删本轮
+    // 用户显式提交但暂无端口的新网卡。
+    let existing_nic_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM device_nics WHERE device_id = $1")
+            .bind(device_id)
+            .fetch_all(&mut *tx)
+            .await?;
 
     // 保留网口的现有 IP 快照（按网口分组）：差量同步以地址为键，命中者
     // 仅更新子网归属，status/last_seen/created_at/id 保持原值。
@@ -366,19 +376,8 @@ pub async fn apply_network_config(
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
-                    // 表达式唯一索引撞车说明 MAC 已被占用；其余唯一冲突为同设备重名
-                    if let sqlx::Error::Database(ref db_err) = e
-                        && db_err.is_unique_violation()
-                    {
-                        if db_err.constraint() == Some(crate::helpers::MAC_UNIQUE_INDEX) {
-                            return AppError::Conflict(
-                                msg("server.device.interface.mac_exists")
-                                    .with("mac", mac_address.clone().unwrap_or_default()),
-                            );
-                        }
-                        return AppError::Conflict(msg("server.device.interface.name_exists"));
-                    }
-                    AppError::from(e)
+                    super::sync::interface_unique_conflict(&e, mac_address.as_deref())
+                        .unwrap_or_else(|| AppError::from(e))
                 })?;
             } else {
                 // 新网口：二层属性无存量可继承，用默认值
@@ -401,18 +400,8 @@ pub async fn apply_network_config(
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
-                    if let sqlx::Error::Database(ref db_err) = e
-                        && db_err.is_unique_violation()
-                    {
-                        if db_err.constraint() == Some(crate::helpers::MAC_UNIQUE_INDEX) {
-                            return AppError::Conflict(
-                                msg("server.device.interface.mac_exists")
-                                    .with("mac", mac_address.clone().unwrap_or_default()),
-                            );
-                        }
-                        return AppError::Conflict(msg("server.device.interface.name_exists"));
-                    }
-                    AppError::from(e)
+                    super::sync::interface_unique_conflict(&e, mac_address.as_deref())
+                        .unwrap_or_else(|| AppError::from(e))
                 })?;
             }
 
@@ -524,6 +513,9 @@ pub async fn apply_network_config(
             }
         }
     }
+
+    // 保留网口可能刚从旧网卡迁走，再次清理迁移后失去全部引用的旧网卡
+    super::sync::delete_orphan_nics(&mut *tx, device_id, Some(&existing_nic_ids)).await?;
 
     // 管理地址可能随本次差量同步改变：同事务刷新设备在主机监控（SNMP
     // 来源）中的 ip，轮询侧不再回写该字段

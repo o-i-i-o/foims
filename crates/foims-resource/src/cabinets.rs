@@ -288,6 +288,8 @@ pub async fn create_cabinet<P: DbProvider>(
     // 重名预检、引用存在性校验与写入放同一事务，避免 TOCTOU 与残缺写入
     let mut tx = state.pool()?.get_conn().begin().await?;
 
+    // 与房间删除共用房间行锁，防止校验后、INSERT 前房间被删除。
+    crate::position::lock_rooms_in_order(&mut tx, &[req.room_id]).await?;
     // 空间归属校验：房间存在且房型允许放机柜（机房/弱电井类，不允许办公区堆机柜）
     let space = crate::helpers::load_room_space(&mut *tx, req.room_id).await?;
     if !crate::helpers::room_allows_cabinet(&space.room_type) {
@@ -465,16 +467,31 @@ pub async fn update_cabinet<P: DbProvider>(
     // 首查即 FOR UPDATE 锁行，为后续功率上限校验关闭并发写入窗口
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let current_room_id: Uuid =
+    let current_room_id: Uuid = sqlx::query_scalar("SELECT room_id FROM cabinets WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound(msg("server.cabinet.not_found")))?;
+
+    let effective_room_id = req.room_id.unwrap_or(current_room_id);
+    // 房间 → 机柜固定锁序；换房同时锁源/目标房间并复核机柜未被并发迁走。
+    crate::position::lock_cabinets_in_order(
+        &mut tx,
+        &[Some(id)],
+        &[current_room_id, effective_room_id],
+    )
+    .await?;
+    let locked_room_id: Uuid =
         sqlx::query_scalar("SELECT room_id FROM cabinets WHERE id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound(msg("server.cabinet.not_found")))?;
+            .fetch_one(&mut *tx)
+            .await?;
+    if locked_room_id != current_room_id {
+        return Err(AppError::Conflict(msg("server.db.conflict")));
+    }
 
     // 空间归属校验：目标房间（缺省沿用现值）必须存在且房型允许放机柜。
     // 房型不可被改成与柜不兼容（update_room 拦截），故此处对现值同样复核
-    let effective_room_id = req.room_id.unwrap_or(current_room_id);
     let space = crate::helpers::load_room_space(&mut *tx, effective_room_id).await?;
     if !crate::helpers::room_allows_cabinet(&space.room_type) {
         return Err(AppError::Validation(msg("server.room.cabinet_not_allowed")));
@@ -512,16 +529,17 @@ pub async fn update_cabinet<P: DbProvider>(
          room_id = COALESCE($2, room_id),
          capacity = COALESCE($3, capacity),
          total_power_watts = CASE WHEN $4::boolean THEN $5 ELSE total_power_watts END,
-         description = COALESCE($6, description),
-         updated_at = $7
-         WHERE id = $8",
+         description = CASE WHEN $6::boolean THEN $7::text ELSE description END,
+         updated_at = $8
+         WHERE id = $9",
     )
     .bind(&req.name)
     .bind(req.room_id)
     .bind(req.capacity)
     .bind(req.total_power_watts.is_some())
     .bind(req.total_power_watts.flatten())
-    .bind(&req.description)
+    .bind(req.description.is_some())
+    .bind(req.description.flatten())
     .bind(now)
     .bind(id)
     .execute(&mut *tx)
@@ -536,15 +554,17 @@ pub async fn update_cabinet<P: DbProvider>(
         AppError::from(e)
     })?;
 
-    // 换房时柜内机位上的设备必须跟随房间（设备位置不变量 I1）：父侧
-    // cabinets 先落库，再改 devices.room_id——设备行的 BEFORE 触发器会回查
-    // 父侧房间，顺序颠倒会拿旧房间报错
-    crate::helpers::sync_devices_room(
-        &mut tx,
-        crate::helpers::DeviceScope::Cabinet(id),
-        effective_room_id,
-    )
-    .await?;
+    // 仅 room_id 实际变化时同步设备；名称/容量等更新不做无效设备扫描。
+    if effective_room_id != current_room_id {
+        // 父侧 cabinets 先落库，再改 devices.room_id——设备行 BEFORE
+        // 触发器会回查新房间，顺序颠倒会拿旧房间报错。
+        crate::helpers::sync_devices_room(
+            &mut tx,
+            crate::helpers::DeviceScope::Cabinet(id),
+            effective_room_id,
+        )
+        .await?;
+    }
 
     tx.commit().await?;
 
@@ -584,14 +604,9 @@ pub async fn delete_cabinet<P: DbProvider>(
     // 触发 CASCADE 静默清空设备关联
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing_cabinet = sqlx::query_scalar::<_, Uuid>("SELECT id FROM cabinets WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-    if existing_cabinet.is_none() {
-        return Err(AppError::NotFound(msg("server.cabinet.not_found")));
-    }
+    // 先锁房间/机柜父行，再做机位与设备计数；设备挂靠同一机柜时必经
+    // lock_position_for_device，因而无法在 COUNT 后并发提交。
+    crate::position::lock_cabinets_in_order(&mut tx, &[Some(id)], &[]).await?;
 
     let position_count =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM positions WHERE cabinet_id = $1")
@@ -639,9 +654,12 @@ pub async fn delete_cabinet<P: DbProvider>(
     sqlx::query("DELETE FROM cabinets WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
-    tx.commit().await?;
+    tx.commit()
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "cabinet_id": id.to_string()
@@ -815,14 +833,9 @@ pub async fn sync_cabinet_positions<P: DbProvider>(
     // 之间出现 TOCTOU（与 sync_room_children 同口径）
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let cabinet_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cabinets WHERE id = $1)")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !cabinet_exists {
-        return Err(AppError::NotFound(msg("server.cabinet.not_found")));
-    }
+    // 全量同步开始即锁房间/机柜；新增、更新、删除及设备挂靠均串行化，
+    // 删除项的 COUNT 与 DELETE 不会被并发机位/设备写入穿过。
+    crate::position::lock_cabinets_in_order(&mut tx, &[Some(id)], &[]).await?;
 
     let now = Utc::now();
 
@@ -848,7 +861,8 @@ pub async fn sync_cabinet_positions<P: DbProvider>(
             sqlx::query("DELETE FROM positions WHERE id = $1")
                 .bind(existing_id)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(crate::position::map_parent_fk_error)?;
         }
     }
 
@@ -923,7 +937,9 @@ pub async fn sync_cabinet_positions<P: DbProvider>(
         }
     }
 
-    tx.commit().await?;
+    tx.commit()
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "cabinet_id": id.to_string(),

@@ -13,7 +13,10 @@ use foims_models::{IpDetail, IpDetailCreate};
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::helpers::{validate_ip_in_subnet, validate_network_in_room};
+use crate::helpers::{
+    choose_device_interface, insert_active_ip, load_device_interfaces, load_device_rooms,
+    load_network_summaries, load_room_subnet_ids, load_subnet_ip_ranges,
+};
 
 /// 批量创建单条记录的条数上限，防止一次请求写入过量数据
 const BATCH_IP_CREATE_LIMIT: usize = 500;
@@ -70,24 +73,49 @@ pub async fn batch_create_ip_details<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    // 批量预取网段与区域名称，保证返回的每条 IP 都带所属网段/区域
-    /// 网段摘要：(网段名, 区域名, 区域ID)
-    type NetworkSummary = (Option<String>, Option<String>, Option<Uuid>);
+    // 批量预取设备、房间绑定、网卡与网段：整个批次固定次数的基础查询，
+    // 不再为每条记录重复查询设备房间和网段摘要。
+    let device_ids: Vec<Uuid> = valid_requests
+        .iter()
+        .filter_map(|(_, ip_req, _, _)| ip_req.device_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
     let subnet_ids: Vec<Uuid> = valid_requests
         .iter()
         .filter_map(|(_, ip_req, _, _)| ip_req.subnet_id)
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
-    let mut network_names: std::collections::HashMap<Uuid, NetworkSummary> =
-        std::collections::HashMap::new();
-    for nid in subnet_ids {
-        if let Some((name, region, region_id)) =
-            crate::helpers::fetch_network_summary(tx.as_mut(), nid).await?
-        {
-            network_names.insert(nid, (Some(name), Some(region), Some(region_id)));
-        }
-    }
+    let requested_interface_ids: Vec<Uuid> = valid_requests
+        .iter()
+        .filter_map(|(_, ip_req, _, _)| ip_req.device_interface_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let device_rooms = load_device_rooms(&mut tx, &device_ids).await?;
+    let room_ids: Vec<Uuid> = device_rooms
+        .values()
+        .filter_map(|room_id| *room_id)
+        .collect();
+    let room_subnets = load_room_subnet_ids(&mut tx, &room_ids).await?;
+    let subnet_ranges = load_subnet_ip_ranges(&mut tx, &subnet_ids).await?;
+    let network_names = load_network_summaries(&mut tx, &subnet_ids).await?;
+    let (requested_interfaces, default_interfaces) =
+        load_device_interfaces(&mut tx, &device_ids, &requested_interface_ids).await?;
+    let candidate_ips: Vec<String> = valid_requests
+        .iter()
+        .map(|(_, ip_req, _, _)| ip_req.ip_address.clone())
+        .collect();
+    let mut existing_ips: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT host(ip_address) FROM interface_ips WHERE ip_address = ANY(CAST($1 AS INET[]))",
+    )
+    .bind(&candidate_ips)
+    .fetch_all(tx.as_mut())
+    .await?
+    .into_iter()
+    .collect();
 
     let mut created_ips = Vec::new();
     let mut duplicate_errors: Vec<AppMessage> = Vec::new();
@@ -95,23 +123,10 @@ pub async fn batch_create_ip_details<P: DbProvider>(
     let mut touched_devices: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
 
     for (index, ip_req, id, ip_version_num) in &valid_requests {
-        let existing: Option<Uuid> = match sqlx::query_scalar(
-            "SELECT id FROM interface_ips WHERE ip_address = CAST($1 AS INET)",
-        )
-        .bind(&ip_req.ip_address)
-        .fetch_optional(tx.as_mut())
-        .await
-        {
-            Ok(opt) => opt,
-            Err(err) => {
-                log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                duplicate_errors
-                    .push(msg("server.ip.batch_record_query_failed").with("index", index + 1));
-                continue;
-            }
-        };
-
-        if existing.is_some() {
+        let ip_key = foims_common::net::parse_inet(&ip_req.ip_address)
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| ip_req.ip_address.clone());
+        if existing_ips.contains(&ip_key) {
             duplicate_errors.push(
                 msg("server.ip.batch_record_ip_exists")
                     .with("index", index + 1)
@@ -120,142 +135,77 @@ pub async fn batch_create_ip_details<P: DbProvider>(
             continue;
         }
 
-        let device_id = match ip_req.device_id {
-            Some(d) => d,
-            None => {
-                duplicate_errors.push(
-                    msg("server.ip.batch_record_device_id_required").with("index", index + 1),
-                );
-                continue;
-            }
+        let Some(device_id) = ip_req.device_id else {
+            duplicate_errors
+                .push(msg("server.ip.batch_record_device_id_required").with("index", index + 1));
+            continue;
         };
 
-        // 网段归属校验：IP 必须归属子网（interface_ips.subnet_id NOT NULL），
-        // 未显式指定的记录直接报错；显式指定时与单条路径（create_device_ip）
-        // 保持一致：校验子网属于设备所在房间，防止跨房间挂载
-        let subnet_id = match ip_req.subnet_id {
-            Some(nid) => {
-                let room_id: Option<Uuid> =
-                    match sqlx::query_scalar("SELECT room_id FROM devices WHERE id = $1")
-                        .bind(device_id)
-                        .fetch_optional(tx.as_mut())
-                        .await
-                    {
-                        Ok(room_id) => room_id,
-                        Err(err) => {
-                            log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                            duplicate_errors.push(
-                                msg("server.ip.batch_record_query_failed").with("index", index + 1),
-                            );
-                            continue;
-                        }
-                    };
-                let network_check = match room_id {
-                    Some(rid) => validate_network_in_room(tx.as_mut(), rid, Some(nid)).await,
-                    // 设备不存在时无所属房间，网段归属校验必然不通过
-                    None => Err(AppError::Validation(msg("server.network.not_in_room"))),
-                };
-                if let Err(err) = network_check {
-                    log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                    duplicate_errors
-                        .push(msg("server.network.not_in_room").with("index", index + 1));
-                    continue;
-                }
-                // 子网在房间内还须包含该 IP（与单条路径 validate_ip_in_subnet 对齐）
-                if let Err(err) = validate_ip_in_subnet(tx.as_mut(), nid, &ip_req.ip_address).await
-                {
-                    log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                    duplicate_errors.push(msg("server.ip.not_in_subnet").with("index", index + 1));
-                    continue;
-                }
-                nid
-            }
-            None => {
-                duplicate_errors.push(
-                    msg("server.ip.network_required")
-                        .with("index", index + 1)
-                        .with("ip", &ip_req.ip_address),
-                );
-                continue;
-            }
+        // 设备存在且必须已有房间；显式子网必须属于该房间并包含此 IP。
+        let Some(room_id) = device_rooms.get(&device_id).and_then(|room_id| *room_id) else {
+            duplicate_errors.push(msg("server.network.not_in_room").with("index", index + 1));
+            continue;
         };
-
-        let interface_id = match ip_req.device_interface_id {
-            Some(iid) => {
-                match sqlx::query_scalar::<_, Uuid>(
-                    "SELECT id FROM device_interfaces WHERE id = $1 AND device_id = $2",
-                )
-                .bind(iid)
-                .bind(device_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                {
-                    Ok(Some(found)) => found,
-                    Ok(None) => {
-                        duplicate_errors.push(
-                            msg("server.ip.batch_record_interface_invalid")
-                                .with("index", index + 1),
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                        duplicate_errors.push(
-                            msg("server.ip.batch_record_query_failed").with("index", index + 1),
-                        );
-                        continue;
-                    }
-                }
-            }
-            None => {
-                match sqlx::query_scalar::<_, Uuid>(
-                    "SELECT id FROM device_interfaces WHERE device_id = $1 AND physical_type <> 'virtual' ORDER BY created_at LIMIT 1",
-                )
-                .bind(device_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                {
-                    Ok(Some(iid)) => iid,
-                    Ok(None) => {
-                        duplicate_errors.push(
-                            msg("server.ip.batch_record_no_physical_interface")
-                                .with("index", index + 1),
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
-                        duplicate_errors.push(
-                            msg("server.ip.batch_record_query_failed").with("index", index + 1),
-                        );
-                        continue;
-                    }
-                }
-            }
-        };
-
-        if let Err(err) = sqlx::query(
-            "INSERT INTO interface_ips (id, device_interface_id, subnet_id, ip_address, ip_version, status, last_seen, created_at, updated_at)
-             VALUES ($1, $2, $3, CAST($4 AS INET), $5, $6, $7, $8, $9)",
-        )
-        .bind(*id)
-        .bind(interface_id)
-        .bind(subnet_id)
-        .bind(&ip_req.ip_address)
-        .bind(*ip_version_num)
-        .bind("active")
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .execute(tx.as_mut())
-        .await
-        {
-            log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
+        let Some(subnet_id) = ip_req.subnet_id else {
             duplicate_errors.push(
-                msg("server.ip.batch_record_insert_failed").with("index", index + 1),
+                msg("server.ip.network_required")
+                    .with("index", index + 1)
+                    .with("ip", &ip_req.ip_address),
             );
             continue;
+        };
+        if !room_subnets.contains(&(room_id, subnet_id)) {
+            duplicate_errors.push(msg("server.network.not_in_room").with("index", index + 1));
+            continue;
         }
+        let Some(subnet_range) = subnet_ranges.get(&subnet_id) else {
+            duplicate_errors.push(msg("server.network.not_in_room").with("index", index + 1));
+            continue;
+        };
+        if !subnet_range.contains(&ip_req.ip_address) {
+            duplicate_errors.push(msg("server.ip.not_in_subnet").with("index", index + 1));
+            continue;
+        }
+
+        let requested = ip_req.device_interface_id;
+        let requested_valid =
+            requested.is_some_and(|iid| requested_interfaces.get(&iid) == Some(&device_id));
+        let Some(interface_id) = choose_device_interface(
+            requested,
+            requested_valid,
+            default_interfaces.get(&device_id).copied(),
+        ) else {
+            let error_key = if requested.is_some() {
+                "server.ip.batch_record_interface_invalid"
+            } else {
+                "server.ip.batch_record_no_physical_interface"
+            };
+            duplicate_errors.push(msg(error_key).with("index", index + 1));
+            continue;
+        };
+
+        // 每条写入独立 SAVEPOINT：唯一冲突/触发器错误只回滚当前记录，
+        // ROLLBACK TO 后外层事务仍可继续，最终统一 commit 成功记录。
+        let mut savepoint = sqlx::Acquire::begin(tx.as_mut()).await?;
+        let insert_result = insert_active_ip(
+            &mut savepoint,
+            *id,
+            interface_id,
+            subnet_id,
+            &ip_req.ip_address,
+            *ip_version_num,
+            now,
+        )
+        .await;
+        if let Err(err) = insert_result {
+            savepoint.rollback().await?;
+            log_warn!("log.ip.batch_record_failed", index = index + 1, error = err);
+            duplicate_errors
+                .push(msg("server.ip.batch_record_insert_failed").with("index", index + 1));
+            continue;
+        }
+        savepoint.commit().await?;
+        existing_ips.insert(ip_key);
 
         touched_devices.insert(device_id);
         created_ips.push(IpDetail {

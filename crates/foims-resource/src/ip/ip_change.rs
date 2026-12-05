@@ -96,7 +96,8 @@ where
 /// 则每轮 mac_sync 都重发站内通知 + 邮件（通知风暴），与事件层 30 分钟抑制同口径。
 const IP_CHANGE_SUPPRESSION_MINUTES: i32 = 30;
 
-/// 逐条下发 IP 变更通知（站内 + 邮件按 ip_change 开关）；失败仅记日志、不阻断后续。
+/// 逐事件下发 IP 变更通知（站内 + 邮件按 ip_change 开关）；单事件失败仅记日志、
+/// 不阻断后续，每个事件的管理员站内通知由 workstation_notify 批量写入。
 /// 同 (MAC, 观测 IP) 在抑制窗口内已通知过则跳过（跨轮去重）。返回实际下发条数，
 /// 供汇总文案反映「新增事件数」而非重复检测数。
 pub(super) async fn dispatch_ip_change_notices(

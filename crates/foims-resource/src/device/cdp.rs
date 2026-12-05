@@ -64,6 +64,7 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
@@ -80,7 +81,8 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
         .await
         .map_err(|e| AppError::Snmp(msg("server.device.snmp.cdp_fetch_failed").with("error", e)))?;
 
-    // 差值比对基线：upsert 前读旧行，产出新增/消失事件（与 macs/sync 同构）
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "cdp", generation).await?;
+    // 基线读取与写入在同一串行区，避免旧批次基于过期邻居生成相反事件
     let prev_rows: Vec<DeviceCdp> =
         sqlx::query_as::<_, DeviceCdp>("SELECT * FROM device_cdps WHERE device_id = $1")
             .bind(device_id)
@@ -107,8 +109,7 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
         };
         seen_keys.push(format!("{local_port}::{dev}"));
 
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_cdps (id, device_id, local_port, neighbor_device_id, neighbor_port, neighbor_address, neighbor_platform, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
                ON CONFLICT (device_id, local_port, neighbor_device_id) DO UPDATE SET
@@ -131,21 +132,15 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
             r.neighbor_platform.as_deref(),
             NEIGHBOR_PLATFORM_MAX_CHARS,
         ))
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.cdp.record_write_failed",
                     port = local_port,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -163,6 +158,8 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
         .await?;
     }
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "cdp", generation);
+    drop(sync_guard);
 
     if let Err(e) = record_events(&conn, device_id, &obs_events).await {
         log_error!(

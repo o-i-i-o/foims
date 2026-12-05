@@ -113,6 +113,23 @@ fn push_ip_filters(builder: &mut sqlx::QueryBuilder<sqlx::Postgres>, filters: &I
     }
 }
 
+/// 严格解析逗号分隔的机位 ID；空参数视为未过滤，任一非法片段都返回 400。
+fn parse_position_ids(value: Option<&str>) -> Result<Vec<Uuid>, AppError> {
+    match value {
+        Some(value) if !value.trim().is_empty() => value
+            .split(',')
+            .map(|part| {
+                Uuid::parse_str(part.trim()).map_err(|_| {
+                    AppError::Validation(
+                        msg("server.common.invalid_param").with("param", "position_ids"),
+                    )
+                })
+            })
+            .collect(),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// GET /api/resources/ip：分页获取 IP 明细列表（基于 ip_with_details 视图的
 /// 关键字/状态/设备/网段/机位过滤与白名单排序）。
 pub async fn get_ip_details<P: DbProvider>(
@@ -133,6 +150,11 @@ pub async fn get_ip_details<P: DbProvider>(
         .map_or("", std::string::String::as_str);
     let pagination = Pagination::from_query(&query);
 
+    // 所有 ID 过滤参数严格解析：非法值 400，绝不退化为全量查询或丢弃片段。
+    let subnet_id = crate::helpers::parse_optional_uuid(&query, "subnet_id")?;
+    let device_id = crate::helpers::parse_optional_uuid(&query, "device_id")?;
+    let position_ids = parse_position_ids(query.get("position_ids").map(String::as_str))?;
+
     let filters = IpListFilters {
         search: (!search.is_empty()).then(|| foims_common::net::escape_like(search)),
         status: (!status.is_empty()).then(|| status.to_string()),
@@ -140,21 +162,9 @@ pub async fn get_ip_details<P: DbProvider>(
         device_type: (!device_type.is_empty()).then(|| foims_common::net::escape_like(device_type)),
         network: (!network.is_empty()).then(|| foims_common::net::escape_like(network)),
         ip_address: (!ip_address.is_empty()).then(|| foims_common::net::escape_like(ip_address)),
-        subnet_id: query
-            .get("subnet_id")
-            .and_then(|s| uuid::Uuid::parse_str(s).ok()),
-        device_id: query
-            .get("device_id")
-            .and_then(|s| uuid::Uuid::parse_str(s).ok()),
-        // 逗号分隔的机位 ID 列表，非法片段直接忽略
-        position_ids: query
-            .get("position_ids")
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|part| uuid::Uuid::parse_str(part.trim()).ok())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        subnet_id,
+        device_id,
+        position_ids,
     };
 
     let sort_by = query.get("sort_by").cloned().unwrap_or_default();
@@ -261,4 +271,37 @@ pub async fn get_device_ips<P: DbProvider>(
         serde_json::json!({ "items": ips }),
         "server.ip.device_list_fetched",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_position_ids;
+
+    #[test]
+    fn position_ids_严格解析且非法片段不丢弃() {
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let parsed = parse_position_ids(Some(&format!(" {first}, {second} ")))
+            .unwrap_or_else(|error| panic!("合法 ID 列表应通过: {error}"));
+        assert_eq!(parsed, vec![first, second]);
+
+        let mixed = format!("{first},bad");
+        let trailing = format!("{first},");
+        for invalid in ["not-uuid", mixed.as_str(), trailing.as_str()] {
+            assert!(
+                parse_position_ids(Some(invalid)).is_err(),
+                "非法值 {invalid:?} 应 400"
+            );
+        }
+        assert!(
+            parse_position_ids(None)
+                .unwrap_or_else(|error| panic!("缺省参数应通过: {error}"))
+                .is_empty()
+        );
+        assert!(
+            parse_position_ids(Some("  "))
+                .unwrap_or_else(|error| panic!("空白参数应通过: {error}"))
+                .is_empty()
+        );
+    }
 }

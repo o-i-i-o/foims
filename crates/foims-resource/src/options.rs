@@ -111,7 +111,9 @@ pub async fn get_resource_options<P: DbProvider>(
         _ => {}
     }
 
-    builder.push(" ORDER BY name");
+    // 下拉选项上限：保留既有过滤条件，同时避免无过滤条件时全表序列化。
+    // 需要完整集合的场景应改用对应资源的分页/搜索接口。
+    builder.push(" ORDER BY name LIMIT 5000");
 
     let options: Vec<ResourceOption> = builder
         .build_query_as()

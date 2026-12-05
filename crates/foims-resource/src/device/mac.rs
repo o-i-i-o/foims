@@ -30,6 +30,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
     let mac_scan_timeout_secs = state.config().snmp.mac_scan_timeout_secs;
 
@@ -46,8 +47,8 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         .await
         .map_err(|e| AppError::Snmp(msg("server.device.snmp.arp_fetch_failed").with("error", e)))?;
 
-    // 差值比对：upsert 前读旧行集合 + 已知设备网口 MAC，产出新增/移除/冲突/未知设备事件
-    //（应管尽管：未知与否按物理实体 MAC 判定，MAC 归一后与采集侧同口径）
+    // 基线读取也在锁内，避免与后完成的批次交叉 diff 出错误事件
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "mac", generation).await?;
     let old_rows: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
         "SELECT host(ip_address), mac_address FROM snmp_arp_entries WHERE device_id = $1",
     )
@@ -83,8 +84,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         // 逐行 SAVEPOINT：单行 upsert 失败仅回滚该行（ROLLBACK TO + RELEASE），
         // 事务保持可用后继续处理后续行，恢复"sync_partial 部分成功"语义；
         // 此前任一行失败会令 PostgreSQL 事务进入 aborted 状态，后续语句全部失败
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO snmp_arp_entries (id, device_id, ip_address, mac_address, interface, vlan_id, created_at, updated_at)
                VALUES ($1, $2, CAST($3 AS INET), $4, $5, $6, $7, $7)
                ON CONFLICT (device_id, ip_address)
@@ -99,26 +99,21 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         .bind(&entry.mac_address)
         .bind(&interface)
         .bind(entry.vlan_id)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
+        .bind(now);
 
-        match result {
-            Ok(r) => {
-                sp.commit().await?;
-                if r.rows_affected() > 0 {
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(rows) => {
+                if rows > 0 {
                     upserted_count += 1;
                 }
             }
-            Err(e) => {
-                // 回滚到 SAVEPOINT，恢复本事务可用状态后计入失败并继续
-                sp.rollback().await?;
+            Err(error) => {
                 failed_count += 1;
                 log_error!(
                     "log.device.mac.record_write_failed",
                     ip = entry.ip_address,
                     mac = entry.mac_address,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -137,6 +132,8 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .await?;
 
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "mac", generation);
+    drop(sync_guard);
 
     // 事件落库 + 通知：失败仅记日志，不影响 MAC 同步结果返回（事件表为事实源）
     if let Err(e) = record_events(&conn, device_id, &obs_events).await {

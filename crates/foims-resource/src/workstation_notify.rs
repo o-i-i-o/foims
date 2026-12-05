@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use foims_common::{log_error, log_info, log_warn};
 use foims_notify::{
-    LocalizedText, NotifyKind, active_admin_ids, create_notification, encode_notification_content,
+    LocalizedText, NotifyKind, active_admin_ids, create_notifications_batch,
+    encode_notification_content, notification_rows_for_recipients,
 };
 
 /// 解析工位名（站内通知与邮件文案用）；查询失败/缺行降级为 UUID 字符串。
@@ -107,16 +108,13 @@ pub async fn send_ip_change_notification(
         ],
     );
     let admin_ids = active_admin_ids(pool).await?;
-    for admin_id in &admin_ids {
-        create_notification(
-            pool,
-            "server.notification.ip_change.title",
-            &content,
-            "ip_change",
-            Some(admin_id),
-        )
-        .await?;
-    }
+    let rows = notification_rows_for_recipients(
+        "server.notification.ip_change.title",
+        &content,
+        "ip_change",
+        &admin_ids,
+    );
+    create_notifications_batch(pool, &rows).await?;
     log_info!(
         "log.ip_change.notification_created",
         workstation = workstation_name,
@@ -169,16 +167,13 @@ pub async fn send_device_swap_notification(
         ],
     );
     let admin_ids = active_admin_ids(pool).await?;
-    for admin_id in &admin_ids {
-        create_notification(
-            pool,
-            "server.notification.device_swap.title",
-            &content,
-            "ip_change",
-            Some(admin_id),
-        )
-        .await?;
-    }
+    let rows = notification_rows_for_recipients(
+        "server.notification.device_swap.title",
+        &content,
+        "ip_change",
+        &admin_ids,
+    );
+    create_notifications_batch(pool, &rows).await?;
     log_info!(
         "log.ip_change.device_swap_created",
         workstation = workstation_name,

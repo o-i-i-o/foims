@@ -50,6 +50,7 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
@@ -66,6 +67,7 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
         AppError::Snmp(msg("server.device.snmp.vlan_fetch_failed").with("error", e))
     })?;
 
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "vlan", generation).await?;
     let now = chrono::Utc::now();
     let mut synced = 0usize;
     let mut failed = 0usize;
@@ -81,8 +83,7 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
             .map(|n| truncate_to_column_width(n, VLAN_NAME_MAX_CHARS));
         let member_ports = super::u32_array_json(&r.member_ports);
         let untagged_ports = super::u32_array_json(&r.untagged_ports);
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_vlans (id, device_id, vlan_id, name, member_ports, untagged_ports, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
                ON CONFLICT (device_id, vlan_id) DO UPDATE SET
@@ -95,21 +96,15 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
         .bind(name)
         .bind(&member_ports)
         .bind(&untagged_ports)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.vlan.record_write_failed",
                     vlan_id = r.vlan_id,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -122,6 +117,8 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
             .await?;
     }
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "vlan", generation);
+    drop(sync_guard);
 
     let saved: Vec<DeviceVlan> = sqlx::query_as::<_, DeviceVlan>(
         "SELECT * FROM device_vlans WHERE device_id = $1 ORDER BY vlan_id",

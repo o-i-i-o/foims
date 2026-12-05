@@ -20,10 +20,13 @@ pub async fn delete_room<P: DbProvider>(
     // 计数检查与 DELETE 放同一事务，避免检查后被并发写入绕过触发级联
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing_room = sqlx::query_scalar::<_, Uuid>("SELECT id FROM rooms WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // 开始即锁房间父行：设备/工位/机柜挂靠均先锁同一房间，后续 COUNT
+    // 与 DELETE 不会被并发新引用穿过。
+    let existing_room =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM rooms WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     if existing_room.is_none() {
         return Err(AppError::NotFound(msg("server.room.not_found")));
@@ -74,9 +77,12 @@ pub async fn delete_room<P: DbProvider>(
     sqlx::query("DELETE FROM rooms WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
-    tx.commit().await?;
+    tx.commit()
+        .await
+        .map_err(crate::position::map_parent_fk_error)?;
 
     let details = serde_json::json!({
         "room_id": id.to_string()

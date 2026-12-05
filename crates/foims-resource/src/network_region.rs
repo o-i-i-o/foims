@@ -99,11 +99,12 @@ pub async fn get_network_regions<P: DbProvider>(
     ))
 }
 
-/// 区域 CIDR 数组入库前校验：逐条 [`foims_common::net::validate_cidr`]
-/// 格式检查（非法直接 400，而非绑定后撞 PG 22P02 报 500），
-/// 并拒绝数组内重复条目（重复项对包含语义无增益，只会污染展示）。
+/// 区域 CIDR 数组入库前校验：格式、地址族与数组内重复条目。
+/// `expected_family` 为 `ipv4`/`ipv6`，防止跨族写入 PG CIDR[] 后
+/// 在区域包含判断中产生静默不匹配。
 fn validate_region_cidr_array(
     cidrs: Option<&Vec<String>>,
+    expected_family: &str,
     param: &'static str,
 ) -> Result<(), AppError> {
     let Some(list) = cidrs else {
@@ -111,12 +112,15 @@ fn validate_region_cidr_array(
     };
     let mut seen = std::collections::HashSet::with_capacity(list.len());
     for cidr in list {
-        if cidr.trim().is_empty() || !foims_common::net::validate_cidr(cidr) {
+        if cidr.is_empty()
+            || !foims_common::net::validate_cidr(cidr)
+            || foims_common::net::get_cidr_type(cidr) != Some(expected_family)
+        {
             return Err(AppError::Validation(
                 msg("server.common.invalid_param").with("param", param),
             ));
         }
-        if !seen.insert(cidr.trim()) {
+        if !seen.insert(cidr.as_str()) {
             return Err(AppError::Validation(
                 msg("server.common.invalid_param").with("param", param),
             ));
@@ -133,8 +137,8 @@ pub async fn create_network_region<P: DbProvider>(
     AppJson(req): AppJson<NetworkRegionCreate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
-    validate_region_cidr_array(req.ipv4_cidrs.as_ref(), "ipv4_cidrs")?;
-    validate_region_cidr_array(req.ipv6_cidrs.as_ref(), "ipv6_cidrs")?;
+    validate_region_cidr_array(req.ipv4_cidrs.as_ref(), "ipv4", "ipv4_cidrs")?;
+    validate_region_cidr_array(req.ipv6_cidrs.as_ref(), "ipv6", "ipv6_cidrs")?;
 
     // 重名预检与写入放同一事务，避免 TOCTOU
     let mut tx = state.pool()?.get_conn().begin().await?;
@@ -238,8 +242,16 @@ pub async fn update_network_region<P: DbProvider>(
     AppJson(req): AppJson<NetworkRegionUpdate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
-    validate_region_cidr_array(req.ipv4_cidrs.as_ref(), "ipv4_cidrs")?;
-    validate_region_cidr_array(req.ipv6_cidrs.as_ref(), "ipv6_cidrs")?;
+    validate_region_cidr_array(
+        req.ipv4_cidrs.as_ref().and_then(|cidrs| cidrs.as_ref()),
+        "ipv4",
+        "ipv4_cidrs",
+    )?;
+    validate_region_cidr_array(
+        req.ipv6_cidrs.as_ref().and_then(|cidrs| cidrs.as_ref()),
+        "ipv6",
+        "ipv6_cidrs",
+    )?;
 
     // 预检、写入与更新后复查放同一事务，任一失败整体回滚
     let mut tx = state.pool()?.get_conn().begin().await?;
@@ -276,16 +288,19 @@ pub async fn update_network_region<P: DbProvider>(
     sqlx::query(
         "UPDATE network_regions SET
          name = COALESCE($1, name),
-         description = COALESCE($2, description),
-         ipv4_cidrs = COALESCE($3::CIDR[], ipv4_cidrs),
-         ipv6_cidrs = COALESCE($4::CIDR[], ipv6_cidrs),
-         updated_at = $5
-         WHERE id = $6",
+         description = CASE WHEN $2::boolean THEN $3::text ELSE description END,
+         ipv4_cidrs = CASE WHEN $4::boolean THEN $5::CIDR[] ELSE ipv4_cidrs END,
+         ipv6_cidrs = CASE WHEN $6::boolean THEN $7::CIDR[] ELSE ipv6_cidrs END,
+         updated_at = $8
+         WHERE id = $9",
     )
     .bind(&req.name)
-    .bind(&req.description)
-    .bind(&req.ipv4_cidrs)
-    .bind(&req.ipv6_cidrs)
+    .bind(req.description.is_some())
+    .bind(req.description.as_ref().and_then(|value| value.as_deref()))
+    .bind(req.ipv4_cidrs.is_some())
+    .bind(req.ipv4_cidrs.as_ref().and_then(|value| value.as_deref()))
+    .bind(req.ipv6_cidrs.is_some())
+    .bind(req.ipv6_cidrs.as_ref().and_then(|value| value.as_deref()))
     .bind(now)
     .bind(id)
     .execute(&mut *tx)
@@ -310,10 +325,13 @@ pub async fn update_network_region<P: DbProvider>(
         .fetch_all(&mut *tx)
         .await?;
         for (ipv4, ipv6) in &rows {
+            // 仅复核本次实际提交的地址族；另一族未提交时沿用库中列表，
+            // 不能按空数组误判其全部下辖网段越界。
             if let Some(cidr) = ipv4
+                && let Some(region_cidrs) = req.ipv4_cidrs.as_ref()
                 && !foims_common::net::cidr_belongs_to_region(
                     cidr,
-                    req.ipv4_cidrs.as_deref().unwrap_or_default(),
+                    region_cidrs.as_deref().unwrap_or_default(),
                 )
             {
                 if let Err(e) = tx.rollback().await {
@@ -324,9 +342,10 @@ pub async fn update_network_region<P: DbProvider>(
                 ));
             }
             if let Some(cidr) = ipv6
+                && let Some(region_cidrs) = req.ipv6_cidrs.as_ref()
                 && !foims_common::net::cidr_belongs_to_region(
                     cidr,
-                    req.ipv6_cidrs.as_deref().unwrap_or_default(),
+                    region_cidrs.as_deref().unwrap_or_default(),
                 )
             {
                 if let Err(e) = tx.rollback().await {
@@ -628,6 +647,22 @@ mod tests {
     }
 
     #[test]
+    fn test_region_cidr_array_family_and_duplicates() {
+        let v4 = vec!["10.0.0.0/8".to_string(), "10.1.0.0/16".to_string()];
+        assert!(super::validate_region_cidr_array(Some(&v4), "ipv4", "ipv4_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(Some(&v4), "ipv6", "ipv6_cidrs").is_err());
+
+        let v6 = vec!["2001:db8::/32".to_string()];
+        assert!(super::validate_region_cidr_array(Some(&v6), "ipv6", "ipv6_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(Some(&v6), "ipv4", "ipv4_cidrs").is_err());
+
+        let duplicate = vec!["10.0.0.0/8".to_string(), "10.0.0.0/8".to_string()];
+        assert!(super::validate_region_cidr_array(Some(&duplicate), "ipv4", "ipv4_cidrs").is_err());
+        let empty = vec![String::new()];
+        assert!(super::validate_region_cidr_array(Some(&empty), "ipv4", "ipv4_cidrs").is_err());
+    }
+
+    #[test]
     fn test_cidr_belongs_to_region_empty_region_allows_all() {
         // 区域未定义 CIDR 时不做限制
         assert!(cidr_belongs_to_region("192.168.1.0/24", &[]));
@@ -665,13 +700,13 @@ mod tests {
     #[test]
     fn test_validate_region_cidr_array_valid() {
         // None（字段缺省）与合法数组均通过
-        assert!(super::validate_region_cidr_array(None, "ipv4_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(None, "ipv4", "ipv4_cidrs").is_ok());
         let list = vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()];
-        assert!(super::validate_region_cidr_array(Some(&list), "ipv4_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(Some(&list), "ipv4", "ipv4_cidrs").is_ok());
         let v6 = vec!["2001:db8::/32".to_string()];
-        assert!(super::validate_region_cidr_array(Some(&v6), "ipv6_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(Some(&v6), "ipv6", "ipv6_cidrs").is_ok());
         // 空数组合法（清空区域范围）
-        assert!(super::validate_region_cidr_array(Some(&Vec::new()), "ipv4_cidrs").is_ok());
+        assert!(super::validate_region_cidr_array(Some(&Vec::new()), "ipv4", "ipv4_cidrs").is_ok());
     }
 
     #[test]
@@ -679,7 +714,7 @@ mod tests {
         // 非法 CIDR（主机位非 0 / 前缀越界 / 非法文本 / 空串）在绑定前拦截为 400
         for bad in ["192.168.1.1/24", "10.0.0.0/33", "abc", ""] {
             let list = vec!["10.0.0.0/8".to_string(), bad.to_string()];
-            let err = super::validate_region_cidr_array(Some(&list), "ipv4_cidrs")
+            let err = super::validate_region_cidr_array(Some(&list), "ipv4", "ipv4_cidrs")
                 .err()
                 .unwrap_or_else(|| panic!("非法 CIDR {bad:?} 应被拒绝"));
             assert!(
@@ -697,9 +732,9 @@ mod tests {
             "172.16.0.0/12".to_string(),
             "10.0.0.0/8".to_string(),
         ];
-        assert!(super::validate_region_cidr_array(Some(&dup), "ipv4_cidrs").is_err());
+        assert!(super::validate_region_cidr_array(Some(&dup), "ipv4", "ipv4_cidrs").is_err());
         // 带首尾空白的条目同样被拒绝（非法格式或 trim 后重复）
         let spaced = vec!["2001:db8::/32".to_string(), " 2001:db8::/32 ".to_string()];
-        assert!(super::validate_region_cidr_array(Some(&spaced), "ipv6_cidrs").is_err());
+        assert!(super::validate_region_cidr_array(Some(&spaced), "ipv6", "ipv6_cidrs").is_err());
     }
 }

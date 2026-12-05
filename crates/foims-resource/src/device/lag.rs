@@ -61,6 +61,7 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(device_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
+    let generation = super::sync::next_generation();
     let conn = state.pool()?.get_conn();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
@@ -77,6 +78,7 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
         .await
         .map_err(|e| AppError::Snmp(msg("server.device.snmp.lag_fetch_failed").with("error", e)))?;
 
+    let sync_guard = super::sync::lock_fresh_sync(device_id, "lag", generation).await?;
     let now = chrono::Utc::now();
     let mut synced = 0usize;
     let mut failed = 0usize;
@@ -92,8 +94,7 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
             .map(|n| truncate_to_column_width(n, AGG_NAME_MAX_CHARS));
         let member_ifindexes = super::u32_array_json(&r.member_ifindexes);
         let member_names = str_array_json(&r.member_names);
-        let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-        let result = sqlx::query(
+        let query = sqlx::query(
             r"INSERT INTO device_lags (id, device_id, agg_ifindex, agg_name, member_ifindexes, member_names, lacp_state, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
                ON CONFLICT (device_id, agg_ifindex) DO UPDATE SET
@@ -108,21 +109,15 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
         .bind(&member_ifindexes)
         .bind(&member_names)
         .bind(&r.lacp_state)
-        .bind(now)
-        .execute(&mut *sp)
-        .await;
-        match result {
-            Ok(_) => {
-                sp.commit().await?;
-                synced += 1;
-            }
-            Err(e) => {
-                sp.rollback().await?;
+        .bind(now);
+        match super::sync::execute_row_isolated(&mut tx, query).await? {
+            Ok(_) => synced += 1,
+            Err(error) => {
                 failed += 1;
                 log_error!(
                     "log.device.lag.record_write_failed",
                     agg_ifindex = r.agg_ifindex,
-                    error = e
+                    error = error
                 );
             }
         }
@@ -135,6 +130,8 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
             .await?;
     }
     tx.commit().await?;
+    super::sync::mark_sync_applied(device_id, "lag", generation);
+    drop(sync_guard);
 
     let saved: Vec<DeviceLag> = sqlx::query_as::<_, DeviceLag>(
         "SELECT * FROM device_lags WHERE device_id = $1 ORDER BY agg_ifindex",

@@ -40,13 +40,21 @@ pub async fn create_room<P: DbProvider>(
 
     // 引用存在性校验：organizations / network_cidrs 非法引用返回校验错误，
     // 而非依赖 FK 约束的 500 兜底
-    let org_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)")
+    // 与 organization::delete_organization 使用同一组织行锁：锁存在即
+    // 与删除事务串行化；删除已提交时此处读不到行并返回不存在。
+    let org_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
             .bind(req.org_id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    if !org_exists {
+    if org_locked.is_none() {
         return Err(AppError::Validation(msg("server.organization.not_found")));
+    }
+    let unique_subnets: std::collections::HashSet<_> = req.subnet_ids.iter().collect();
+    if unique_subnets.len() != req.subnet_ids.len() {
+        return Err(AppError::Validation(
+            msg("server.common.invalid_param").with("param", "subnet_ids"),
+        ));
     }
     for subnet_id in &req.subnet_ids {
         let network_exists: bool =
