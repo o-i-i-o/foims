@@ -57,7 +57,7 @@ pub async fn require_unit_file(unit: &str) -> ServicesResult<PathBuf> {
 }
 
 /// 执行携带单元参数的 systemctl 子命令（如 restart nginx.service）。
-pub async fn systemctl_op(op: &str, unit: &str) -> ServicesResult<()> {
+pub(crate) async fn systemctl_op(op: &str, unit: &str) -> ServicesResult<()> {
     let output = Command::new("systemctl")
         .args([op, unit])
         .output()
@@ -72,7 +72,7 @@ pub async fn systemctl_op(op: &str, unit: &str) -> ServicesResult<()> {
 /// 停止服务阶段的 cgroup 清理会将其信号终止——这代表重启已生效，不视为
 /// 失败；仅当客户端正常退出且退出码非零（任务被拒绝，如权限不足）时才
 /// 报告错误。为防客户端异常滞留，最多等待 2 秒。
-pub async fn systemctl_restart_self(unit: &str) -> ServicesResult<()> {
+pub(crate) async fn systemctl_restart_self(unit: &str) -> ServicesResult<()> {
     let mut child = Command::new("systemctl")
         .args(["restart", "--no-block", unit])
         .spawn()
@@ -97,7 +97,7 @@ pub async fn systemctl_restart_self(unit: &str) -> ServicesResult<()> {
 }
 
 /// 查询单元属性（systemctl show），返回标准输出原始文本（key=value 行）。
-pub async fn systemctl_show(unit: &str, properties: &[&str]) -> ServicesResult<String> {
+pub(crate) async fn systemctl_show(unit: &str, properties: &[&str]) -> ServicesResult<String> {
     let property_arg = properties.join(",");
     let output = Command::new("systemctl")
         .args(["show", unit, "--property", &property_arg])
