@@ -7,12 +7,13 @@ use async_trait::async_trait;
 use foims_auth::jwt::JwtUtils;
 use foims_auth::provider::AuthProvider;
 use foims_common::SharedConfig;
+use foims_common::config::DatabaseConfig;
 use foims_common::config::{Config, ConfigNotifier};
-use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
+use foims_common::crypto::encrypt_password_async;
 use foims_common::db::DbPool;
 use foims_common::rate_limit::RateLimiter;
 use foims_common::{AppError, DbProvider, msg};
-use foims_data_management::{DataError, DataProvider, DataResult, DatabaseConfig};
+use foims_data_management::{DataError, DataProvider, DataResult};
 use foims_scheduler::TaskRegistry;
 use sqlx::PgPool;
 
@@ -184,12 +185,6 @@ impl DataProvider for AppState {
 
     fn database_config(&self) -> DatabaseConfig {
         self.config_snapshot().database.clone()
-    }
-
-    async fn decrypt_password(&self, encrypted: &str) -> DataResult<String> {
-        decrypt_password_async(encrypted.to_string())
-            .await
-            .map_err(|e| DataError::Internal(msg("server.common.decrypt_failed").with("error", e)))
     }
 
     async fn encrypt_password(&self, plain: &str) -> DataResult<String> {

@@ -19,7 +19,7 @@ use foims::app_state::AppState;
 use foims::routes::get_init_status;
 use foims::routes::init_routes;
 use foims::shutdown::{ShutdownSignal, wait_for_shutdown_signal};
-use foims::system::config::init_start_time;
+use foims::system::config::record_start_time;
 use foims::system::task_executors::{
     BackupTaskExecutor, IpStatusSyncTaskExecutor, LogCleanupTaskExecutor, MacSyncTaskExecutor,
     PasswordExpirySyncTaskExecutor, TokenCleanupTaskExecutor,
@@ -477,7 +477,7 @@ async fn main() -> std::io::Result<()> {
     let config_notifier = Arc::new(ConfigNotifier::new());
     let reload_status = Arc::new(foims_agent_service::ServiceReloadStatus::new());
 
-    init_start_time();
+    record_start_time();
     foims_common::log_info!("system.start_time_initialized");
 
     // 审计外发钩子：操作日志的 syslog 外发由 log 模块实现（foims-auth 经钩子调用）
@@ -720,11 +720,17 @@ async fn main() -> std::io::Result<()> {
                                     name = name,
                                     error = e
                                 );
+                                return Err(std::io::Error::other(format!(
+                                    "系统任务 {name} 注册失败，终止启动: {e}"
+                                )));
                             }
                         }
                     }
                     Err(e) => {
                         foims_common::log_error!("system.seed_system_tasks_failed", error = e);
+                        return Err(std::io::Error::other(format!(
+                            "系统任务播种失败，终止启动: {e}"
+                        )));
                     }
                 }
 

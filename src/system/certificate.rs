@@ -23,9 +23,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use foims_common::msg;
 use foims_x509_management::{
-    CaStatus, CertKind, CertPurpose, GenerateCaRequest, GenerateCertRequest,
-    apply_certificate_to_nginx, ca_status, delete_certificate, generate_ca, generate_certificate,
-    import_ca, import_certificate, list_certificates, read_ca_cert_pem, set_ca_cert_only,
+    CaStatus, CertKind, CertPurpose, CertificateImportRequest, GenerateCaRequest,
+    GenerateCertRequest, apply_certificate_to_nginx, ca_status, delete_certificate, generate_ca,
+    generate_certificate, import_ca, import_certificate_with_ca, list_certificates,
+    read_ca_cert_pem,
 };
 
 use crate::app_state::AppState;
@@ -53,41 +54,11 @@ pub async fn generate(
     AppJson(req): AppJson<GenerateCertRequest>,
 ) -> Result<Response, AppError> {
     let purpose = req.purpose;
-    let mut extra_sans = Vec::new();
-    // public_url 是 Web 站点访问地址，仅对站点 HTTPS（nginx 用途）有意义
-    if purpose == CertPurpose::Nginx {
-        let config = state.config_snapshot();
-        let public_url = config.server.public_url.trim();
-        if !public_url.is_empty() {
-            let host_part = public_url
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            // IPv6 字面量以 [] 包裹：取到 ] 之间的地址并校验合法后作为 IP SAN；
-            // 裸冒号形式（如 2001:db8::1:443）直接按 split(':') 会截断出非法 SAN
-            let host = if host_part.starts_with('[') {
-                let close = host_part.find(']').ok_or_else(|| {
-                    AppError::Validation(
-                        msg("server.common.invalid_param").with("param", "public_url"),
-                    )
-                })?;
-                let ipv6 = &host_part[1..close];
-                ipv6.parse::<std::net::Ipv6Addr>().map_err(|_| {
-                    AppError::Validation(
-                        msg("server.common.invalid_param").with("param", "public_url"),
-                    )
-                })?;
-                ipv6
-            } else {
-                host_part.split(':').next().unwrap_or_default()
-            };
-            if !host.is_empty() {
-                extra_sans.push(host.to_string());
-            }
-        }
-    }
+    let extra_sans = if purpose == CertPurpose::Nginx {
+        expected_nginx_hostnames(&state.config_snapshot().server.public_url)?
+    } else {
+        Vec::new()
+    };
 
     let common_name = req.common_name.clone();
     let cert = generate_certificate(req, extra_sans).await?;
@@ -204,7 +175,7 @@ async fn read_multipart_cert_pair(
 /// GET /api/certificate/ca/info：公开的 CA 状态查询（登录页据此显示/隐藏
 /// 根证书下载入口）。
 pub async fn ca_info() -> Result<Response, AppError> {
-    let status: CaStatus = ca_status().await;
+    let status: CaStatus = ca_status().await?;
     Ok(foims_common::ok_json(
         status,
         "server.certificate.list_retrieved",
@@ -215,6 +186,38 @@ pub async fn ca_info() -> Result<Response, AppError> {
 pub async fn ca_download() -> Result<Response, AppError> {
     let content = read_ca_cert_pem().await?;
     serve_file(content, "foims-root-ca.crt", "application/x-pem-file")
+}
+
+/// 从 `public_url` 提取站点主机名，供生成 SAN 与导入证书校验共用。
+///
+/// IPv6 字面量以 `[]` 包裹，必须校验括号内确为合法 IPv6 地址；裸主机名
+/// 会去掉端口。空 `public_url` 表示不附加主机名要求。
+fn expected_nginx_hostnames(public_url: &str) -> Result<Vec<String>, AppError> {
+    let public_url = public_url.trim();
+    if public_url.is_empty() {
+        return Ok(Vec::new());
+    }
+    let host_part = public_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let invalid_url =
+        || AppError::Validation(msg("server.common.invalid_param").with("param", "public_url"));
+    let host = if host_part.starts_with('[') {
+        let close = host_part.find(']').ok_or_else(invalid_url)?;
+        let ipv6 = &host_part[1..close];
+        ipv6.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid_url())?
+            .to_string()
+    } else {
+        host_part.split(':').next().unwrap_or_default().to_string()
+    };
+    if host.is_empty() {
+        return Err(invalid_url());
+    }
+    Ok(vec![host])
 }
 
 fn serve_file(content: Vec<u8>, filename: &str, content_type: &str) -> Result<Response, AppError> {
@@ -277,12 +280,21 @@ pub async fn import(
         })?,
     };
 
-    // 附带的 CA（可选）仅供导出终端根证书使用，不参与证书/私钥校验
-    if let Some(ca) = ca_data {
-        set_ca_cert_only(ca).await?;
-    }
-
-    let cert_path = import_certificate(cert_data, key_data, purpose).await?;
+    // public_url 是终端实际访问地址：nginx 证书必须覆盖该主机名；agent
+    // 证书使用独立的客户端用途，不做站点 SAN 校验。
+    let expected_hostnames = if purpose == CertPurpose::Nginx {
+        expected_nginx_hostnames(&state.config_snapshot().server.public_url)?
+    } else {
+        Vec::new()
+    };
+    let cert_path = import_certificate_with_ca(CertificateImportRequest {
+        cert_pem: cert_data,
+        key_pem: key_data,
+        ca_pem: ca_data,
+        purpose,
+        expected_hostnames,
+    })
+    .await?;
 
     let details = serde_json::json!({
         "purpose": purpose,

@@ -12,6 +12,39 @@ use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{AppError, msg};
 use foims_models::OperationLog;
 
+/// count 与 list 共用的等值/搜索条件；所有值均由 QueryBuilder 绑定。
+fn push_filters<'a>(
+    qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    resource_type: &'a str,
+    resource_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+    action: &'a str,
+    search_pattern: &'a str,
+) {
+    if !resource_type.is_empty() {
+        qb.push(" AND ol.resource_type = ").push_bind(resource_type);
+    }
+    if let Some(rid) = resource_id {
+        qb.push(" AND ol.resource_id = ").push_bind(rid);
+    }
+    if let Some(uid) = user_id {
+        qb.push(" AND ol.user_id = ").push_bind(uid);
+    }
+    if !action.is_empty() {
+        qb.push(" AND (ol.action ILIKE ")
+            .push_bind(search_pattern)
+            .push(" OR u.username ILIKE ")
+            .push_bind(search_pattern)
+            .push(" OR ol.ip_address ILIKE ")
+            .push_bind(search_pattern)
+            .push(" OR ol.resource_type ILIKE ")
+            .push_bind(search_pattern)
+            .push(" OR ol.resource_id::TEXT ILIKE ")
+            .push_bind(search_pattern)
+            .push(")");
+    }
+}
+
 /// GET /api/logs/operation：分页查询操作审计日志。
 ///
 /// 过滤参数 `resource_type`/`resource_id`/`user_id` 为等值匹配；`action`
@@ -53,109 +86,67 @@ pub async fn get_operation_logs(
 
     let search_pattern = foims_common::net::escape_like(&action);
 
-    let has_filters = !resource_type.is_empty()
-        || !resource_id.is_empty()
-        || !user_id.is_empty()
-        || !action.is_empty();
+    let parsed_resource_id = if resource_id.is_empty() {
+        None
+    } else {
+        Some(Uuid::parse_str(&resource_id).map_err(|_| {
+            AppError::Validation(msg("server.logs.invalid_resource_id").with("value", &resource_id))
+        })?)
+    };
+    let parsed_user_id = if user_id.is_empty() {
+        None
+    } else {
+        Some(Uuid::parse_str(&user_id).map_err(|_| {
+            AppError::Validation(msg("server.logs.invalid_user_id").with("value", &user_id))
+        })?)
+    };
 
     let conn = state.pool()?.get_conn();
 
-    let (total, logs) = if has_filters {
-        let parsed_resource_id = if resource_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(&resource_id).map_err(|_| {
-                AppError::Validation(
-                    msg("server.logs.invalid_resource_id").with("value", &resource_id),
-                )
-            })?)
-        };
-
-        let parsed_user_id = if user_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(&user_id).map_err(|_| {
-                AppError::Validation(msg("server.logs.invalid_user_id").with("value", &user_id))
-            })?)
-        };
-
-        let total: i64 = sqlx::query_scalar::<_, i64>(
-            r"SELECT COUNT(*) FROM operation_logs ol 
-               LEFT JOIN users u ON ol.user_id = u.id 
-               WHERE ($1::text = '' OR ol.resource_type = $1)
-               AND ($2::uuid IS NULL OR ol.resource_id = $2)
-               AND ($3::uuid IS NULL OR ol.user_id = $3)
-               AND ($4::text = '' OR ol.action ILIKE $5 OR u.username ILIKE $5 OR ol.ip_address ILIKE $5 OR ol.resource_type ILIKE $5 OR ol.resource_id::TEXT ILIKE $5)"
-        )
-        .bind(&resource_type)
-        .bind(parsed_resource_id)
-        .bind(parsed_user_id)
-        .bind(&action)
-        .bind(&search_pattern)
+    // 动态条件为空时不追加，等价于原 SQL 的恒真分支；count/list 共用同一函数。
+    let mut count_qb =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) FROM operation_logs ol");
+    if !action.is_empty() {
+        count_qb.push(" LEFT JOIN users u ON ol.user_id = u.id");
+    }
+    count_qb.push(" WHERE 1=1");
+    push_filters(
+        &mut count_qb,
+        &resource_type,
+        parsed_resource_id,
+        parsed_user_id,
+        &action,
+        &search_pattern,
+    );
+    let total: i64 = count_qb
+        .build_query_scalar()
+        .persistent(false)
         .fetch_one(&conn)
         .await?;
 
-        // 动态条件全部参数化构建，语义等价于原 ($1::text = '' OR ...) 写法：
-        // 条件为空时不追加，等价于恒真分支；条件非空时为等值/模糊匹配
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            r"SELECT ol.id, ol.user_id, u.username, ol.action, ol.resource_type, ol.resource_id, ol.details, ol.success, ol.ip_address, ol.created_at::TIMESTAMPTZ
-               FROM operation_logs ol
-               LEFT JOIN users u ON ol.user_id = u.id
-               WHERE 1=1",
-        );
-        if !resource_type.is_empty() {
-            qb.push(" AND ol.resource_type = ")
-                .push_bind(&resource_type);
-        }
-        if let Some(rid) = parsed_resource_id {
-            qb.push(" AND ol.resource_id = ").push_bind(rid);
-        }
-        if let Some(uid) = parsed_user_id {
-            qb.push(" AND ol.user_id = ").push_bind(uid);
-        }
-        if !action.is_empty() {
-            qb.push(" AND (ol.action ILIKE ")
-                .push_bind(&search_pattern)
-                .push(" OR u.username ILIKE ")
-                .push_bind(&search_pattern)
-                .push(" OR ol.ip_address ILIKE ")
-                .push_bind(&search_pattern)
-                .push(" OR ol.resource_type ILIKE ")
-                .push_bind(&search_pattern)
-                .push(" OR ol.resource_id::TEXT ILIKE ")
-                .push_bind(&search_pattern)
-                .push(")");
-        }
-        // 排序段为白名单常量，经 push 拼接
-        qb.push(" ").push(order_clause);
-        qb.push(" LIMIT ").push_bind(page_size);
-        qb.push(" OFFSET ").push_bind(offset);
-        let logs = qb
-            .build_query_as::<OperationLog>()
-            .persistent(false)
-            .fetch_all(&conn)
-            .await?;
-
-        (total, logs)
-    } else {
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operation_logs ol")
-            .fetch_one(&conn)
-            .await?;
-
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT ol.id, ol.user_id, u.username, ol.action, ol.resource_type, ol.resource_id, ol.details, ol.success, ol.ip_address, ol.created_at::TIMESTAMPTZ FROM operation_logs ol LEFT JOIN users u ON ol.user_id = u.id",
-        );
-        qb.push(" ").push(order_clause);
-        qb.push(" LIMIT ").push_bind(page_size);
-        qb.push(" OFFSET ").push_bind(offset);
-        let logs = qb
-            .build_query_as::<OperationLog>()
-            .persistent(false)
-            .fetch_all(&conn)
-            .await?;
-
-        (total, logs)
-    };
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        r"SELECT ol.id, ol.user_id, u.username, ol.action, ol.resource_type, ol.resource_id, ol.details, ol.success, ol.ip_address, ol.created_at::TIMESTAMPTZ
+           FROM operation_logs ol
+           LEFT JOIN users u ON ol.user_id = u.id
+           WHERE 1=1",
+    );
+    push_filters(
+        &mut qb,
+        &resource_type,
+        parsed_resource_id,
+        parsed_user_id,
+        &action,
+        &search_pattern,
+    );
+    // 排序段为白名单常量，经 push 拼接
+    qb.push(" ").push(order_clause);
+    qb.push(" LIMIT ").push_bind(page_size);
+    qb.push(" OFFSET ").push_bind(offset);
+    let logs = qb
+        .build_query_as::<OperationLog>()
+        .persistent(false)
+        .fetch_all(&conn)
+        .await?;
 
     Ok(foims_common::ok_json(
         paged_response(logs, total, &pagination),

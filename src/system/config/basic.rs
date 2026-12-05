@@ -73,6 +73,14 @@ pub async fn get_system_info(
     ))
 }
 
+/// 对所有对外配置响应/备份统一脱敏；不得用于实际写回与运行时共享配置。
+fn mask_secrets(config: &mut Config) {
+    config.database.password = "***".to_string();
+    config.jwt.secret = "***".to_string();
+    config.agent.enrollment_token = "***".to_string();
+    foims_agent_service::config_store::mask_trap_secrets(config);
+}
+
 /// GET /api/system/config：返回共享槽最新配置快照（写盘端点成功后已刷新，
 /// 而非进程启动时快照）；数据库密码、JWT 密钥、注册令牌与 USM 密码一律
 /// 掩码回传。
@@ -81,10 +89,7 @@ pub async fn get_system_config(
     _user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
     let mut config = (*state.config_snapshot()).clone();
-    config.database.password = "***".to_string();
-    config.jwt.secret = "***".to_string();
-    config.agent.enrollment_token = "***".to_string();
-    foims_agent_service::config_store::mask_trap_secrets(&mut config);
+    mask_secrets(&mut config);
 
     // 注入只读生效状态（决策 D-4）：便于前端提示「已生效 / 重载失败」，
     // 不参与写回与持久化
@@ -222,10 +227,7 @@ pub async fn update_system_config(
     // 响应中脱敏数据库密码与 JWT 密钥（与 get_system_config 一致）：
     // 回传明文 JWT secret 等同于允许接收方伪造任意管理员令牌（A-3）
     let mut masked = new_config;
-    masked.database.password = "***".to_string();
-    masked.jwt.secret = "***".to_string();
-    masked.agent.enrollment_token = "***".to_string();
-    foims_agent_service::config_store::mask_trap_secrets(&mut masked);
+    mask_secrets(&mut masked);
 
     Ok(foims_common::ok_json(
         masked,
@@ -264,10 +266,7 @@ pub async fn backup_config(
     _user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
     let mut config = (*state.config_snapshot()).clone();
-    config.database.password = "***".to_string();
-    config.jwt.secret = "***".to_string();
-    config.agent.enrollment_token = "***".to_string();
-    foims_agent_service::config_store::mask_trap_secrets(&mut config);
+    mask_secrets(&mut config);
     let config_json = serde_json::to_string_pretty(&config).map_err(|e| {
         AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))
     })?;

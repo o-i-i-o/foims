@@ -23,6 +23,7 @@ pub use operation::get_operation_logs;
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use foims_common::{log_error, log_warn};
@@ -134,25 +135,49 @@ fn build_timer() -> (LocalTime<Vec<BorrowedFormatItem<'static>>>, Vec<String>) {
     (LocalTime::new(parsed), errors)
 }
 
+/// 以 create_new 打开日志文件；同一秒内重复启动时追加序号，绝不截断旧文件。
+fn create_run_log_file(path_without_suffix: &str, lang: &str) -> io::Result<(fs::File, String)> {
+    for attempt in 0..16_u32 {
+        let path = if attempt == 0 {
+            format!("{path_without_suffix}.{lang}.log")
+        } else {
+            format!("{path_without_suffix}.{lang}.{attempt}.log")
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "同一秒内日志文件序号重试次数耗尽",
+    ))
+}
+
 /// 依次尝试主日志文件与当前目录降级文件，返回 (文件句柄, 路径, 降级原因)
 fn open_log_file(log_dir: &str, lang: &str) -> (Option<fs::File>, String, Vec<String>) {
-    let today = chrono::Local::now().format("%Y-%m-%d-%H-%M");
-    let primary = format!("{log_dir}/{today}.{lang}.log");
+    let timestamp = chrono::Local::now().format("%Y-%m-%d-%H-%M-%S");
+    let primary_stem = format!("{log_dir}/{timestamp}");
     let mut errors = Vec::new();
 
-    match fs::File::create(&primary) {
-        Ok(file) => return (Some(file), primary, errors),
-        Err(e) => errors.push(format!("创建日志文件 {primary} 失败: {e}")),
+    match create_run_log_file(&primary_stem, lang) {
+        Ok((file, path)) => return (Some(file), path, errors),
+        Err(e) => errors.push(format!("创建日志文件 {primary_stem}.{lang}.log 失败: {e}")),
     }
 
-    let degraded = format!("foims.{lang}.log");
-    match fs::File::create(&degraded) {
-        Ok(file) => (Some(file), degraded, errors),
+    let degraded_stem = format!("foims.{timestamp}");
+    match create_run_log_file(&degraded_stem, lang) {
+        Ok((file, path)) => (Some(file), path, errors),
         Err(e) => {
             errors.push(format!(
-                "创建降级日志文件 {degraded} 也失败: {e}，该语言日志将只输出到控制台"
+                "创建降级日志文件 {degraded_stem}.{lang}.log 也失败: {e}，该语言日志将只输出到控制台"
             ));
-            (None, degraded, errors)
+            (None, format!("{degraded_stem}.{lang}.log"), errors)
         }
     }
 }

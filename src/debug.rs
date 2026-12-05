@@ -37,6 +37,7 @@ pub async fn debug_ping(AppJson(req): AppJson<PingRequest>) -> Result<Response, 
     let wait = req.timeout_secs.unwrap_or(2).clamp(1, PING_MAX_WAIT_SECS);
 
     let output = tokio::process::Command::new("ping")
+        .env("LC_ALL", "C")
         .args([
             "-c",
             &count.to_string(),
@@ -46,7 +47,9 @@ pub async fn debug_ping(AppJson(req): AppJson<PingRequest>) -> Result<Response, 
         ])
         .output()
         .await
-        .map_err(|_| AppError::Database(msg("server.debug.ping_unavailable")))?;
+        .map_err(|e| {
+            AppError::Internal(msg("server.debug.ping_unavailable").with("error", e.to_string()))
+        })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -322,6 +325,20 @@ mod tests {
         assert_eq!(parsed.min_ms, Some(0.045));
         assert_eq!(parsed.avg_ms, Some(0.052));
         assert_eq!(parsed.max_ms, Some(0.061));
+    }
+
+    #[test]
+    fn parse_round_trip_alias_and_packets_received() {
+        let text = "2 packets transmitted, 2 packets received, 0.0% packet loss\n\
+                    round-trip min/avg/max = 0.100/0.200/0.300 ms";
+        let parsed = parse_ping_output(text);
+        assert_eq!(parsed.transmitted, 2);
+        assert_eq!(parsed.received, 2);
+        assert_eq!(parsed.loss_pct, 0.0);
+        assert_eq!(
+            (parsed.min_ms, parsed.avg_ms, parsed.max_ms),
+            (Some(0.1), Some(0.2), Some(0.3))
+        );
     }
 
     #[test]

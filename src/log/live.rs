@@ -107,24 +107,20 @@ fn resolve_log_lang(query: &Query<std::collections::HashMap<String, String>>) ->
 /// 读取本轮日志文件的尾部行（最多 [`RUN_LOG_TAIL_BYTES`] 字节，起点对齐
 /// 到行首防止截断出半行）。文件未登记（该语言降级到控制台）或尚未产生
 /// 内容时返回空列表，属正常状态；读错误由调用方转为接口错误。
-fn read_run_log_tail(path: &str) -> Vec<String> {
+fn read_run_log_tail(path: &str) -> std::io::Result<Vec<String>> {
     const RUN_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-    let Ok(mut file) = fs::File::open(path) else {
-        return Vec::new();
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = file.metadata()?.len();
     let mut bytes = Vec::new();
-    if len > RUN_LOG_TAIL_BYTES
-        && file
-            .seek(SeekFrom::Start(len - RUN_LOG_TAIL_BYTES))
-            .is_err()
-    {
-        return Vec::new();
+    if len > RUN_LOG_TAIL_BYTES {
+        file.seek(SeekFrom::Start(len - RUN_LOG_TAIL_BYTES))?;
     }
-    if file.read_to_end(&mut bytes).is_err() {
-        return Vec::new();
-    }
+    file.read_to_end(&mut bytes)?;
 
     // 从文件中间截断时丢弃首个不完整行（对齐到下一个换行符）
     let start = if len > RUN_LOG_TAIL_BYTES {
@@ -136,7 +132,7 @@ fn read_run_log_tail(path: &str) -> Vec<String> {
         0
     };
     let text = String::from_utf8_lossy(&bytes[start..]);
-    text.lines().map(str::to_string).collect()
+    Ok(text.lines().map(str::to_string).collect())
 }
 
 /// GET /api/logs/run?lang=zh：读取本轮运行日志文件尾部。
@@ -149,11 +145,16 @@ pub async fn get_run_logs(
     query: Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, AppError> {
     let lang = resolve_log_lang(&query);
-    let lines = RUN_LOG_FILES
-        .get()
-        .and_then(|files| files.get(&lang))
-        .map(|path| read_run_log_tail(path))
-        .unwrap_or_default();
+    let lines = match RUN_LOG_FILES.get().and_then(|files| files.get(&lang)) {
+        Some(path) => read_run_log_tail(path).map_err(|e| {
+            AppError::Internal(
+                msg("server.error.internal")
+                    .with("path", path)
+                    .with("error", e.to_string()),
+            )
+        })?,
+        None => Vec::new(),
+    };
 
     Ok(ok_json(
         serde_json::json!({ "lines": lines }),

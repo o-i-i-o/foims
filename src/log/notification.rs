@@ -97,23 +97,16 @@ pub async fn mark_notification_read(
         .map_err(|_| AppError::Internal(msg("server.common.user_id_invalid")))?;
     let conn = state.pool()?.get_conn();
 
-    let existing_notification = sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM notifications WHERE id = $1 AND user_id = $2",
-    )
-    .bind(notification_id)
-    .bind(user_id)
-    .fetch_optional(&conn)
-    .await?;
-
-    if existing_notification.is_none() {
-        return Err(AppError::NotFound(msg("server.notification.not_found")));
-    }
-
-    sqlx::query("UPDATE notifications SET read = true WHERE id = $1 AND user_id = $2")
+    let result = sqlx::query("UPDATE notifications SET read = true WHERE id = $1 AND user_id = $2")
         .bind(notification_id)
         .bind(user_id)
         .execute(&conn)
         .await?;
+
+    // 一条语句同时完成归属校验和已读更新，避免先 SELECT 后 UPDATE 的竞态。
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(msg("server.notification.not_found")));
+    }
 
     Ok(foims_common::ok_json((), "server.notification.marked_read"))
 }
@@ -129,7 +122,7 @@ pub async fn mark_all_notifications_read(
         .map_err(|_| AppError::Internal(msg("server.common.user_id_invalid")))?;
     let conn = state.pool()?.get_conn();
 
-    sqlx::query("UPDATE notifications SET read = true WHERE user_id = $1")
+    sqlx::query("UPDATE notifications SET read = true WHERE user_id = $1 AND read = false")
         .bind(user_id)
         .execute(&conn)
         .await?;

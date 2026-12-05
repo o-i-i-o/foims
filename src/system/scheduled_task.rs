@@ -8,18 +8,22 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use foims_scheduler::{TaskContext, calculate_next_run, message_payload};
+use foims_scheduler::{
+    TaskContext, TaskExecutionSummary, calculate_next_run, execution_duration_ms,
+    try_acquire_task_execution_lock,
+};
 use serde_json;
 use uuid::Uuid;
 use validator::Validate;
 
 use crate::app_state::AppState;
 use foims_auth::extractor::{AuthUser, SysAdminUser};
+use foims_common::ApiResponse;
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{log_warn, msg};
-use foims_models::{ApiResponse, ScheduledTask, ScheduledTaskCreate, ScheduledTaskUpdate, TaskLog};
+use foims_models::{ScheduledTask, ScheduledTaskCreate, ScheduledTaskUpdate, TaskLog};
 
 /// 允许通过 API 创建/更新的任务类型白名单（与 task_executors 中注册的类型保持一致）
 const ALLOWED_TASK_TYPES: &[&str] = &[
@@ -334,8 +338,8 @@ pub async fn toggle_scheduled_task(
     Ok(foims_common::ok_json(task, "server.task.toggled"))
 }
 
-/// POST /api/system/scheduled-tasks/{id}/run：立即执行任务；同一任务并发
-/// 执行经事务级 advisory lock 去重，冲突返回 409。
+/// POST /api/system/scheduled-tasks/{id}/run：立即执行任务；与到期调度共用
+/// PostgreSQL 会话级 advisory lock，互斥持续到任务结束及结果写回完成。
 pub async fn run_scheduled_task_now(
     State(state): State<Arc<AppState>>,
     _sysadmin: SysAdminUser,
@@ -343,24 +347,13 @@ pub async fn run_scheduled_task_now(
 ) -> Result<Response, AppError> {
     let pool = state.pool()?;
 
-    // 使用事务级 advisory lock 防止同一任务并发执行
-    // 事务提交或回滚时自动释放锁,避免 panic/取消导致锁泄漏
-    let mut lock_tx = pool.begin().await?;
-    let lock_key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut hasher);
-        hasher.finish() as i64
-    };
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(lock_key)
-        .fetch_one(&mut *lock_tx)
-        .await?;
-
-    if !locked {
+    let Some(mut execution_lock) = try_acquire_task_execution_lock(&pool.get_conn(), id).await?
+    else {
         return Err(AppError::Conflict(msg("server.task.running_conflict")));
-    }
+    };
 
+    // 任务体使用池中其他连接；锁由 execution_lock 的专属连接持有，
+    // 不能通过提前 commit/rollback 释放。
     let conn = pool.get_conn();
 
     let task: Option<ScheduledTask> = sqlx::query_as(
@@ -389,27 +382,8 @@ pub async fn run_scheduled_task_now(
     let result = state.task_registry.execute(&task.task_type, &ctx).await;
 
     let end_time = Utc::now();
-    let duration = i32::try_from((end_time - start_time).num_milliseconds()).unwrap_or(i32::MAX);
-
-    let (status, details) = match &result {
-        Ok(message) => (
-            "success",
-            serde_json::json!({
-                "message": message_payload(message),
-                "task_type": task_type
-            }),
-        ),
-        Err(e) => {
-            let error_msg = foims_scheduler::error_message(e);
-            (
-                "failed",
-                serde_json::json!({
-                    "error": message_payload(&error_msg),
-                    "task_type": task_type
-                }),
-            )
-        }
-    };
+    let duration = execution_duration_ms(start_time, end_time);
+    let summary = TaskExecutionSummary::new(&task_type, &result);
 
     let cron_expr = task.cron_expression.clone();
     let next_run_at =
@@ -429,63 +403,51 @@ pub async fn run_scheduled_task_now(
     // 任务每分钟重新触发并刷屏（与调度路径同口径）
     let effective_next_run = next_run_at.unwrap_or(start_time + chrono::Duration::hours(1));
 
-    // 日志写入与状态更新（last_run_at/next_run_at/last_result）是与本次
-    // 执行同源的业务双写，与 advisory lock 同事务提交：两者原子生效，
-    // 提交同时释放锁；任一失败整体回滚（last_run_at 不前进，留痕于日志）
-    let mut write_err: Option<sqlx::Error> = None;
-    if let Err(e) = sqlx::query(
-        r"INSERT INTO task_logs (id, task_name, status, details, start_time, end_time, duration)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(&task_name)
-    .bind(status)
-    .bind(sqlx::types::Json(details))
-    .bind(start_time)
-    .bind(end_time)
-    .bind(duration)
-    .execute(&mut *lock_tx)
-    .await
-    {
-        write_err = Some(e);
-    }
+    // 日志写入与状态更新（last_run_at/next_run_at/last_result）是同源业务
+    // 双写，使用锁连接上的短事务原子提交；提交不会释放会话 advisory lock。
+    let write_result = async {
+        let mut write_tx = execution_lock.begin().await?;
+        sqlx::query(
+            r"INSERT INTO task_logs (id, task_name, status, details, start_time, end_time, duration)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&task_name)
+        .bind(summary.status)
+        .bind(sqlx::types::Json(summary.details.clone()))
+        .bind(start_time)
+        .bind(end_time)
+        .bind(duration)
+        .execute(&mut *write_tx)
+        .await?;
 
-    if write_err.is_none()
-        && let Err(e) = sqlx::query(
+        sqlx::query(
             "UPDATE scheduled_tasks SET last_run_at = $1, next_run_at = $2, last_result = $3, updated_at = $1 WHERE id = $4",
         )
         .bind(start_time)
         .bind(effective_next_run)
         // last_result 与到期派发路径同口径存执行状态（success/failed），
         // 任务结果消息仅进 task_logs.details 由前端按 key+params 翻译
-        .bind(status)
+        .bind(summary.status)
         .bind(id)
-        .execute(&mut *lock_tx)
-        .await
-    {
-        write_err = Some(e);
+        .execute(&mut *write_tx)
+        .await?;
+
+        write_tx.commit().await
+    }
+    .await;
+
+    if let Err(e) = write_result {
+        log_warn!("log.task.run_result_write_failed", error = e);
     }
 
-    match write_err {
-        None => {
-            if let Err(e) = lock_tx.commit().await {
-                log_warn!("log.task.lock_release_failed", error = e);
-            }
-        }
-        Some(e) => {
-            log_warn!("log.task.run_result_write_failed", error = e);
-            if let Err(re) = lock_tx.rollback().await {
-                log_warn!("log.task.run_result_rollback_failed", error = re);
-            }
-        }
+    // 任务体与结果写回均结束后才显式解锁；失败时连接关闭也会由 PG 释放。
+    if let Err(e) = execution_lock.release().await {
+        log_warn!("log.task.lock_release_failed", error = e);
     }
 
-    // 立即执行响应：result 载荷为 {"ok"|"err": {"key","params"?}}，由前端翻译；
-    // 与 task_logs.details 的消息结构一致
-    let result_payload = match &result {
-        Ok(message) => serde_json::json!({ "ok": message_payload(message) }),
-        Err(e) => serde_json::json!({ "err": message_payload(&foims_scheduler::error_message(e)) }),
-    };
+    // 响应与 task_logs.details 共用同一结果分类和消息载荷构造。
+    let result_payload = summary.response_payload();
 
     Ok(foims_common::ok_json(
         serde_json::json!({ "result": result_payload }),

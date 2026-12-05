@@ -202,7 +202,10 @@ pub(super) async fn save_config_to_file(config: &Config) -> Result<(), Box<dyn s
     let toml_str = serialize_config_file(config)?;
     log_info!("log.config.toml_length", count = toml_str.len());
 
-    tokio::fs::write(&config_path, &toml_str).await?;
+    let write_path = config_path.clone();
+    let contents = toml_str.clone().into_bytes();
+    tokio::task::spawn_blocking(move || foims_common::write_atomic(&write_path, &contents))
+        .await??;
     log_info!("log.config.file_written");
 
     let verify_content = tokio::fs::read_to_string(&config_path).await?;

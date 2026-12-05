@@ -13,10 +13,6 @@ pub fn record_start_time() {
     START_TIME.store(now, Ordering::SeqCst);
 }
 
-pub fn init_start_time() {
-    record_start_time();
-}
-
 /// 本进程启动时刻（UNIX 秒），供服务状态计算 FOIMS 运行时长。
 pub fn start_time() -> u64 {
     START_TIME.load(Ordering::SeqCst)

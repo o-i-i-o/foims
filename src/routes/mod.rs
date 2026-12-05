@@ -26,7 +26,7 @@ use crate::system::config::{
     get_notification_recipients, get_page_timeout_config, get_password_policy,
     get_session_timeout_config, get_smtp_config, get_supported_languages, get_system_config,
     get_system_info, get_webhook_config, regenerate_enrollment_token, restore_config,
-    send_system_email, test_smtp_connection as test_smtp, test_webhook, update_language_setting,
+    send_system_email, test_smtp_connection, test_webhook, update_language_setting,
     update_notification_recipients, update_page_timeout_config, update_password_policy,
     update_session_timeout_config, update_smtp_config, update_system_config, update_webhook_config,
 };
@@ -37,6 +37,36 @@ use crate::system::scheduled_task::{
 use crate::system::services::{get_services_status, service_operation};
 use foims_common::AppError;
 use foims_common::AppJson;
+
+/// monitored 端口设置的根 crate 包装：agent-service 不反向依赖 resource，
+/// 在此取得与 SNMP 端口落库相同的设备锁，成功后推进人工写入代次。
+async fn put_monitor_port(
+    State(state): State<Arc<AppState>>,
+    admin: foims_auth::extractor::AdminOrSecAdminUser,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    body: Json<foims_agent_service::agents_api::MonitorPortBody>,
+) -> Result<Response, AppError> {
+    let pool = state.pool()?.get_conn();
+    let device_id = foims_agent_service::agents_api::load_host_device_id(&pool, id)
+        .await?
+        .ok_or_else(|| {
+            AppError::Validation(foims_common::msg("server.agent.monitor_port_agent_source"))
+        })?;
+    let manual_write = foims_resource::device::lock_manual_interface_write(device_id).await?;
+    let result = foims_agent_service::agents_api::put_monitor_port::<AppState>(
+        State(state),
+        admin,
+        axum::extract::Path(id),
+        body,
+    )
+    .await;
+    // 数据库事务可能已提交，即使提交后的回读失败也必须推进代次，
+    // 否则等待中的旧采集批次仍可能覆盖刚提交的人工设置。
+    if result.is_ok() {
+        manual_write.mark_applied();
+    }
+    result
+}
 
 async fn data_export_csv(
     _sysadmin: foims_auth::extractor::SysAdminUser,
@@ -811,7 +841,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/system/smtp/config",
             get(get_smtp_config).put(update_smtp_config),
         )
-        .route("/api/system/smtp/test", post(test_smtp))
+        .route("/api/system/smtp/test", post(test_smtp_connection))
         .route("/api/system/smtp/send", post(send_system_email))
         .route(
             "/api/system/webhook/config",
@@ -986,7 +1016,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .route(
                     "/{id}/monitor-port",
                     get(foims_agent_service::agents_api::get_monitor_port::<AppState>)
-                        .put(foims_agent_service::agents_api::put_monitor_port::<AppState>),
+                        .put(put_monitor_port),
                 )
                 .route(
                     "/alert-thresholds",

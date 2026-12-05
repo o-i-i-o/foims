@@ -11,6 +11,20 @@ use foims_common::AppError;
 use foims_common::pagination::{Pagination, paged_response};
 use foims_models::LoginLog;
 
+/// count 与 list 共用同一搜索条件；None 表示无搜索词。
+fn push_search_filter(qb: &mut sqlx::QueryBuilder<sqlx::Postgres>, search_pattern: Option<&str>) {
+    let Some(pattern) = search_pattern else {
+        return;
+    };
+    qb.push(" WHERE (username ILIKE ")
+        .push_bind(pattern)
+        .push(" OR ip_address ILIKE ")
+        .push_bind(pattern)
+        .push(" OR user_agent ILIKE ")
+        .push_bind(pattern)
+        .push(")");
+}
+
 /// GET /api/logs/login：分页查询登录日志。
 ///
 /// `search` 为 ILIKE 搜索词，匹配用户名、IP 与 UA。
@@ -43,52 +57,29 @@ pub async fn get_login_logs(
     let search_pattern = foims_common::net::escape_like(&search);
     let conn = state.pool()?.get_conn();
 
-    let (total, logs) = if search.is_empty() {
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_logs")
-            .fetch_one(&conn)
-            .await?;
+    let pattern = (!search.is_empty()).then_some(search_pattern.as_str());
 
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT id, username, ip_address, user_agent, success, error_message, created_at::TIMESTAMPTZ FROM login_logs",
-        );
-        // 排序段为白名单常量，经 push 拼接
-        qb.push(" ").push(order_clause);
-        qb.push(" LIMIT ").push_bind(page_size);
-        qb.push(" OFFSET ").push_bind(offset);
-        let logs = qb
-            .build_query_as::<LoginLog>()
-            .persistent(false)
-            .fetch_all(&conn)
-            .await?;
-
-        (total, logs)
-    } else {
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM login_logs WHERE username ILIKE $1 OR ip_address ILIKE $1 OR user_agent ILIKE $1"
-        )
-        .bind(&search_pattern)
+    let mut count_qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) FROM login_logs");
+    push_search_filter(&mut count_qb, pattern);
+    let total: i64 = count_qb
+        .build_query_scalar()
+        .persistent(false)
         .fetch_one(&conn)
         .await?;
 
-        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT id, username, ip_address, user_agent, success, error_message, created_at::TIMESTAMPTZ FROM login_logs WHERE username ILIKE ",
-        );
-        qb.push_bind(&search_pattern)
-            .push(" OR ip_address ILIKE ")
-            .push_bind(&search_pattern)
-            .push(" OR user_agent ILIKE ")
-            .push_bind(&search_pattern);
-        qb.push(" ").push(order_clause);
-        qb.push(" LIMIT ").push_bind(page_size);
-        qb.push(" OFFSET ").push_bind(offset);
-        let logs = qb
-            .build_query_as::<LoginLog>()
-            .persistent(false)
-            .fetch_all(&conn)
-            .await?;
-
-        (total, logs)
-    };
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, username, ip_address, user_agent, success, error_message, created_at::TIMESTAMPTZ FROM login_logs",
+    );
+    push_search_filter(&mut qb, pattern);
+    // 排序段为白名单常量，经 push 拼接
+    qb.push(" ").push(order_clause);
+    qb.push(" LIMIT ").push_bind(page_size);
+    qb.push(" OFFSET ").push_bind(offset);
+    let logs = qb
+        .build_query_as::<LoginLog>()
+        .persistent(false)
+        .fetch_all(&conn)
+        .await?;
 
     Ok(foims_common::ok_json(
         paged_response(logs, total, &pagination),
