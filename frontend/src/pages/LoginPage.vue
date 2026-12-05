@@ -12,6 +12,7 @@ import { useI18n } from "vue-i18n";
 import { refreshToken } from "../api/client";
 import {
   SSO_LOGIN_URL,
+  completeSsoTwoFactor,
   fetchCaptcha,
   getAuthMethods,
   getCaStatus,
@@ -23,6 +24,7 @@ import {
   probeSession,
   retryLdapWithTwoFactor,
   sendLoginCode,
+  sendTwoFactorCode,
   type LoginBody,
   type LoginPayload,
   type LdapTwoFactorBody
@@ -82,16 +84,21 @@ const captchaInput = reactive<Record<CaptchaForm, string>>({ password: "", ldap:
 // kind: local（密码/邮箱，POST /api/auth/login/two-factor，字段 two_factor_code）
 //       ldap（外部登录，重试原端点，字段 code + 可选验证码快照）
 type TempAuthData =
-  | { kind: "local"; username: string; password: string; remember: boolean }
+  | { kind: "local"; username: string; password: string; remember: boolean; challenge: string | null }
   | {
       kind: "ldap";
       username: string;
       password: string;
       remember: boolean;
+      challenge: string | null;
       captcha: { captchaId: string | null; captchaText: string } | null;
-    };
+    }
+  | { kind: "sso"; challenge: string; username: string; remember: boolean };
 
 let tempAuthData: TempAuthData | null = null;
+function hasTwoFactorChallenge(): boolean {
+  return tempAuthData !== null && "challenge" in tempAuthData && Boolean(tempAuthData.challenge);
+}
 
 const sendingCode = ref(false);
 const sendCodeCountdown = ref(0);
@@ -206,7 +213,7 @@ async function setupCaDownload() {
 }
 
 function cleanUrlParams() {
-  if (window.location.search) {
+  if (window.location.search || window.location.hash.includes("sso_challenge=")) {
     window.history.replaceState({}, document.title, window.location.pathname);
   }
 }
@@ -282,7 +289,13 @@ async function submitPasswordLogin(usernameValue: string, passwordValue: string,
 
     if (result.success) {
       if (result.data?.requires_two_factor) {
-        tempAuthData = { kind: "local", username: usernameValue, password: passwordValue, remember };
+        tempAuthData = {
+          kind: "local",
+          username: usernameValue,
+          password: passwordValue,
+          remember,
+          challenge: result.data?.challenge ?? null
+        };
         switchToTwoFactorView();
       } else {
         // 后端契约：success 必含 user 载荷，data 不会为 null
@@ -312,7 +325,8 @@ async function submitEmailLogin(mail: string, code: string, remember: boolean) {
           kind: "local",
           username: (result.data as LoginPayload & { username: string }).username,
           password: "",
-          remember
+          remember,
+          challenge: result.data?.challenge ?? null
         };
         switchToTwoFactorView();
       } else {
@@ -347,6 +361,7 @@ async function submitLdapLogin(usernameValue: string, passwordValue: string, rem
           username: usernameValue,
           password: passwordValue,
           remember,
+          challenge: result.data?.challenge ?? null,
           captcha: captchaState.ldap.visible
             ? { captchaId: captchaState.ldap.id, captchaText: captchaInput.ldap.trim() }
             : null
@@ -362,6 +377,29 @@ async function submitLdapLogin(usernameValue: string, passwordValue: string, rem
     }
   } finally {
     submitting.value = false;
+  }
+}
+
+async function handleSendTwoFactorCode() {
+  if (!tempAuthData || !("challenge" in tempAuthData) || !tempAuthData.challenge) {
+    showError(t("login.two_factor_challenge_required"));
+    return;
+  }
+  sendingCode.value = true;
+  try {
+    const result = await sendTwoFactorCode({
+      username: tempAuthData.username,
+      password: null,
+      challenge: tempAuthData.challenge
+    });
+    if (result.success) {
+      showError("");
+      startCountdown(60);
+    } else {
+      showError(result.message || t("login.code_send_failed"));
+    }
+  } finally {
+    sendingCode.value = false;
   }
 }
 
@@ -382,23 +420,47 @@ async function handleTwoFactorSubmit() {
   // 失败时保留 tempAuthData 供直接重试；仅登录成功或用户主动返回登录
   // 视图时才清空，避免输错一次动态码就弹回重输全部凭证
   try {
-    let result: ApiResult<LoginPayload>;
-    if (tempAuthData.kind === "ldap") {
-      const body: LdapTwoFactorBody = {
-        username: tempAuthData.username,
-        password: tempAuthData.password,
-        remember_me: tempAuthData.remember,
-        code
-      };
-      if (tempAuthData.captcha) {
-        body.captcha_id = tempAuthData.captcha.captchaId;
-        body.captcha_text = tempAuthData.captcha.captchaText;
+    let result: ApiResult<LoginPayload> | null = null;
+    if (tempAuthData.kind === "sso") {
+      const finalUrl = await completeSsoTwoFactor(tempAuthData.challenge, code);
+      const url = new URL(finalUrl, window.location.origin);
+      const ssoError = url.searchParams.get("sso_error");
+      if (ssoError) {
+        showError(t(ssoError));
+        twoFactorCode.value = "";
+        return;
       }
-      result = await retryLdapWithTwoFactor(body);
+      window.location.href = "/main.html";
+      return;
+    }
+    if (tempAuthData.kind === "ldap") {
+      if (tempAuthData.challenge) {
+        // LDAP 首因素同样签发 challenge；走统一第二因素端点，避免重复提交密码。
+        result = await loginWithTwoFactor({
+          username: tempAuthData.username,
+          password: null,
+          challenge: tempAuthData.challenge,
+          two_factor_code: code,
+          remember_me: tempAuthData.remember
+        });
+      } else {
+        const body: LdapTwoFactorBody = {
+          username: tempAuthData.username,
+          password: tempAuthData.password,
+          remember_me: tempAuthData.remember,
+          code
+        };
+        if (tempAuthData.captcha) {
+          body.captcha_id = tempAuthData.captcha.captchaId;
+          body.captcha_text = tempAuthData.captcha.captchaText;
+        }
+        result = await retryLdapWithTwoFactor(body);
+      }
     } else {
       result = await loginWithTwoFactor({
         username: tempAuthData.username,
-        password: tempAuthData.password || "",
+        password: tempAuthData.challenge ? null : tempAuthData.password,
+        challenge: tempAuthData.challenge,
         two_factor_code: code,
         remember_me: tempAuthData.remember
       });
@@ -411,11 +473,16 @@ async function handleTwoFactorSubmit() {
       finishLogin(result.data as LoginPayload, remember);
     } else {
       showError(result.message || t("login.two_factor_failed"));
-      if (tempAuthData.kind === "ldap") {
-        // 动态码错误保留待办状态，用户可直接重试
+      if (tempAuthData.kind === "ldap" && !tempAuthData.challenge) {
+        // 旧 LDAP 密码重试路径可直接重试动态码。
         twoFactorCode.value = "";
         twoFactorCodeInput.value?.focus();
       }
+      // challenge 仅在第二因素成功后消费；验证失败但未过期时保留，
+      // 用户可直接修正验证码重试。过期/无效时后端会再次拒绝，由返回
+      // 的认证错误引导用户返回首因素。
+      twoFactorCode.value = "";
+      twoFactorCodeInput.value?.focus();
     }
   } finally {
     submitting.value = false;
@@ -946,14 +1013,21 @@ onMounted(async () => {
     return;
   }
 
-  // SSO 回跳错误提示（须在 cleanUrlParams 清理地址栏前捕获）
+  // SSO 回跳错误与第二因素挑战（须在 cleanUrlParams 清理地址栏前捕获）
   const ssoErrorKey = new URLSearchParams(window.location.search).get("sso_error");
+  const ssoHash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  const ssoChallenge = ssoHash.get("sso_challenge");
+  const ssoUsername = ssoHash.get("sso_username") ?? "";
   cleanUrlParams();
 
   await checkLoginStatus();
   await setupAuthMethods();
   setupCaDownload();
 
+  if (ssoChallenge) {
+    tempAuthData = { kind: "sso", challenge: ssoChallenge, username: ssoUsername, remember: false };
+    switchToTwoFactorView();
+  }
   if (ssoErrorKey) {
     showError(t(ssoErrorKey));
   }
@@ -1354,6 +1428,15 @@ onUnmounted(() => {
                 <div class="login-form-group password-hint">
                   <small class="login-hint-text">{{ t("login.two_factor_hint") }}</small>
                 </div>
+
+                <button
+                  type="button"
+                  class="btn-text-full"
+                  :disabled="sendingCode || sendCodeCountdown > 0 || !hasTwoFactorChallenge()"
+                  @click="handleSendTwoFactorCode"
+                >
+                  {{ sendCodeCountdown > 0 ? `${t("login.code_sent")}(${sendCodeCountdown})` : t("login.send_two_factor_email") }}
+                </button>
 
                 <button
                   type="submit"

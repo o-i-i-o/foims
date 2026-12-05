@@ -11,4 +11,9 @@ captcha_id: string | null,
 /**
  * 连续失败触发后的图形验证码输入
  */
-captcha_text: string | null, username: string, password: string | null, two_factor_code: string, remember_me: boolean | null, };
+captcha_text: string | null, username: string, password: string | null, two_factor_code: string, remember_me: boolean | null, 
+/**
+ * 邮箱验证码或 SSO 首因素成功后签发的短期一次性挑战；
+ * 携带时跳过密码校验，但仍必须通过第二因素。
+ */
+challenge?: string | null, };

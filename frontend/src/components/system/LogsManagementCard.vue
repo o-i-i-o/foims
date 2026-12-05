@@ -237,6 +237,7 @@ async function testLogForwarding(): Promise<void> {
           <option value="operation">{{ t("logs.operation_logs") }}</option>
           <option value="login">{{ t("logs.login_logs") }}</option>
           <option value="notification">{{ t("logs.notifications") }}</option>
+          <option value="task">{{ t("logs.task_logs") }}</option>
           <option value="all">{{ t("logs.all_logs") }}</option>
         </select>
       </div>

@@ -13,4 +13,8 @@ org_id: string | null, subnet_ids: Array<string> | null,
  * 双层 Option：字段缺失不修改、JSON null 清空（即不设上限）、值设置新值；
  * 设置新值时房内设备功耗之和不得超过该值
  */
-total_power_watts: number | null | null, description: string | null, };
+total_power_watts: number | null | null, 
+/**
+ * 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+ */
+description: string | null | null, };

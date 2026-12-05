@@ -6,6 +6,11 @@
  */
 export type SsoCallbackPostBody = { 
 /**
- * 启用 2FA 的外部账户回调重试时携带的 TOTP 动态码
+ * 首因素成功后签发的短期一次性 challenge。
+ * 携带时不再消费 OIDC state/code，而是直接进入第二因素校验。
+ */
+challenge: string | null, 
+/**
+ * 启用 2FA 的外部账户回调重试时携带的 TOTP 或邮箱第二因素码
  */
 totp_code: string | null, };

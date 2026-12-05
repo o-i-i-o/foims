@@ -11,6 +11,7 @@ import type { EmailLoginRequest } from "../types/api/generated/EmailLoginRequest
 import type { InitStatus } from "../types/api/generated/InitStatus";
 import type { LdapLoginRequest } from "../types/api/generated/LdapLoginRequest";
 import type { TwoFactorLoginRequest } from "../types/api/generated/TwoFactorLoginRequest";
+import type { SendTwoFactorCodeRequest } from "../types/api/generated/SendTwoFactorCodeRequest";
 import type { User } from "../types/api/generated/User";
 import type { UserLogin } from "../types/api/generated/UserLogin";
 
@@ -32,6 +33,8 @@ export interface LoginPayload {
   requires_two_factor?: boolean;
   user: User;
   username?: string;
+  /** 首因素成功后的短期一次性第二因素挑战 */
+  challenge?: string | null;
 }
 
 /** 已启用的登录方式（GET /api/auth/methods，后端 json! 动态构造） */
@@ -97,6 +100,28 @@ export function retryLdapWithTwoFactor(payload: LdapTwoFactorBody): Promise<ApiR
 /** 本地账号动态码校验（登录第二阶段提交） */
 export function loginWithTwoFactor(payload: TwoFactorLoginRequest): Promise<ApiResult<LoginPayload>> {
   return apiPost<LoginPayload, TwoFactorLoginRequest>("/api/auth/login/two-factor", payload);
+}
+
+/**
+ * SSO 第二因素：后端成功/失败均以重定向结束，不能按 JSON ApiResult 解析。
+ * 返回最终 URL，由登录页跳转到主应用或展示 sso_error。
+ */
+export async function completeSsoTwoFactor(challenge: string, totpCode: string): Promise<string> {
+  const response = await fetch("/api/auth/sso/callback", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ challenge, totp_code: totpCode })
+  });
+  if (!response.ok) {
+    throw new Error(`SSO two-factor request failed: ${response.status}`);
+  }
+  return response.url;
+}
+
+/** 首因素 challenge 下发送邮箱第二因素验证码 */
+export function sendTwoFactorCode(payload: SendTwoFactorCodeRequest): Promise<ApiResult<unknown>> {
+  return apiPost("/api/auth/login/send-2fa-code", payload);
 }
 
 /** 图形验证码（点击图片刷新） */

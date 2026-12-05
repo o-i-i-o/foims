@@ -4,4 +4,8 @@ export type CabinetPositionUpdate = { name: string | null,
 /**
  * 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值
  */
-cabinet_id: string | null | null, start_u: number | null, end_u: number | null, description: string | null, };
+cabinet_id: string | null | null, start_u: number | null, end_u: number | null, 
+/**
+ * 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+ */
+description: string | null | null, };

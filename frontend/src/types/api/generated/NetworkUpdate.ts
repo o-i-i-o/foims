@@ -2,10 +2,19 @@
 
 export type NetworkUpdate = { name: string | null, network_region_id: string | null, 
 /**
- * 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值
+ * 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值；
+ * 新值在格式校验前 trim。
  */
 ipv4_cidr: string | null | null, ipv6_cidr: string | null | null, 
 /**
  * 双层 Option：null 清空网关
  */
-ipv4_gateway: string | null | null, ipv6_gateway: string | null | null, ipv4_dns: Array<string> | null, ipv6_dns: Array<string> | null, description: string | null, };
+ipv4_gateway: string | null | null, ipv6_gateway: string | null | null, 
+/**
+ * 双层 Option：缺省保留原 DNS 列表、null 置 NULL、数组（含空数组）整体替换。
+ */
+ipv4_dns: Array<string> | null | null, ipv6_dns: Array<string> | null | null, 
+/**
+ * 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+ */
+description: string | null | null, };

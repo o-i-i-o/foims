@@ -5,7 +5,19 @@ export type DeviceUpdate = { name: string | null,
 /**
  * 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值
  */
-hostname: string | null | null, device_type: string | null, brand: string | null, model: string | null, serial_number: string | null, workstation_id: string | null | null, position_id: string | null | null, room_id: string | null, seller: string | null, 
+hostname: string | null | null, device_type: string | null, 
+/**
+ * 双层 Option：缺省保留、null 清空；空串沿用原语义作为新值写入
+ */
+brand: string | null | null, model: string | null | null, serial_number: string | null | null, workstation_id: string | null | null, position_id: string | null | null, room_id: string | null, 
+/**
+ * 双层 Option：缺省保留、null 清空；空串沿用原语义作为新值写入
+ */
+seller: string | null | null, 
+/**
+ * 双层 Option：null 解除模板关联；保存为模板后由响应回读真实新模板 id
+ */
+template_id: string | null | null, 
 /**
  * SNMP 版本白名单：v1/v2c/v3（DB CHECK chk_devices_snmp_version）
  */
