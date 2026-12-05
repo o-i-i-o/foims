@@ -226,9 +226,9 @@ pub(crate) fn metric_of(name: &str) -> Option<&'static str> {
 }
 
 /// 从 system_configs 读取阈值配置：未配置返回默认（禁用）；存量 JSON 损坏时
-/// 记错误日志并按禁用处理（告警失效但不阻塞上报入库主流程）；JSON 缺窗口
-/// 字段按 serde 默认补齐，不会退化成「不抑制抖动」。
-pub(crate) async fn load_thresholds(pool: &sqlx::PgPool) -> AlertThresholds {
+/// 记错误日志并按禁用处理；数据库查询错误返回 Err，不得伪装成“未配置”并
+/// 缓存为禁用。JSON 缺窗口字段按 serde 默认补齐。
+pub(crate) async fn load_thresholds(pool: &sqlx::PgPool) -> Result<AlertThresholds, sqlx::Error> {
     let row = sqlx::query_scalar::<_, String>(
         "SELECT value FROM system_configs WHERE config_type = $1 AND key = $2",
     )
@@ -238,17 +238,14 @@ pub(crate) async fn load_thresholds(pool: &sqlx::PgPool) -> AlertThresholds {
     .await;
     match row {
         Ok(Some(value)) => match serde_json::from_str(&value) {
-            Ok(t) => t,
+            Ok(t) => Ok(t),
             Err(e) => {
                 foims_common::log_error!("log.agent.alert_thresholds_parse_failed", error = e);
-                AlertThresholds::default()
+                Ok(AlertThresholds::default())
             }
         },
-        Ok(None) => AlertThresholds::default(),
-        Err(e) => {
-            foims_common::log_error!("log.agent.alert_thresholds_query_failed", error = e);
-            AlertThresholds::default()
-        }
+        Ok(None) => Ok(AlertThresholds::default()),
+        Err(e) => Err(e),
     }
 }
 
@@ -267,7 +264,9 @@ pub async fn get_alert_thresholds<S: ConfigProvider>(
     State(state): State<Arc<S>>,
     _user: AdminOrSecAdminUser,
 ) -> Result<Response, AppError> {
-    let thresholds = load_thresholds(&state.pool()?.get_conn()).await;
+    let thresholds = load_thresholds(&state.pool()?.get_conn())
+        .await
+        .map_err(|e| AppError::Database(msg("server.db.operation_failed").with("error", e)))?;
     Ok(foims_common::ok_json(
         thresholds,
         "server.agent.alert_thresholds_retrieved",

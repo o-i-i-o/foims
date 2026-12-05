@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use foims_scheduler::{SchedulerError, SchedulerResult, TaskContext, TaskExecutor};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use foims_common::config::SharedConfig;
@@ -146,6 +147,32 @@ impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
                         .with("error", format!("{name} 越界: {e}")),
                 )
             })?;
+            if granularity == 5 {
+                // 清理前将受影响小时标为源不完整，避免后续 dirty 重滚用剩余
+                // 子集覆盖 1h 汇总；只更新确有将被删除源桶的 1h 行。
+                sqlx::query(
+                    r"UPDATE host_metrics_history r
+                       SET metrics = jsonb_set(
+                           jsonb_set(r.metrics, '{_complete}', 'false'::jsonb, true),
+                           '{_dirty}', 'false'::jsonb, true)
+                      WHERE r.granularity = 60
+                        AND EXISTS (
+                            SELECT 1 FROM host_metrics_history s
+                             WHERE s.agent_id = r.agent_id AND s.granularity = 5
+                               AND to_timestamp(floor(extract(epoch FROM s.collected_at) / 3600) * 3600)
+                                   = r.collected_at
+                               AND s.collected_at < NOW() - make_interval(days => $1)
+                        )",
+                )
+                .bind(days)
+                .execute(&ctx.pool)
+                .await
+                .map_err(|e| {
+                    SchedulerError::Execution(
+                        msg("server.task.agent_history_cleanup_failed").with("error", e),
+                    )
+                })?;
+            }
             let result = sqlx::query(
                 r"DELETE FROM host_metrics_history
                    WHERE granularity = $1
@@ -274,8 +301,9 @@ impl TaskExecutor for AgentIpmiPollTaskExecutor {
 
 /// 1h 桶滚降任务执行器：把已完结小时的 granularity=5 行按 (agent_id, 小时)
 /// 内存合并为 granularity=60 行（avg 按样本数 cnt 加权、min/max 取极值、last
-/// 取末桶、cnt 累加），每小时第 10 分运行补断点漏滚；1h 行内嵌 `_src_max_id`
-/// （滚降时源行最大 id），源层数据后到时据此重滚。
+/// 取末桶、cnt 累加）。1h 行 JSONB 内嵌 `_src_buckets`（已纳入的源桶时间）、
+/// `_complete`（源桶是否仍齐全）与 `_dirty`（是否有新源桶需要重滚），不再
+/// 使用会被清理删除的 `max(id)` 判断完整性。
 pub struct AgentMetricsRollupTaskExecutor;
 
 #[async_trait]
@@ -290,32 +318,22 @@ impl TaskExecutor for AgentMetricsRollupTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        // 选待滚降小时——无 1h 桶行，或已有行落后于本小时 5min 数据
-        //（_src_max_id 记录滚降时源行最大 id，小于当前最大 id 即迟到桶已到，
-        // 需重滚）。小时窗已结束且留足 5min 桶落库滞留（10min）余量。
+        // 新源桶写入时由聚合器标记对应小时 dirty；这里只选缺失或 dirty 的
+        // 1h 行。_complete=false 的小时在再次收到源桶后会重新置 dirty，
+        // 重滚函数会在源集合不完整时拒绝用子集覆盖。
         let pending = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
-            r"SELECT DISTINCT agent_id,
-                      to_timestamp(floor(extract(epoch FROM collected_at) / 3600) * 3600) AS hour_bucket
-               FROM host_metrics_history h1
-               WHERE granularity = 5
-                 AND to_timestamp(floor(extract(epoch FROM collected_at) / 3600) * 3600)
+            r"SELECT DISTINCT h.agent_id,
+                      to_timestamp(floor(extract(epoch FROM h.collected_at) / 3600) * 3600)
+                          AS hour_bucket
+               FROM host_metrics_history h
+               LEFT JOIN host_metrics_history r
+                 ON r.agent_id = h.agent_id AND r.granularity = 60
+                AND r.collected_at =
+                    to_timestamp(floor(extract(epoch FROM h.collected_at) / 3600) * 3600)
+               WHERE h.granularity = 5
+                 AND to_timestamp(floor(extract(epoch FROM h.collected_at) / 3600) * 3600)
                      + INTERVAL '1 hour' <= NOW() - INTERVAL '15 minutes'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM host_metrics_history h2
-                     WHERE h2.agent_id = h1.agent_id
-                       AND h2.granularity = 60
-                       AND h2.collected_at =
-                           to_timestamp(floor(extract(epoch FROM h1.collected_at) / 3600) * 3600)
-                       AND (h2.metrics ->> '_src_max_id')::bigint =
-                           (SELECT max(h3.id) FROM host_metrics_history h3
-                            WHERE h3.agent_id = h1.agent_id
-                              AND h3.granularity = 5
-                              AND h3.collected_at >=
-                                  to_timestamp(floor(extract(epoch FROM h1.collected_at) / 3600) * 3600)
-                              AND h3.collected_at <
-                                  to_timestamp(floor(extract(epoch FROM h1.collected_at) / 3600) * 3600)
-                                      + INTERVAL '1 hour')
-                 )
+                 AND (r.id IS NULL OR COALESCE((r.metrics ->> '_dirty')::boolean, TRUE))
                ORDER BY hour_bucket
                LIMIT $1",
         )
@@ -323,53 +341,115 @@ impl TaskExecutor for AgentMetricsRollupTaskExecutor {
         .fetch_all(&ctx.pool)
         .await
         .map_err(|e| {
-            SchedulerError::Execution(msg("server.task.agent_metrics_rollup_failed").with("error", e))
+            SchedulerError::Execution(
+                msg("server.task.agent_metrics_rollup_failed").with("error", e),
+            )
         })?;
 
-        let pending_count = pending.len();
+        let mut rolled_up = 0usize;
         for &(agent_id, hour) in &pending {
-            let hour_end = hour + chrono::Duration::hours(1);
-            let rows: Vec<(i64, Value)> = sqlx::query_as(
-                r"SELECT id, metrics FROM host_metrics_history
-                   WHERE agent_id = $1 AND granularity = 5
-                     AND collected_at >= $2 AND collected_at < $3
-                   ORDER BY collected_at",
-            )
-            .bind(agent_id)
-            .bind(hour)
-            .bind(hour_end)
-            .fetch_all(&ctx.pool)
-            .await
-            .map_err(|e| {
+            rollup_hour(&ctx.pool, agent_id, hour).await.map_err(|e| {
                 SchedulerError::Execution(
                     msg("server.task.agent_metrics_rollup_failed").with("error", e),
                 )
             })?;
-            let metrics = rollup_metrics(&rows);
-            sqlx::query(
-                r"INSERT INTO host_metrics_history (agent_id, granularity, collected_at, metrics)
-                  VALUES ($1, 60, $2, $3)
-                  ON CONFLICT (agent_id, granularity, collected_at)
-                  DO UPDATE SET metrics = EXCLUDED.metrics",
-            )
-            .bind(agent_id)
-            .bind(hour)
-            .bind(&metrics)
-            .execute(&ctx.pool)
-            .await
-            .map_err(|e| {
-                SchedulerError::Execution(
-                    msg("server.task.agent_metrics_rollup_failed").with("error", e),
-                )
-            })?;
+            rolled_up += 1;
         }
 
-        log_debug!(
-            "log.task.agent_metrics_rollup_completed",
-            count = pending_count
-        );
-        Ok(msg("server.task.agent_metrics_rollup_completed").with("count", pending_count))
+        log_debug!("log.task.agent_metrics_rollup_completed", count = rolled_up);
+        Ok(msg("server.task.agent_metrics_rollup_completed").with("count", rolled_up))
     }
+}
+
+/// 重滚单个小时。锁内读取 1h 元数据与当前全部源桶：
+/// - 没有历史 1h 行：首次滚降，现有源集合视为完整；
+/// - 已有记录且全部仍存在：只允许源时间集合新增，合并后写完整标记；
+/// - 已记录源桶被清理：不再用剩余子集覆盖，写 `_complete=false` 并保留原值。
+async fn rollup_hour(
+    pool: &PgPool,
+    agent_id: Uuid,
+    hour: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("metrics-rollup:{agent_id}:{}", hour.timestamp()))
+        .execute(&mut *tx)
+        .await?;
+
+    let previous: Option<Value> = sqlx::query_scalar::<_, Value>(
+        "SELECT metrics FROM host_metrics_history
+         WHERE agent_id = $1 AND granularity = 60 AND collected_at = $2
+         FOR UPDATE",
+    )
+    .bind(agent_id)
+    .bind(hour)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let hour_end = hour + chrono::Duration::hours(1);
+    let rows: Vec<(DateTime<Utc>, Value)> = sqlx::query_as(
+        r"SELECT collected_at, metrics FROM host_metrics_history
+           WHERE agent_id = $1 AND granularity = 5
+             AND collected_at >= $2 AND collected_at < $3
+           ORDER BY collected_at",
+    )
+    .bind(agent_id)
+    .bind(hour)
+    .bind(hour_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    let current: BTreeMap<i64, Value> = rows
+        .into_iter()
+        .map(|(at, metrics)| (at.timestamp(), metrics))
+        .collect();
+
+    if !recorded_sources_complete(previous.as_ref(), &current) {
+        sqlx::query(
+            "UPDATE host_metrics_history
+             SET metrics = jsonb_set(
+                 jsonb_set(metrics, '{_complete}', 'false'::jsonb, true),
+                 '{_dirty}', 'false'::jsonb, true)
+             WHERE agent_id = $1 AND granularity = 60 AND collected_at = $2",
+        )
+        .bind(agent_id)
+        .bind(hour)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    let rows: Vec<(i64, Value)> = current
+        .iter()
+        .map(|(ts, metrics)| (*ts, metrics.clone()))
+        .collect();
+    let metrics = rollup_metrics(&rows);
+    sqlx::query(
+        r"INSERT INTO host_metrics_history (agent_id, granularity, collected_at, metrics)
+          VALUES ($1, 60, $2, $3)
+          ON CONFLICT (agent_id, granularity, collected_at)
+          DO UPDATE SET metrics = EXCLUDED.metrics",
+    )
+    .bind(agent_id)
+    .bind(hour)
+    .bind(&metrics)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// 判断已有 1h 行记录的源桶是否全部仍在。无历史行（首次滚降）返回 true；
+/// 旧版 `_src_max_id` 行没有完整清单，返回 false，避免清理后用子集覆盖。
+fn recorded_sources_complete(previous: Option<&Value>, current: &BTreeMap<i64, Value>) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    let Some(recorded) = previous.get("_src_buckets").and_then(Value::as_array) else {
+        return false;
+    };
+    recorded
+        .iter()
+        .all(|ts| ts.as_i64().is_some_and(|ts| current.contains_key(&ts)))
 }
 
 /// 5min 桶指标展开（聚合层行内 JSONB 单键）。
@@ -413,14 +493,14 @@ impl RollupAcc {
     }
 }
 
-/// 5min 桶行 (id, metrics) 合并为 1h 桶 metrics：按键加权均值/极值/末值/计数
-/// 重组（纯函数，便于单测），并内嵌 `_src_max_id`（源行最大 id，滚降任务据此
-/// 判断 1h 桶是否落后于补聚合/迟到的 5min 数据）；结构不合法的键跳过。
+/// 5min 桶行 (collected_at epoch 秒, metrics) 合并为 1h 桶 metrics：按键加权
+/// 均值/极值/末值/计数重组（纯函数，便于单测），并内嵌源桶时间数组、完整
+/// 标记与待重滚标记；结构不合法的指标键跳过，但源桶时间仍纳入完整性记录。
 fn rollup_metrics(rows: &[(i64, Value)]) -> Value {
     let mut accs: BTreeMap<String, RollupAcc> = BTreeMap::new();
-    let mut src_max_id = 0i64;
-    for (row_id, row) in rows {
-        src_max_id = src_max_id.max(*row_id);
+    let mut src_buckets = Vec::with_capacity(rows.len());
+    for (bucket_ts, row) in rows {
+        src_buckets.push(json!(bucket_ts));
         let Some(obj) = row.as_object() else {
             continue;
         };
@@ -431,7 +511,7 @@ fn rollup_metrics(rows: &[(i64, Value)]) -> Value {
             accs.entry(key.clone()).or_default().push(&sample);
         }
     }
-    let mut out = serde_json::Map::with_capacity(accs.len() + 1);
+    let mut out = serde_json::Map::with_capacity(accs.len() + 3);
     for (key, acc) in &accs {
         if acc.cnt == 0 {
             continue;
@@ -450,7 +530,9 @@ fn rollup_metrics(rows: &[(i64, Value)]) -> Value {
             }),
         );
     }
-    out.insert("_src_max_id".to_string(), json!(src_max_id));
+    out.insert("_src_buckets".to_string(), json!(src_buckets));
+    out.insert("_complete".to_string(), json!(true));
+    out.insert("_dirty".to_string(), json!(false));
     Value::Object(out)
 }
 
@@ -495,8 +577,10 @@ mod tests {
         assert_eq!(cpu["cnt"], json!(10));
         // 仅首桶存在的键原样合并
         assert_eq!(out["temp"]["cnt"], json!(4));
-        // 内嵌源行最大 id，供滚降新鲜度判断
-        assert_eq!(out["_src_max_id"], json!(12));
+        // 内嵌源桶时间，供清理后的完整性核对
+        assert_eq!(out["_src_buckets"], json!([11, 12]));
+        assert_eq!(out["_complete"], json!(true));
+        assert_eq!(out["_dirty"], json!(false));
     }
 
     #[test]
@@ -511,8 +595,29 @@ mod tests {
         )];
         let out = rollup_metrics(&rows);
         let obj = out.as_object().unwrap();
-        assert_eq!(obj.len(), 2);
+        assert_eq!(obj.len(), 4);
         assert!(obj.contains_key("cpu"));
-        assert_eq!(out["_src_max_id"], json!(7));
+        assert_eq!(out["_src_buckets"], json!([7]));
+    }
+
+    #[test]
+    fn 源清单完整才允许重滚_清理后子集拒绝覆盖() {
+        let mut current = BTreeMap::new();
+        current.insert(0, json!({}));
+        current.insert(300, json!({}));
+        let previous = json!({"_src_buckets": [0, 300], "_complete": true});
+        assert!(recorded_sources_complete(Some(&previous), &current));
+
+        // 新增晚到桶不影响完整性，滚降可合并新集合。
+        current.insert(600, json!({}));
+        assert!(recorded_sources_complete(Some(&previous), &current));
+
+        current.remove(&300);
+        assert!(!recorded_sources_complete(Some(&previous), &current));
+        // 旧版只有 max(id)，没有可核对清单，不能拿剩余子集覆盖。
+        let legacy = json!({"_src_max_id": 300});
+        assert!(!recorded_sources_complete(Some(&legacy), &current));
+        // 首次滚降没有 1h 前行，按当前源集合建立清单。
+        assert!(recorded_sources_complete(None, &current));
     }
 }

@@ -36,6 +36,8 @@ pub const RENEW_PATH: &str = "/agent/v1/renew";
 /// 批量上报请求体上限（9 MiB）：agent 单批 8 MiB 之上留余量；
 /// 上报路径实际生效上限为 max_report_bytes 与该值取大者
 const BATCH_BODY_LIMIT_BYTES: usize = 9 * 1024 * 1024;
+/// 续期只含一张 PEM 证书，使用独立固定上限，不随上报 payload 配置缩小。
+const RENEW_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// h3 请求流类型（h3 0.0.x API 变动以本别名隔离）
 type AgentStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -401,7 +403,7 @@ async fn handle_request(
     let body_limit = if path == REPORT_PATH {
         ctx.max_report_bytes().max(BATCH_BODY_LIMIT_BYTES)
     } else {
-        ctx.max_report_bytes()
+        RENEW_BODY_LIMIT_BYTES
     };
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = stream
@@ -421,7 +423,7 @@ async fn handle_request(
     }
 
     let (status, payload) = if path == RENEW_PATH {
-        let (status, Json(payload)) = renew::handle_renew(ctx, &body, peer_leaf_der).await;
+        let (status, Json(payload)) = renew::handle_renew(&body, peer_leaf_der).await;
         (status, payload)
     } else {
         let (status, payload) = ingest::ingest(ctx, request.headers(), &body, peer_ip).await;

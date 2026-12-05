@@ -28,19 +28,11 @@ impl AlertRuntime {
         if ids.is_empty() {
             return Ok(());
         }
-        let joined = ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        sqlx::query(
-            "UPDATE notifications SET content = $2 \
-             WHERE id::text = ANY(string_to_array($1, ','))",
-        )
-        .bind(&joined)
-        .bind(content)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("UPDATE notifications SET content = $2 WHERE id = ANY($1::uuid[])")
+            .bind(ids)
+            .bind(content)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -96,31 +88,40 @@ impl AlertRuntime {
         Ok(())
     }
 
-    /// 周期刷盘：写回 dirty 或尚未落库的 episode（计数变化不逐次写库）。
+    /// 周期刷盘：逐 episode 持同一把评估锁，写库成功后只清除仍与库内快照
+    /// 相同的 dirty 标记，避免 await 期间的新计数被旧快照清掉。
     pub async fn flush_dirty(&self) {
-        let targets: Vec<Episode> = self
+        let targets: Vec<EpisodeKey> = self
             .episodes
             .iter()
             .filter(|entry| entry.value().dirty || !entry.value().persisted)
-            .map(|entry| entry.value().clone())
+            .map(|entry| *entry.key())
             .collect();
-        for mut episode in targets {
+        for key in targets {
+            let lock = self.episode_lock(key);
+            let _guard = lock.lock().await;
+            let Some(mut episode) = self.episodes.get(&key).map(|entry| entry.clone()) else {
+                continue;
+            };
             if let Err(e) = self.upsert(&episode).await {
                 foims_common::log_error!("log.agent.episode_persist_failed", error = e);
                 continue;
             }
             episode.dirty = false;
             episode.persisted = true;
-            self.episodes
-                .insert((episode.host_id, episode.metric), episode);
+            self.episodes.insert(key, episode);
         }
     }
 
     /// 兜底扫描：用 monitored_hosts 快照列评估一轮（复位停止上报的主机告警），
     /// 清理主机已不在 active 集合的 episode，回收过期 resolved，最后刷盘。
     pub async fn sweep_once(&self) {
-        let Some(policy) = self.policy().await else {
-            return;
+        let policy = match self.policy().await {
+            Ok(policy) => policy,
+            Err(e) => {
+                foims_common::log_error!("log.agent.alert_policy_query_failed", error = e);
+                return;
+            }
         };
         let hosts = match self.load_hosts().await {
             Ok(hosts) => hosts,
@@ -178,12 +179,16 @@ impl AlertRuntime {
             .filter(|entry| !active.contains(&entry.key().0))
             .map(|entry| *entry.key())
             .collect();
-        for (host_id, metric) in stale {
-            self.episodes.remove(&(host_id, metric));
-            if let Err(e) = self.delete_row(host_id, metric).await {
+        for key in stale {
+            let lock = self.episode_lock(key);
+            let _guard = lock.lock().await;
+            self.episodes.remove(&key);
+            if let Err(e) = self.delete_row(key.0, key.1).await {
                 foims_common::log_error!("log.agent.episode_delete_failed", error = e);
             }
         }
+        // 只回收已无任何持有者/等待者的弱锁；活跃锁的 strong_count > 0。
+        self.episode_locks.retain(|_, lock| lock.strong_count() > 0);
     }
 
     /// 回收过期 resolved：内存与库同步（超期条目按已清理对待，

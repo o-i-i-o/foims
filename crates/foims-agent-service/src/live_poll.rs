@@ -55,6 +55,9 @@ use crate::snmp_poll::{
 
 /// 设备清单重载周期：新增/删除/凭据变更最迟在此时长内生效。
 const DEVICE_RELOAD_SECS: u64 = 60;
+/// 最后成功快照的最长保留时间：不可达时仍展示旧值，但删除主机/长期离线
+/// 留下的内存条目不会永久驻留；消费方仍应先检查 collected_at 新鲜度。
+pub(crate) const LIVE_SNAPSHOT_TTL_SECS: i64 = 86_400;
 
 /// 单设备实时快照（设备身份 + 采集结果）。
 #[derive(Debug, Clone)]
@@ -107,6 +110,16 @@ impl LiveRegistry {
 
     pub fn remove(&self, device_id: Uuid) {
         if self.devices.remove(&device_id).is_some() {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 清理采集时刻早于 cutoff 的条目；有删除时推进一次写代数。
+    pub fn retain_fresh(&self, cutoff: DateTime<Utc>) {
+        let before = self.devices.len();
+        self.devices
+            .retain(|_, snapshot| snapshot.snapshot.collected_at >= cutoff);
+        if self.devices.len() != before {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -642,6 +655,16 @@ impl IpmiLiveRegistry {
         }
     }
 
+    /// 清理采集时刻早于 cutoff 的条目；有删除时推进一次写代数。
+    pub fn retain_fresh(&self, cutoff: DateTime<Utc>) {
+        let before = self.devices.len();
+        self.devices
+            .retain(|_, snapshot| snapshot.snapshot.collected_at >= cutoff);
+        if self.devices.len() != before {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.devices.len()
     }
@@ -1032,6 +1055,16 @@ impl AgentLiveRegistry {
 
     pub fn remove(&self, machine_id: &str) {
         if self.hosts.remove(machine_id).is_some() {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 清理采集时刻早于 cutoff 的条目；有删除时推进一次写代数。
+    pub fn retain_fresh(&self, cutoff: DateTime<Utc>) {
+        let before = self.hosts.len();
+        self.hosts
+            .retain(|_, host| host.snapshot.collected_at >= cutoff);
+        if self.hosts.len() != before {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
     }

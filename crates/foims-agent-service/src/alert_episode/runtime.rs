@@ -1,10 +1,11 @@
 //! `AlertRuntime` 定义、策略缓存与单次评估主流程。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use foims_notify::notification_rows_for_recipients;
 use sqlx::PgPool;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -34,6 +35,8 @@ pub struct AlertRuntime {
     pub(super) pool: PgPool,
     /// 已评估的 episode（含 Pending/Resolved，规模受告警数约束）
     pub(super) episodes: DashMap<EpisodeKey, Episode>,
+    /// 每 host+metric 一把异步锁，串行化评估中的 await 副作用与周期刷盘。
+    pub(super) episode_locks: DashMap<EpisodeKey, Weak<tokio::sync::Mutex<()>>>,
     policy: RwLock<Option<CachedPolicy>>,
     /// 配置保存后置位：下一轮评估强制重载阈值与收件人
     policy_stale: AtomicBool,
@@ -50,6 +53,7 @@ impl AlertRuntime {
         Self {
             pool,
             episodes: DashMap::new(),
+            episode_locks: DashMap::new(),
             policy: RwLock::new(None),
             policy_stale: AtomicBool::new(true),
             live_covers_snmp,
@@ -94,9 +98,9 @@ impl AlertRuntime {
         }
     }
 
-    /// 取评估策略：缓存有效期内直接复用；阈值或收件人查询失败返回 None
-    /// （收件人查不到就不评估，避免发出无人可见的通知后把告警记成已通知）。
-    pub(super) async fn policy(&self) -> Option<CachedPolicy> {
+    /// 取评估策略：缓存有效期内直接复用；阈值或收件人查询失败返回 Err，
+    /// 调用方跳过本轮且不写失败缓存，下一次评估立即重试。
+    pub(super) async fn policy(&self) -> Result<CachedPolicy, sqlx::Error> {
         let stale = self.policy_stale.load(Ordering::Relaxed);
         {
             let cached = self.policy.read().await;
@@ -104,17 +108,11 @@ impl AlertRuntime {
                 && !stale
                 && (Utc::now() - policy.loaded_at).num_seconds() < POLICY_TTL_SECS
             {
-                return Some(policy.clone());
+                return Ok(policy.clone());
             }
         }
-        let thresholds = alerts::load_thresholds(&self.pool).await;
-        let recipients = match alerts::admin_recipient_ids(&self.pool).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                foims_common::log_error!("log.agent.alert_recipients_query_failed", error = e);
-                return None;
-            }
-        };
+        let thresholds = alerts::load_thresholds(&self.pool).await?;
+        let recipients = alerts::admin_recipient_ids(&self.pool).await?;
         let policy = CachedPolicy {
             thresholds,
             recipients,
@@ -122,18 +120,35 @@ impl AlertRuntime {
         };
         *self.policy.write().await = Some(policy.clone());
         self.policy_stale.store(false, Ordering::Relaxed);
-        Some(policy)
+        Ok(policy)
     }
 
-    /// 单台主机一轮评估（实时与上报路径入口）。
+    /// 单台主机一轮评估（实时与上报路径入口）。DB 错误记录后跳过本轮，
+    /// 不向上影响指标采集与上报响应。
     pub async fn evaluate_host(&self, host: &HostRef, values: MetricValues) {
-        let Some(policy) = self.policy().await else {
-            return;
+        let policy = match self.policy().await {
+            Ok(policy) => policy,
+            Err(e) => {
+                foims_common::log_error!("log.agent.alert_policy_query_failed", error = e);
+                return;
+            }
         };
         if !policy.thresholds.enabled {
             return;
         }
         self.evaluate_with_policy(host, values, &policy).await;
+    }
+
+    /// 获取单个 episode 的串行锁。锁表只保存 Weak：调用方和等待者持有 Arc，
+    /// 无引用后可由清理流程回收，避免删除主机后锁键永久增长。
+    pub(super) fn episode_lock(&self, key: EpisodeKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut entry = self.episode_locks.entry(key).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
     }
 
     pub(super) async fn evaluate_with_policy(
@@ -169,20 +184,24 @@ impl AlertRuntime {
         policy: &CachedPolicy,
     ) {
         let key = (ev.host.id, ev.metric);
+        // 锁必须覆盖状态推进、通知 await 与最终回插；否则并发评估会用旧克隆
+        // 覆盖计数和通知 ID，并重复触发 open/renotify。
+        let lock = self.episode_lock(key);
+        let _guard = lock.lock().await;
         // 常见路径快进：没有进行中的 episode 且本次未超标，不建条目也不写库
         let exceeding = ev.value.is_some_and(|v| v > f64::from(ev.threshold));
         if !exceeding && !self.episodes.contains_key(&key) {
             return;
         }
 
-        let (mut episode, effects) = match self.episodes.get_mut(&key) {
-            Some(mut existing) => {
+        let (mut episode, effects) = match self.episodes.get(&key) {
+            Some(existing) => {
                 let mut episode = existing.clone();
                 let effects = episode.step(ev.value, ev.threshold, windows, ev.now);
                 if episode.is_placeholder() {
+                    self.episodes.remove(&key);
                     return;
                 }
-                *existing = episode.clone();
                 (episode, effects)
             }
             None => {
@@ -191,7 +210,6 @@ impl AlertRuntime {
                 if episode.is_placeholder() {
                     return;
                 }
-                self.episodes.insert(key, episode.clone());
                 (episode, effects)
             }
         };
@@ -206,6 +224,8 @@ impl AlertRuntime {
             return;
         }
         if effects.is_none() {
+            // step 可能只增加了 dirty 计数而无需立即落库/通知，仍须回插。
+            self.episodes.insert(key, episode);
             return;
         }
         self.apply_effects(&mut episode, effects, ev, &policy.recipients)
@@ -280,7 +300,7 @@ impl AlertRuntime {
         }
     }
 
-    /// 向全部管理员各写一条站内通知，返回新行 ID（静默窗口内就地刷新按 ID 更新）。
+    /// 批量写入全部管理员的站内通知，返回新行 ID（静默窗口内就地刷新按 ID 更新）。
     async fn notify(
         &self,
         host: &HostRef,
@@ -289,19 +309,44 @@ impl AlertRuntime {
         email: Option<EmailAlert<'_>>,
         recipients: &[Uuid],
     ) -> Result<Vec<Uuid>, sqlx::Error> {
-        let mut ids = Vec::with_capacity(recipients.len());
-        for recipient in recipients {
-            ids.push(
-                foims_notify::create_notification(
-                    &self.pool,
-                    NOTIFICATION_TITLE_KEY,
-                    content,
-                    NOTIFICATION_TYPE,
-                    Some(recipient),
-                )
-                .await?,
+        let rows = notification_rows_for_recipients(
+            NOTIFICATION_TITLE_KEY,
+            content,
+            NOTIFICATION_TYPE,
+            recipients,
+        );
+        let ids = if rows.is_empty() {
+            Vec::new()
+        } else {
+            let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "INSERT INTO notifications \
+                 (id, user_id, title, content, notification_type, read, created_at) ",
             );
-        }
+            let created_at = Utc::now();
+            builder.push_values(&rows, |mut row, notification| {
+                row.push_bind(Uuid::new_v4())
+                    .push_bind(notification.3)
+                    .push_bind(&notification.0)
+                    .push_bind(&notification.1)
+                    .push_bind(&notification.2)
+                    .push_bind(false)
+                    .push_bind(created_at);
+            });
+            builder.push(" RETURNING id, user_id");
+            let inserted = builder
+                .build_query_as::<(Uuid, Uuid)>()
+                .fetch_all(&self.pool)
+                .await?;
+            // RETURNING 不保证顺序，按 user_id 与本轮收件人对齐，避免丢失 ID。
+            let mut ids_by_user = inserted
+                .into_iter()
+                .map(|(id, user_id)| (user_id, id))
+                .collect::<std::collections::HashMap<_, _>>();
+            recipients
+                .iter()
+                .map(|user_id| ids_by_user.remove(user_id).ok_or(sqlx::Error::RowNotFound))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         foims_common::log_info!(
             "log.agent.episode_notified",
             hostname = host.hostname.as_str(),

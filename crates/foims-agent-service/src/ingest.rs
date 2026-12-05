@@ -444,8 +444,13 @@ pub async fn ingest(
     if status == "disabled" {
         return error_json(StatusCode::FORBIDDEN, "Agent 已被禁用，禁止上报");
     }
-    // 逐帧喂入降采样聚合器（5min 桶趋势层，纯内存无 IO）：秒级入库已退役，
-    // 趋势存储统一经聚合器落库，本入口不再逐帧写 host_metrics_history
+    if let Err(e) = tx.commit().await {
+        foims_common::log_error!("log.agent.ingest_db_error", error = e);
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "入库失败：事务提交出错");
+    }
+
+    // 事务提交成功后才喂入聚合器：新主机回滚时不会留下指向不存在 host 的桶，
+    // 也不会把未确认入库的帧计入趋势。
     for (report, collected_at, _) in &valid {
         let mem = mem_usage_pct(report.memory.total, report.memory.used);
         let disk = disk_usage_pct(&report.disks);
@@ -460,10 +465,6 @@ pub async fn ingest(
             "tx_bps": sum_net_bps(&report.nets, |n| n.tx_bps),
         });
         ctx.metrics.ingest(agent_id, *collected_at, &snapshot);
-    }
-    if let Err(e) = tx.commit().await {
-        foims_common::log_error!("log.agent.ingest_db_error", error = e);
-        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "入库失败：事务提交出错");
     }
 
     // 实时快照（不落库）：入库成功即覆盖内存注册表，SSE 下一节拍推送前端；

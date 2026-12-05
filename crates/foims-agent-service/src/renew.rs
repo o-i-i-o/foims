@@ -15,7 +15,6 @@ use foims_common::x509::cert_remaining;
 use serde_json::{Value, json};
 
 use crate::cert;
-use crate::report_server::ReportContext;
 
 /// 续期门槛：请求证书剩余寿命低于该天数才允许换发（约 90 天窗口）
 pub const RENEW_REMAINING_DAYS_THRESHOLD: i64 = 90;
@@ -37,11 +36,7 @@ fn pem_cert_der(cert_pem: &str) -> Result<Vec<u8>, String> {
 
 /// 处理一次续期请求：校验请求体证书与 mTLS 连接证书一致、剩余寿命低于
 /// 阈值后重签 client 证书并替换磁盘物料，返回新证书/私钥 PEM。
-pub async fn handle_renew(
-    _ctx: &ReportContext,
-    body: &[u8],
-    peer_leaf_der: Option<&[u8]>,
-) -> RenewResult {
+pub async fn handle_renew(body: &[u8], peer_leaf_der: Option<&[u8]>) -> RenewResult {
     let request: CertRenewRequest = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(e) => return error_json(StatusCode::BAD_REQUEST, format!("请求体解析失败: {e}")),
@@ -120,68 +115,30 @@ mod tests {
 
     #[tokio::test]
     async fn 请求体与连接证书不一致_应403() {
-        let ctx = test_context();
         // 结构合法但 DER 与对端占位证书不同的 PEM（AQIDBA== → [1,2,3,4]）
         let request = CertRenewRequest {
             client_cert_pem: "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n"
                 .to_string(),
         };
         let body = serde_json::to_vec(&request).unwrap_or_default();
-        let (status, _) = handle_renew(&ctx, &body, Some(&dummy_der(1))).await;
+        let (status, _) = handle_renew(&body, Some(&dummy_der(1))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "证书不一致应拒绝续期");
     }
 
     #[tokio::test]
     async fn 连接未携带证书_应403() {
-        let ctx = test_context();
         let request = CertRenewRequest {
             client_cert_pem: "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n"
                 .to_string(),
         };
         let body = serde_json::to_vec(&request).unwrap_or_default();
-        let (status, _) = handle_renew(&ctx, &body, None).await;
+        let (status, _) = handle_renew(&body, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn 非法请求体_应400() {
-        let ctx = test_context();
-        let (status, _) = handle_renew(&ctx, b"not json", Some(&dummy_der(1))).await;
+        let (status, _) = handle_renew(b"not json", Some(&dummy_der(1))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    /// 空上下文（renew 处理不读池/配置/告警运行时，仅占位满足签名）；
-    /// Config 以最小合法 JSON 反序列化（未列字段均带 serde default）
-    fn test_context() -> ReportContext {
-        let config: foims_common::Config = serde_json::from_value(serde_json::json!({
-            "database": {
-                "host": "127.0.0.1",
-                "port": 5432,
-                "database": "none",
-                "username": "none",
-                "password": "none"
-            },
-            "server": { "host": "127.0.0.1", "public_url": "http://127.0.0.1" },
-            "jwt": {
-                "secret": "0123456789abcdef0123456789abcdef",
-                "access_token_expiry": "15m",
-                "refresh_token_expiry": "7d"
-            },
-            "init": { "enabled": false }
-        }))
-        .unwrap_or_else(|e| panic!("最小配置反序列化失败: {e}"));
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
-            .unwrap_or_else(|e| panic!("构造懒连接池失败: {e}"));
-        ReportContext {
-            alerts: std::sync::Arc::new(crate::alert_episode::AlertRuntime::new(
-                pool.clone(),
-                false,
-                false,
-            )),
-            pool,
-            config: std::sync::Arc::new(foims_common::config::ArcSwap::from_pointee(config)),
-            agent_live: std::sync::Arc::new(crate::live_poll::AgentLiveRegistry::new()),
-            metrics: std::sync::Arc::new(crate::metrics_aggregator::MetricsAggregator::new()),
-        }
     }
 }

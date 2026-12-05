@@ -29,7 +29,7 @@ use crate::agents_api::rfc3339;
 use crate::live_interest::{InterestLease, InterestScope, LiveInterest};
 use crate::live_poll::{
     AgentLiveDeviceSnapshot, AgentLiveRegistry, IpmiLiveDeviceSnapshot, IpmiLiveRegistry,
-    LiveDeviceSnapshot, LiveRegistry,
+    LIVE_SNAPSHOT_TTL_SECS, LiveDeviceSnapshot, LiveRegistry,
 };
 
 /// SSE 推送节拍：注册表有更新时按该节拍检查。
@@ -310,6 +310,10 @@ pub async fn list_live<S: LiveProvider>(
     let live = state.live_registry();
     let ipmi = state.ipmi_live_registry();
     let agent = state.agent_live_registry();
+    let cutoff = Utc::now() - chrono::Duration::seconds(LIVE_SNAPSHOT_TTL_SECS);
+    live.retain_fresh(cutoff);
+    ipmi.retain_fresh(cutoff);
+    agent.retain_fresh(cutoff);
     let rows = summary_rows(&live, &ipmi, &agent, None);
     Ok(foims_common::ok_json(
         rows,
@@ -406,6 +410,10 @@ pub async fn live_stream<S: LiveProvider>(
             // 真正断连时由流对象 Drop 立即注销，TTL 只是兜底
             stream_state.lease.touch();
             let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+            let cutoff = Utc::now() - chrono::Duration::seconds(LIVE_SNAPSHOT_TTL_SECS);
+            registry.retain_fresh(cutoff);
+            ipmi_registry.retain_fresh(cutoff);
+            agent_registry.retain_fresh(cutoff);
             let revision = registry.revision();
             let ipmi_revision = ipmi_registry.revision();
             let agent_revision = agent_registry.revision();

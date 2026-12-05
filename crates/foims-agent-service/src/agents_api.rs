@@ -78,23 +78,6 @@ fn normalize_patch_status(status: Option<&str>) -> Result<Option<String>, String
     }
 }
 
-/// 曲线点均匀抽样：超过 max_points 时按步长抽取，首尾点恒保留
-/// （纯函数，单测覆盖）。
-fn sample_series(points: Vec<Value>, max_points: usize) -> Vec<Value> {
-    let len = points.len();
-    if len <= max_points || max_points < 2 {
-        return points;
-    }
-    // 步长向上取整：⌈(len-1)/(max-1)⌉，保证抽取点数 ≤ max 且覆盖到末点
-    let step = (len - 1).div_ceil(max_points - 1);
-    let mut sampled: Vec<Value> = points.iter().step_by(step).cloned().collect();
-    let last = points[len - 1].clone();
-    if sampled.last().map(|v| v == &last) != Some(true) {
-        sampled.push(last);
-    }
-    sampled
-}
-
 /// Timestamp → RFC 3339 字符串（秒精度，Z 后缀）。
 pub(crate) fn rfc3339(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -384,7 +367,10 @@ pub async fn get_agent_detail<S: ConfigProvider>(
 }
 
 /// 取 `source='snmp'` 主机行对应的设备 id；Agent 主机或未关联设备返回 None。
-async fn load_host_device_id(pool: &sqlx::PgPool, host_id: Uuid) -> Result<Option<Uuid>, AppError> {
+pub async fn load_host_device_id(
+    pool: &sqlx::PgPool,
+    host_id: Uuid,
+) -> Result<Option<Uuid>, AppError> {
     let row =
         sqlx::query("SELECT device_id FROM monitored_hosts WHERE id = $1 AND source = 'snmp'")
             .bind(host_id)
@@ -557,7 +543,7 @@ pub async fn get_agent_history<S: ConfigProvider>(
         .push_bind(since)
         .push(") sampled WHERE n <= ")
         .push(HISTORY_MAX_POINTS)
-        .push(" OR ceil(rn * ")
+        .push(" OR rn = n OR ceil(rn * ")
         .push(HISTORY_MAX_POINTS)
         .push(".0 / n) <> ceil((rn - 1) * ")
         .push(HISTORY_MAX_POINTS)
@@ -600,7 +586,7 @@ pub async fn get_agent_history<S: ConfigProvider>(
         })
         .collect();
     Ok(foims_common::ok_json(
-        json!({ "items": sample_series(points, HISTORY_MAX_POINTS) }),
+        json!({ "items": points }),
         msg("server.agent.history_retrieved"),
     ))
 }
@@ -724,39 +710,5 @@ mod tests {
         for bad in ["offline", "revoked", "pending", "unknown", "Active"] {
             assert!(normalize_patch_status(Some(bad)).is_err(), "{bad} 应被拒绝");
         }
-    }
-
-    #[test]
-    fn 历史抽样_不超上限原样返回() {
-        let mk = |i: usize| json!({ "t": i, "cpu": i });
-        let points: Vec<Value> = (0..HISTORY_MAX_POINTS).map(mk).collect();
-        let sampled = sample_series(points.clone(), HISTORY_MAX_POINTS);
-        assert_eq!(sampled, points, "不超上限应原样返回");
-
-        assert_eq!(
-            sample_series(Vec::new(), HISTORY_MAX_POINTS),
-            Vec::<Value>::new()
-        );
-        assert_eq!(sample_series(vec![mk(0)], HISTORY_MAX_POINTS).len(), 1);
-    }
-
-    #[test]
-    fn 历史抽样_超上限均匀抽取且首尾保留() {
-        let points: Vec<Value> = (0..1000).map(|i| json!({ "t": i, "cpu": i })).collect();
-        let sampled = sample_series(points, HISTORY_MAX_POINTS);
-        assert!(sampled.len() <= HISTORY_MAX_POINTS, "抽样点数不得超过上限");
-        assert_eq!(sampled[0]["t"], 0, "首点恒保留");
-        assert_eq!(sampled[sampled.len() - 1]["t"], 999, "末点恒保留");
-        // 均匀性：除补齐的末点外，相邻抽样点原始索引差恒为步长
-        let step = 999usize.div_ceil(HISTORY_MAX_POINTS - 1);
-        let regular = &sampled[..sampled.len() - 1];
-        for pair in regular.windows(2) {
-            let a = pair[0]["t"].as_u64().unwrap_or(0) as usize;
-            let b = pair[1]["t"].as_u64().unwrap_or(0) as usize;
-            assert_eq!(b - a, step, "相邻点应按步长均匀分布");
-        }
-        // 补齐的末点与前一采样点间距小于步长（因末点恒保留）
-        let tail_gap = 999 - regular[regular.len() - 1]["t"].as_u64().unwrap_or(0) as usize;
-        assert!(tail_gap < step, "末点补齐间距应小于步长: {tail_gap}");
     }
 }
