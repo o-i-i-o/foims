@@ -7,18 +7,24 @@ use foims_common::msg;
 // `foims_init::utils::url_encode_component` 调用路径稳定
 pub use foims_common::db::url_encode_component;
 
-/// 构造 PostgreSQL 连接串：用户名/密码/库名统一 URL 编码，
-/// 含 @ : / 等字符时裸拼会导致误报（I-8）；host 保持原样以支持
-/// IPv6 字面量（[::1] 形式，与既有各探测端点口径一致）
+/// 构造 PostgreSQL 连接串：复用 common 的唯一实现，
+/// 统一处理 URL 编码与裸 IPv6 字面量的方括号。
 pub fn build_pg_url(config: &crate::types::DatabaseConfig, database: &str) -> String {
-    format!(
-        "postgres://{}:{}@{}:{}/{}",
-        url_encode_component(&config.username),
-        url_encode_component(&config.password),
-        config.host,
-        config.port,
-        url_encode_component(database)
-    )
+    let common_config = foims_common::config::DatabaseConfig {
+        host: config.host.clone(),
+        port: config.port,
+        database: config.database.clone(),
+        username: config.username.clone(),
+        password: config.password.clone(),
+        max_connections: config.max_connections,
+        min_connections: config.min_connections,
+        acquire_timeout_secs: config.acquire_timeout_secs,
+        idle_timeout_secs: config.idle_timeout_secs,
+        max_lifetime_secs: config.max_lifetime_secs,
+        query_timeout_secs: config.query_timeout_secs,
+        health_check_interval_secs: config.health_check_interval_secs,
+    };
+    foims_common::db::build_postgres_url(&common_config, database)
 }
 
 /// pgpass 临时文件：复用 foims-common 的唯一定义
@@ -86,7 +92,10 @@ mod tests {
 
         let content =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 pgpass 失败: {e}"));
-        assert_eq!(content, format!("dbhost:5432:foims:{username}:p@ss:w0rd\n"));
+        assert_eq!(
+            content,
+            format!("dbhost:5432:foims:{username}:p@ss\\:w0rd\n")
+        );
 
         #[cfg(unix)]
         {

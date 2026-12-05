@@ -82,15 +82,17 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    // 物理连线去重兜底：同一设备对 + 端口组合唯一（NULL 端口视为相等），
-    // 填补手动创建路径 check-then-insert 的并发窗口
+    // 物理连线去重兜底：设备与端口作为整体换向，反向提交视为同一连接。
+    // 端口表达式必须随设备大小端交换，不能只排序设备 ID。
     sqlx::query(
         r"CREATE UNIQUE INDEX IF NOT EXISTS uq_topology_connections_physical
            ON topology_connections (
              LEAST(source_device_id, target_device_id),
              GREATEST(source_device_id, target_device_id),
-             source_device_port_id,
-             target_device_port_id
+             CASE WHEN source_device_id <= target_device_id
+                  THEN source_device_port_id ELSE target_device_port_id END,
+             CASE WHEN source_device_id <= target_device_id
+                  THEN target_device_port_id ELSE source_device_port_id END
            )
            NULLS NOT DISTINCT
            WHERE connection_type = 'physical'",

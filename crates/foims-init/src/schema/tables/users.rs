@@ -4,7 +4,7 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r"CREATE TABLE IF NOT EXISTS users (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-            username VARCHAR(50) UNIQUE NOT NULL,
+            username VARCHAR(50) NOT NULL,
             password_hash VARCHAR(255) NOT NULL,
             email VARCHAR(100) UNIQUE NOT NULL,
             phone VARCHAR(20),
@@ -29,6 +29,16 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    // 用户名大小写不敏感唯一。新库直接创建；存量混合大小写由升级脚本清洗。
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username ON users(lower(username))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_email ON users(lower(email))")
+        .execute(pool)
+        .await?;
 
     // 等保密码策略：历史密码哈希（改密时校验不得重复使用）
     sqlx::query(

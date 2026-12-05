@@ -20,8 +20,8 @@ pub use context::InitContext;
 pub use error::InitError;
 
 pub use types::{
-    BCRYPT_COST, CreateDatabaseRequest, CreateDatabaseResponse, DatabaseConfig,
-    DatabaseSetupRequest, InitRequest, VERIFICATION_CODE_EXPIRY_SECS, VerificationCode,
+    CreateDatabaseRequest, CreateDatabaseResponse, DatabaseConfig, DatabaseSetupRequest,
+    InitRequest, VERIFICATION_CODE_EXPIRY_SECS, VerificationCode,
 };
 
 pub use verification::{get_verification_code, verify_code};
@@ -35,9 +35,7 @@ pub use check::{
 
 pub use connection::ensure_database_and_schema;
 
-pub use operations::{
-    CreateOutcome, backup_database, create_database, drop_all_tables, drop_database,
-};
+pub use operations::{backup_database, create_database, drop_all_tables, drop_database};
 
 pub use schema::create_tables;
 
@@ -45,6 +43,3 @@ pub use handlers::{
     check_db_status, check_init_status, check_pgsql, clear_database, create_database_api,
     import_database_from_file, init_db, init_system, restart_program, test_db_connection,
 };
-
-/// 统一 API 响应结构（由 foims-common 提供，保持原有路径兼容）。
-pub use foims_common::ApiResponse;

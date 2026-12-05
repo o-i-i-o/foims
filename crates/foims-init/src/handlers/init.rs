@@ -8,15 +8,17 @@ use foims_common::msg;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::check::check_required_tables_exist;
+use super::acquire_database_operation_lock;
+use crate::check::{check_required_tables_exist, validate_table_columns};
 use crate::config::update_config_enabled;
 use crate::connection::ensure_database_and_schema;
 use crate::context::InitContext;
-use crate::error::{InitError, ok_json};
+use crate::error::InitError;
 use crate::schema::create_tables;
 use crate::types::InitRequest;
 use crate::utils::hash_password;
 use crate::verification::verify_code;
+use foims_common::ok_json;
 
 /// 初始化建户专用 advisory lock key（"FOIMS" 魔数 + 序号 1）
 const INIT_ADMIN_LOCK_KEY: i64 = 0x464F_494D_5300_0001;
@@ -26,8 +28,12 @@ const INIT_ADMIN_LOCK_KEY: i64 = 0x464F_494D_5300_0001;
 /// 建户与回写配置失败 500；成功即翻转 init 开关并武装一次性重启许可）。
 pub async fn init_system(
     State(ctx): State<Arc<InitContext>>,
-    Json(req): Json<InitRequest>,
+    Json(mut req): Json<InitRequest>,
 ) -> Result<Response, InitError> {
+    // 与用户创建路径一致：先规范化再校验，避免首尾空格影响长度/邮箱判断，
+    // 也保证写入值与后续 lower(username)/lower(email) 登录口径一致。
+    req.username = req.username.trim().to_lowercase();
+    req.email = req.email.trim().to_lowercase();
     req.validate()?;
 
     if !ctx.init_enabled() {
@@ -37,6 +43,9 @@ pub async fn init_system(
     if let Err(e) = verify_code(&req.verification) {
         return Err(InitError::Validation(e));
     }
+
+    // 建表/结构校验与后续建户均在同一破坏性操作临界区内完成。
+    let _database_operation_guard = acquire_database_operation_lock().await;
 
     let pool = match ensure_database_and_schema(&ctx.db_config()).await {
         Ok(p) => p,
@@ -51,6 +60,12 @@ pub async fn init_system(
         return Err(InitError::Internal(
             msg("server.init.db.create_tables_failed").with("error", e),
         ));
+    }
+
+    // CREATE TABLE IF NOT EXISTS 不会给旧表补列：即使表、视图和索引齐全，
+    // 也必须逐列核对；缺列时返回具体表/列消息，而不是继续创建管理员。
+    if let Err(e) = validate_table_columns(&pool).await {
+        return Err(InitError::Validation(e));
     }
 
     let password_hash = hash_password(&req.password).await?;
@@ -103,14 +118,16 @@ pub async fn init_system(
         return Err(InitError::Validation(msg("server.init.db.has_user_data")));
     }
 
+    let username = req.username.clone();
+    let email = req.email.clone();
     if let Err(e) = sqlx::query(
         r"INSERT INTO users (id, username, password_hash, email, role, enabled)
                VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(user_id)
-    .bind(&req.username)
+    .bind(&username)
     .bind(&password_hash)
-    .bind(&req.email)
+    .bind(&email)
     .bind(&req.role)
     .bind(true)
     .execute(&mut *tx)
@@ -153,6 +170,9 @@ pub async fn init_db(State(ctx): State<Arc<InitContext>>) -> Result<Response, In
         return Err(InitError::Forbidden(msg("server.init.disabled")));
     }
 
+    // 此端点不消费验证码；获取锁后才允许连接并执行幂等补建。
+    let _database_operation_guard = acquire_database_operation_lock().await;
+
     let pool = match ensure_database_and_schema(&ctx.db_config()).await {
         Ok(p) => p,
         Err(e) => {
@@ -171,6 +191,11 @@ pub async fn init_db(State(ctx): State<Arc<InitContext>>) -> Result<Response, In
             ));
         }
         foims_common::log_info!("log.init.db.schema_created");
+    }
+
+    // 幂等补建只负责缺失对象；旧表缺列时由只读校验给出明确错误。
+    if let Err(e) = validate_table_columns(&pool).await {
+        return Err(InitError::Validation(e));
     }
 
     Ok(ok_json((), "server.init.db.completed"))

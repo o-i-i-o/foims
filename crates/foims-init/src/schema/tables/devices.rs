@@ -63,6 +63,14 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
 
+    // 一位一机：position_id 非空时全局唯一。存量重复由升级流程先检测/清洗。
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_position_id \
+         ON devices(position_id) WHERE position_id IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
+
     // 同房间设备名唯一：兜底 create/update 与导入路径的并发判重窗口
     //（预检为普通 SELECT，无该索引时并发双写可落两行同名设备）
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_room_name ON devices(room_id, name)")

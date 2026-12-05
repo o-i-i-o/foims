@@ -9,15 +9,17 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use super::acquire_database_operation_lock;
 use crate::check::{check_has_data, validate_table_columns};
 use crate::connection::ensure_database_and_schema;
 use crate::context::InitContext;
-use crate::error::{InitError, ok_json};
+use crate::error::InitError;
 use crate::operations::{backup_database, create_database, drop_all_tables, drop_database};
 use crate::schema::create_tables;
 use crate::types::{CreateDatabaseRequest, CreateDatabaseResponse};
 use crate::utils::PgPassFile;
 use crate::verification::verify_code;
+use foims_common::ok_json;
 
 /// 备份并删除现有数据库（有数据时先备份），为重建做准备。
 ///
@@ -121,6 +123,12 @@ async fn recreate_database_with_tables(ctx: &InitContext) -> Result<PgPool, Init
         ));
     }
 
+    // 全新建库也必须核对当前代码要求的列、列宽和非空契约，避免 DDL
+    // 漏同步时把残缺结构当作创建成功。
+    if let Err(e) = validate_table_columns(&pool).await {
+        return Err(InitError::Validation(e));
+    }
+
     Ok(pool)
 }
 
@@ -138,6 +146,10 @@ pub async fn create_database_api(
     if let Err(e) = verify_code(&req.verification) {
         return Err(InitError::Validation(e));
     }
+
+    // 验证码消费后再等待锁：等待期间不持有验证码相关资源；守卫绑定到
+    // 函数作用域，覆盖备份、删建库、建表及结构校验，helper 不得提前释放。
+    let _database_operation_guard = acquire_database_operation_lock().await;
 
     let backup_file = backup_and_drop_for_rebuild(&ctx).await?;
 
@@ -260,6 +272,10 @@ pub async fn import_database_from_file(
         return Err(InitError::Validation(e));
     }
 
+    // 从备份、删库到 psql 导入和导入后校验结束全程互斥；临时文件由
+    // 独立守卫清理，数据库锁只在本处理函数返回时释放。
+    let _database_operation_guard = acquire_database_operation_lock().await;
+
     let backup_file = backup_and_drop_for_rebuild(&ctx).await?;
 
     let db_config = ctx.db_config();
@@ -359,6 +375,9 @@ pub async fn clear_database(
     if let Err(e) = verify_code(verification_code) {
         return Err(InitError::Validation(e));
     }
+
+    // 备份与 DROP TABLE 期间阻止建库、导入和补表并发修改同一结构。
+    let _database_operation_guard = acquire_database_operation_lock().await;
 
     let db_config = ctx.db_config();
     let pool = match ensure_database_and_schema(&db_config).await {

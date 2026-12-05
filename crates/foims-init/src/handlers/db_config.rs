@@ -22,10 +22,11 @@ use validator::Validate;
 
 use crate::config::update_config_database;
 use crate::context::InitContext;
-use crate::error::{InitError, ok_json};
+use crate::error::InitError;
 use crate::operations::classify_pg_connect_error;
 use crate::types::{DatabaseConfig, DatabaseSetupRequest};
 use crate::utils::build_pg_url;
+use foims_common::ok_json;
 
 /// 以单连接探测指定库的可达性，失败时按分类返回 Validation 错误
 /// （分类 key 透传前端翻译；错误详情含连接串，只入日志不回传，I-7）

@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use foims_common::msg;
 use sqlx::PgPool;
 
-use crate::check::{check_has_data, check_required_tables_exist};
+use crate::check::{check_has_data, check_required_tables_exist, validate_table_columns};
 use crate::context::InitContext;
 use crate::error::InitError;
 
@@ -106,7 +106,17 @@ pub async fn check_db_status(State(ctx): State<Arc<InitContext>>) -> Result<Resp
         Err(_) => false,
     };
 
-    let required_tables_exist = check_required_tables_exist(&pool).await;
+    // 复用既有 required_tables_exist 表达“结构完整”，避免新增前端字段：
+    // 表/视图/必需索引缺失时检查为 false；它们齐全时再只读核对必需列、
+    // 列宽与非空契约，任一不符同样视为未完成。查询细节仅入服务端日志。
+    let mut required_tables_exist = check_required_tables_exist(&pool).await;
+    if required_tables_exist && let Err(error) = validate_table_columns(&pool).await {
+        foims_common::log_warn!(
+            "log.init.db.status_check_failed",
+            error = error.log_string()
+        );
+        required_tables_exist = false;
+    }
 
     // 查询失败向上传播：状态探测不应把数据库故障误报成"无数据"
     let has_data = if required_tables_exist {

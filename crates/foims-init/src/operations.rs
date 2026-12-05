@@ -123,14 +123,6 @@ pub fn classify_create_db_error(error: &sqlx::Error) -> CreateDbFailureKind {
     CreateDbFailureKind::Other
 }
 
-/// create_database 的结果：区分「本次新建」与「已存在跳过」，
-/// 供配置页向用户反馈不同文案
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateOutcome {
-    Created,
-    AlreadyExists,
-}
-
 /// 撤销数据库上默认授予 PUBLIC 的全部权限（CONNECT/TEMPORARY）。
 ///
 /// PostgreSQL 建库时默认把 CONNECT 授予 PUBLIC，任意角色都能连接（登录）
@@ -302,11 +294,11 @@ pub async fn drop_database(config: &DatabaseConfig) -> Result<(), AppMessage> {
 
 /// 创建目标数据库（不触碰实例上的其他数据库）。
 ///
-/// - 已存在时幂等跳过（`AlreadyExists`）；
+/// - 已存在时幂等跳过；
 /// - 连接 postgres 系统库失败按 [`classify_pg_connect_error`] 分类，
 ///   CREATE DATABASE 失败按 [`classify_create_db_error`] 分类，
 ///   配置页据此给出精确反馈。
-pub async fn create_database(config: &DatabaseConfig) -> Result<CreateOutcome, AppMessage> {
+pub async fn create_database(config: &DatabaseConfig) -> Result<(), AppMessage> {
     validate_identifier(&config.database)?;
 
     let postgres_pool = PgPool::connect(&build_pg_url(config, "postgres"))
@@ -332,7 +324,7 @@ pub async fn create_database(config: &DatabaseConfig) -> Result<CreateOutcome, A
             foims_common::log_warn!("log.init.db.revoke_public_failed", error = e);
         }
         postgres_pool.close().await;
-        return Ok(CreateOutcome::AlreadyExists);
+        return Ok(());
     }
 
     // 库名为已校验标识符，quote_ident 加固后经 QueryBuilder push 拼接
@@ -361,7 +353,7 @@ pub async fn create_database(config: &DatabaseConfig) -> Result<CreateOutcome, A
 
     postgres_pool.close().await;
     foims_common::log_info!("log.init.db.created", name = config.database);
-    Ok(CreateOutcome::Created)
+    Ok(())
 }
 
 pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {

@@ -76,6 +76,11 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         r"
         CREATE OR REPLACE FUNCTION check_position_overlap() RETURNS TRIGGER AS $$
         BEGIN
+            -- 锁父机柜行使同一机柜的并发 U 位检查串行化；
+            -- 普通 MVCC 快照无法看到另一未提交事务插入的重叠机位。
+            IF NEW.cabinet_id IS NOT NULL THEN
+                PERFORM id FROM cabinets WHERE id = NEW.cabinet_id FOR UPDATE;
+            END IF;
             IF EXISTS (
                 SELECT 1 FROM positions
                 WHERE cabinet_id = NEW.cabinet_id

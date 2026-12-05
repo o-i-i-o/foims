@@ -736,28 +736,61 @@ pub async fn check_required_tables_exist(pool: &sqlx::PgPool) -> bool {
         }
     }
 
-    // 必需索引缺失或非唯一（如按旧版 DDL 建的库）时同样视为结构不完整，
-    // 触发 init 路径的 create_tables 幂等补建；清单仅收唯一索引，
-    // 故连 pg_index.indisunique 一并校验
-    for (index, table) in get_required_indexes() {
-        // 索引名/表名为服务端常量清单值，经参数绑定传入
-        let Ok(exists) = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(\
-                SELECT 1 FROM pg_indexes i \
-                JOIN pg_index x ON x.indexrelid = to_regclass(format('public.%I', i.indexname)) \
-                WHERE i.schemaname = 'public' AND i.tablename = $1 \
-                  AND i.indexname = $2 AND x.indisunique)",
+    // 必需索引缺失，或唯一索引退化为普通索引（如按旧版 DDL 建的库）时，
+    // 同样视为结构不完整并触发 create_tables 幂等补建。普通索引只校验存在。
+    let definition_markers = get_required_index_definition_markers();
+    for (index, table, expected_unique) in get_required_indexes() {
+        // 索引名/表名为服务端常量清单值，经参数绑定传入。同时读取规范化
+        // 索引定义，供同名但表达式过期的索引做关键片段校验。
+        let actual_index = sqlx::query_as::<_, (bool, String)>(
+            "SELECT x.indisunique, pg_get_indexdef(x.indexrelid) FROM pg_indexes i \
+             JOIN pg_index x ON x.indexrelid = to_regclass(format('public.%I', i.indexname)) \
+             WHERE i.schemaname = 'public' AND i.tablename = $1 AND i.indexname = $2",
         )
         .bind(table)
         .bind(index)
-        .fetch_one(pool)
-        .await
-        else {
-            return false;
+        .fetch_optional(pool)
+        .await;
+
+        let (actual_unique, actual_definition) = match actual_index {
+            Ok(Some(actual_index)) => actual_index,
+            Ok(None) => {
+                tracing::warn!(table, index, "必需索引缺失，数据库结构校验未通过");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    table,
+                    index,
+                    %error,
+                    "必需索引状态查询失败，数据库结构校验未通过"
+                );
+                return false;
+            }
         };
 
-        if !exists {
+        if expected_unique && !actual_unique {
+            tracing::warn!(
+                table,
+                index,
+                expected_unique,
+                actual_unique,
+                "必需索引唯一性不符，数据库结构校验未通过"
+            );
             return false;
+        }
+
+        if let Some(markers) = definition_markers.get(index) {
+            let missing_markers = missing_index_definition_markers(&actual_definition, markers);
+            if !missing_markers.is_empty() {
+                tracing::warn!(
+                    table,
+                    index,
+                    ?missing_markers,
+                    "必需索引定义缺少关键表达式（可能为同名旧索引），数据库结构校验未通过；请执行 upgrade/1.0/audit-remediation.sql"
+                );
+                return false;
+            }
         }
     }
 
@@ -1000,57 +1033,576 @@ pub fn get_required_not_null_columns() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// 必需索引清单（与 `schema/tables/` 中创建的约束性索引一致）：
-/// `(索引名, 表名)`。仅列承载业务不变式（并发下仍需成立）的唯一索引。
+const TOPOLOGY_PHYSICAL_INDEX: &str = "uq_topology_connections_physical";
+
+/// 这些片段必须同时出现在物理拓扑唯一索引中：两个 CASE 分别固定
+/// 小端设备/大端设备对应的端口，谓词则限定 physical 连接。
+const TOPOLOGY_PHYSICAL_DEFINITION_MARKERS: &[&str] = &[
+    "CASE WHEN source_device_id <= target_device_id \
+     THEN source_device_port_id ELSE target_device_port_id END",
+    "CASE WHEN source_device_id <= target_device_id \
+     THEN target_device_port_id ELSE source_device_port_id END",
+    "WHERE connection_type = 'physical'",
+];
+
+/// 同名索引的表达式无法由 `indisunique` 区分时，用关键定义片段补充校验。
+/// 值只写表达式片段，不绑定完整索引 SQL 或 PostgreSQL 的输出格式。
 #[must_use]
-pub fn get_required_indexes() -> Vec<(&'static str, &'static str)> {
+fn get_required_index_definition_markers() -> HashMap<&'static str, &'static [&'static str]> {
+    let mut markers = HashMap::new();
+    markers.insert(
+        TOPOLOGY_PHYSICAL_INDEX,
+        TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
+    );
+    markers
+}
+
+/// 归一化 pg_get_indexdef 输出：忽略字符串字面量之外的空白、括号与
+/// 大小写，并移除 `::text`、`::character varying(20)` 等显示 cast。
+/// 字符串字面量内容保持原样，避免把 'PHYSICAL' 误认成 'physical'。
+#[must_use]
+fn normalize_index_definition(definition: &str) -> String {
+    fn skip_whitespace(chars: &[char], mut position: usize) -> usize {
+        while chars.get(position).is_some_and(|ch| ch.is_whitespace()) {
+            position += 1;
+        }
+        position
+    }
+
+    fn skip_cast(chars: &[char], mut position: usize) -> usize {
+        // 调用时 position 指向第一个 ':'，同时跳过 "::"。
+        position += 2;
+        position = skip_whitespace(chars, position);
+        let type_start = position;
+        while chars
+            .get(position)
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+        {
+            position += 1;
+        }
+        let type_name: String = chars[type_start..position].iter().collect();
+
+        // character varying 是双词类型名；其余类型如 text/uuid 可直接跳过。
+        if type_name.eq_ignore_ascii_case("character") {
+            let varying_start = skip_whitespace(chars, position);
+            let varying_end = varying_start + "varying".len();
+            let varying = chars
+                .get(varying_start..varying_end)
+                .map(|value| value.iter().collect::<String>());
+            if varying.is_some_and(|value| value.eq_ignore_ascii_case("varying"))
+                && chars
+                    .get(varying_end)
+                    .is_none_or(|ch| !ch.is_ascii_alphanumeric() && *ch != '_')
+            {
+                position = varying_end;
+            }
+        }
+
+        position = skip_whitespace(chars, position);
+        if chars.get(position) == Some(&'(') {
+            let mut depth = 0_usize;
+            while let Some(ch) = chars.get(position) {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        position += 1;
+                        if depth <= 1 {
+                            break;
+                        }
+                        depth -= 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+                position += 1;
+            }
+        }
+        position
+    }
+
+    let chars: Vec<char> = definition.chars().collect();
+    let mut normalized = String::with_capacity(definition.len());
+    let mut position = 0_usize;
+    let mut in_string_literal = false;
+
+    while let Some(ch) = chars.get(position).copied() {
+        if in_string_literal {
+            normalized.push(ch);
+            position += 1;
+            if ch == '\'' {
+                if chars.get(position) == Some(&'\'') {
+                    normalized.push('\'');
+                    position += 1;
+                } else {
+                    in_string_literal = false;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                normalized.push(ch);
+                in_string_literal = true;
+                position += 1;
+            }
+            ':' if chars.get(position + 1) == Some(&':') => {
+                position = skip_cast(&chars, position);
+            }
+            '(' | ')' => position += 1,
+            ch if ch.is_whitespace() => position += 1,
+            _ => {
+                normalized.push(ch.to_ascii_lowercase());
+                position += 1;
+            }
+        }
+    }
+
+    normalized
+}
+
+/// 返回实际索引定义中缺失的预期片段，供调用方记录具体原因。
+fn missing_index_definition_markers<'a>(
+    actual_definition: &str,
+    expected_markers: &[&'a str],
+) -> Vec<&'a str> {
+    let normalized_definition = normalize_index_definition(actual_definition);
+    expected_markers
+        .iter()
+        .copied()
+        .filter(|marker| !normalized_definition.contains(&normalize_index_definition(marker)))
+        .collect()
+}
+
+/// 必需索引清单：`(索引名, 表名, 是否要求 pg_index.indisunique)`。
+///
+/// 仅登记业务不变式依赖的唯一索引，以及滚降/清理依赖的关键普通索引。
+/// 唯一性标志必须逐项对应 `schema/tables/` 的真实 DDL；由 UNIQUE 约束
+/// 自动创建的同名索引同样为 `true`，普通 CREATE INDEX 必须为 `false`。
+#[must_use]
+pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
     vec![
         // 同一对设备之间只允许一条逻辑连接（链路聚合）：
         // 表达式部分索引，物理连线同设备对允许多条故不纳入
-        ("uq_topology_connections_logical", "topology_connections"),
+        (
+            "uq_topology_connections_logical",
+            "topology_connections",
+            true,
+        ),
         // 物理连线同一设备对 + 端口组合（含 NULL 端口）唯一：
         // 兜底手动创建路径的并发判重窗口（topology.rs 建表后补建）
-        ("uq_topology_connections_physical", "topology_connections"),
+        (
+            "uq_topology_connections_physical",
+            "topology_connections",
+            true,
+        ),
         // 同一对端点之间只允许一条跳接线路（cable_links.rs 建表后补建）
-        ("uq_cable_links_endpoint_pair", "cable_links"),
+        ("uq_cable_links_endpoint_pair", "cable_links", true),
         // 同一网段地址（v4/v6）全域唯一（network.rs 部分唯一索引）
-        ("uq_network_cidrs_ipv4", "network_cidrs"),
-        ("uq_network_cidrs_ipv6", "network_cidrs"),
+        ("uq_network_cidrs_ipv4", "network_cidrs", true),
+        ("uq_network_cidrs_ipv6", "network_cidrs", true),
         // 逻辑连线成员端口全域唯一：同一端口不得同时参与两条逻辑连线
         //（topology.rs 建表后补建）
         (
             "uq_topology_connection_member_port_global",
             "topology_connection_members",
+            true,
         ),
-        // IP 地址全域唯一（ips.rs 建表约束 UNIQUE(ip_address)）：
-        // 单条创建与批量导入的并发去重均依赖该唯一索引兜底
-        ("uq_interface_ips_ip_address", "interface_ips"),
+        // IP 地址全域唯一（ips.rs 建表 CONSTRAINT ... UNIQUE(ip_address)，
+        // PostgreSQL 自动创建同名唯一索引）：单条创建与批量导入的并发
+        // 去重均依赖该唯一索引兜底
+        ("uq_interface_ips_ip_address", "interface_ips", true),
         // 网口 MAC 归一后全域唯一（indexes.rs 表达式部分索引）：
         // 设备网卡同步/ARP 拉取/导入的 MAC 判重均依赖该唯一索引兜底
-        ("uq_device_interfaces_mac_key", "device_interfaces"),
+        ("uq_device_interfaces_mac_key", "device_interfaces", true),
         // 每设备至多一个实时采集端口（indexes.rs 部分唯一索引）：
         // 并发设置采集端口时回退到唯一索引兜底，避免多端口速率叠加
-        ("uq_device_interfaces_monitored", "device_interfaces"),
+        ("uq_device_interfaces_monitored", "device_interfaces", true),
         // 同房间设备名唯一（devices.rs 建表后补建）：
         // 兜底创建/更新/导入路径的并发判重窗口
-        ("uq_devices_room_name", "devices"),
+        ("uq_devices_room_name", "devices", true),
+        // 一位一机：非空 position_id 全局唯一
+        ("uq_devices_position_id", "devices", true),
+        ("uq_users_lower_username", "users", true),
+        ("uq_users_lower_email", "users", true),
+        ("idx_task_logs_start_time", "task_logs", false),
+        ("idx_task_logs_name_start_time", "task_logs", false),
+        (
+            "idx_snmp_arp_entries_device_time",
+            "snmp_arp_entries",
+            false,
+        ),
         // 同机重复安装判重：machine_id 仅对已回填行唯一（agents.rs 部分唯一索引）
-        ("idx_monitored_hosts_machine_id", "monitored_hosts"),
+        ("idx_monitored_hosts_machine_id", "monitored_hosts", true),
         // 一台设备每个来源至多一条采集记录（(device_id, source) 部分唯一索引）
-        ("idx_monitored_hosts_device_id", "monitored_hosts"),
+        ("idx_monitored_hosts_device_id", "monitored_hosts", true),
         // 指标历史 (agent_id, granularity, collected_at) 唯一：配合聚合器/滚降
         // 落库的 ON CONFLICT 幂等去重，防重复聚合写重；5min/1h 降采样桶层
-        // 互不冲突（agents.rs 建表时创建）
+        // 互不冲突（agents.rs 显式 CREATE UNIQUE INDEX）
         (
             "idx_host_metrics_history_agent_time",
             "host_metrics_history",
+            true,
         ),
-        // 指标历史 (granularity, collected_at) 复合：分层清理 DELETE、1h 滚降
-        // pending 扫描按「层 + 时间」过滤无 agent_id 前导列
-        //（agents.rs 建表时创建）
+        // 指标历史 (granularity, collected_at) 是普通复合索引：分层清理
+        // DELETE、1h 滚降 pending 扫描按「层 + 时间」过滤而无 agent_id
+        // 前导列，不要求唯一性（agents.rs CREATE INDEX）
         (
             "idx_host_metrics_history_granularity_time",
             "host_metrics_history",
+            false,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TOPOLOGY_PHYSICAL_DEFINITION_MARKERS, TOPOLOGY_PHYSICAL_INDEX, get_required_indexes,
+        missing_index_definition_markers,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct DdlIndex {
+        table: String,
+        unique: bool,
+    }
+
+    /// 提取 Rust 源码中的普通/raw 字符串，并跳过源码注释，避免注释里的
+    /// 示例 DDL 被误认为真实建表语句。仅供静态一致性测试使用。
+    fn push_rust_string_literals(source: &str, output: &mut String) {
+        let mut chars = source.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '/' if chars.peek() == Some(&'/') => {
+                    for comment_ch in chars.by_ref() {
+                        if comment_ch == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    let mut depth = 1_usize;
+                    while depth > 0 {
+                        match chars.next() {
+                            Some('/') if chars.peek() == Some(&'*') => {
+                                chars.next();
+                                depth += 1;
+                            }
+                            Some('*') if chars.peek() == Some(&'/') => {
+                                chars.next();
+                                depth -= 1;
+                            }
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
+                }
+                'r' => {
+                    let mut lookahead = chars.clone();
+                    let mut hashes = 0_usize;
+                    while lookahead.peek() == Some(&'#') {
+                        lookahead.next();
+                        hashes += 1;
+                    }
+
+                    if lookahead.peek() != Some(&'"') {
+                        continue;
+                    }
+
+                    for _ in 0..hashes {
+                        chars.next();
+                    }
+                    chars.next();
+                    loop {
+                        match chars.next() {
+                            Some('"') => {
+                                let mut terminator_matched = true;
+                                for _ in 0..hashes {
+                                    if chars.next() != Some('#') {
+                                        terminator_matched = false;
+                                        break;
+                                    }
+                                }
+                                if terminator_matched {
+                                    break;
+                                }
+                            }
+                            Some(content_ch) => output.push(content_ch),
+                            None => break,
+                        }
+                    }
+                    output.push('\n');
+                }
+                '"' => loop {
+                    match chars.next() {
+                        Some('\\') => {
+                            if let Some(escaped_ch) = chars.next() {
+                                output.push(escaped_ch);
+                            }
+                        }
+                        Some('"') => {
+                            output.push('\n');
+                            break;
+                        }
+                        Some(content_ch) => output.push(content_ch),
+                        None => break,
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn sql_tokens(sql: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+
+        for ch in sql.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                current.push(ch);
+            } else if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+
+        tokens
+    }
+
+    fn is_keyword(token: Option<&String>, keyword: &str) -> bool {
+        token.is_some_and(|value| value.eq_ignore_ascii_case(keyword))
+    }
+
+    /// 解析显式 CREATE [UNIQUE] INDEX 与命名 CONSTRAINT ... UNIQUE。
+    /// 同名索引在多处重复声明时保留全部定义，由断言核对所需定义存在。
+    fn collect_ddl_indexes(source: &str) -> BTreeMap<String, BTreeSet<DdlIndex>> {
+        let mut sql = String::new();
+        push_rust_string_literals(source, &mut sql);
+        let tokens = sql_tokens(&sql);
+        let mut indexes: BTreeMap<String, BTreeSet<DdlIndex>> = BTreeMap::new();
+        let mut current_table: Option<String> = None;
+        let mut position = 0_usize;
+
+        while position < tokens.len() {
+            if is_keyword(tokens.get(position), "CREATE") {
+                let mut next = position + 1;
+                let mut unique = false;
+                if is_keyword(tokens.get(next), "UNIQUE") {
+                    unique = true;
+                    next += 1;
+                }
+
+                if is_keyword(tokens.get(next), "TABLE") {
+                    next += 1;
+                    if is_keyword(tokens.get(next), "IF")
+                        && is_keyword(tokens.get(next + 1), "NOT")
+                        && is_keyword(tokens.get(next + 2), "EXISTS")
+                    {
+                        next += 3;
+                    }
+                    current_table = tokens.get(next).cloned();
+                } else if is_keyword(tokens.get(next), "INDEX") {
+                    next += 1;
+                    if is_keyword(tokens.get(next), "IF")
+                        && is_keyword(tokens.get(next + 1), "NOT")
+                        && is_keyword(tokens.get(next + 2), "EXISTS")
+                    {
+                        next += 3;
+                    }
+
+                    if let (Some(name), true, Some(table)) = (
+                        tokens.get(next),
+                        is_keyword(tokens.get(next + 1), "ON"),
+                        tokens.get(next + 2),
+                    ) {
+                        indexes.entry(name.clone()).or_default().insert(DdlIndex {
+                            table: table.clone(),
+                            unique,
+                        });
+                    }
+                }
+            } else if is_keyword(tokens.get(position), "CONSTRAINT")
+                && is_keyword(tokens.get(position + 2), "UNIQUE")
+                && let (Some(name), Some(table)) =
+                    (tokens.get(position + 1), current_table.as_ref())
+            {
+                indexes.entry(name.clone()).or_default().insert(DdlIndex {
+                    table: table.clone(),
+                    unique: true,
+                });
+            }
+
+            position += 1;
+        }
+
+        indexes
+    }
+
+    fn load_schema_ddl_indexes() -> BTreeMap<String, BTreeSet<DdlIndex>> {
+        let tables_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema/tables");
+        let entries = fs::read_dir(&tables_dir)
+            .unwrap_or_else(|error| panic!("读取建表源码目录失败 {tables_dir:?}: {error}"));
+        let mut all_indexes = BTreeMap::new();
+
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|error| panic!("读取建表源码目录项失败: {error}"));
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("读取建表源码 {path:?} 失败: {error}"));
+            for (name, definitions) in collect_ddl_indexes(&source) {
+                all_indexes
+                    .entry(name)
+                    .or_insert_with(BTreeSet::new)
+                    .extend(definitions);
+            }
+        }
+
+        all_indexes
+    }
+
+    #[test]
+    fn 必需索引表名与唯一性标志和ddl一致() {
+        let ddl_indexes = load_schema_ddl_indexes();
+        let mut unique_names = BTreeSet::new();
+
+        for (name, table, expected_unique) in get_required_indexes() {
+            assert!(unique_names.insert(name), "必需索引清单重复: {name}");
+            let definitions = ddl_indexes
+                .get(name)
+                .unwrap_or_else(|| panic!("schema/tables 中找不到必需索引定义: {name}"));
+            let expected = DdlIndex {
+                table: table.to_owned(),
+                unique: expected_unique,
+            };
+            assert!(
+                definitions.contains(&expected),
+                "索引 {name} 的清单定义 {expected:?} 与 DDL 不一致，实际: {definitions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 指标历史索引唯一性回归() {
+        let indexes = get_required_indexes();
+        let agent_time = indexes
+            .iter()
+            .find(|(name, _, _)| *name == "idx_host_metrics_history_agent_time");
+        let granularity_time = indexes
+            .iter()
+            .find(|(name, _, _)| *name == "idx_host_metrics_history_granularity_time");
+
+        assert_eq!(
+            agent_time,
+            Some(&(
+                "idx_host_metrics_history_agent_time",
+                "host_metrics_history",
+                true
+            ))
+        );
+        assert_eq!(
+            granularity_time,
+            Some(&(
+                "idx_host_metrics_history_granularity_time",
+                "host_metrics_history",
+                false
+            ))
+        );
+    }
+
+    const CURRENT_PHYSICAL_INDEX_DEF: &str = "CREATE UNIQUE INDEX uq_topology_connections_physical \
+         ON public.topology_connections USING btree (LEAST(source_device_id, target_device_id), \
+         GREATEST(source_device_id, target_device_id), \
+         (CASE WHEN (source_device_id <= target_device_id) THEN source_device_port_id \
+         ELSE target_device_port_id END), \
+         (CASE WHEN (source_device_id <= target_device_id) THEN target_device_port_id \
+         ELSE source_device_port_id END)) NULLS NOT DISTINCT \
+         WHERE ((connection_type)::text = 'physical'::text)";
+
+    #[test]
+    fn 物理索引规范化定义接受当前表达式() {
+        let missing = missing_index_definition_markers(
+            CURRENT_PHYSICAL_INDEX_DEF,
+            TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
+        );
+        assert!(missing.is_empty(), "误报缺失片段: {missing:?}");
+
+        let varchar_definition = CURRENT_PHYSICAL_INDEX_DEF.replace(
+            "((connection_type)::text = 'physical'::text)",
+            "((connection_type)::character varying(20) = 'physical'::character varying)",
+        );
+        assert!(
+            missing_index_definition_markers(
+                &varchar_definition,
+                TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn 同名唯一旧物理索引缺少两个交换端口表达式() {
+        let old_definition = "CREATE UNIQUE INDEX uq_topology_connections_physical \
+             ON public.topology_connections USING btree (LEAST(source_device_id, target_device_id), \
+             GREATEST(source_device_id, target_device_id), source_device_port_id, target_device_port_id) \
+             NULLS NOT DISTINCT WHERE ((connection_type)::text = 'physical'::text)";
+
+        let missing =
+            missing_index_definition_markers(old_definition, TOPOLOGY_PHYSICAL_DEFINITION_MARKERS);
+        assert_eq!(missing.len(), 2, "应报告两个缺失的 CASE 片段: {missing:?}");
+        assert_eq!(missing[0], TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[0]);
+        assert_eq!(missing[1], TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[1]);
+    }
+
+    #[test]
+    fn 物理索引谓词缺失或类型不符均不能通过() {
+        let without_predicate = CURRENT_PHYSICAL_INDEX_DEF.split(" WHERE ").next();
+        let Some(without_predicate) = without_predicate else {
+            panic!("测试索引定义应包含 WHERE");
+        };
+        let missing = missing_index_definition_markers(
+            without_predicate,
+            TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
+        );
+        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[2]]);
+
+        let wrong_predicate = CURRENT_PHYSICAL_INDEX_DEF.replace("'physical'", "'logical'");
+        let missing = missing_index_definition_markers(
+            &wrong_predicate,
+            TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
+        );
+        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[2]]);
+    }
+
+    #[test]
+    fn 物理索引关键片段与当前建表ddl一致() {
+        let topology_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema/tables/topology.rs");
+        let source = fs::read_to_string(&topology_path)
+            .unwrap_or_else(|error| panic!("读取 {topology_path:?} 失败: {error}"));
+        let mut sql = String::new();
+        push_rust_string_literals(&source, &mut sql);
+        let index_start = sql
+            .find(TOPOLOGY_PHYSICAL_INDEX)
+            .unwrap_or_else(|| panic!("topology.rs 缺少 {TOPOLOGY_PHYSICAL_INDEX}"));
+        let index_ddl = &sql[index_start..];
+        let index_ddl = index_ddl.split(';').next().unwrap_or(index_ddl);
+
+        assert!(
+            missing_index_definition_markers(index_ddl, TOPOLOGY_PHYSICAL_DEFINITION_MARKERS)
+                .is_empty(),
+            "check.rs 的物理索引关键片段未与 topology.rs DDL 同步"
+        );
+    }
 }

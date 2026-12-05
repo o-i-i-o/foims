@@ -19,9 +19,6 @@ pub enum InitError {
     #[error("验证失败: {0}")]
     Validation(AppMessage),
 
-    #[error("认证失败: {0}")]
-    Unauthorized(AppMessage),
-
     #[error("权限不足: {0}")]
     Forbidden(AppMessage),
 
@@ -38,7 +35,6 @@ impl InitError {
             InitError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             InitError::NotFound(_) => StatusCode::NOT_FOUND,
             InitError::Validation(_) => StatusCode::BAD_REQUEST,
-            InitError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             InitError::Forbidden(_) => StatusCode::FORBIDDEN,
             InitError::Conflict(_) => StatusCode::CONFLICT,
             InitError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -60,16 +56,12 @@ impl IntoResponse for InitError {
             }
             InitError::NotFound(m)
             | InitError::Validation(m)
-            | InitError::Unauthorized(m)
             | InitError::Forbidden(m)
             | InitError::Conflict(m) => Json(ApiResponse::<()>::error(m)),
         };
         (status, body).into_response()
     }
 }
-
-/// 构造成功 JSON 响应（委托 foims-common 的统一实现）。
-pub use foims_common::ok_json;
 
 impl From<sqlx::Error> for InitError {
     fn from(err: sqlx::Error) -> Self {
@@ -106,7 +98,6 @@ mod tests {
             ),
             (InitError::NotFound(m.clone()), StatusCode::NOT_FOUND),
             (InitError::Validation(m.clone()), StatusCode::BAD_REQUEST),
-            (InitError::Unauthorized(m.clone()), StatusCode::UNAUTHORIZED),
             (InitError::Forbidden(m.clone()), StatusCode::FORBIDDEN),
             (InitError::Conflict(m.clone()), StatusCode::CONFLICT),
             (InitError::Internal(m), StatusCode::INTERNAL_SERVER_ERROR),

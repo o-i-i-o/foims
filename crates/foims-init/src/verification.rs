@@ -12,8 +12,9 @@ use rand::RngExt;
 use tracing::info;
 
 use crate::context::InitContext;
-use crate::error::{InitError, ok_json};
+use crate::error::InitError;
 use crate::types::{VERIFICATION_CODE_EXPIRY_SECS, VerificationCode};
+use foims_common::ok_json;
 
 static VERIFICATION_CODE: OnceLock<Mutex<VerificationCode>> = OnceLock::new();
 

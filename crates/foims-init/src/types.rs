@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERIFICATION_CODE_EXPIRY_SECS: u64 = 15 * 60;
-pub const BCRYPT_COST: u32 = 12;
 
 /// 密码字节长度上限：bcrypt 仅处理前 72 字节，超长部分被静默截断，
 /// 前 72 字节相同的口令将等价可登录，必须在入口拒绝
