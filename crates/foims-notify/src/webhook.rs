@@ -367,11 +367,20 @@ fn record_outcome(label: &str, outcome: Result<(), AppError>) {
     }
 }
 
+/// 按目标渠道发送已经选定语言的标题与正文；错误由调用方决定记录还是返回。
+async fn send_to_target(target: &WebhookTarget, title: &str, body: &str) -> Result<(), AppError> {
+    match target.channel {
+        WebhookChannel::Generic => send_generic(&target.url, &target.template, title, body).await,
+        WebhookChannel::DingTalk => send_dingtalk(&target.url, &target.secret, title, body).await,
+        WebhookChannel::Wecom => send_wecom(&target.url, title, body).await,
+    }
+}
+
 /// 向全部已保存且订阅了该类型的目标推送业务通知。
 ///
 /// 各目标按自身订阅范围过滤，文案按目标设置的 `language` 取值；
 /// 单目标失败仅记日志不影响其他目标。
-pub async fn send_notification_webhook(
+pub(crate) async fn send_notification_webhook(
     pool: &PgPool,
     kind: NotifyKind,
     title: &LocalizedText,
@@ -382,15 +391,7 @@ pub async fn send_notification_webhook(
         let label = target_label(target);
         let title_text = title.pick(target.language);
         let body_text = body.pick(target.language);
-        let outcome = match target.channel {
-            WebhookChannel::Generic => {
-                send_generic(&target.url, &target.template, title_text, body_text).await
-            }
-            WebhookChannel::DingTalk => {
-                send_dingtalk(&target.url, &target.secret, title_text, body_text).await
-            }
-            WebhookChannel::Wecom => send_wecom(&target.url, title_text, body_text).await,
-        };
+        let outcome = send_to_target(target, title_text, body_text).await;
         record_outcome(&label, outcome);
     }
 }
@@ -415,11 +416,8 @@ pub async fn test_webhook_target(pool: &PgPool, target_id: &str) -> Result<(), A
     };
     let title = message.pick(target.language);
     let body = detail.pick(target.language);
-    match target.channel {
-        WebhookChannel::Generic => send_generic(&target.url, &target.template, title, body).await,
-        WebhookChannel::DingTalk => send_dingtalk(&target.url, &target.secret, title, body).await,
-        WebhookChannel::Wecom => send_wecom(&target.url, title, body).await,
-    }
+    // 测试端点保留单目标错误并返回给管理端，不像正式扇出发送那样仅记日志。
+    send_to_target(&target, title, body).await
 }
 
 #[cfg(test)]

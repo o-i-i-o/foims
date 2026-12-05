@@ -17,7 +17,8 @@ pub mod webhook;
 
 pub use dispatch::push;
 pub use in_site::{
-    active_admin_ids, create_notification, create_notifications_batch, encode_notification_content,
+    NotificationRow, active_admin_ids, create_notification, create_notifications_batch,
+    encode_notification_content, notification_rows_for_recipients,
 };
 pub use kind::{NotifyKind, NotifyScope};
 pub use lang::{LocalizedText, NotifyLang};

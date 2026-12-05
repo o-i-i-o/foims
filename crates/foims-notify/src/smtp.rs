@@ -168,38 +168,28 @@ pub struct SmtpConfig {
     pub secure: bool,
 }
 
-/// SMTP 配置读取失败原因。
-pub enum SmtpConfigError {
-    NotConfigured,
-    QueryFailed(String),
-    Incomplete,
-}
-
 /// 读取 SMTP 配置；未配置或读取失败时返回 `None` 并记录日志。
+///
+/// 公共返回值保持 `Option`：仓内配置端点、密码重置和系统邮件调用方均把
+/// `None` 视为未配置；具体查询/解析错误只在本模块记录，不向上暴露。
 pub async fn get_smtp_config_from_db(pool: &PgPool) -> Option<SmtpConfig> {
-    match get_smtp_config_from_db_inner(pool).await {
+    match read_smtp_config(pool).await {
         Ok(config) => config,
-        Err(SmtpConfigError::NotConfigured) => None,
-        Err(SmtpConfigError::QueryFailed(e)) => {
+        Err(e) => {
             log_error!("log.smtp.query_failed", error = e);
-            None
-        }
-        Err(SmtpConfigError::Incomplete) => {
-            log_warn!("log.smtp.incomplete");
             None
         }
     }
 }
 
-async fn get_smtp_config_from_db_inner(
-    pool: &PgPool,
-) -> Result<Option<SmtpConfig>, SmtpConfigError> {
+/// 读取并解密 SMTP 配置；`Err(String)` 仅携带供服务端日志使用的诊断信息。
+async fn read_smtp_config(pool: &PgPool) -> Result<Option<SmtpConfig>, String> {
     let rows = sqlx::query(
         "SELECT key, value FROM system_configs WHERE config_type = 'smtp' ORDER BY key",
     )
     .fetch_all(pool)
     .await
-    .map_err(|e| SmtpConfigError::QueryFailed(e.to_string()))?;
+    .map_err(|e| e.to_string())?;
 
     if rows.is_empty() {
         return Ok(None);
@@ -219,21 +209,21 @@ async fn get_smtp_config_from_db_inner(
             match key.as_str() {
                 "host" => host = value,
                 "port" => {
-                    port = value.parse().map_err(|e| {
-                        SmtpConfigError::QueryFailed(format!("port parse failed: {e}"))
-                    })?
+                    port = value
+                        .parse()
+                        .map_err(|e| format!("port parse failed: {e}"))?
                 }
                 "username" => username = value,
                 "password" => {
-                    password = decrypt_password_async(value).await.map_err(|e| {
-                        SmtpConfigError::QueryFailed(format!("password decrypt failed: {e}"))
-                    })?
+                    password = decrypt_password_async(value)
+                        .await
+                        .map_err(|e| format!("password decrypt failed: {e}"))?
                 }
                 "from" => from = value,
                 "secure" => {
-                    secure = value.parse().map_err(|e| {
-                        SmtpConfigError::QueryFailed(format!("secure parse failed: {e}"))
-                    })?
+                    secure = value
+                        .parse()
+                        .map_err(|e| format!("secure parse failed: {e}"))?
                 }
                 _ => {}
             }
@@ -250,7 +240,8 @@ async fn get_smtp_config_from_db_inner(
             secure,
         }))
     } else {
-        Err(SmtpConfigError::Incomplete)
+        log_warn!("log.smtp.incomplete");
+        Ok(None)
     }
 }
 

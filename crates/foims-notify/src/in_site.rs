@@ -39,12 +39,42 @@ pub async fn create_notification(
     Ok(id)
 }
 
+/// 站内通知批量行：`(title, content, notification_type, user_id)`。
+///
+/// `user_id` 为 `None` 时表示广播占位历史行；按管理员批量构造时通常为
+/// `Some(收件人 ID)`。
+pub type NotificationRow = (String, String, String, Option<Uuid>);
+
+/// 将同一条通知内容展开为每个收件人一行，供随后调用
+/// [`create_notifications_batch`] 一次落库，避免业务方重复手写循环。
+///
+/// 返回行的顺序与 `recipient_ids` 一致；空收件人列表返回空批次。多事件
+/// 场景可对每个事件调用本函数，再把结果追加到同一个 `Vec<NotificationRow>`。
+pub fn notification_rows_for_recipients(
+    title: &str,
+    content: &str,
+    notification_type: &str,
+    recipient_ids: &[Uuid],
+) -> Vec<NotificationRow> {
+    recipient_ids
+        .iter()
+        .map(|recipient_id| {
+            (
+                title.to_string(),
+                content.to_string(),
+                notification_type.to_string(),
+                Some(*recipient_id),
+            )
+        })
+        .collect()
+}
+
 /// 批量写入站内通知（单语句 UNNEST）：同一事件批次的多事件 × 多管理员一次往返。
 ///
-/// 行结构 `(title, content, notification_type, user_id)`；空批次直接返回 0。
+/// 行结构见 [`NotificationRow`]；空批次直接返回 0。
 pub async fn create_notifications_batch(
     pool: &sqlx::PgPool,
-    rows: &[(String, String, String, Option<Uuid>)],
+    rows: &[NotificationRow],
 ) -> Result<u64, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
@@ -107,5 +137,36 @@ mod tests {
             value["params"].as_object().map(serde_json::Map::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn 按收件人顺序展开批量通知行() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+
+        let rows = notification_rows_for_recipients(
+            "server.notification.ip_change.title",
+            "{\"key\":\"body\"}",
+            "ip_change",
+            &[first, second],
+        );
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            (
+                "server.notification.ip_change.title".to_string(),
+                "{\"key\":\"body\"}".to_string(),
+                "ip_change".to_string(),
+                Some(first),
+            )
+        );
+        assert_eq!(rows[1].3, Some(second));
+    }
+
+    #[test]
+    fn 空收件人列表构造空批次() {
+        let rows = notification_rows_for_recipients("title", "content", "agent_alert", &[]);
+        assert!(rows.is_empty());
     }
 }
