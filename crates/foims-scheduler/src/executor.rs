@@ -1,7 +1,7 @@
 //! 定时任务执行器。
 
+use crate::TaskContext;
 use crate::error::{SchedulerError, SchedulerResult};
-use crate::models::TaskContext;
 use async_trait::async_trait;
 use foims_common::{AppMessage, msg};
 use std::collections::HashMap;
@@ -66,7 +66,7 @@ pub type TaskRegistryRef = Arc<TaskRegistry>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::DatabaseConfig;
+    use foims_common::config::DatabaseConfig;
 
     /// 回显执行器：返回携带上下文配置的结果 key
     struct EchoExecutor {

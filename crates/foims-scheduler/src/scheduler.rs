@@ -7,11 +7,15 @@ use chrono::Utc;
 use foims_common::{AppMessage, log_debug, log_error, log_info, log_warn, msg};
 use tokio_cron_scheduler::{Job, JobScheduler};
 
+use crate::TaskContext;
 use crate::cron::calculate_next_run;
 use crate::error::{SchedulerError, SchedulerResult};
+use crate::execution_result::{TaskExecutionSummary, execution_duration_ms};
 use crate::executor::TaskRegistryRef;
-use crate::models::{DatabaseConfig, TaskContext};
-use crate::task_log::{log_task_execution, message_payload, sync_user_tasks_from_db};
+use crate::task_lock::{TaskExecutionLock, try_acquire_task_execution_lock};
+use crate::task_log::{log_task_execution, sync_user_tasks_from_db};
+use foims_common::config::DatabaseConfig;
+use foims_models::ScheduledTask;
 
 /// 提取错误内部的 i18n 消息（避免拼接中文前缀导致文案泄漏到日志/数据库）
 pub fn error_message(e: &SchedulerError) -> AppMessage {
@@ -117,13 +121,7 @@ impl SchedulerState {
                 // 占位成功即创建 Drop 守卫：执行器 panic 或 future 被
                 // 中途丢弃时由此释放标志——放在任务体之后创建则守卫
                 // 尚未诞生,panic 后标志永久卡 true,任务静默停摆
-                struct RunningGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for RunningGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _guard = RunningGuard(running);
+                let _guard = SyncRunningGuard(running);
 
                 // 例行成功日志的级别由执行器声明：高频维护任务降为 debug 避免刷屏
                 let routine_debug = registry.debug_routine_logs(&task_type_owned);
@@ -296,7 +294,7 @@ async fn dispatch_due_user_tasks(
     db_config: DatabaseConfig,
     running_map: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
 ) {
-    let due: Vec<crate::models::ScheduledTask> =
+    let due: Vec<ScheduledTask> =
         match sqlx::query_as(
             "SELECT id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at
              FROM scheduled_tasks
@@ -342,40 +340,44 @@ async fn dispatch_due_user_tasks(
     }
 }
 
-/// 与「立即执行」路径（src/system/scheduled_task.rs）相同键派生的任务咨询锁键，
-/// 保证手动触发与到期派发对同一任务互斥
-fn task_advisory_lock_key(id: uuid::Uuid) -> i64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut hasher);
-    hasher.finish() as i64
-}
-
-/// 派发单个到期任务：短事务认领 → 锁外执行 → 短事务写回。
-/// 第一段在咨询锁事务内原子认领：仍处于到期状态才条件前移 next_run_at
-/// （该表无独立 status 列，以前移后的 next_run_at 充当认领标记），以
-/// rows_affected 判定认领结果，认领即提交释放锁——避免慢任务长期持锁
-/// 阻塞「立即执行」路径与其他调度实例；第二段锁外执行任务体；第三段
-/// 短事务写审计日志与执行状态。认领后执行/写回失败不影响已前移的
-/// next_run_at（按 cron 正常节律重试，不回滚避免每分钟重试风暴）。
+/// 派发单个到期任务：先获取跨实例会话锁，再以短事务认领、执行任务体、
+/// 短事务写回结果，最后显式释放锁。认领只条件前移 next_run_at；执行期间
+/// 会话锁始终由同一条连接持有，手动触发与其他调度实例无法进入同一任务。
 async fn dispatch_single_task(
     pool: &sqlx::PgPool,
     registry: &TaskRegistryRef,
     db_config: &DatabaseConfig,
-    task: crate::models::ScheduledTask,
+    task: ScheduledTask,
 ) -> Result<(), sqlx::Error> {
-    // 第一段：短事务原子认领
-    let mut claim_tx = pool.begin().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(task_advisory_lock_key(task.id))
-        .fetch_one(&mut *claim_tx)
-        .await?;
-    if !locked {
-        // 任务正被「立即执行」或上一轮派发认领
+    let Some(mut execution_lock) = try_acquire_task_execution_lock(pool, task.id).await? else {
         log_warn!("log.task.overlap_skipped", name = task.name);
         return Ok(());
-    }
+    };
 
+    // 无论认领提前返回、执行失败还是写回失败，都显式尝试解锁；
+    // 若解锁查询本身失败，连接关闭时 PostgreSQL 仍会自动释放会话锁。
+    let dispatch_result =
+        dispatch_with_lock(pool, registry, db_config, &mut execution_lock, task).await;
+    let release_result = execution_lock.release().await;
+    match dispatch_result {
+        Err(error) => {
+            if let Err(unlock_error) = release_result {
+                log_warn!("log.task.lock_release_failed", error = unlock_error);
+            }
+            Err(error)
+        }
+        Ok(()) => release_result,
+    }
+}
+
+/// 已持有会话锁后的认领、执行与结果写回。
+async fn dispatch_with_lock(
+    pool: &sqlx::PgPool,
+    registry: &TaskRegistryRef,
+    db_config: &DatabaseConfig,
+    execution_lock: &mut TaskExecutionLock,
+    task: ScheduledTask,
+) -> Result<(), sqlx::Error> {
     let claimed_at = Utc::now();
 
     // 前移 next_run_at：失败时同样前移，避免故障任务每分钟重试刷屏；
@@ -402,9 +404,9 @@ async fn dispatch_single_task(
     };
     let effective_next_run = next_run.unwrap_or(claimed_at + chrono::Duration::hours(1));
 
-    // 认领即条件前移 next_run_at（同时完成到期复核）：due 列表是派发前
-    // 的快照，锁等待期间 next_run_at 可能已被并发路径前移或任务已停用，
-    // 仍处于到期状态才更新；rows_affected == 0 表示已被处理，静默返回
+    // 短事务原子复核并认领：due 列表是派发前的快照，等待锁期间
+    // next_run_at 可能已被并发路径前移或任务已停用。
+    let mut claim_tx = execution_lock.begin().await?;
     let claimed = sqlx::query(
         "UPDATE scheduled_tasks SET next_run_at = $2
          WHERE id = $1 AND enabled = true
@@ -416,12 +418,12 @@ async fn dispatch_single_task(
     .await?
     .rows_affected();
     if claimed == 0 {
+        claim_tx.rollback().await?;
         return Ok(());
     }
-    // 认领提交，咨询锁随之释放，执行阶段不再持锁
     claim_tx.commit().await?;
 
-    // 第二段：锁外执行任务体
+    // 锁仍由 execution_lock 的独立连接持有，任务执行使用池中的其他连接。
     let started_at = Utc::now();
     let ctx = TaskContext {
         pool: pool.clone(),
@@ -430,41 +432,20 @@ async fn dispatch_single_task(
     };
     let result = registry.execute(&task.task_type, &ctx).await;
     let end_time = Utc::now();
-    let duration = i32::try_from((end_time - started_at).num_milliseconds()).unwrap_or(i32::MAX);
-    let (status, details, result_text) = match &result {
-        Ok(message) => (
-            "success",
-            serde_json::json!({
-                "message": message_payload(message),
-                "task_type": task.task_type
-            }),
-            message.log_string(),
-        ),
-        Err(e) => {
-            let error_msg = error_message(e);
-            (
-                "failed",
-                serde_json::json!({
-                    "error": message_payload(&error_msg),
-                    "task_type": task.task_type
-                }),
-                error_msg.log_string(),
-            )
-        }
-    };
+    let summary = TaskExecutionSummary::new(&task.task_type, &result);
+    let duration = execution_duration_ms(started_at, end_time);
 
-    // 第三段：短事务写回结果
     // task_logs 与执行状态（last_run_at/last_result）是同源业务双写，
-    // 同事务原子提交；next_run_at 已在认领时前移，此处不再改动
-    let mut write_tx = pool.begin().await?;
+    // 同事务原子提交；next_run_at 已在认领时前移，此处不再改动。
+    let mut write_tx = execution_lock.begin().await?;
     sqlx::query(
         r"INSERT INTO task_logs (id, task_name, status, details, start_time, end_time, duration)
            VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(uuid::Uuid::new_v4())
     .bind(&task.name)
-    .bind(status)
-    .bind(sqlx::types::Json(details.clone()))
+    .bind(summary.status)
+    .bind(sqlx::types::Json(summary.details.clone()))
     .bind(started_at)
     .bind(end_time)
     .bind(duration)
@@ -473,17 +454,25 @@ async fn dispatch_single_task(
 
     sqlx::query("UPDATE scheduled_tasks SET last_run_at = $1, last_result = $2 WHERE id = $3")
         .bind(started_at)
-        .bind(status)
+        .bind(summary.status)
         .bind(task.id)
         .execute(&mut *write_tx)
         .await?;
 
     write_tx.commit().await?;
 
-    if status == "success" {
-        log_info!("log.task.completed", name = task.name, result = result_text);
+    if summary.status == "success" {
+        log_info!(
+            "log.task.completed",
+            name = task.name,
+            result = summary.log_text
+        );
     } else {
-        log_error!("log.task.failed", name = task.name, error = result_text);
+        log_error!(
+            "log.task.failed",
+            name = task.name,
+            error = summary.log_text
+        );
     }
     Ok(())
 }

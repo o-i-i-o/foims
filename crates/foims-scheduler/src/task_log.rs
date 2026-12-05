@@ -2,23 +2,13 @@
 
 use chrono::Utc;
 use foims_common::{AppMessage, log_debug, log_error, log_warn, msg};
+use foims_models::ScheduledTask;
 use uuid::Uuid;
 
 use crate::cron::calculate_next_run;
 use crate::error::{SchedulerError, SchedulerResult};
-use crate::models::ScheduledTask;
+use crate::execution_result::{execution_duration_ms, message_payload};
 use crate::scheduler::error_message;
-
-/// AppMessage → 任务日志 details 载荷：`{"key", "params"?}`。
-///
-/// 与通知 content 的 key+params 结构对齐：前端按 key 翻译、params 插值；
-/// 无参数时省略 params 字段。
-pub fn message_payload(m: &AppMessage) -> serde_json::Value {
-    match m.params_map() {
-        Some(params) => serde_json::json!({ "key": m.key(), "params": params }),
-        None => serde_json::json!({ "key": m.key() }),
-    }
-}
 
 /// 记录任务执行日志
 ///
@@ -36,11 +26,7 @@ pub async fn log_task_execution(
     started_at: chrono::DateTime<Utc>,
 ) {
     let end_time = Utc::now();
-    // 时钟回拨等异常情况下不允许出现负耗时；量纲与“立即执行”路径
-    // （src/system/scheduled_task.rs）一致，统一为毫秒
-    let duration = (end_time - started_at)
-        .num_milliseconds()
-        .clamp(0, i64::from(i32::MAX)) as i32;
+    let duration = execution_duration_ms(started_at, end_time);
     if let Err(e) = sqlx::query(
         r"INSERT INTO task_logs (id, task_name, status, details, start_time, end_time, duration)
            VALUES ($1, $2, $3, $4, $5, $6, $7)",
