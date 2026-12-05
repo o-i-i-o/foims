@@ -72,7 +72,14 @@ async fn exec_column<R: crate::core::SnmpReader>(
         })
     };
 
-    super::exec_value_column(args, col, to_pct).await
+    let is_hr_processor = col.oid == crate::core::oids::hr_processor_load();
+    let cache = args.cache;
+    let output = super::exec_value_column(args, col, to_pct).await;
+    if is_hr_processor && let Ok((rows, _)) = &output {
+        // 与 CPU 候选共用同一次采集结果，不再另走 hrProcessorLoad。
+        cache.set_hr_processor_cores(rows.len() as u64);
+    }
+    output
 }
 
 /// UCD 计数器候选：GET 六个计数器 → 差值算使用率；新计数器写回缓存

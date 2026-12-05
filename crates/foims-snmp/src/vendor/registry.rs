@@ -30,10 +30,6 @@ pub const GENERIC_ID: &str = "generic";
 /// 单 profile 候选数上限（超过告警，§6.4）。
 const MAX_CANDIDATES_PER_PROFILE: usize = 16;
 
-/// custom 逃生口白名单（编译期注册、无动态加载，§5.6）。
-/// 解释器侧的函数实现见 collect/resource；两侧名单不一致由测试兜底。
-pub const CUSTOM_FUNCTIONS: &[&str] = &[];
-
 // ───────────────────────── 三级解析产物 ─────────────────────────
 
 /// 解析后的单族候选链：本层在前，父族次之，generic 最后（disable 为空）。
@@ -264,7 +260,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
             }
             _ => {}
         }
-        // replace 族无候选 = 隔离意图与空声明矛盾；custom 白名单
+        // replace 族无候选 = 隔离意图与空声明矛盾
         for family in ALL_FAMILIES {
             let Some(family_plan) = profile.collect.family(family) else {
                 continue;
@@ -275,16 +271,6 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
                     profile.id,
                     family.key()
                 );
-            }
-            for candidate in &family_plan.candidates {
-                if let super::model::CandidateKind::Custom(name) = &candidate.kind
-                    && !CUSTOM_FUNCTIONS.contains(&name.as_str())
-                {
-                    panic!(
-                        "SNMP profile 配置错误: {}（custom 函数 {name} 未注册）",
-                        profile.id
-                    );
-                }
             }
         }
         // sysobjectid 前缀：完全重复 = 告警（一次性导入的 LibreNMS 数据存在
@@ -463,7 +449,6 @@ sysobjectid = ["1.3.6.1.4.1.99999"]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.99999.1.0"
 indexed = false
-value = "percent"
 "#;
 
     const GROUP_TEMPLATE: &str = r#"
@@ -525,7 +510,6 @@ mode = "replace"
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.99999.9.0"
 indexed = false
-value = "percent"
 [profile.collect.temp]
 mode = "disable"
 "#;
@@ -612,23 +596,6 @@ sysobjectid = ["1.3.6.1.4.1.99999"]
             ])
         });
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn 校验_custom未注册拒绝() {
-        let bad = r#"
-[[profile]]
-id = "badcustom"
-kind = "os"
-group = "testgrp"
-brand = "T"
-[[profile.collect.cpu.candidate]]
-custom = "not_registered_fn"
-"#;
-        let result = std::panic::catch_unwind(|| {
-            load_from(&[("test.toml", GROUP_TEMPLATE), ("test.toml", bad)])
-        });
-        assert!(result.is_err());
     }
 
     #[test]

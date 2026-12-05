@@ -21,6 +21,11 @@ use super::registry::registry;
 /// 不能定位平台，但可证明 UCD/LM-SENSORS 可用（随 agent 提供）。
 pub const NET_SNMP_ENTERPRISE: u32 = 8072;
 
+/// IANA 企业号在 sysObjectID 中的前缀长度（1.3.6.1.4.1.<enterprise>）。
+const ENTERPRISE_PREFIX_LEN: usize = 7;
+/// sysDescr 命中的 OS 细分质量基线：高于企业根，低于型号级深前缀。
+const DESCR_MATCH_MIN_QUALITY: usize = ENTERPRISE_PREFIX_LEN + 1;
+
 /// 平台采集能力声明（§4.3 吸收：probe/采集按此跳过已知缺失的 MIB 族）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformCaps {
@@ -356,6 +361,14 @@ pub fn identify(
 
     // —— 描述通道：注册表顺序首个命中（词元关键词或正则）——
     let descr_match = descr.and_then(descr_profile);
+    // 品牌短词可能先于 OS 规则命中粗级 profile。仅当前缀已确认同品牌时，
+    // 在该品牌的描述命中中改选约束更具体者；跨品牌 OEM 冲突不变。
+    let descr_match = match (&prefix_match, descr_match) {
+        (Some((a, _)), Some(first)) if a.brand == first.brand => descr
+            .and_then(|text| best_same_brand_descr(text, &a.brand))
+            .or(Some(first)),
+        _ => descr_match,
+    };
 
     // —— 聚合：双通道一致 → 该 profile；
     //   同品牌（前缀命中父族/品牌级、描述词命中其 OS 级细分或反之）
@@ -366,9 +379,13 @@ pub fn identify(
     let matched = match (prefix_match, descr_match) {
         (Some((a, _)), Some(b)) if a.id == b.id => Some(a),
         (Some((a, prefix)), Some(b)) if a.brand == b.brand => {
-            if profile_depth(b) > prefix.len() {
+            // 比较 profile 匹配质量，而不是只读 b 声明的 OID 深度：纯
+            // sysDescr 命中的 OS 细分没有 OID 深度，也应压过企业根粗前缀；
+            // 型号级深前缀仍凭更长的 OID 质量胜出。
+            let descr_quality = descr_profile_quality(b);
+            if descr_quality > prefix.len() {
                 tracing::debug!(
-                    "SNMP 识别同品牌细化: 前缀 {} 命中 {}，描述词命中更具体的 {}",
+                    "SNMP 识别同品牌细化: 前缀 {} 质量 {}，描述词命中 {} 质量 {descr_quality}",
                     a.id,
                     prefix.len(),
                     b.id
@@ -419,6 +436,52 @@ pub fn identify(
 /// 内部借用即 'static（§5.3 所有权模型），无需任何不安全代码。
 fn brand_of(profile: &'static OsProfile) -> &'static str {
     profile.brand.as_str()
+}
+
+/// 同品牌描述命中中选规则字面约束最长者，同长度再比较 OID 深度；
+/// 不改动无 OID 或跨品牌时的既有「注册表首个命中」语义。
+fn best_same_brand_descr(descr: &str, brand: &str) -> Option<&'static OsProfile> {
+    let tokens = vendor_tokens(&descr.to_lowercase());
+    let mut best: Option<(&'static OsProfile, usize, usize)> = None;
+    for (idx, profile) in registry().iter().enumerate() {
+        if profile.brand != brand {
+            continue;
+        }
+        let Some(matcher) = &profile.matcher else {
+            continue;
+        };
+        let keyword_quality = matcher
+            .descr_keywords
+            .iter()
+            .filter(|k| keyword_hit(&tokens, k))
+            .map(|k| k.chars().filter(|c| c.is_ascii_alphanumeric()).count())
+            .max();
+        let regex_quality = DESCR_REGEXES.get(idx).and_then(|regexes| {
+            regexes
+                .iter()
+                .filter(|re| re.is_match(descr))
+                .map(|re| re.as_str().chars().filter(|c| c.is_alphanumeric()).count())
+                .max()
+        });
+        let Some(rule_quality) = keyword_quality.max(regex_quality) else {
+            continue;
+        };
+        let depth = profile_depth(profile);
+        let replace = best.is_none_or(|(_, old_rule, old_depth)| {
+            rule_quality > old_rule || (rule_quality == old_rule && depth > old_depth)
+        });
+        if replace {
+            best = Some((profile, rule_quality, depth));
+        }
+    }
+    best.map(|(profile, _, _)| profile)
+}
+
+/// 同品牌聚合时描述 profile 的匹配质量：优先采用其声明的 OID 深度；纯
+/// sysDescr 命中没有 OID 深度，但其 OS 规则至少比企业根/品牌前缀具体一级，
+/// 避免 0 让粗前缀截胡。型号级深前缀仍可凭更长 OID 胜出。
+fn descr_profile_quality(profile: &'static OsProfile) -> usize {
+    profile_depth(profile).max(DESCR_MATCH_MIN_QUALITY)
 }
 
 /// profile 的识别具体度：声明的最长 sysObjectID 前缀弧长（无前缀为 0）。
@@ -707,6 +770,31 @@ mod tests {
             None,
         );
         assert_eq!(id.profile.id, "hp");
+    }
+
+    #[test]
+    fn 识别_同品牌粗前缀让位于具体描述_深前缀仍优先() {
+        // 企业根/型号未知的粗前缀 + ASA 完整描述：不得被 cisco-brand 截胡。
+        let id = identify(
+            Some(&oid("1.3.6.1.4.1.9.1.716")),
+            Some("Cisco Adaptive Security Appliance Software"),
+            None,
+        );
+        assert_eq!(id.profile.id, "asa");
+        // 同品牌但 OID 已精确到 IOS-XE 型号：深前缀质量高于纯描述 profile。
+        let id = identify(
+            Some(&oid("1.3.6.1.4.1.9.1.2683.1")),
+            Some("Cisco Adaptive Security Appliance Software"),
+            None,
+        );
+        assert_eq!(id.profile.id, "iosxe");
+        // 华为描述中的 VRP 细分同样应越过 huawei-brand。
+        let id = identify(
+            Some(&oid("1.3.6.1.4.1.2011.5.1")),
+            Some("Huawei Versatile Routing Platform Software"),
+            None,
+        );
+        assert_eq!(id.profile.id, "vrp");
     }
 
     #[test]

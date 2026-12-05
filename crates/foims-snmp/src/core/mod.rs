@@ -23,7 +23,7 @@ use foims_common::crypto::decrypt_credential_async;
 use foims_common::log_info;
 use foims_common::msg;
 
-pub use config::{SwitchConfigError, get_device_snmp_config};
+pub use config::get_device_snmp_config;
 
 /// SNMP 默认端口（161，RFC 3411）。
 pub const DEFAULT_PORT: i32 = 161;
@@ -68,24 +68,6 @@ impl SnmpTuning {
             lldp_timeout_secs: config.lldp_timeout_secs.max(1),
             mac_scan_timeout_secs: config.mac_scan_timeout_secs.max(1),
         }
-    }
-
-    /// 常规请求超时。
-    #[must_use]
-    pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_secs)
-    }
-
-    /// 常规请求的重试策略：固定间隔等于单次请求超时（经典 SNMP 重传节奏）。
-    #[must_use]
-    pub fn retry(&self) -> Retry {
-        build_retry(self.retries, self.timeout())
-    }
-
-    /// 自定义超时场景的重试策略（如实时采集的短超时）。
-    #[must_use]
-    pub fn retry_with_timeout(&self, timeout: Duration) -> Retry {
-        build_retry(self.retries, timeout)
     }
 }
 
@@ -312,14 +294,6 @@ pub struct SnmpParams {
     pub timeout_secs: u64,
     /// 最大重传次数（0 = 只发一次）；由 [`SnmpTuning`] 注入
     pub retries: u32,
-}
-
-impl SnmpParams {
-    /// 本参数的会话重试策略：固定间隔与单次请求超时一致。
-    #[must_use]
-    pub fn retry(&self) -> Retry {
-        build_retry(self.retries, Duration::from_secs(self.timeout_secs))
-    }
 }
 
 /// 解析 SNMPv3 认证协议（复用库内 FromStr 别名表，错误为 i18n key）。

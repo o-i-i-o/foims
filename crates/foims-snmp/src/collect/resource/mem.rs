@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use async_snmp::Value;
 
 use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_rows, numeric_u64,
-    transform, varbind_text, varbind_value, walk_single_arc, walk_single_arc_checked,
+    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_one_checked,
+    get_rows, numeric_u64, transform, varbind_text, varbind_value, walk_single_arc,
+    walk_single_arc_checked,
 };
 use model::{CandidateKind, Column, EntityFields, PercentFields, PoolFields, StorageType};
 
@@ -98,12 +99,18 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     if value_cols.iter().all(|c| !c.indexed) && name_col.is_none_or(|c| !c.indexed) {
         // 标量池：无行选择、无缓存；values 与 roles 等长对齐
         let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
-        for (_, col) in roles.iter() {
+        for (role, col) in roles.iter() {
             let Some(col) = col else {
                 values.push(None);
                 continue;
             };
-            values.push(get_one(args.reader, &col.oid).await);
+            // 主值列失败不得按缺失 OID 静默尝试后续内存候选。
+            let value = if *role == "name" {
+                get_one(args.reader, &col.oid).await
+            } else {
+                get_one_checked(args.reader, &col.oid).await?
+            };
+            values.push(value);
         }
         return match compute_pool(&roles, &values) {
             Some(mut reading) => {
@@ -121,10 +128,20 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         .filter_map(|(r, c)| c.as_ref().map(|col| (*r, col)))
     {
         if col.indexed {
-            let rows = walk_single_arc(args.reader, &col.oid).await;
+            // 主值列失败是采集错误，不能按空列继续拼出别的池或回退候选；
+            // 仅 name 属于辅助列，允许缺失降级。
+            let rows = if role == "name" {
+                walk_single_arc(args.reader, &col.oid).await
+            } else {
+                walk_single_arc_checked(args.reader, &col.oid).await?
+            };
             any_indexed = any_indexed || !rows.is_empty();
             maps.push((role, rows));
-        } else if let Some(value) = get_one(args.reader, &col.oid).await {
+        } else if let Some(value) = if role == "name" {
+            get_one(args.reader, &col.oid).await
+        } else {
+            get_one_checked(args.reader, &col.oid).await?
+        } {
             scalars.push((role, value));
         }
     }
@@ -435,7 +452,6 @@ mod tests {
         Column {
             oid: Oid::new(vec![1]),
             indexed: false,
-            value: None,
             unit: None,
             precision: None,
             divisor: 1,

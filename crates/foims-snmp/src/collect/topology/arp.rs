@@ -62,11 +62,17 @@ async fn walk_vlan_fdb_map(client: &Client) -> HashMap<u32, i32> {
     )
     .await
     .into_iter()
-    .filter_map(|(vlan_id, value)| value.as_u32().map(|fdb_id| (fdb_id, vlan_id as i32)))
+    .filter_map(|(vlan_id, value)| {
+        if !(super::vlan::VLAN_ID_MIN..=super::vlan::VLAN_ID_MAX).contains(&vlan_id) {
+            return None;
+        }
+        let vlan_id = i32::try_from(vlan_id).ok()?;
+        value.as_u32().map(|fdb_id| (fdb_id, vlan_id))
+    })
     .collect()
 }
 
-async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
+async fn walk_vlan_map(client: &Client) -> HashMap<String, Option<i32>> {
     let dot1q_tp_fdb_port_oid = crate::core::oids::dot1q_tp_fdb_port();
     let fdb_to_vlan = walk_vlan_fdb_map(client).await;
     let mut map = HashMap::new();
@@ -89,14 +95,23 @@ async fn walk_vlan_map(client: &Client) -> HashMap<String, i32> {
         // 最小合法实例：13 前缀弧 + 1 VLAN 弧 + 6 MAC 弧 = 20
         if n >= 20 {
             let fdb_id = oid_parts[13];
-            let vlan_id = fdb_to_vlan.get(&fdb_id).copied().unwrap_or(fdb_id as i32);
+            // FdbId 与 VLAN id 只有映射表能证实；映射缺失时保留 None，
+            // 不得把内部 FDB 编号猜成 VLAN。
+            let vlan_id = fdb_to_vlan.get(&fdb_id).copied();
             let mac_parts = &oid_parts[n - 6..];
             let mac = format!(
                 "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
                 mac_parts[0], mac_parts[1], mac_parts[2], mac_parts[3], mac_parts[4], mac_parts[5]
             );
-            // 同 MAC 多 VLAN 时保留首次观测，避免后写覆盖造成归属漂移
-            map.entry(mac).or_insert(vlan_id);
+            // 同 MAC 多 VLAN 时保留首个已证实归属，避免后写覆盖造成漂移。
+            map.entry(mac.clone())
+                .and_modify(|existing| {
+                    // 同 MAC 可能出现在多个 FDB：任一已证实映射优先于未知。
+                    if existing.is_none() {
+                        *existing = vlan_id;
+                    }
+                })
+                .or_insert(vlan_id);
         }
     }
 
@@ -195,7 +210,7 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
                     let vlan_id = interface
                         .as_ref()
                         .and_then(|i| parse_vlan_from_interface(i))
-                        .or_else(|| vlan_map.get(&mac_addr).copied());
+                        .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
                     entries.push(ArpEntry {
                         ip_address: ip_addr,
                         mac_address: mac_addr,
@@ -231,7 +246,7 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
                 let vlan_id = interface
                     .as_ref()
                     .and_then(|i| parse_vlan_from_interface(i))
-                    .or_else(|| vlan_map.get(&mac_addr).copied());
+                    .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
                 entries.push(ArpEntry {
                     ip_address: ip_addr,
                     mac_address: mac_addr,

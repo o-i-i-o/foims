@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 
 use crate::collect::resource::{IndexCache, ResourceReader};
 use crate::collect::topology::traffic;
-use crate::collect::topology::traffic::walk_all;
 use crate::core::SnmpReader;
 use crate::events::ObsEvent;
 use crate::vendor::model::SensorKind;
@@ -123,6 +122,8 @@ pub struct TrendResources {
     /// 本轮 UCD CPU 计数器（解释器计数器候选执行后写回缓存；值列候选
     /// （Cisco 等按列直读）为 None，写回状态供下一轮差值）
     pub cpu_counters: Option<CpuCounters>,
+    /// generic hrProcessorLoad 候选已取得的逻辑核数，避免重复 walk。
+    pub cores: Option<u64>,
 }
 
 /// 解释资源组采集计划（每轮全新 [`IndexCache`]，一遍走完；行级缓存仅
@@ -134,12 +135,17 @@ pub async fn read_resources<R: SnmpReader>(
     reader: &ResourceReader<'_, R>,
     cache: &IndexCache,
 ) -> TrendResources {
+    // IndexCache 跨轮复用时，核数观测也必须按轮重新采集。
+    cache.clear_hr_processor_cores();
     let cpu_usage_pct = reader
         .cpu()
         .await
         .into_iter()
         .map(|r| r.usage_pct)
         .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m: f64| m.max(v))));
+    // UCD 计数器成功时 CPU 族提前返回，核数仍需按原口径补采一次；若 CPU
+    // 族已走过 hrProcessor 候选，这里直接复用其结果，不会重复 walk。
+    let cores = reader.ensure_hr_processor_cores().await.filter(|n| *n > 0);
     let (mem_total, mem_used) = match reader.mem().await {
         Some(m) => {
             let used = m.used.or_else(|| {
@@ -197,6 +203,7 @@ pub async fn read_resources<R: SnmpReader>(
         disks,
         sensors,
         cpu_counters: cache.take_cpu_counters(),
+        cores,
     }
 }
 
@@ -217,15 +224,16 @@ fn sensor_kind_key(kind: SensorKind) -> String {
 /// `now` 为本轮采集时刻（状态时间戳与报告 collected_at 同源）。
 pub async fn collect(
     client: &Client<UdpHandle>,
-    resources: TrendResources,
+    mut resources: TrendResources,
     prev: Option<&SnmpState>,
     now: DateTime<Utc>,
 ) -> SnmpSnapshot {
     let now_unix = now.timestamp();
     // 上一轮状态切片注入流量差值编排（首轮 prev=None，差值指标为 None）
     let empty_ifaces = BTreeMap::new();
-    // 四组采集互不依赖：并发下发，避免串行 RTT 叠加
-    let (swap, nets_state, load, cores) = tokio::join!(
+    let cores = resources.cores.take();
+    // 三组采集互不依赖：并发下发，避免串行 RTT 叠加；核数已随 CPU 候选取得。
+    let (swap, nets_state, load) = tokio::join!(
         ucd_swap(client),
         traffic::collect_nets(
             client,
@@ -234,7 +242,6 @@ pub async fn collect(
             now_unix,
         ),
         collect_load(client),
-        collect_cores(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin) = nets_state;
 
@@ -435,19 +442,6 @@ async fn collect_load(client: &Client<UdpHandle>) -> (Option<f64>, Option<f64>, 
     let load5 = get_f64_string(client, crate::core::oids::ucd_la_load(2)).await;
     let load15 = get_f64_string(client, crate::core::oids::ucd_la_load(3)).await;
     (load1, load5, load15)
-}
-
-/// CPU 逻辑核数：hrProcessorLoad 每逻辑核一行，有效行（load 值 ≥0）数即
-/// 核数。多数网络设备不支持 HOST-RESOURCES → None，报告 cores 留空。
-async fn collect_cores(client: &Client<UdpHandle>) -> Option<u64> {
-    let base = crate::core::oids::hr_processor_load();
-    let column_len = base.arcs().len();
-    let cores = walk_all(client, base)
-        .await
-        .iter()
-        .filter(|vb| vb.oid.len() > column_len && vb.value.as_i32().is_some_and(|v| v >= 0))
-        .count() as u64;
-    (cores > 0).then_some(cores)
 }
 
 // 采集工具函数

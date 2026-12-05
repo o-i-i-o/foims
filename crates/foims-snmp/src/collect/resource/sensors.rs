@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use async_snmp::{Oid, Value};
 
 use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric, transform,
-    varbind_text, walk_single_arc, walk_single_arc_checked,
+    CandidateFailure, EntitySensorSample, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows,
+    numeric, transform, varbind_text, walk_single_arc, walk_single_arc_checked,
 };
 use model::{CandidateKind, Column, SensorKind};
 
@@ -170,6 +170,15 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     }
     if readings.is_empty() {
         return Err(CandidateFailure::Invalid);
+    }
+    // 全类型 sensors 成功后保留同轮原始选择结果；随后 temp 族可直接筛选
+    // 温度行，避免 Type/Scale/Precision/Value/Status/Name 六列再走一遍。
+    if filter.is_none() {
+        args.cache
+            .set_entity_sensors(std::sync::Arc::new(EntitySensorSample {
+                readings: readings.clone(),
+                rows: cached.clone(),
+            }));
     }
     Ok((readings, Some(cached)))
 }

@@ -9,7 +9,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.25506.2.6.1.1.1.1.6"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "entity"
@@ -53,4 +52,3 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.25506.2.6.1.1.1.1.6"
-value = "percent"

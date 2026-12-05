@@ -18,10 +18,10 @@ pub mod identify;
 pub use identify::{Identity, NET_SNMP_ENTERPRISE, PlatformCaps, identify};
 pub use model::{
     ALL_FAMILIES, Candidate, CandidateKind, CapsKey, CollectMode, CollectPlan, Column,
-    EntityFields, Family, FamilyPlan, Limits, Matcher, OsProfile, PercentFields, Pick, PoolFields,
-    Probe, ProbeOp, ProfileKind, SensorKind, SkipField, SkipOp, SkipRule, StorageType, Unit,
+    EntityFields, Family, FamilyPlan, Matcher, OsProfile, PercentFields, Pick, PoolFields, Probe,
+    ProbeOp, ProfileKind, SensorKind, SkipField, SkipOp, SkipRule, StorageType, Unit,
 };
-pub use registry::{CUSTOM_FUNCTIONS, Registry, ResolvedCollectPlan, ResolvedFamily, registry};
+pub use registry::{Registry, ResolvedCollectPlan, ResolvedFamily, registry};
 
 #[cfg(test)]
 mod tests {

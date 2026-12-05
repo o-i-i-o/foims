@@ -110,7 +110,7 @@ pub struct OsProfile {
     pub source: String,
 }
 
-/// 采集计划：六个资源族，`None` 表示本层不表态，继续向 group/generic 找。
+/// 采集计划：五个资源族，`None` 表示本层不表态，继续向 group/generic 找。
 #[derive(Debug, Default)]
 pub struct CollectPlan {
     pub cpu: Option<FamilyPlan>,
@@ -118,7 +118,6 @@ pub struct CollectPlan {
     pub temp: Option<FamilyPlan>,
     pub storage: Option<FamilyPlan>,
     pub sensors: Option<FamilyPlan>,
-    pub device: Option<FamilyPlan>,
 }
 
 impl CollectPlan {
@@ -129,7 +128,6 @@ impl CollectPlan {
             Family::Temp => self.temp.as_ref(),
             Family::Storage => self.storage.as_ref(),
             Family::Sensors => self.sensors.as_ref(),
-            Family::Device => self.device.as_ref(),
         }
     }
 
@@ -140,7 +138,6 @@ impl CollectPlan {
             Family::Temp => &mut self.temp,
             Family::Storage => &mut self.storage,
             Family::Sensors => &mut self.sensors,
-            Family::Device => &mut self.device,
         }
     }
 }
@@ -153,16 +150,14 @@ pub enum Family {
     Temp,
     Storage,
     Sensors,
-    Device,
 }
 
-pub const ALL_FAMILIES: [Family; 6] = [
+pub const ALL_FAMILIES: [Family; 5] = [
     Family::Cpu,
     Family::Mem,
     Family::Temp,
     Family::Storage,
     Family::Sensors,
-    Family::Device,
 ];
 
 impl Family {
@@ -177,7 +172,6 @@ impl Family {
             Family::Temp => 2,
             Family::Storage => 3,
             Family::Sensors => 4,
-            Family::Device => 5,
         }
     }
 
@@ -188,7 +182,6 @@ impl Family {
             Family::Temp => "temp",
             Family::Storage => "storage",
             Family::Sensors => "sensors",
-            Family::Device => "device",
         }
     }
 }
@@ -274,14 +267,6 @@ impl SkipOp {
     }
 }
 
-/// 阈值（low/warn/high），供告警评估消费。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Limits {
-    pub low: Option<f64>,
-    pub warn: Option<f64>,
-    pub high: Option<f64>,
-}
-
 /// 单个采集候选：门控 + 行过滤 + 变换 + 形态。
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -290,7 +275,6 @@ pub struct Candidate {
     /// 需要上一轮差值状态（UCD CPU 计数器等；实时路径自动跳过）。
     pub require_prev: bool,
     pub skip: Vec<SkipRule>,
-    pub limits: Option<Limits>,
     /// 数值 → 语义映射（风扇/电源/温度状态）。
     pub states: BTreeMap<i64, String>,
     /// 传感器类型标记（sensors 族列候选必填；entity_sensors 缺省 = 全类型）。
@@ -319,18 +303,6 @@ pub enum CandidateKind {
     EntitySensors,
     /// UCD ssCpuRaw 计数器差值（需要上一轮状态）。
     UcdCpuCounters,
-    /// 设备信息：model/serial/version 角色列（按序尝试，首个非空生效）。
-    Device(DeviceFields),
-    /// 代码逃生口：编译期注册的静态函数名（§5.6）。
-    Custom(String),
-}
-
-/// 设备信息角色列。
-#[derive(Debug, Default, Clone)]
-pub struct DeviceFields {
-    pub model: Vec<Column>,
-    pub serial: Vec<Column>,
-    pub version: Vec<Column>,
 }
 
 /// 值列定义。
@@ -339,8 +311,6 @@ pub struct Column {
     pub oid: Oid,
     /// true = 表列（walk 单弧索引行）；false = 标量（OID 含完整实例）。
     pub indexed: bool,
-    /// 语义标记（percent/count/celsius…；CPU 列为 percent）。
-    pub value: Option<String>,
     /// 单位换算（transform 原语，§5.6）。
     pub unit: Option<Unit>,
     /// CPU 列：LibreNMS processor_precision 语义（负值 = 上游上报空闲率）。
@@ -547,8 +517,6 @@ pub(super) struct CollectToml {
     pub storage: Option<FamilyToml>,
     #[serde(default)]
     pub sensors: Option<FamilyToml>,
-    #[serde(default)]
-    pub device: Option<FamilyToml>,
 }
 
 #[derive(Deserialize)]
@@ -571,14 +539,9 @@ pub(super) struct CandidateToml {
     pub require_prev: bool,
     #[serde(default)]
     pub skip: Vec<SkipToml>,
-    #[serde(default)]
-    pub limits: Option<LimitsToml>,
     /// 数值 → 语义（TOML 键为字符串数字）。
     #[serde(default)]
     pub states: Option<BTreeMap<String, String>>,
-    /// 代码逃生口。
-    #[serde(default)]
-    pub custom: Option<String>,
     /// 形态：pool | entity | percent | storage | entity_sensors | counters。
     #[serde(default)]
     pub kind: Option<String>,
@@ -602,23 +565,11 @@ pub(super) struct SkipToml {
 }
 
 #[derive(Deserialize)]
-pub(super) struct LimitsToml {
-    #[serde(default)]
-    pub low: Option<f64>,
-    #[serde(default)]
-    pub warn: Option<f64>,
-    #[serde(default)]
-    pub high: Option<f64>,
-}
-
-#[derive(Deserialize)]
 pub(super) struct ColumnToml {
     pub oid: String,
     /// 默认 true（表列）；false = 标量。
     #[serde(default)]
     pub indexed: Option<bool>,
-    #[serde(default)]
-    pub value: Option<String>,
     #[serde(default)]
     pub unit: Option<String>,
     #[serde(default)]
@@ -753,7 +704,6 @@ fn build_column(context: &str, path: &str, c: ColumnToml) -> BuildResult<Column>
     Ok(Column {
         oid: parse_oid(context, &format!("{path}.oid"), &c.oid)?,
         indexed: c.indexed.unwrap_or(true),
-        value: c.value,
         unit,
         precision: c.precision,
         divisor: c.divisor.unwrap_or(1),
@@ -779,7 +729,6 @@ fn build_fields(
                     ColumnToml {
                         oid: f.oid,
                         indexed: f.indexed,
-                        value: None,
                         unit: f.unit,
                         precision: f.precision,
                         divisor: f.divisor,
@@ -865,11 +814,6 @@ pub(super) fn build_candidate(
             value: s.value,
         });
     }
-    let limits = c.limits.map(|l| Limits {
-        low: l.low,
-        warn: l.warn,
-        high: l.high,
-    });
     let mut states = BTreeMap::new();
     if let Some(map) = c.states {
         for (k, v) in map {
@@ -880,106 +824,73 @@ pub(super) fn build_candidate(
         }
     }
 
-    let kind = if let Some(name) = &c.custom {
-        CandidateKind::Custom(name.clone())
-    } else {
-        match c.kind.as_deref() {
-            None => {
-                let mut columns = c.column.into_iter();
-                let first = columns.next();
-                if columns.next().is_some() {
-                    return Err(BuildError::new(
-                        context,
-                        &path,
-                        "值列候选需要恰好 1 个 column",
-                    ));
-                }
-                match first {
-                    Some(col) => CandidateKind::Columns(Box::new(build_column(
-                        context,
-                        &format!("{path}.column[0]"),
-                        col,
-                    )?)),
-                    None => {
-                        return Err(BuildError::new(context, &path, "值列候选缺少 column"));
-                    }
-                }
-            }
-            Some("pool") => {
-                let mut fields = build_fields(context, &path, c.field)?;
-                CandidateKind::Pool(PoolFields {
-                    name: take_role(context, &mut fields, "name", &path, false)?,
-                    used: take_role(context, &mut fields, "used", &path, false)?,
-                    free: take_role(context, &mut fields, "free", &path, false)?,
-                    total: take_role(context, &mut fields, "total", &path, false)?,
-                })
-            }
-            Some("entity") => {
-                let mut fields = build_fields(context, &path, c.field)?;
-                let usage = take_required_role(context, &mut fields, "usage", &path)?;
-                CandidateKind::Entity(EntityFields {
-                    usage,
-                    size_mega: take_role(context, &mut fields, "size_mega", &path, false)?,
-                    size_bytes: take_role(context, &mut fields, "size_bytes", &path, false)?,
-                })
-            }
-            Some("percent") => {
-                let mut fields = build_fields(context, &path, c.field)?;
-                let percent = take_required_role(context, &mut fields, "percent", &path)?;
-                CandidateKind::Percent(PercentFields {
-                    percent,
-                    total: take_role(context, &mut fields, "total", &path, false)?,
-                })
-            }
-            Some("storage") => CandidateKind::HrStorage {
-                storage_type: StorageType::parse(c.hr_type.as_deref().unwrap_or("ram"))
-                    .ok_or_else(|| {
-                        BuildError::new(
-                            context,
-                            &format!("{path}.hr_type"),
-                            "行类型须为 ram|fixed_disk",
-                        )
-                    })?,
-            },
-            Some("entity_sensors") => CandidateKind::EntitySensors,
-            Some("counters") => CandidateKind::UcdCpuCounters,
-            Some("device") => {
-                let mut fields = build_fields(context, &path, c.field)?;
-                let take_vec = |role: &str, fields: &mut Vec<(String, Column)>| -> Vec<Column> {
-                    let mut out = Vec::new();
-                    let mut i = 0;
-                    while i < fields.len() {
-                        if fields[i].0 == role {
-                            out.push(fields.remove(i).1);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    out
-                };
-                let model = take_vec("model", &mut fields);
-                let serial = take_vec("serial", &mut fields);
-                let version = take_vec("version", &mut fields);
-                if model.is_empty() && serial.is_empty() && version.is_empty() {
-                    return Err(BuildError::new(
-                        context,
-                        &path,
-                        "device 候选至少声明 model/serial/version 之一",
-                    ));
-                }
-                CandidateKind::Device(DeviceFields {
-                    model,
-                    serial,
-                    version,
-                })
-            }
-            Some(other) => {
+    let kind = match c.kind.as_deref() {
+        None => {
+            let mut columns = c.column.into_iter();
+            let first = columns.next();
+            if columns.next().is_some() {
                 return Err(BuildError::new(
                     context,
-                    &format!("{path}.kind"),
-                    format!("未知候选形态: {other}"),
+                    &path,
+                    "值列候选需要恰好 1 个 column",
                 ));
             }
+            match first {
+                Some(col) => CandidateKind::Columns(Box::new(build_column(
+                    context,
+                    &format!("{path}.column[0]"),
+                    col,
+                )?)),
+                None => {
+                    return Err(BuildError::new(context, &path, "值列候选缺少 column"));
+                }
+            }
+        }
+        Some("pool") => {
+            let mut fields = build_fields(context, &path, c.field)?;
+            CandidateKind::Pool(PoolFields {
+                name: take_role(context, &mut fields, "name", &path, false)?,
+                used: take_role(context, &mut fields, "used", &path, false)?,
+                free: take_role(context, &mut fields, "free", &path, false)?,
+                total: take_role(context, &mut fields, "total", &path, false)?,
+            })
+        }
+        Some("entity") => {
+            let mut fields = build_fields(context, &path, c.field)?;
+            let usage = take_required_role(context, &mut fields, "usage", &path)?;
+            CandidateKind::Entity(EntityFields {
+                usage,
+                size_mega: take_role(context, &mut fields, "size_mega", &path, false)?,
+                size_bytes: take_role(context, &mut fields, "size_bytes", &path, false)?,
+            })
+        }
+        Some("percent") => {
+            let mut fields = build_fields(context, &path, c.field)?;
+            let percent = take_required_role(context, &mut fields, "percent", &path)?;
+            CandidateKind::Percent(PercentFields {
+                percent,
+                total: take_role(context, &mut fields, "total", &path, false)?,
+            })
+        }
+        Some("storage") => CandidateKind::HrStorage {
+            storage_type: StorageType::parse(c.hr_type.as_deref().unwrap_or("ram")).ok_or_else(
+                || {
+                    BuildError::new(
+                        context,
+                        &format!("{path}.hr_type"),
+                        "行类型须为 ram|fixed_disk",
+                    )
+                },
+            )?,
+        },
+        Some("entity_sensors") => CandidateKind::EntitySensors,
+        Some("counters") => CandidateKind::UcdCpuCounters,
+        Some(other) => {
+            return Err(BuildError::new(
+                context,
+                &format!("{path}.kind"),
+                format!("未知候选形态: {other}"),
+            ));
         }
     };
     let sensor = match c.sensor.as_deref() {
@@ -1004,7 +915,6 @@ pub(super) fn build_candidate(
         require_caps,
         require_prev: c.require_prev,
         skip,
-        limits,
         states,
         sensor,
         kind,
@@ -1060,7 +970,6 @@ pub(super) fn build_collect(context: &str, c: CollectToml) -> BuildResult<Collec
         (Family::Temp, c.temp),
         (Family::Storage, c.storage),
         (Family::Sensors, c.sensors),
-        (Family::Device, c.device),
     ];
     for (family, toml) in entries {
         if let Some(f) = toml {
@@ -1132,7 +1041,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.9.9.1"
-value = "percent"
 precision = -1
 "#;
         let file: ProfilesFile = toml::from_str(text).unwrap();

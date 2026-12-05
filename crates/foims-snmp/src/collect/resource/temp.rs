@@ -4,7 +4,7 @@
 use crate::vendor::model;
 use async_snmp::Value;
 
-use super::{CandidateFailure, ExecArgs, ExecOutput, numeric, transform};
+use super::{CandidateFailure, ExecArgs, ExecOutput, RowMeta, numeric, transform};
 use model::{CandidateKind, Column};
 
 pub(super) async fn exec<R: crate::core::SnmpReader>(
@@ -13,12 +13,40 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
     match &args.candidate.kind {
         CandidateKind::Columns(col) => exec_column(args, col).await,
         CandidateKind::EntitySensors => {
-            let readings =
+            // 趋势编排先读全类型 sensors：直接复用其同轮结果，不再重复 walk
+            // ENTITY-SENSOR 六列。样本取出即失效，不跨采集轮复用。
+            let (sensors, rows) = if let Some(sample) = args.cache.take_entity_sensors() {
+                let sensors: Vec<_> = sample
+                    .readings
+                    .iter()
+                    .filter(|s| s.kind == model::SensorKind::Temperature)
+                    .cloned()
+                    .collect();
+                if sensors.is_empty() {
+                    return Err(CandidateFailure::Empty);
+                }
+                // 温度族缓存只保留温度行，避免后续定向 GET 其他传感器。
+                let rows = sample
+                    .rows
+                    .iter()
+                    .filter(|(_, meta)| {
+                        matches!(
+                            meta,
+                            RowMeta::Sensor {
+                                kind: model::SensorKind::Temperature,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|(index, meta)| (*index, meta.clone()))
+                    .collect();
+                (sensors, Some(rows))
+            } else {
                 super::sensors::exec_entity_sensors(args, Some(model::SensorKind::Temperature))
-                    .await?;
+                    .await?
+            };
             // 传感器行 → 温度行（entity_sensors 的 temperature 行即温度读数）
-            let temps = readings
-                .0
+            let temps = sensors
                 .into_iter()
                 .map(|s| super::TempReading {
                     index: s.index,
@@ -26,7 +54,7 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
                     celsius: s.value,
                 })
                 .collect();
-            Ok((temps, readings.1))
+            Ok((temps, rows))
         }
         _ => Err(CandidateFailure::Unsupported),
     }

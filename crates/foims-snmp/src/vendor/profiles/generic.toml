@@ -26,7 +26,6 @@ kind         = "counters"
 require_caps = ["hr_processor"]
 [[profile.collect.cpu.candidate.column]]
 oid       = "1.3.6.1.2.1.25.3.3.1.2"   # HOST-RESOURCES hrProcessorLoad
-value     = "percent"
 
 # ── 内存：UCD 标量（used = total − available，KB）→ hrStorage Ram 行 ──
 #    可用量优先 memSysAvail(4.27, MemAvailable 口径)，回落 memAvailReal

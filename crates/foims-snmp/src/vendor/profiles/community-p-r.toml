@@ -12,7 +12,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.2011.5.25.31.1.1.1.1.5"
-value = "percent"
 [profile.collect.temp]
 [[profile.collect.temp.candidate]]
 [[profile.collect.temp.candidate.column]]
@@ -147,7 +146,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.50224.3.1.1.17"
-value = "percent"
 [profile.collect.temp]
 [[profile.collect.temp.candidate]]
 [[profile.collect.temp.candidate.column]]
@@ -171,7 +169,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.1768.100.70.10.2.1.2"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "pool"
@@ -202,7 +199,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.11606.10.9.109.1.1.1.1.5"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -459,7 +455,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.35098.1.1"
-value = "percent"
 
 [[profile]]
 id = "planet-mc"
@@ -651,7 +646,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.11.2.14.11.5.1.9.6.1"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "pool"
@@ -777,7 +771,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.12532.10"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -837,7 +830,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.27514.100.1.11.10"
-value = "percent"
 
 [[profile]]
 id = "quanta"
@@ -904,7 +896,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.89.1.9"
-value = "percent"
 
 [[profile]]
 id = "radwin"
@@ -929,7 +920,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.8886.1.1.1.3.1.2.1.2"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "pool"
@@ -964,7 +954,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.8886.60.1.1.1.2.1.1.1.3"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "pool"
@@ -1021,7 +1010,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.13742.3.1.2"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1044,7 +1032,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.33555.1.1.5.1"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1072,7 +1059,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.33555.4.1.5.1"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1150,7 +1136,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.17163.1.1.5.1.4"
-value = "percent"
 [profile.collect.temp]
 [[profile.collect.temp.candidate]]
 [[profile.collect.temp.candidate.column]]
@@ -1230,7 +1215,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.25053.1.2.1.1.1.5.58"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1253,7 +1237,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.25053.1.1.11.1.1.1.1"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1286,7 +1269,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.25053.1.15.1.1.1.15.13"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "percent"
@@ -1309,7 +1291,6 @@ pick = "max"
 [[profile.collect.cpu.candidate]]
 [[profile.collect.cpu.candidate.column]]
 oid = "1.3.6.1.4.1.4881.1.1.10.2.36.1.2.1.5"
-value = "percent"
 [profile.collect.mem]
 [[profile.collect.mem.candidate]]
 kind = "pool"

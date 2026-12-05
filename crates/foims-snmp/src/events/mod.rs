@@ -16,8 +16,8 @@ use foims_models::{
     SNMP_EVENT_UNKNOWN_DEVICE,
 };
 use foims_notify::{
-    LocalizedText, NotifyKind, active_admin_ids, create_notifications_batch,
-    encode_notification_content,
+    LocalizedText, NotificationRow, NotifyKind, active_admin_ids, create_notifications_batch,
+    encode_notification_content, notification_rows_for_recipients,
 };
 
 use crate::core::truncate_to_column_width;
@@ -303,7 +303,7 @@ pub async fn record_events(
     // 未知设备另走邮件/Webhook 外发。任一步失败只记日志，不回滚已落库事件。
     if pending.iter().any(|e| should_notify(e.event_type)) {
         let admin_ids = active_admin_ids(pool).await?;
-        let mut batch: Vec<(String, String, String, Option<Uuid>)> = Vec::new();
+        let mut batch: Vec<NotificationRow> = Vec::new();
         for ev in pending.iter().filter(|e| should_notify(e.event_type)) {
             let Some(meta) = notify_meta(ev.event_type) else {
                 continue;
@@ -313,14 +313,12 @@ pub async fn record_events(
             let param_refs: Vec<(&str, &str)> =
                 params.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let content = encode_notification_content(meta.body_key, &param_refs);
-            for admin_id in &admin_ids {
-                batch.push((
-                    "server.notification.snmp_event.title".to_string(),
-                    content.clone(),
-                    "snmp_event".to_string(),
-                    Some(*admin_id),
-                ));
-            }
+            batch.extend(notification_rows_for_recipients(
+                "server.notification.snmp_event.title",
+                &content,
+                "snmp_event",
+                &admin_ids,
+            ));
         }
         if let Err(e) = create_notifications_batch(pool, &batch).await {
             log_error!("log.snmp.notification_failed", error = e);

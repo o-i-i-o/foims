@@ -7,15 +7,81 @@
 //! 降级为 NULL，不丢整行。vendor 差异或缺失列一律降级 NULL/跳过，不阻断同步。
 
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_snmp::{Client, Value, oid};
 use tracing::debug;
+use uuid::Uuid;
 
 use foims_models::{EntityRecord, SensorRecord};
 
 use super::ports::value_as_i32;
 use crate::collect::walk::walk_index_value_map;
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
+
+/// 实体名称只在同一设备连续执行「实体 → 传感器」两步时短暂复用。
+/// device_id 是设备稳定主键，与 IP:port 共同构成缓存键，避免 IP 迁移/复用后
+/// 的 60 秒内命中另一台设备的名称。不复制 community/密码等凭据，一分钟后失效。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EntityNameKey {
+    device_id: Uuid,
+    ip: String,
+    port: i32,
+}
+
+struct EntityNameCacheEntry {
+    fetched_at: Instant,
+    names: HashMap<u32, Value>,
+}
+
+static ENTITY_NAME_CACHE: LazyLock<Mutex<HashMap<EntityNameKey, EntityNameCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const ENTITY_NAME_CACHE_TTL: Duration = Duration::from_secs(60);
+const ENTITY_NAME_CACHE_MAX_DEVICES: usize = 64;
+
+fn entity_name_key(params: &SnmpParams, device_id: Uuid) -> EntityNameKey {
+    EntityNameKey {
+        device_id,
+        ip: params.ip.clone(),
+        port: params.port,
+    }
+}
+
+fn cache_entity_names(params: &SnmpParams, device_id: Uuid, names: HashMap<u32, Value>) {
+    let mut guard = ENTITY_NAME_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|_, entry| entry.fetched_at.elapsed() <= ENTITY_NAME_CACHE_TTL);
+    if guard.len() >= ENTITY_NAME_CACHE_MAX_DEVICES
+        && let Some(key) = guard.keys().next().cloned()
+    {
+        guard.remove(&key);
+    }
+    guard.insert(
+        entity_name_key(params, device_id),
+        EntityNameCacheEntry {
+            fetched_at: Instant::now(),
+            names,
+        },
+    );
+}
+
+fn take_cached_entity_names(params: &SnmpParams, device_id: Uuid) -> Option<HashMap<u32, Value>> {
+    let mut guard = ENTITY_NAME_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = entity_name_key(params, device_id);
+    let fresh = guard
+        .get(&key)
+        .is_some_and(|entry| entry.fetched_at.elapsed() <= ENTITY_NAME_CACHE_TTL);
+    if fresh {
+        guard.remove(&key).map(|entry| entry.names)
+    } else {
+        guard.remove(&key);
+        None
+    }
+}
 
 /// entPhysicalClass 数值 → 可读类别名（未知值回退 `class<N>`）。
 fn ent_class_name(raw: Option<i32>) -> Option<String> {
@@ -55,63 +121,76 @@ fn str_value(map: &HashMap<u32, Value>, index: u32) -> Option<String> {
 /// 采集物理实体清单（类别/名称/型号/序列号/厂商/三级版本/FRU/父实体）。
 ///
 /// 错误仅来自鉴权构造与会话建立；单列 walk 失败只记日志并降级为空值。
-pub async fn get_entities_via_snmp(params: &SnmpParams) -> Result<Vec<EntityRecord>, SnmpError> {
+pub async fn get_entities_via_snmp(
+    params: &SnmpParams,
+    device_id: Uuid,
+) -> Result<Vec<EntityRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
+    let (entities, names) = collect_entities(&client).await;
+    // 空映射不缓存：若名称列仅本轮 walk 失败，传感器侧仍可独立重试一次。
+    if !names.is_empty() {
+        cache_entity_names(params, device_id, names);
+    }
+    Ok(entities)
+}
 
+/// 实体清单与名称映射同次采集：供同步入口复用名称，避免传感器再走一遍
+/// entPhysicalName 全表。
+async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, Value>) {
     // 11 列互不依赖：并发下发，避免串行 RTT 叠加（端口/LLDP 采集同口径）
     let (descr, class_map, contained, name_map, hw_rev, fw_rev, sw_rev, serial, mfg, model, is_fru) = tokio::join!(
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 2),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 5),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 4),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             crate::core::oids::ent_physical_name(),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 8),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 9),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 10),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 12),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 13),
             "log.device.snmp.entity_walk_failed",
         ),
         walk_index_value_map(
-            &client,
+            client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 16),
             "log.device.snmp.entity_walk_failed",
         ),
@@ -148,31 +227,49 @@ pub async fn get_entities_via_snmp(params: &SnmpParams) -> Result<Vec<EntityReco
     }
 
     debug!("获取物理实体完成: {} 条记录", entities.len());
-    Ok(entities)
+    (entities, name_map)
 }
 
 /// 采集传感器读数（类型/量程标度/精度/当前值/状态/名称，按实体索引归属）。
 ///
 /// 名称取自 entPhysicalTable 的 entPhysicalName（同一 entPhysicalIndex 索引）。
-pub async fn get_sensors_via_snmp(params: &SnmpParams) -> Result<Vec<SensorRecord>, SnmpError> {
+pub async fn get_sensors_via_snmp(
+    params: &SnmpParams,
+    device_id: Uuid,
+) -> Result<Vec<SensorRecord>, SnmpError> {
+    let names = take_cached_entity_names(params, device_id);
     let client = crate::core::open_session(params).await?;
+    Ok(collect_sensors(&client, names.as_ref()).await)
+}
 
+async fn collect_sensors(
+    client: &Client,
+    names: Option<&HashMap<u32, Value>>,
+) -> Vec<SensorRecord> {
     let mut by_key: HashMap<u32, SensorRecord> = HashMap::new();
 
-    // 六列互不依赖：并发下发
-    let (type_map, scale_map, precision_map, value_map, status_map, name_map) = tokio::join!(
-        walk_sensor_columns(&client, 1),
-        walk_sensor_columns(&client, 2),
-        walk_sensor_columns(&client, 3),
-        walk_sensor_columns(&client, 4),
-        walk_sensor_columns(&client, 5),
-        // 名称：entPhysicalName 与传感器共用 entPhysicalIndex 索引
-        walk_index_value_map(
-            &client,
-            crate::core::oids::ent_physical_name(),
-            "log.device.snmp.entity_walk_failed",
-        ),
+    // 五个传感器列互不依赖：并发下发；名称由调用方同会话复用时不再 walk。
+    let (type_map, scale_map, precision_map, value_map, status_map, walked_names) = tokio::join!(
+        walk_sensor_columns(client, 1),
+        walk_sensor_columns(client, 2),
+        walk_sensor_columns(client, 3),
+        walk_sensor_columns(client, 4),
+        walk_sensor_columns(client, 5),
+        async {
+            match names {
+                Some(_) => HashMap::new(),
+                None => {
+                    walk_index_value_map(
+                        client,
+                        crate::core::oids::ent_physical_name(),
+                        "log.device.snmp.entity_walk_failed",
+                    )
+                    .await
+                }
+            }
+        },
     );
+    let name_map = names.unwrap_or(&walked_names);
 
     for key in type_map
         .keys()
@@ -204,7 +301,7 @@ pub async fn get_sensors_via_snmp(params: &SnmpParams) -> Result<Vec<SensorRecor
                     })
                     .map(|raw| raw * factor),
                 sensor_status: value_as_i32(status_map.get(&key)),
-                name: str_value(&name_map, key),
+                name: str_value(name_map, key),
             },
         );
     }
@@ -213,7 +310,7 @@ pub async fn get_sensors_via_snmp(params: &SnmpParams) -> Result<Vec<SensorRecor
     // 输出按实体索引排序，保证台账确定性
     sensors.sort_by_key(|s| s.ent_index);
     debug!("获取传感器完成: {} 条记录", sensors.len());
-    Ok(sensors)
+    sensors
 }
 
 /// walk entPhySensorTable 单列，返回 `entPhysicalIndex → 值` 映射
@@ -253,5 +350,42 @@ mod tests {
         assert_eq!(truth_to_bool(Some(0)), None);
         assert_eq!(truth_to_bool(Some(3)), None);
         assert_eq!(truth_to_bool(None), None);
+    }
+
+    fn test_snmp_params() -> SnmpParams {
+        SnmpParams {
+            ip: "192.0.2.10".to_string(),
+            port: 161,
+            version: "v2c".to_string(),
+            community: None,
+            username: None,
+            auth_proto: None,
+            auth_pass: None,
+            priv_proto: None,
+            priv_pass: None,
+            timeout_secs: 1,
+            retries: 0,
+        }
+    }
+
+    #[test]
+    fn entity_name_cache_按_device_id_隔离_即使_ip_port_相同() {
+        let params = test_snmp_params();
+        let device_a = Uuid::new_v4();
+        let device_b = Uuid::new_v4();
+        let mut names_a = HashMap::new();
+        names_a.insert(1u32, Value::OctetString(b"device-a".to_vec().into()));
+        let mut names_b = HashMap::new();
+        names_b.insert(1u32, Value::OctetString(b"device-b".to_vec().into()));
+
+        cache_entity_names(&params, device_a, names_a);
+        cache_entity_names(&params, device_b, names_b);
+
+        let cached_a = take_cached_entity_names(&params, device_a)
+            .unwrap_or_else(|| panic!("设备 A 的名称缓存应存在"));
+        let cached_b = take_cached_entity_names(&params, device_b)
+            .unwrap_or_else(|| panic!("设备 B 的名称缓存应存在"));
+        assert_eq!(str_value(&cached_a, 1).as_deref(), Some("device-a"));
+        assert_eq!(str_value(&cached_b, 1).as_deref(), Some("device-b"));
     }
 }

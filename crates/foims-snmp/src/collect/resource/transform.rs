@@ -103,6 +103,9 @@ mod tests {
         // 过滤越界值，避免把负载/计数当成 CPU
         assert_eq!(cpu_pct_value(&Value::Integer(120), 1), None);
         assert_eq!(cpu_pct_value(&Value::Integer(0), 0), Some(0.0));
+        // HOST-RESOURCES 常见 Gauge32/UInteger32 不能按 Integer32 过滤。
+        assert_eq!(cpu_pct_value(&Value::Gauge32(15), 1), Some(15.0));
+        assert_eq!(cpu_pct_value(&Value::UInteger32(16), 1), Some(16.0));
     }
 
     #[test]

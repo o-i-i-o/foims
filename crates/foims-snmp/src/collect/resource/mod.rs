@@ -19,11 +19,10 @@ use futures_util::future::join_all;
 
 use crate::core::SnmpReader;
 use crate::vendor::PlatformCaps;
-use crate::vendor::model::{Candidate, Column, Family, Pick, SensorKind};
+use crate::vendor::model::{Candidate, CandidateKind, Column, Family, Pick, SensorKind};
 use crate::vendor::registry::ResolvedCollectPlan;
 
 pub mod cpu;
-pub mod device;
 pub mod mem;
 pub mod sensors;
 pub mod storage;
@@ -67,14 +66,6 @@ pub struct SensorReading {
     pub value: f64,
 }
 
-/// 设备信息读数（型号/序列号/版本字符串）。
-#[derive(Debug, Clone, Default)]
-pub struct DeviceReading {
-    pub model: Option<String>,
-    pub serial: Option<String>,
-    pub version: Option<String>,
-}
-
 // ───────────────────────── 缓存 ─────────────────────────
 
 /// 行级缓存元数据：定向 GET 后仍需要的换算信息。
@@ -112,6 +103,19 @@ pub struct IndexCache {
     families: Mutex<BTreeMap<Family, Arc<FamilySelection>>>,
     /// CPU 计数器差值候选的写回状态（下一轮 diff 的基准，仅趋势路径消费）。
     cpu_counters: Mutex<Option<cpu::CpuCounters>>,
+    /// 本轮 hrProcessorLoad 候选的有效行数，供趋势核数避免重复 walk。
+    hr_processor_cores: Mutex<Option<u64>>,
+    /// 本轮是否已尝试（含能力门控跳过）hrProcessorLoad 候选。
+    hr_processor_attempted: Mutex<bool>,
+    /// sensors 本轮刚发现的 ENTITY-SENSOR 全类型结果，供随后 temp 族复用。
+    entity_sensors: Mutex<Option<Arc<EntitySensorSample>>>,
+}
+
+/// ENTITY-SENSOR 同轮共享样本：读数与定向采样所需行元数据。
+#[derive(Debug)]
+pub(super) struct EntitySensorSample {
+    pub readings: Vec<SensorReading>,
+    pub rows: SelectionRows,
 }
 
 impl IndexCache {
@@ -154,6 +158,61 @@ impl IndexCache {
             .cpu_counters
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(counters);
+    }
+
+    /// 读取本轮已采集的 hrProcessorLoad 有效行数。
+    fn hr_processor_cores(&self) -> Option<u64> {
+        *self
+            .hr_processor_cores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mark_hr_processor_attempted(&self) {
+        *self
+            .hr_processor_attempted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    fn hr_processor_attempted(&self) -> bool {
+        *self
+            .hr_processor_attempted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn set_hr_processor_cores(&self, cores: u64) {
+        *self
+            .hr_processor_cores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cores);
+    }
+
+    /// 新一轮资源采集前清除上一轮的核数观测。
+    pub fn clear_hr_processor_cores(&self) {
+        *self
+            .hr_processor_cores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .hr_processor_attempted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    pub(super) fn take_entity_sensors(&self) -> Option<Arc<EntitySensorSample>> {
+        self.entity_sensors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    pub(super) fn set_entity_sensors(&self, sample: Arc<EntitySensorSample>) {
+        *self
+            .entity_sensors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sample);
     }
 }
 
@@ -206,6 +265,9 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     pub async fn cpu(&self) -> Vec<CpuReading> {
         let resolved = self.plan.family(Family::Cpu);
         for (idx, candidate) in resolved.candidates.iter().enumerate() {
+            if is_hr_processor_candidate(candidate) {
+                self.cache.mark_hr_processor_attempted();
+            }
             if self.gated(candidate) {
                 continue;
             }
@@ -301,6 +363,8 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
 
     /// 传感器读数（全部有效行）。
     pub async fn sensors(&self) -> Vec<SensorReading> {
+        // 上一轮遗留的共享样本不得跨轮使用；本轮全类型发现成功时会重新写入。
+        self.cache.take_entity_sensors();
         let resolved = self.plan.family(Family::Sensors);
         for (idx, candidate) in resolved.candidates.iter().enumerate() {
             if self.gated(candidate) {
@@ -322,31 +386,35 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
         Vec::new()
     }
 
-    /// 设备信息读数（型号/序列号/版本；无缓存——三项各一个标量 GET）。
-    pub async fn device(&self) -> Vec<DeviceReading> {
-        let resolved = self.plan.family(Family::Device);
-        for (idx, candidate) in resolved.candidates.iter().enumerate() {
-            if self.gated(candidate) {
-                continue;
-            }
-            match device::exec(self.args(candidate, None)).await {
-                Ok((rows, _)) => {
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    return rows;
-                }
-                Err(failure) => {
-                    if !self.on_failure(Family::Device, idx, false, failure) {
-                        return Vec::new();
-                    }
-                }
-            }
-        }
-        Vec::new()
-    }
-
     // ── 驱动辅助 ──
+
+    /// 趋势核数的按需补充：UCD 计数器候选成功时 CPU 族不会走到 hrProcessor
+    /// 候选，此时才额外读一次同一 OID；CPU 族已尝试过则不重复 walk。
+    pub async fn ensure_hr_processor_cores(&self) -> Option<u64> {
+        if let Some(cores) = self.cache.hr_processor_cores() {
+            return Some(cores);
+        }
+        if self.cache.hr_processor_attempted() {
+            return None;
+        }
+        let resolved = self.plan.family(Family::Cpu);
+        let (idx, candidate) = resolved
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| {
+                is_hr_processor_candidate(candidate) && !self.gated(candidate)
+            })?;
+        self.cache.mark_hr_processor_attempted();
+        let cached = self.cached(idx, Family::Cpu);
+        if let Ok((rows, cached_rows)) = cpu::exec(self.args(candidate, cached.as_deref())).await {
+            self.store(Family::Cpu, idx, cached_rows);
+            let cores = rows.len() as u64;
+            self.cache.set_hr_processor_cores(cores);
+            return Some(cores);
+        }
+        None
+    }
 
     /// 门控：能力缺失（已知不可用，跳过而非空走）或需要上一轮状态而实时
     /// 路径没有。
@@ -423,6 +491,11 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             }
         }
     }
+}
+
+/// 是否为 HOST-RESOURCES hrProcessorLoad 值列候选。
+fn is_hr_processor_candidate(candidate: &Candidate) -> bool {
+    matches!(&candidate.kind, CandidateKind::Columns(col) if col.oid == crate::core::oids::hr_processor_load())
 }
 
 /// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First）。
@@ -543,6 +616,18 @@ pub(super) async fn walk_single_arc_checked<R: SnmpReader>(
 pub(crate) async fn get_one<R: SnmpReader>(reader: &R, oid: &Oid) -> Option<Value> {
     let binds = reader.get_many(std::slice::from_ref(oid)).await.ok()?;
     binds.first().and_then(varbind_value)
+}
+
+/// 标量 GET（校验版）：传输失败返回 Error；设备明确不返回该 OID 时为 None。
+pub(super) async fn get_one_checked<R: SnmpReader>(
+    reader: &R,
+    oid: &Oid,
+) -> Result<Option<Value>, CandidateFailure> {
+    let binds = reader
+        .get_many(std::slice::from_ref(oid))
+        .await
+        .map_err(CandidateFailure::Error)?;
+    Ok(binds.first().and_then(varbind_value))
 }
 
 /// base + 索引 → 实例 OID。
