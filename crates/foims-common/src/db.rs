@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::config::DatabaseConfig;
 use crate::{log_error, log_info, log_warn};
 
+/// 对 PostgreSQL URL 中的用户信息与路径组件做百分号编码。
 pub fn url_encode_component(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     for byte in s.bytes() {
@@ -27,6 +28,30 @@ pub fn url_encode_component(s: &str) -> String {
         }
     }
     result
+}
+
+/// 基于共享数据库配置构造唯一的 PostgreSQL 连接 URL。
+///
+/// `database` 允许调用方连接 `postgres` 维护库而非配置中的业务库。
+/// 用户名、密码和库名按 URL 组件编码；裸 IPv6 主机自动补方括号，
+/// 已带方括号的主机保持原样，避免重复包裹。
+#[must_use]
+pub fn build_postgres_url(config: &DatabaseConfig, database: &str) -> String {
+    let host = if config.host.contains(':')
+        && !(config.host.starts_with('[') && config.host.ends_with(']'))
+    {
+        format!("[{}]", config.host)
+    } else {
+        config.host.clone()
+    };
+    format!(
+        "postgres://{}:{}@{}:{}/{}",
+        url_encode_component(&config.username),
+        url_encode_component(&config.password),
+        host,
+        config.port,
+        url_encode_component(database)
+    )
 }
 
 /// 设备探测用 IP：该设备网口的 IP 按 `created_at` 升序取首个（多地址时
@@ -270,7 +295,9 @@ impl From<&DatabaseConfig> for PoolConfig {
     fn from(config: &DatabaseConfig) -> Self {
         Self {
             max_connections: config.max_connections,
-            min_connections: config.min_connections.min(config.max_connections),
+            // 保持纯转换：不静默钳制 min；min > max 由 PoolConfig::validate 拒绝，
+            // 避免配置错误被隐藏且校验分支对 From 入口不可达。
+            min_connections: config.min_connections,
             acquire_timeout_secs: config.acquire_timeout_secs,
             idle_timeout_secs: config.idle_timeout_secs,
             max_lifetime_secs: config.max_lifetime_secs,
@@ -304,22 +331,7 @@ impl DbPool {
             return Err(sqlx::Error::Configuration(e.into()));
         }
 
-        // IPv6 字面量主机必须以 [] 包裹：URL 中裸冒号会被误当作分隔符解析，
-        // 导致纯 IPv6 地址的数据库无法连接（项目要求 IPv6 友好）
-        let host = if config.host.contains(':') && !config.host.starts_with('[') {
-            format!("[{}]", config.host)
-        } else {
-            config.host.clone()
-        };
-        let url = format!(
-            "postgres://{}:{}@{}:{}/{}",
-            url_encode_component(&config.username),
-            url_encode_component(&config.password),
-            host,
-            config.port,
-            url_encode_component(&config.database)
-        );
-
+        let url = build_postgres_url(config, &config.database);
         let pool = Self::create_pool(&url, &pool_config).await?;
 
         log_info!(
@@ -525,6 +537,23 @@ pub struct PoolStatus {
 mod tests {
     use super::*;
 
+    fn test_database_config() -> DatabaseConfig {
+        DatabaseConfig {
+            host: "localhost".to_string(),
+            port: 5432,
+            database: "test".to_string(),
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            max_connections: 10,
+            min_connections: 5,
+            acquire_timeout_secs: 15,
+            idle_timeout_secs: 60,
+            max_lifetime_secs: 1800,
+            query_timeout_secs: 30,
+            health_check_interval_secs: 30,
+        }
+    }
+
     #[tokio::test]
     async fn test_pool_metrics() {
         let metrics = PoolMetrics::new();
@@ -579,22 +608,50 @@ mod tests {
 
     #[test]
     fn test_pool_config_min_connections_validation() {
-        let db_config = DatabaseConfig {
-            host: "localhost".to_string(),
-            port: 5432,
-            database: "test".to_string(),
-            username: "user".to_string(),
-            password: "pass".to_string(),
-            max_connections: 10,
-            min_connections: 5,
-            acquire_timeout_secs: 15,
-            idle_timeout_secs: 60,
-            max_lifetime_secs: 1800,
-            query_timeout_secs: 30,
-            health_check_interval_secs: 30,
-        };
+        let db_config = test_database_config();
         let pool_config = PoolConfig::from(&db_config);
         assert_eq!(pool_config.min_connections, 5);
         assert!(pool_config.min_connections <= pool_config.max_connections);
+
+        let mut invalid_db_config = db_config;
+        invalid_db_config.min_connections = 20;
+        let invalid_pool_config = PoolConfig::from(&invalid_db_config);
+        assert_eq!(
+            invalid_pool_config.min_connections, 20,
+            "From 应保留原始值而不是静默钳制"
+        );
+        assert!(
+            invalid_pool_config.validate().is_err(),
+            "min > max 必须由 validate 显式拒绝"
+        );
+    }
+
+    #[test]
+    fn postgres_url_编码用户名密码和库名() {
+        let mut config = test_database_config();
+        config.username = "u@ser".to_string();
+        config.password = r"p:ss/w\?".to_string();
+
+        assert_eq!(
+            build_postgres_url(&config, "my/db"),
+            "postgres://u%40ser:p%3Ass%2Fw%5C%3F@localhost:5432/my%2Fdb"
+        );
+    }
+
+    #[test]
+    fn postgres_url_正确处理_ipv6方括号() {
+        let mut config = test_database_config();
+        config.host = "2001:db8::1".to_string();
+        assert_eq!(
+            build_postgres_url(&config, "postgres"),
+            "postgres://user:pass@[2001:db8::1]:5432/postgres"
+        );
+
+        config.host = "[2001:db8::1]".to_string();
+        assert_eq!(
+            build_postgres_url(&config, "postgres"),
+            "postgres://user:pass@[2001:db8::1]:5432/postgres",
+            "已带方括号的主机不应重复包裹"
+        );
     }
 }

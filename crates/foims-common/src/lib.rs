@@ -20,6 +20,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod dependencies;
+pub mod fs;
 pub mod net;
 pub mod org_levels;
 pub mod pagination;
@@ -34,6 +35,7 @@ pub use api::{ApiResponse, ok_json};
 pub use config::{ArcSwap, Config, SharedConfig};
 pub use db_error::{DbErrorKind, classify_db_error};
 pub use error::AppError;
+pub use fs::write_atomic;
 pub use json::AppJson;
 pub use log_i18n::{
     active_log_langs, emit_debug, emit_error, emit_info, emit_warn, set_active_log_langs,

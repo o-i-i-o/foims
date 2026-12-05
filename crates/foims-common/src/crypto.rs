@@ -73,24 +73,43 @@ pub enum CryptoKeyError {
     BackupKeyReadFailed(String),
     #[error("保存加密密钥失败: {0}")]
     KeyWriteFailed(String),
+    #[error("收紧加密密钥文件权限失败: {0}")]
+    KeyPermissionFailed(String),
 }
 
 /// 进程级加密密钥：`Result` 入锁，加载失败在使用处映射为错误而非 panic。
 static ENCRYPTION_KEY: OnceLock<Result<Vec<u8>, CryptoKeyError>> = OnceLock::new();
 
+/// Unix 上将已存在的常规密钥文件权限收紧为 0600。
+/// 目录等非普通文件交给后续读取流程报错，不在此修改其权限。
+#[cfg(unix)]
+fn tighten_existing_key_permissions(path: &str) -> Result<(), CryptoKeyError> {
+    if Path::new(path).is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| CryptoKeyError::KeyPermissionFailed(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// 以 0600 权限写入密钥文件（覆盖已存在内容）。
-/// 直接用带 mode 的 OpenOptions 创建，消除「先写后 chmod」窗口期内
-/// 其他本地用户读到密钥的可能（security-review I-6）。
-/// 返回写入是否成功。
+/// OpenOptions 的 mode 只约束新建文件，因此打开后再通过文件描述符
+/// 设置权限，确保既有宽权限文件也会被收紧（security-review I-6）。
 fn write_key_file(path: &str, key: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .mode(0o600)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(key)
 }
 
@@ -133,6 +152,14 @@ fn load_key_material(
     key_path: &str,
     key_backup_path: &str,
 ) -> Result<(Vec<u8>, bool), CryptoKeyError> {
+    // 复用既有主/备密钥时不会都经过 write_key_file，必须在读取前收紧
+    // 旧文件权限；chmod 失败按 fail-closed 处理，避免继续放宽暴露。
+    #[cfg(unix)]
+    {
+        tighten_existing_key_permissions(key_path)?;
+        tighten_existing_key_permissions(key_backup_path)?;
+    }
+
     if Path::new(key_path).exists() {
         match fs::read(key_path) {
             Ok(key) if key.len() == 32 => {
@@ -610,6 +637,31 @@ mod tests {
         assert_eq!(key, existing);
         // 加载成功后备份应被同步刷新
         assert_eq!(fs::read(&backup_path).unwrap_or_default(), existing);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_key_material_tightens_existing_wide_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("tighten-mode");
+        let (key_path, backup_path) = key_paths_in(&base);
+        let existing = vec![0x33u8; 32];
+        fs::write(&key_path, &existing).unwrap_or_else(|e| panic!("预置主密钥失败: {e}"));
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("设置宽权限失败: {e}"));
+
+        let (key, generated) = load_key_material(&key_path, &backup_path)
+            .unwrap_or_else(|e| panic!("加载宽权限密钥应成功并收紧权限: {e}"));
+        assert!(!generated);
+        assert_eq!(key, existing);
+
+        let mode = fs::metadata(&key_path)
+            .unwrap_or_else(|e| panic!("读取主密钥元数据失败: {e}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "既有主密钥必须收紧为 0600");
         let _ = fs::remove_dir_all(&base);
     }
 

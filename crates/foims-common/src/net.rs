@@ -286,9 +286,21 @@ pub fn parse_inet(value: &str) -> Option<std::net::IpAddr> {
 /// 入参为已解析地址；调用方负责解析失败与 IP 文本非法的 400（携原始输入）。
 /// 错误键与既有 `test_snmp` 保持一致，前端文案无需新增映射。
 pub fn guard_probe_ip(ip: std::net::IpAddr) -> Result<(), AppError> {
+    guard_probe_ip_with_log_domain(ip, "snmp")
+}
+
+/// 与 [`guard_probe_ip`] 相同的 SSRF 判定，允许调用方指定日志域，
+/// 避免 IPMI 探测仍写 SNMP 日志键。错误消息保持共用 i18n 契约。
+pub fn guard_probe_ip_with_log_domain(
+    ip: std::net::IpAddr,
+    log_domain: &str,
+) -> Result<(), AppError> {
     let text = ip.to_string();
+    let loopback_key = format!("log.device.{log_domain}.loopback_ip_allowed");
+    let private_key = format!("log.device.{log_domain}.private_ip_allowed");
+    let ula_key = format!("log.device.{log_domain}.ula_ip_allowed");
     if ip.is_loopback() {
-        crate::log_warn!("log.device.snmp.loopback_ip_allowed", ip = text);
+        crate::log_warn!(loopback_key.as_str(), ip = text);
     }
     if ip.is_multicast() {
         return Err(AppError::Validation(msg(
@@ -304,7 +316,7 @@ pub fn guard_probe_ip(ip: std::net::IpAddr) -> Result<(), AppError> {
                 )));
             }
             if v4.is_private() {
-                crate::log_warn!("log.device.snmp.private_ip_allowed", ip = text);
+                crate::log_warn!(private_key.as_str(), ip = text);
             }
         }
         std::net::IpAddr::V6(v6) => {
@@ -314,7 +326,7 @@ pub fn guard_probe_ip(ip: std::net::IpAddr) -> Result<(), AppError> {
                 )));
             }
             if v6.is_unique_local() {
-                crate::log_warn!("log.device.snmp.ula_ip_allowed", ip = text);
+                crate::log_warn!(ula_key.as_str(), ip = text);
             }
         }
     }

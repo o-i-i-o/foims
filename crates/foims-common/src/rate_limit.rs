@@ -1,7 +1,8 @@
 //! 请求限流：滑动窗口加权计数，按 IP / 用户 / 邮箱三套独立桶。
 //!
-//! 窗口计数取「上一窗口余下时段按重叠比例折算 + 当前窗口计数」并向上取整，
-//! 避免窗口边界处双倍放行；桶键与限额的选取口径见 [`RateLimiter::check_rate_limit`]。
+//! 窗口计数取「上一窗口余下时段按重叠比例折算 + 当前窗口完整计数」并向上取整，
+//! 避免窗口边界处双倍放行或当前窗口后段提前恢复；桶键与限额的选取口径见
+//! [`RateLimiter::check_rate_limit`]。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,7 +83,6 @@ impl RateLimitEntry {
     }
 
     fn weighted_count(&self, window_secs: u64) -> u32 {
-        let current_elapsed = self.window_start.elapsed().as_secs_f64();
         // 防御性下界：window_secs=0 会产生除零 NaN（NaN as u32 == 0 使限流
         // 永不触发），配置校验之外在此再兜底为 1 秒
         let window_f64 = (window_secs as f64).max(1.0);
@@ -95,12 +95,12 @@ impl RateLimitEntry {
             0.0
         };
 
-        let current_weight = 1.0 - (current_elapsed / window_f64).min(1.0);
-
+        // 当前窗口计数取全值：若再按剩余时间比例衰减，窗口后段会错误地
+        // 降低已用额度并提前放行。仅折算上一窗口仍与滑动窗口的保守估算
+        // 一致，且保留现有突发限制与重试时间语义。
         // 向上取整：浮点截断曾使加权计数恒少 1（count=5 时算出 4），
         // limit=3 实际第 5 次请求才被拒，等于放宽了一档（security-review 第六节）
-        (self.previous_count as f64 * previous_weight + self.count as f64 * current_weight).ceil()
-            as u32
+        (self.previous_count as f64 * previous_weight + self.count as f64).ceil() as u32
     }
 
     fn reset_window(&mut self) {
@@ -215,32 +215,38 @@ impl RateLimiter {
         limit: u32,
         window_secs: u64,
     ) -> Result<(), RateLimitError> {
-        if let Some(mut entry) = limits.get_mut(key) {
-            if entry.is_expired(window_secs) {
-                entry.reset_window();
-            } else {
-                let weighted = entry.weighted_count(window_secs);
-                if weighted >= limit {
-                    let retry_after = window_secs - entry.window_start.elapsed().as_secs();
-                    log_warn!(
-                        "log.rate_limit.triggered",
-                        key = key,
-                        count = entry.count,
-                        weighted = weighted,
-                        limit = limit,
-                        window = window_secs,
-                        retry_after = retry_after
-                    );
-                    let retry_after = retry_after.max(1);
-                    return Err(RateLimitError {
-                        message: msg("server.common.rate_limited").with("seconds", retry_after),
-                        retry_after,
-                    });
+        match limits.entry(key.to_string()) {
+            dashmap::Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
+                if entry.is_expired(window_secs) {
+                    entry.reset_window();
+                } else {
+                    let weighted = entry.weighted_count(window_secs);
+                    if weighted >= limit {
+                        let retry_after = window_secs - entry.window_start.elapsed().as_secs();
+                        log_warn!(
+                            "log.rate_limit.triggered",
+                            key = key,
+                            count = entry.count,
+                            weighted = weighted,
+                            limit = limit,
+                            window = window_secs,
+                            retry_after = retry_after
+                        );
+                        let retry_after = retry_after.max(1);
+                        return Err(RateLimitError {
+                            message: msg("server.common.rate_limited").with("seconds", retry_after),
+                            retry_after,
+                        });
+                    }
+                    entry.increment();
                 }
-                entry.increment();
             }
-        } else {
-            limits.insert(key.to_string(), RateLimitEntry::new());
+            dashmap::Entry::Vacant(vacant) => {
+                // 原子占用空桶，避免并发首请求各自 insert 覆盖他人计数。
+                // 首请求保持原有语义：直接计数为 1，不再做超限检查。
+                vacant.insert(RateLimitEntry::new());
+            }
         }
 
         Ok(())
@@ -397,11 +403,24 @@ mod tests {
 
     #[test]
     fn test_rate_limit_entry_weighted_count_current_only() {
-        // 无历史窗口：仅按当前窗口剩余权重折算，向上取整后等于实际计数
+        // 无历史窗口：当前窗口计数始终取全值，向上取整后等于实际计数
         let mut entry = RateLimitEntry::new();
         entry.count = 5;
         let weighted = entry.weighted_count(10);
-        assert_eq!(weighted, 5, "当前窗口计数应向上取整为 5");
+        assert_eq!(weighted, 5, "当前窗口计数应完整保留为 5");
+    }
+
+    #[test]
+    fn test_rate_limit_entry_weighted_count_at_90_percent_elapsed() {
+        // 窗口已流逝约 90%：当前计数 4 不得按剩余 10% 衰减为 1，
+        // 否则限流器会在窗口后段错误恢复并放行突发请求。
+        let entry = RateLimitEntry {
+            count: 4,
+            window_start: Instant::now() - Duration::from_secs(9),
+            previous_count: 0,
+            previous_window_start: None,
+        };
+        assert_eq!(entry.weighted_count(10), 4);
     }
 
     #[test]
@@ -469,6 +488,40 @@ mod tests {
         };
         assert_eq!(err.message.key(), "server.common.rate_limited");
         assert!(err.retry_after >= 1);
+    }
+
+    #[test]
+    fn test_concurrent_first_requests_do_not_lose_counts() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        const THREADS: usize = 16;
+        let limiter = RateLimiter::new(1_000, 1_000, 1_000, 60);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for _ in 0..THREADS {
+            let limiter = limiter.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                limiter.check_rate_limit("concurrent-first", false, false)
+            }));
+        }
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("并发首请求不应触发限流: {error}"),
+                Err(_) => panic!("并发计数线程不应 panic"),
+            }
+        }
+
+        let entry = limiter
+            .ip_limits
+            .get("ip:concurrent-first")
+            .unwrap_or_else(|| panic!("并发首请求后应存在限流桶"));
+        assert_eq!(entry.count, THREADS as u32, "所有首请求计数都应保留");
     }
 
     #[test]

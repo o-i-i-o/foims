@@ -20,6 +20,19 @@ use crate::{AppMessage, config::DatabaseConfig};
 /// 随机后缀长度（字节，十六进制编码后翻倍），避免并发创建同名文件
 const RANDOM_SUFFIX_BYTES: usize = 8;
 
+/// 按 PostgreSQL pgpass 规则转义字段：反斜杠与冒号均需前置反斜杠。
+/// 主机、库名、用户名和密码中的特殊字符使用同一规则。
+fn escape_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | ':') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// 仅保留字母数字，其余字符替换为 `_`（用作文件名可读性前缀）
 fn sanitize_component(value: &str) -> String {
     value
@@ -59,7 +72,14 @@ impl PgPassFile {
             std::process::id(),
             random_suffix()
         ));
-        let pgpass_content = format!("{}:{}:{}:{}:{}\n", host, port, database, username, password);
+        let pgpass_content = format!(
+            "{}:{}:{}:{}:{}\n",
+            escape_field(host),
+            port,
+            escape_field(database),
+            escape_field(username),
+            escape_field(password)
+        );
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -125,10 +145,25 @@ mod tests {
     }
 
     #[test]
+    fn pgpass字段_反斜杠和冒号按规则转义() {
+        assert_eq!(escape_field(r"a:\b"), r"a\:\\b");
+        assert_eq!(escape_field("普通字段"), "普通字段");
+
+        let pgpass = PgPassFile::create("db:host", 5432, r"db\name", "user:name", r"p:a\ss")
+            .unwrap_or_else(|e| panic!("创建含特殊字符的 pgpass 失败: {e}"));
+        let content = std::fs::read_to_string(pgpass.path())
+            .unwrap_or_else(|e| panic!("读取 pgpass 失败: {e}"));
+        assert_eq!(
+            content,
+            "db\\:host:5432:db\\\\name:user\\:name:p\\:a\\\\ss\n"
+        );
+    }
+
+    #[test]
     fn pgpass文件_写入内容与权限并在drop时清理() {
         // 用户名带进程号保证并发测试下前缀可读性
         let username = format!("u{}", std::process::id());
-        let pgpass = PgPassFile::create("dbhost", 5432, "foims", &username, "p@ss:w0rd")
+        let pgpass = PgPassFile::create("dbhost", 5432, "foims", &username, r"p@ss:w0\d")
             .unwrap_or_else(|e| panic!("创建 pgpass 失败: {e}"));
 
         let path = pgpass.path().to_path_buf();
@@ -136,7 +171,10 @@ mod tests {
 
         let content =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 pgpass 失败: {e}"));
-        assert_eq!(content, format!("dbhost:5432:foims:{username}:p@ss:w0rd\n"));
+        assert_eq!(
+            content,
+            format!("dbhost:5432:foims:{username}:p@ss\\:w0\\\\d\n")
+        );
 
         #[cfg(unix)]
         {
