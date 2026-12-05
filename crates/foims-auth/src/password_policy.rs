@@ -40,16 +40,30 @@ impl Default for PasswordPolicy {
     }
 }
 
-/// 从 system_configs 读取策略；未配置或解析失败时回落默认值
+/// 从 system_configs 读取策略；未配置或解析失败时回落默认值。
 pub async fn load(pool: &PgPool) -> PasswordPolicy {
+    match sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => parse_policy_rows(rows),
+        Err(_) => PasswordPolicy::default(),
+    }
+}
+
+/// 在事务连接上加载策略，保证密码历史校验与后续写入使用同一数据库快照。
+async fn load_from_connection(conn: &mut sqlx::PgConnection) -> PasswordPolicy {
+    match sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
+        .fetch_all(&mut *conn)
+        .await
+    {
+        Ok(rows) => parse_policy_rows(rows),
+        Err(_) => PasswordPolicy::default(),
+    }
+}
+
+fn parse_policy_rows(rows: Vec<sqlx::postgres::PgRow>) -> PasswordPolicy {
     let mut policy = PasswordPolicy::default();
-    let Ok(rows) =
-        sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
-            .fetch_all(pool)
-            .await
-    else {
-        return policy;
-    };
 
     for row in rows {
         let key: String = row.get("key");
@@ -154,22 +168,31 @@ pub async fn validate_complexity(pool: &PgPool, password: &str) -> Result<(), Ap
     check_complexity(&policy, password)
 }
 
-/// 校验新密码：复杂度 + 与历史密码不重复
+/// 校验新密码：复杂度 + 与历史密码不重复。
+///
+/// 在调用方事务内锁定目标用户行；策略读取、当前密码与历史查询均使用同一
+/// 连接，避免事务外旧读取和并发改密同时通过检查。
 pub async fn validate_password(
-    pool: &PgPool,
+    executor: &mut sqlx::PgConnection,
     user_id: Uuid,
     password: &str,
 ) -> Result<(), AppError> {
-    let policy = load(pool).await;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await?;
+    let policy = load_from_connection(executor).await;
     check_complexity(&policy, password)?;
 
     if policy.history_count > 0 {
         // 当前密码始终参与比对，另取最近 N 条历史（users.created_at 早于
-        // 全部历史记录，直接 UNION 排序会把当前密码挤出 LIMIT 窗口）
+        // 全部历史记录，直接 UNION 排序会把当前密码挤出 LIMIT 窗口）。
+        // 调用方负责 SELECT ... FOR UPDATE，确保此处读到更新后的当前密码，
+        // 并串行化同一账户的并发改密。
         let mut hashes: Vec<String> =
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR UPDATE")
                 .bind(user_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *executor)
                 .await?
                 .flatten()
                 .into_iter()
@@ -180,7 +203,7 @@ pub async fn validate_password(
         )
         .bind(user_id)
         .bind(policy.history_count)
-        .fetch_all(pool)
+        .fetch_all(&mut *executor)
         .await?;
         hashes.extend(history);
 
@@ -242,36 +265,98 @@ pub async fn is_expired(pool: &PgPool, user_id: Uuid) -> Result<bool, AppError> 
     if expiry_days <= 0 || Utc::now() <= changed_at + chrono::Duration::days(expiry_days as i64) {
         return Ok(false);
     }
-    disable_user(pool, user_id).await?;
-    Ok(true)
+    // 唯一启用的 admin/secadmin 是系统最后的管理入口：不能既禁用又拒绝
+    // 登录，否则只能直接改库恢复。保留其登录能力并告警，登录后应立即改密；
+    // 存在其他启用管理员时仍正常执行过期禁用与拒绝。
+    let other_admins: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users \
+         WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    let is_admin: bool =
+        sqlx::query_scalar("SELECT role IN ('admin', 'secadmin') FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+    if is_admin && other_admins == 0 {
+        foims_common::log_warn!(
+            "log.login.last_admin_password_expired_allow",
+            user_id = user_id
+        );
+        return Ok(false);
+    }
+    // false 表示在锁内发现自己已是最后启用管理员而跳过禁用；此分支同样
+    // 必须允许登录，否则并发过期检查可能留下“唯一启用但被拒绝”的账户。
+    let disabled = disable_user(pool, user_id).await?;
+    Ok(disabled)
 }
 
 /// 单个账户到期禁用：仅当仍处启用态时翻转状态并吊销令牌
-async fn disable_user(pool: &PgPool, user_id: Uuid) -> Result<(), AppError> {
+async fn disable_user(pool: &PgPool, user_id: Uuid) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::user::ADMIN_MUTATION_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if matches!(role.as_deref(), Some("admin" | "secadmin")) {
+        let other_admins: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users \
+             WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if other_admins == 0 {
+            // 到期策略不能绕过末位管理员保护：保留该账户启用并告警，
+            // 由其他管理员先调整有效期/密码，避免系统失去管理入口。
+            foims_common::log_warn!(
+                "log.login.last_admin_password_expiry_skip",
+                user_id = user_id
+            );
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
     let result = sqlx::query(
         "UPDATE users SET enabled = FALSE, tokens_invalidated_at = NOW(), updated_at = NOW()
          WHERE id = $1 AND enabled = TRUE",
     )
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     // 仅在实际翻转状态时留痕，便于管理员追溯账户被自动禁用的原因
-    if result.rows_affected() > 0 {
+    let disabled = result.rows_affected() > 0;
+    if disabled {
         foims_common::log_info!("log.login.password_expiry_auto_disabled", user_id = user_id);
     }
-    Ok(())
+    Ok(disabled)
 }
 
-/// 批量禁用已过有效期的启用账户，返回禁用数量（供定时任务周期扫描）
+/// 逐个走同一把管理员保护锁，避免批量 UPDATE 绕过末位管理员检查。
 pub async fn disable_expired(pool: &PgPool) -> Result<u64, AppError> {
-    let result = sqlx::query(
-        "UPDATE users SET enabled = FALSE, tokens_invalidated_at = NOW(), updated_at = NOW()
+    let expired: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users
          WHERE enabled = TRUE AND password_expiry_days > 0
-           AND NOW() > password_changed_at + make_interval(days => password_expiry_days)",
+           AND NOW() > password_changed_at + make_interval(days => password_expiry_days)
+         ORDER BY id",
     )
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(result.rows_affected())
+    let mut disabled = 0u64;
+    for user_id in expired {
+        if disable_user(pool, user_id).await? {
+            disabled += 1;
+        }
+    }
+    Ok(disabled)
 }
 
 #[cfg(test)]

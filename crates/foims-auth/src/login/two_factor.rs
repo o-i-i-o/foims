@@ -15,15 +15,17 @@ use crate::meta::RequestMeta;
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
-use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
+use foims_common::crypto::{constant_time_eq, decrypt_password_async, encrypt_password_async};
 use foims_common::msg;
-use foims_models::{SendTwoFactorCodeRequest, TwoFactorLoginRequest, User};
+use foims_models::{
+    SendTwoFactorCodeRequest, TwoFactorLoginRequest, User, normalize_email, normalize_username,
+};
 use totp_rs::{Algorithm, Builder, Secret};
 
 use super::email_code::enforce_email_send_limit;
 use super::{
-    ExternalUser, build_login_response, dummy_bcrypt_verify, generate_login_tokens,
-    generate_six_digit_code, log_login,
+    ChallengeSource, ExternalUser, build_login_response, challenge, dummy_bcrypt_verify,
+    generate_login_tokens, generate_six_digit_code, log_login, record_failed_login,
 };
 
 /// TOTP 已用码存储：保留每个用户最近 N 个已用码。
@@ -60,6 +62,48 @@ mod tests {
 
     fn uid() -> Uuid {
         Uuid::new_v4()
+    }
+
+    #[test]
+    fn 错误_totp_后_challenge_可重试且成功消费后不可重放() {
+        let user_id = uid();
+        let sources = [ChallengeSource::EmailCode];
+        let token = challenge::issue(user_id, ChallengeSource::EmailCode)
+            .unwrap_or_else(|| panic!("测试 challenge 应签发成功"));
+
+        let secret = Secret::from([7u8; 32]);
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .build()
+            .unwrap_or_else(|error| panic!("测试 TOTP 应构建成功: {error}"));
+        let valid_code = totp.generate_current().to_string();
+        let wrong_code = if valid_code == "000000" {
+            "000001"
+        } else {
+            "000000"
+        };
+        assert_ne!(wrong_code, valid_code);
+        assert!(totp.check_current(wrong_code).is_none());
+
+        // 与 handler 相同：第二因素失败只回滚 TOTP 占位，不消费 challenge。
+        release_totp_code(user_id, wrong_code);
+        assert_eq!(
+            challenge::peek(&token, Some(user_id), &sources),
+            Some(user_id)
+        );
+
+        // 第二因素成功后才原子消费；同一 challenge 不能再次使用。
+        assert!(totp.check_current(&valid_code).is_some());
+        assert_eq!(
+            challenge::claim(&token, Some(user_id), &sources),
+            Some(user_id)
+        );
+        assert!(challenge::peek(&token, Some(user_id), &sources).is_none());
+        assert!(challenge::claim(&token, Some(user_id), &sources).is_none());
     }
 
     #[test]
@@ -143,17 +187,20 @@ fn release_totp_code(user_id: Uuid, code: &str) {
 pub async fn login_with_two_factor<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<TwoFactorCodeLoginRequest>,
+    AppJson(mut req): AppJson<TwoFactorCodeLoginRequest>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    req.base.username = normalize_username(&req.base.username);
     req.base.validate()?;
+    let login_identifier = req.base.username.clone();
+    let normalized_email = normalize_email(&req.base.username);
 
     // 连续失败达到阈值后要求图形验证码（与本地密码登录同阈值逻辑，
     // 防止在 2FA/邮箱码端点间切换绕过验证码递进）
     if let Err(key) = crate::captcha::enforce(
         &meta.ip_address,
-        req.base.username.trim(),
+        &login_identifier,
         &req.captcha_id,
         &req.captcha_text,
     ) {
@@ -163,8 +210,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
     let req = req.base;
 
     // 应用层 fail2ban: 检查 IP 与用户名是否被封禁
-    // 用户键统一使用原始输入（trim 后）：检查键与记录键为同一标识符
-    let login_identifier = req.username.trim();
+    // 用户键统一使用 trim 后的输入：检查键与记录键为同一标识符
     let client_ip = meta.ip_address.as_str();
     if crate::app_fail2ban::is_ip_banned(client_ip) {
         let remaining = crate::app_fail2ban::get_ban_remaining(client_ip);
@@ -172,8 +218,8 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
     }
-    if crate::app_fail2ban::is_user_banned(login_identifier) {
-        let remaining = crate::app_fail2ban::get_user_ban_remaining(login_identifier);
+    if crate::app_fail2ban::is_user_banned(&login_identifier) {
+        let remaining = crate::app_fail2ban::get_user_ban_remaining(&login_identifier);
         return Err(AppError::Forbidden(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
@@ -191,13 +237,16 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             bool,
             bool,
             Option<String>,
+            Option<String>,
+            Option<DateTime<Utc>>,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, created_at, updated_at FROM users WHERE username = $1",
+        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, two_factor_email_code, two_factor_email_code_expiry, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
-    .bind(login_identifier)
+    .bind(&login_identifier)
+    .bind(&normalized_email)
     .fetch_optional(&conn)
     .await?
     {
@@ -207,24 +256,15 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             if let Some(password) = req.password.as_deref() {
                 dummy_bcrypt_verify(password).await;
             }
-            crate::app_fail2ban::record_login_failure(
-                client_ip,
-                login_identifier,
-                "server.login_log.user_not_found",
-            );
-            // 登录审计对齐本地密码登录：用户不存在分支同样写入 login_logs
-            if let Err(e) = log_login(
+            record_failed_login(
                 &conn,
-                login_identifier,
-                &meta.ip_address,
+                client_ip,
                 &meta.user_agent,
-                false,
-                Some("server.login_log.user_not_found"),
+                &login_identifier,
+                &login_identifier,
+                "server.login_log.user_not_found",
             )
-            .await
-            {
-                foims_common::log_warn!("log.login.record_failed", error = e);
-            }
+            .await;
             return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
         }
     };
@@ -239,6 +279,8 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         enabled,
         two_factor_enabled,
         secret,
+        email_code,
+        email_code_expiry,
         created_at,
         updated_at,
     ) = user_row;
@@ -251,46 +293,72 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         ));
     }
 
-    let password_for_verify = req
-        .password
-        .ok_or_else(|| AppError::Validation(msg("server.auth.2fa_password_required")))?;
-    let hash_for_verify = password_hash;
-    let valid = tokio::task::spawn_blocking(move || verify(&password_for_verify, &hash_for_verify))
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.auth.password_verify_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.auth.password_verify_failed").with("error", e))
-        })?;
-    if !valid {
-        crate::app_fail2ban::record_login_failure(
+    // challenge 与密码是两种等价的首因素凭证。第二因素校验前只 peek，
+    // 输错验证码不删除 challenge；验证成功后再原子消费，防并发重放。
+    let supplied_challenge = req
+        .challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let challenge_sources = [ChallengeSource::Password, ChallengeSource::EmailCode];
+    if let Some(token) = supplied_challenge
+        && challenge::peek(token, Some(id), &challenge_sources).is_none()
+    {
+        record_failed_login(
+            &conn,
             client_ip,
-            login_identifier,
-            "server.login_log.invalid_password",
-        );
+            &meta.user_agent,
+            &username,
+            &username,
+            "server.login_log.invalid_2fa_code",
+        )
+        .await;
         return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
     }
 
-    if !enabled {
-        crate::app_fail2ban::record_login_failure(
-            client_ip,
-            login_identifier,
-            "server.login_log.account_disabled",
-        );
-        // 登录审计对齐本地密码登录：禁用分支同样写入 login_logs
-        if let Err(e) = log_login(
-            &conn,
-            &username,
-            &meta.ip_address,
-            &meta.user_agent,
-            false,
-            Some("server.login_log.account_disabled"),
-        )
-        .await
-        {
-            foims_common::log_warn!("log.login.record_failed", error = e);
+    if supplied_challenge.is_none() {
+        let password_for_verify = req
+            .password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+            .ok_or_else(|| AppError::Validation(msg("server.auth.2fa_password_required")))?
+            .to_string();
+        let hash_for_verify = password_hash;
+        let valid =
+            tokio::task::spawn_blocking(move || verify(&password_for_verify, &hash_for_verify))
+                .await
+                .map_err(|e| {
+                    AppError::Internal(
+                        msg("server.auth.password_verify_task_failed").with("error", e),
+                    )
+                })?
+                .map_err(|e| {
+                    AppError::Internal(msg("server.auth.password_verify_failed").with("error", e))
+                })?;
+        if !valid {
+            record_failed_login(
+                &conn,
+                client_ip,
+                &meta.user_agent,
+                &login_identifier,
+                &username,
+                "server.login_log.invalid_password",
+            )
+            .await;
+            return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
         }
+    }
+
+    if !enabled {
+        record_failed_login(
+            &conn,
+            client_ip,
+            &meta.user_agent,
+            &login_identifier,
+            &username,
+            "server.login_log.account_disabled",
+        )
+        .await;
         return Err(AppError::Unauthorized(msg("server.auth.account_disabled")));
     }
 
@@ -298,8 +366,27 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         return Err(AppError::Validation(msg("server.auth.2fa_not_enabled")));
     }
 
+    let submitted_code = req.two_factor_code.trim();
     let mut verified = false;
-    if let Some(encrypted_secret) = secret {
+
+    // 邮箱第二因素与 TOTP 使用同一请求字段。邮箱码按用户行中的有效期和
+    // 原子清空条件消费，成功后不能再次使用；未申请或已过期则自然失败。
+    if let (Some(stored_code), Some(expiry)) = (email_code, email_code_expiry)
+        && expiry > Utc::now()
+        && constant_time_eq(stored_code.trim(), submitted_code)
+    {
+        let consumed = sqlx::query(
+            "UPDATE users SET two_factor_email_code = NULL, two_factor_email_code_expiry = NULL \
+             WHERE id = $1 AND BTRIM(two_factor_email_code) = $2 AND two_factor_email_code_expiry > NOW()",
+        )
+        .bind(id)
+        .bind(stored_code.trim())
+        .execute(&conn)
+        .await?;
+        verified = consumed.rows_affected() > 0;
+    }
+
+    if !verified && let Some(encrypted_secret) = secret {
         let secret = decrypt_password_async(encrypted_secret)
             .await
             .map_err(|e| {
@@ -334,7 +421,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             .build()
         {
             Ok(totp) => {
-                let code = req.two_factor_code;
+                let code = submitted_code.to_string();
                 // 原子占位后再校验，失败回滚，见 claim_totp_code 注释
                 if !claim_totp_code(id, &code) {
                     if let Err(e) = log_login(
@@ -362,7 +449,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
                 if valid {
                     verified = true;
                 } else {
-                    release_totp_code(id, &code);
+                    release_totp_code(id, submitted_code);
                 }
             }
             Err(e) => {
@@ -386,24 +473,33 @@ pub async fn login_with_two_factor<P: AuthProvider>(
     }
 
     if !verified {
-        crate::app_fail2ban::record_login_failure(
-            client_ip,
-            login_identifier,
-            "server.login_log.invalid_2fa_code",
-        );
-        if let Err(e) = log_login(
+        record_failed_login(
             &conn,
-            &username,
-            &meta.ip_address,
+            client_ip,
             &meta.user_agent,
-            false,
-            Some("server.login_log.invalid_2fa_code"),
+            &login_identifier,
+            &username,
+            "server.login_log.invalid_2fa_code",
         )
-        .await
-        {
-            foims_common::log_warn!("log.login.record_failed", error = e);
-        }
+        .await;
         return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
+    }
+
+    // 仅第二因素验证成功后消费 challenge。消费失败说明已被并发成功请求
+    // 或重放使用，不能继续签发令牌；密码直登路径没有 challenge，无需消费。
+    if let Some(token) = supplied_challenge
+        && challenge::claim(token, Some(id), &challenge_sources).is_none()
+    {
+        record_failed_login(
+            &conn,
+            client_ip,
+            &meta.user_agent,
+            &login_identifier,
+            &username,
+            "server.login_log.invalid_2fa_code",
+        )
+        .await;
+        return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
     }
 
     // 等保密码有效期：与本地密码登录一致，密码验证通过后仍需检查有效期，
@@ -466,7 +562,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         foims_common::log_warn!("log.login.record_failed", error = e);
     }
     // 成功后清除本次使用的原始输入键与 DB 用户名键两个维度的失败记录
-    crate::app_fail2ban::record_login_success(client_ip, login_identifier);
+    crate::app_fail2ban::record_login_success(client_ip, &login_identifier);
     crate::app_fail2ban::record_login_success(client_ip, &user.username);
     foims_common::log_info!("log.login.2fa_success", username = user.username);
 
@@ -479,12 +575,14 @@ pub async fn login_with_two_factor<P: AuthProvider>(
 pub async fn send_two_factor_code<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<SendTwoFactorCodeRequest>,
+    AppJson(mut req): AppJson<SendTwoFactorCodeRequest>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    req.username = normalize_username(&req.username);
     req.validate()?;
-    let username = req.username.trim();
+    let username = req.username.clone();
+    let normalized_email = normalize_email(&req.username);
 
     // 应用层 fail2ban：IP 或账户维度封禁中直接拒绝——该端点公开可达且
     // 携带真实 bcrypt 校验，封禁者继续放行等于提供免费的口令探测通道
@@ -494,71 +592,87 @@ pub async fn send_two_factor_code<P: AuthProvider>(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
     }
-    if crate::app_fail2ban::is_user_banned(username) {
-        let remaining = crate::app_fail2ban::get_user_ban_remaining(username);
+    if crate::app_fail2ban::is_user_banned(&username) {
+        let remaining = crate::app_fail2ban::get_user_ban_remaining(&username);
         return Err(AppError::Forbidden(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
     }
 
     // 邮件轰炸防护：每 IP 与每目标用户滑动窗口限频
-    enforce_email_send_limit(&meta.ip_address, username)?;
+    enforce_email_send_limit(&meta.ip_address, &username)?;
 
-    // 密码必填并真实验证：该端点公开可达，凭用户名即可触发邮件的
-    // 行为等同于账户密码探测通道，必须先通过口令校验
-    //（密码不做 trim，与本地登录的口令校验口径一致）
-    let Some(password) = req.password.as_deref().filter(|p| !p.is_empty()) else {
-        return Err(AppError::Validation(msg(
-            "server.auth.2fa_password_required",
-        )));
-    };
-
-    let user_row = sqlx::query_as::<sqlx::Postgres, (Uuid, String, String, String)>(
-        "SELECT id, username, email, password_hash FROM users WHERE username = $1",
+    let user_row = sqlx::query_as::<sqlx::Postgres, (Uuid, String, String, String, bool)>(
+        "SELECT id, username, email, password_hash, enabled FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
-    .bind(username)
+    .bind(&username)
+    .bind(&normalized_email)
     .fetch_optional(&conn)
     .await?;
 
-    let (id, username, email, password_hash) = match user_row {
+    let (id, db_username, email, password_hash, enabled) = match user_row {
         Some(row) => row,
         None => {
-            // 用户不存在：等价 bcrypt 校验抹平时间侧信道后返回统一成功响应
-            //（防用户枚举，与未启用 2FA 等场景的对外表现一致）
-            dummy_bcrypt_verify(password).await;
+            // 用户不存在：携带密码时执行等价 bcrypt 校验抹平时间侧信道，
+            // 随后返回统一成功响应防枚举。
+            if let Some(password) = req.password.as_deref() {
+                dummy_bcrypt_verify(password).await;
+            }
             return Ok(foims_common::ok_json((), "server.auth.send_ok"));
         }
     };
 
-    let password_for_verify = password.to_string();
-    let hash_for_verify = password_hash;
-    let valid = tokio::task::spawn_blocking(move || verify(&password_for_verify, &hash_for_verify))
-        .await
-        .map_err(|e| {
-            AppError::Internal(msg("server.auth.password_verify_task_failed").with("error", e))
-        })?
-        .map_err(|e| {
-            AppError::Internal(msg("server.auth.password_verify_failed").with("error", e))
-        })?;
-    if !valid {
-        // 密码错误计入 fail2ban；对外返回与用户不存在一致的响应（防枚举）
-        crate::app_fail2ban::record_login_failure(
-            &meta.ip_address,
-            &username,
-            "server.login_log.invalid_password",
-        );
-        if let Err(e) = log_login(
-            &conn,
-            &username,
-            &meta.ip_address,
-            &meta.user_agent,
-            false,
-            Some("server.login_log.invalid_password"),
+    // challenge 只授权“为已通过首因素的用户发送第二因素邮件”，不认领，
+    // 最终验证码登录时仍会原子认领并消费，因此发码不会消耗重试机会。
+    let challenge_valid = req.challenge.as_deref().is_some_and(|token| {
+        challenge::verify_for_sending(
+            token,
+            id,
+            &[
+                ChallengeSource::Password,
+                ChallengeSource::EmailCode,
+                ChallengeSource::Sso,
+            ],
         )
-        .await
-        {
-            foims_common::log_warn!("log.login.record_failed", error = e);
+    });
+
+    if !challenge_valid {
+        // 密码必填并真实验证：该端点公开可达，凭用户名即可触发邮件的
+        // 行为等同于账户密码探测通道，必须先通过口令校验。
+        let Some(password) = req.password.as_deref().filter(|p| !p.is_empty()) else {
+            return Err(AppError::Validation(msg(
+                "server.auth.2fa_password_required",
+            )));
+        };
+        let password_for_verify = password.to_string();
+        let hash_for_verify = password_hash;
+        let valid =
+            tokio::task::spawn_blocking(move || verify(&password_for_verify, &hash_for_verify))
+                .await
+                .map_err(|e| {
+                    AppError::Internal(
+                        msg("server.auth.password_verify_task_failed").with("error", e),
+                    )
+                })?
+                .map_err(|e| {
+                    AppError::Internal(msg("server.auth.password_verify_failed").with("error", e))
+                })?;
+        if !valid {
+            // 密码错误计入 fail2ban 与登录审计；对外仍返回统一成功响应防枚举。
+            record_failed_login(
+                &conn,
+                &meta.ip_address,
+                &meta.user_agent,
+                &username,
+                &db_username,
+                "server.login_log.invalid_password",
+            )
+            .await;
+            return Ok(foims_common::ok_json((), "server.auth.send_ok"));
         }
+    }
+
+    if !enabled {
         return Ok(foims_common::ok_json((), "server.auth.send_ok"));
     }
 

@@ -23,7 +23,7 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
 use foims_common::msg;
-use foims_models::LdapLoginRequest;
+use foims_models::{LdapLoginRequest, normalize_username};
 
 const LDAP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -60,20 +60,13 @@ impl Default for LdapConfig {
     }
 }
 
-/// 读取 LDAP 配置；未配置时返回 None（读取失败记录日志）。
-pub async fn get_ldap_config_from_db(pool: &PgPool) -> Option<LdapConfig> {
-    let rows = match sqlx::query(
+/// 读取 LDAP 配置；无有效配置时返回 None，数据库或解密故障向上传播。
+pub async fn get_ldap_config_from_db(pool: &PgPool) -> Result<Option<LdapConfig>, AppError> {
+    let rows = sqlx::query(
         "SELECT key, value FROM system_configs WHERE config_type = 'ldap' ORDER BY key",
     )
     .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            foims_common::log_error!("log.ldap.query_failed", error = e);
-            return None;
-        }
-    };
+    .await?;
 
     let mut config = LdapConfig::default();
     let mut found = false;
@@ -87,15 +80,10 @@ pub async fn get_ldap_config_from_db(pool: &PgPool) -> Option<LdapConfig> {
             "url" => config.url = value,
             "bind_dn" => config.bind_dn = value,
             "bind_password" => {
-                // 解密失败视为配置不可用：记日志并整体返回 None，
-                // 避免以空密码尝试绑定掩盖故障
-                match decrypt_password_async(value).await {
-                    Ok(plain) => config.bind_password = plain,
-                    Err(e) => {
-                        foims_common::log_error!("log.ldap.password_decrypt_failed", error = e);
-                        return None;
-                    }
-                }
+                // 解密失败直接报错，避免以空密码尝试绑定掩盖配置故障。
+                config.bind_password = decrypt_password_async(value).await.map_err(|e| {
+                    AppError::Internal(msg("server.common.decrypt_failed").with("error", e))
+                })?;
             }
             "base_dn" => config.base_dn = value,
             "user_filter" => config.user_filter = value,
@@ -105,9 +93,9 @@ pub async fn get_ldap_config_from_db(pool: &PgPool) -> Option<LdapConfig> {
     }
 
     if found && !config.url.is_empty() && !config.base_dn.is_empty() {
-        Some(config)
+        Ok(Some(config))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -283,16 +271,20 @@ pub struct LdapLoginRequestExt {
 pub async fn login_with_ldap<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<LdapLoginRequestExt>,
+    AppJson(mut req): AppJson<LdapLoginRequestExt>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    // 目录检索保留用户原始大小写（仅去首尾空白）；normalize 只用于本地
+    // 账户查询/建号与失败计数，不能把大小写敏感的 LDAP uid 强制小写。
+    let directory_username = req.base.username.trim().to_string();
+    req.base.username = normalize_username(&directory_username);
     req.base.validate()?;
 
     // 连续失败达到阈值后要求图形验证码（与本地登录共用触发计数）
     if let Err(key) = crate::captcha::enforce(
         &meta.ip_address,
-        req.base.username.trim(),
+        &req.base.username,
         &req.base.captcha_id,
         &req.base.captcha_text,
     ) {
@@ -308,7 +300,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
         ));
     }
 
-    let username = req.base.username.trim().to_string();
+    let username = req.base.username.clone();
 
     // 用户名维度封禁检查（此前只查 IP，失败却写入用户名键——记录了但从未执行）
     if crate::app_fail2ban::is_user_banned(&username) {
@@ -319,7 +311,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
     }
 
     let config = get_ldap_config_from_db(&conn)
-        .await
+        .await?
         .ok_or_else(|| AppError::NotFound(msg("server.ldap.not_configured")))?;
     if !config.enabled {
         return Err(AppError::Forbidden(msg("server.ldap.disabled")));
@@ -328,7 +320,8 @@ pub async fn login_with_ldap<P: AuthProvider>(
     // LDAP 认证失败与本地登录失败保持一致的对外提示与 fail2ban 记录。
     // 仅认证语义失败（用户不存在/口令错误）计入失败封禁；连接、检索、
     // 服务账号绑定等内部故障不计入，避免 LDAP 故障期间误封正常用户
-    let ldap_user = match ldap_authenticate(&config, &username, &req.base.password).await {
+    let ldap_user = match ldap_authenticate(&config, &directory_username, &req.base.password).await
+    {
         Ok(user) => user,
         Err(error) => {
             if matches!(error, AppError::Unauthorized(_)) {
@@ -482,7 +475,7 @@ pub async fn get_ldap_config<P: AuthProvider>(
     State(state): State<Arc<P>>,
     _user: crate::extractor::AuthUser,
 ) -> Result<Response, AppError> {
-    let resp = match get_ldap_config_from_db(&state.pool()?.get_conn()).await {
+    let resp = match get_ldap_config_from_db(&state.pool()?.get_conn()).await? {
         Some(config) => LdapConfigResponse {
             enabled: config.enabled,
             url: config.url,
@@ -546,7 +539,7 @@ pub async fn update_ldap_config<P: AuthProvider>(
     let pool = &state.pool()?.get_conn();
     let bind_password = if req.bind_password.is_empty() {
         get_ldap_config_from_db(pool)
-            .await
+            .await?
             .ok_or_else(|| AppError::NotFound(msg("server.ldap.not_configured_password")))?
             .bind_password
     } else {
@@ -582,7 +575,7 @@ pub async fn test_ldap_connection<P: AuthProvider>(
     _sysadmin: crate::extractor::SysAdminUser,
 ) -> Result<Response, AppError> {
     let config = get_ldap_config_from_db(&state.pool()?.get_conn())
-        .await
+        .await?
         .ok_or_else(|| AppError::NotFound(msg("server.ldap.not_configured")))?;
 
     let settings = LdapConnSettings::new().set_conn_timeout(LDAP_TIMEOUT);

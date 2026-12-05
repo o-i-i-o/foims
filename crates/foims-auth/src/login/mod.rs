@@ -6,18 +6,23 @@
 //! - `two_factor`：TOTP 两步验证
 //! - `email_code`：邮箱验证码登录与邮件频控
 
+mod challenge;
 mod email_code;
 mod middleware;
 mod password_reset;
 mod token;
 mod two_factor;
 
+pub(crate) use challenge::{
+    ChallengeSource, claim as claim_two_factor_challenge, cleanup_expired as cleanup_challenges,
+    peek as peek_two_factor_challenge,
+};
 pub(crate) use email_code::cleanup_email_send_records;
 pub use email_code::{EmailCodeLoginRequest, login_with_email_code, send_login_code};
 pub use middleware::{auth_middleware, localhost_only_middleware};
 pub use password_reset::{ChangePasswordRequest, change_password, forgot_password, reset_password};
 pub(crate) use token::{
-    ExternalUser, append_cookie_to_response, build_login_response, create_auth_cookie,
+    ExternalUser, LoginTokens, append_cookie_to_response, build_login_response, create_auth_cookie,
     find_or_create_external_user, generate_login_tokens, issue_external_login_tokens,
 };
 pub use token::{get_current_user, logout, refresh_token};
@@ -44,7 +49,7 @@ use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::msg;
-use foims_models::{User, UserLogin};
+use foims_models::{User, UserLogin, normalize_email, normalize_username};
 
 /// POST /api/auth/login：密码登录（用户名或邮箱，连续失败后需图形验证码；
 /// 未携带/错误 400；IP 或账户封禁 403；凭据错误与禁用统一 401 防枚举，
@@ -52,15 +57,16 @@ use foims_models::{User, UserLogin};
 pub async fn login<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<UserLogin>,
+    AppJson(mut req): AppJson<UserLogin>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    req.username = normalize_username(&req.username);
     req.validate()?;
 
-    // 用户键统一使用原始输入（trim 后）：检查键与记录键为同一标识符，
-    // 避免出现「按邮箱检查、按用户名记录」的键错位（邮箱爆破绕过账户封禁）
-    let login_identifier = req.username.trim();
+    // 检查键与记录键使用同一 trim 后标识，避免邮箱爆破绕过账户封禁。
+    let login_identifier = req.username.as_str();
+    let normalized_email = normalize_email(&req.username);
 
     // 连续失败达到阈值后要求图形验证码（未达阈值时直接放行）
     if let Err(key) = crate::captcha::enforce(
@@ -104,9 +110,10 @@ pub async fn login<P: AuthProvider>(
             chrono::DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at FROM users WHERE username = $1 OR email = $1",
+        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
     .bind(login_identifier)
+    .bind(&normalized_email)
     .fetch_optional(&conn)
     .await?
     {
@@ -233,10 +240,8 @@ pub async fn login<P: AuthProvider>(
     }
 
     if two_factor_enabled {
-        return Ok(foims_common::ok_json(
-            serde_json::json!({ "requires_two_factor": true, "username": username }),
-            "server.common.success",
-        ));
+        let challenge = issue_two_factor_challenge(id, ChallengeSource::Password)?;
+        return two_factor_required_response(&username, &challenge);
     }
 
     // 等保密码有效期：过期后拒绝登录（由安全管理员重置或走找回流程）
@@ -334,6 +339,57 @@ pub(super) async fn dummy_bcrypt_verify(password: &str) {
     // 校验结果本身无业务意义（诱饵哈希），仅对任务崩溃留痕
     if let Err(e) = tokio::task::spawn_blocking(move || verify(&password, &hash)).await {
         foims_common::log_warn!("log.auth.dummy_verify_task_failed", error = e);
+    }
+}
+
+/// 首因素已验证通过，签发可进入第二因素的短期一次性 challenge。
+pub(crate) fn issue_two_factor_challenge(
+    user_id: Uuid,
+    source: ChallengeSource,
+) -> Result<String, AppError> {
+    challenge::issue(user_id, source).ok_or_else(|| {
+        foims_common::log_warn!("log.auth.two_factor_challenge_capacity_exceeded");
+        AppError::Internal(msg("server.error.internal"))
+    })
+}
+
+/// 各首因素共用的 2FA 待完成响应；旧前端忽略 challenge 时仍可读取 username。
+pub(crate) fn two_factor_required_response(
+    username: &str,
+    challenge: &str,
+) -> Result<Response, AppError> {
+    Ok(foims_common::ok_json(
+        serde_json::json!({
+            "requires_two_factor": true,
+            "username": username,
+            "challenge": challenge,
+        }),
+        "server.common.success",
+    ))
+}
+
+/// 统一记录认证失败：fail2ban 计数与 login_logs 审计各自 best-effort，
+/// 审计写入失败只告警，不覆盖返回给客户端的原始认证错误。
+pub(crate) async fn record_failed_login(
+    pool: &sqlx::PgPool,
+    ip_address: &str,
+    user_agent: &str,
+    fail2ban_identifier: &str,
+    audit_username: &str,
+    reason: &str,
+) {
+    crate::app_fail2ban::record_login_failure(ip_address, fail2ban_identifier, reason);
+    if let Err(e) = log_login(
+        pool,
+        audit_username,
+        ip_address,
+        user_agent,
+        false,
+        Some(reason),
+    )
+    .await
+    {
+        foims_common::log_warn!("log.login.record_failed", error = e);
     }
 }
 

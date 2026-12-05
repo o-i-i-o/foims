@@ -18,14 +18,17 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 use validator::Validate;
 
 use crate::login::{
-    append_cookie_to_response, create_auth_cookie, find_or_create_external_user,
-    issue_external_login_tokens,
+    ChallengeSource, ExternalUser, append_cookie_to_response, claim_two_factor_challenge,
+    create_auth_cookie, find_or_create_external_user, issue_external_login_tokens,
+    issue_two_factor_challenge, peek_two_factor_challenge, verify_external_totp,
 };
 use crate::meta::RequestMeta;
 use crate::provider::AuthProvider;
@@ -33,6 +36,7 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
 use foims_common::{log_info, msg};
+use foims_models::normalize_username;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::reqwest;
 use openidconnect::{
@@ -117,20 +121,12 @@ impl Default for SsoConfig {
     }
 }
 
-/// 读取 SSO 配置；未配置时返回 None（读取失败记录日志）。
-pub async fn get_sso_config_from_db(pool: &PgPool) -> Option<SsoConfig> {
-    let rows = match sqlx::query(
-        "SELECT key, value FROM system_configs WHERE config_type = 'sso' ORDER BY key",
-    )
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            foims_common::log_error!("log.sso.query_failed", error = e);
-            return None;
-        }
-    };
+/// 读取 SSO 配置；无有效配置时返回 None，数据库或解密故障向上传播。
+pub async fn get_sso_config_from_db(pool: &PgPool) -> Result<Option<SsoConfig>, AppError> {
+    let rows =
+        sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'sso' ORDER BY key")
+            .fetch_all(pool)
+            .await?;
 
     let mut config = SsoConfig::default();
     let mut found = false;
@@ -144,15 +140,10 @@ pub async fn get_sso_config_from_db(pool: &PgPool) -> Option<SsoConfig> {
             "issuer_url" => config.issuer_url = value,
             "client_id" => config.client_id = value,
             "client_secret" => {
-                // 解密失败视为配置不可用：记日志并整体返回 None，
-                // 避免以空 secret 与 IdP 交互掩盖故障
-                match decrypt_password_async(value).await {
-                    Ok(plain) => config.client_secret = plain,
-                    Err(e) => {
-                        foims_common::log_error!("log.sso.secret_decrypt_failed", error = e);
-                        return None;
-                    }
-                }
+                // 解密失败直接报错，避免以空 secret 与 IdP 交互掩盖配置故障。
+                config.client_secret = decrypt_password_async(value).await.map_err(|e| {
+                    AppError::Internal(msg("server.common.decrypt_failed").with("error", e))
+                })?;
             }
             "redirect_uri" => config.redirect_uri = value,
             "default_role" => config.default_role = value,
@@ -161,9 +152,9 @@ pub async fn get_sso_config_from_db(pool: &PgPool) -> Option<SsoConfig> {
     }
 
     if found && !config.issuer_url.is_empty() && !config.client_id.is_empty() {
-        Some(config)
+        Ok(Some(config))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -328,6 +319,7 @@ async fn build_oidc_client(
 pub async fn sso_login<P: AuthProvider>(State(state): State<Arc<P>>) -> Response {
     match sso_login_inner(state).await {
         Ok(response) => response,
+        Err(error @ AppError::Database(_)) => error.into_response(),
         Err(error) => sso_error_redirect(error.message().key()),
     }
 }
@@ -336,7 +328,7 @@ async fn sso_login_inner<P: AuthProvider>(state: Arc<P>) -> Result<Response, App
     let conn = state.pool()?.get_conn();
 
     let config = get_sso_config_from_db(&conn)
-        .await
+        .await?
         .ok_or_else(|| AppError::NotFound(msg("server.sso.not_configured")))?;
     if !config.enabled {
         return Err(AppError::Forbidden(msg("server.sso.disabled")));
@@ -390,7 +382,11 @@ pub struct SsoCallbackParams {
 #[derive(Debug, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct SsoCallbackPostBody {
-    /// 启用 2FA 的外部账户回调重试时携带的 TOTP 动态码
+    /// 首因素成功后签发的短期一次性 challenge。
+    /// 携带时不再消费 OIDC state/code，而是直接进入第二因素校验。
+    #[serde(default)]
+    pub challenge: Option<String>,
+    /// 启用 2FA 的外部账户回调重试时携带的 TOTP 或邮箱第二因素码
     pub totp_code: Option<String>,
 }
 
@@ -405,13 +401,12 @@ pub async fn sso_callback<P: AuthProvider>(
 ) -> Response {
     // TOTP 动态码不再接受 URL query 传输（会落入反代访问日志/浏览器历史/
     // Referer）：带码 GET 一律按"需要动态码"拒绝，重试改走 POST 请求体
-    let totp_code = if params.totp_code.is_some() {
+    if params.totp_code.is_some() {
         return sso_error_redirect("server.auth.two_factor_required");
-    } else {
-        None
-    };
-    match sso_callback_inner(state, meta, params, totp_code).await {
+    }
+    match sso_callback_inner(state, meta, params, None, None).await {
         Ok(response) => response,
+        Err(error @ AppError::Database(_)) => error.into_response(),
         Err(error) => sso_error_redirect(error.message().key()),
     }
 }
@@ -425,9 +420,9 @@ pub async fn sso_callback_post<P: AuthProvider>(
     Query(params): Query<SsoCallbackParams>,
     AppJson(body): AppJson<SsoCallbackPostBody>,
 ) -> Response {
-    let totp_code = body.totp_code;
-    match sso_callback_inner(state, meta, params, totp_code).await {
+    match sso_callback_inner(state, meta, params, body.challenge, body.totp_code).await {
         Ok(response) => response,
+        Err(error @ AppError::Database(_)) => error.into_response(),
         Err(error) => sso_error_redirect(error.message().key()),
     }
 }
@@ -436,9 +431,16 @@ async fn sso_callback_inner<P: AuthProvider>(
     state: Arc<P>,
     meta: RequestMeta,
     params: SsoCallbackParams,
+    challenge: Option<String>,
     totp_code: Option<String>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
+
+    // 已完成 OIDC 首因素的重试只携带 challenge + 第二因素码；
+    // 不再读取/消费原 state 与一次性授权码。
+    if let Some(challenge) = challenge.filter(|value| !value.trim().is_empty()) {
+        return complete_sso_two_factor(state, meta, challenge, totp_code).await;
+    }
 
     if let Some(error_code) = &params.error {
         foims_common::log_warn!("log.sso.provider_error", error = error_code);
@@ -446,7 +448,7 @@ async fn sso_callback_inner<P: AuthProvider>(
     }
 
     let config = get_sso_config_from_db(&conn)
-        .await
+        .await?
         .ok_or_else(|| AppError::NotFound(msg("server.sso.not_configured")))?;
     if !config.enabled {
         return Err(AppError::Forbidden(msg("server.sso.disabled")));
@@ -509,16 +511,18 @@ async fn sso_callback_inner<P: AuthProvider>(
         let value = e.to_string();
         value.contains('@').then_some(value)
     });
-    let username = claims
-        .preferred_username()
-        .map(|name| name.to_string())
-        .or_else(|| {
-            email
-                .as_ref()
-                .and_then(|e| e.split('@').next())
-                .map(String::from)
-        })
-        .unwrap_or(subject);
+    let username = normalize_username(
+        &claims
+            .preferred_username()
+            .map(|name| name.to_string())
+            .or_else(|| {
+                email
+                    .as_ref()
+                    .and_then(|e| e.split('@').next())
+                    .map(String::from)
+            })
+            .unwrap_or(subject),
+    );
 
     let external = find_or_create_external_user(
         &conn,
@@ -546,36 +550,24 @@ async fn sso_callback_inner<P: AuthProvider>(
         ));
     }
 
-    // 2FA：外部账户启用 TOTP 时不得直接签发令牌。浏览器重定向流无法在
-    // 回调中收集动态码：未携带 totp_code 时按未授权处理（外层统一跳转
-    // 登录页并携带 server.auth.two_factor_required 提示）；
-    // 携带时校验 TOTP（复用本地 claim/verify 逻辑，含已用码占用）后才签发
+    // 2FA：OIDC 首因素成功后先签发短期 challenge 并回跳登录页；后续 POST
+    // 只提交 challenge + 动态码，无需也不能重用原 state/code。
     let mut totp_verified = false;
     if external.two_factor_enabled {
-        match totp_code
+        let Some(code) = totp_code
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty())
-        {
-            None => {
-                return Err(AppError::Unauthorized(msg(
-                    "server.auth.two_factor_required",
-                )));
-            }
-            Some(totp_code) => {
-                let verified =
-                    crate::login::verify_external_totp(&conn, &external, totp_code).await?;
-                if !verified {
-                    crate::app_fail2ban::record_login_failure(
-                        &meta.ip_address,
-                        &username,
-                        "server.login_log.invalid_2fa_code",
-                    );
-                    return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
-                }
-                totp_verified = true;
-            }
+        else {
+            let challenge = issue_two_factor_challenge(external.id, ChallengeSource::Sso)?;
+            return Ok(sso_two_factor_redirect(&challenge, &external.username));
+        };
+        let verified = verify_external_totp(&conn, &external, code).await?;
+        if !verified {
+            record_sso_two_factor_failure(&conn, &meta, &external.username).await;
+            return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
         }
+        totp_verified = true;
     }
 
     let login_tokens =
@@ -600,6 +592,221 @@ async fn sso_callback_inner<P: AuthProvider>(
     Ok(redirect)
 }
 
+/// 首因素成功但需要第二因素：challenge 与用户名经 URL query 回传登录页，
+/// 动态码本身永不进入 URL。前端随后以 JSON POST 提交 challenge + 验证码。
+fn sso_two_factor_redirect(challenge: &str, username: &str) -> Response {
+    let challenge = encode_query_component(challenge);
+    let username = encode_query_component(username);
+    Redirect::to(&format!(
+        "/index.html#sso_challenge={challenge}&sso_username={username}"
+    ))
+    .into_response()
+}
+
+/// application/x-www-form-urlencoded 之外的字符统一百分号编码；
+/// challenge 本身为十六进制，此函数主要保证任意用户名不会破坏 Location。
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// SSO 第二因素：只接受 SSO 来源 challenge，原子认领后重查当前用户状态，
+/// 并校验 TOTP 或已签发的邮箱第二因素码；challenge 不绕过第二因素。
+async fn complete_sso_two_factor<P: AuthProvider>(
+    state: Arc<P>,
+    meta: RequestMeta,
+    challenge: String,
+    totp_code: Option<String>,
+) -> Result<Response, AppError> {
+    let conn = state.pool()?.get_conn();
+    let challenge_lease = load_sso_challenge_user(&conn, &challenge).await?;
+    let Some(external) = challenge_lease else {
+        crate::login::record_failed_login(
+            &conn,
+            &meta.ip_address,
+            &meta.user_agent,
+            "sso-challenge",
+            "sso-challenge",
+            "server.login_log.invalid_2fa_code",
+        )
+        .await;
+        return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
+    };
+
+    if crate::app_fail2ban::is_ip_banned(&meta.ip_address)
+        || crate::app_fail2ban::is_user_banned(&external.username)
+    {
+        return Err(AppError::Forbidden(msg("server.auth.ip_banned")));
+    }
+    if !external.enabled {
+        return Err(AppError::Unauthorized(msg("server.auth.account_disabled")));
+    }
+    if !external.two_factor_enabled {
+        return Err(AppError::Validation(msg("server.auth.2fa_not_enabled")));
+    }
+
+    let code = totp_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::Validation(msg("server.auth.two_factor_required")))?;
+
+    let verified = verify_sso_second_factor(&conn, &external, code).await?;
+    if !verified {
+        record_sso_two_factor_failure(&conn, &meta, &external.username).await;
+        return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
+    }
+
+    // 第二因素成功后才删除 challenge；原子消费也阻止两个并发成功请求重放。
+    if claim_two_factor_challenge(&challenge, Some(external.id), &[ChallengeSource::Sso]).is_none()
+    {
+        record_sso_two_factor_failure(&conn, &meta, &external.username).await;
+        return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
+    }
+
+    let login_tokens = issue_external_login_tokens(&state, &meta, &external, true, true).await?;
+    let mut redirect = Redirect::to("/main.html").into_response();
+    append_auth_cookies(&meta, &login_tokens, &mut redirect)?;
+    Ok(redirect)
+}
+
+/// SSO 第二因素失败统一记录 fail2ban 与登录审计，避免各分支重复拼接参数。
+async fn record_sso_two_factor_failure(conn: &PgPool, meta: &RequestMeta, username: &str) {
+    crate::login::record_failed_login(
+        conn,
+        &meta.ip_address,
+        &meta.user_agent,
+        username,
+        username,
+        "server.login_log.invalid_2fa_code",
+    )
+    .await;
+}
+
+/// SSO 第二因素优先消费邮箱码，未命中时再校验 TOTP；两者都必须以当前
+/// 账户的 two_factor_enabled 为前提，challenge 本身不授予登录态。
+async fn verify_sso_second_factor(
+    conn: &PgPool,
+    external: &ExternalUser,
+    code: &str,
+) -> Result<bool, AppError> {
+    let email_row: Option<(Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT two_factor_email_code, two_factor_email_code_expiry FROM users WHERE id = $1",
+    )
+    .bind(external.id)
+    .fetch_optional(conn)
+    .await?;
+    if let Some((Some(stored), Some(expiry))) = email_row
+        && expiry > Utc::now()
+        && foims_common::crypto::constant_time_eq(stored.trim(), code)
+    {
+        let consumed = sqlx::query(
+            "UPDATE users SET two_factor_email_code = NULL, two_factor_email_code_expiry = NULL \
+             WHERE id = $1 AND BTRIM(two_factor_email_code) = $2 \
+             AND two_factor_email_code_expiry > NOW()",
+        )
+        .bind(external.id)
+        .bind(stored.trim())
+        .execute(conn)
+        .await?;
+        if consumed.rows_affected() > 0 {
+            return Ok(true);
+        }
+    }
+    verify_external_totp(conn, external, code).await
+}
+
+/// 按 challenge 绑定的用户 id 重查账户，并要求认证方式仍为 sso。
+/// 校验阶段只 peek，第二因素成功后才由调用方原子消费；UUID 来自服务端
+/// challenge 记录，不接受客户端指定用户。
+async fn load_sso_challenge_user(
+    conn: &PgPool,
+    challenge: &str,
+) -> Result<Option<ExternalUser>, AppError> {
+    let Some(lease) = peek_two_factor_challenge(challenge, None, &[ChallengeSource::Sso]) else {
+        return Ok(None);
+    };
+    let row = sqlx::query_as::<
+        sqlx::Postgres,
+        (
+            Uuid,
+            String,
+            String,
+            Option<String>,
+            String,
+            bool,
+            bool,
+            String,
+            DateTime<Utc>,
+            DateTime<Utc>,
+        ),
+    >(
+        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at \
+         FROM users WHERE id = $1",
+    )
+    .bind(lease)
+    .fetch_optional(conn)
+    .await?;
+    let Some((
+        id,
+        username,
+        email,
+        phone,
+        role,
+        enabled,
+        two_factor_enabled,
+        auth_provider,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if auth_provider != "sso" {
+        return Ok(None);
+    }
+    Ok(Some(ExternalUser {
+        id,
+        username,
+        email,
+        phone,
+        role,
+        enabled,
+        two_factor_enabled,
+        created_at,
+        updated_at,
+    }))
+}
+
+fn append_auth_cookies(
+    meta: &RequestMeta,
+    tokens: &crate::login::LoginTokens,
+    response: &mut Response,
+) -> Result<(), AppError> {
+    let secure = meta.is_secure;
+    let access_cookie = create_auth_cookie(
+        "access_token",
+        &tokens.access_token,
+        tokens.access_token_expiry as i64,
+        secure,
+    );
+    let refresh_cookie = create_auth_cookie(
+        "refresh_token",
+        &tokens.refresh_token,
+        tokens.refresh_token_expiry as i64,
+        secure,
+    );
+    append_cookie_to_response(response, &access_cookie)?;
+    append_cookie_to_response(response, &refresh_cookie)
+}
+
 /// 失败时跳转登录页并携带错误 key，由前端翻译展示。
 fn sso_error_redirect(error_key: &str) -> Response {
     Redirect::to(&format!("/index.html?sso_error={error_key}")).into_response()
@@ -615,8 +822,8 @@ pub async fn get_auth_methods<P: AuthProvider>(
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
-    let ldap_enabled = get_ldap_config_enabled(&conn, "ldap").await;
-    let sso_enabled = get_ldap_config_enabled(&conn, "sso").await;
+    let ldap_enabled = get_config_enabled(&conn, "ldap").await?;
+    let sso_enabled = get_config_enabled(&conn, "sso").await?;
     let email_enabled = foims_notify::smtp::smtp_configured(&conn).await;
 
     Ok(foims_common::ok_json(
@@ -631,17 +838,15 @@ pub async fn get_auth_methods<P: AuthProvider>(
 }
 
 /// 读取指定 config_type 的 enabled 开关（复用 LDAP/SSO 的存储格式）。
-async fn get_ldap_config_enabled(pool: &PgPool, config_type: &str) -> bool {
-    match sqlx::query_scalar::<_, String>(
+/// 无记录按关闭处理，数据库故障不能伪装成“未启用”。
+async fn get_config_enabled(pool: &PgPool, config_type: &str) -> Result<bool, AppError> {
+    let value = sqlx::query_scalar::<_, String>(
         "SELECT value FROM system_configs WHERE config_type = $1 AND key = 'enabled'",
     )
     .bind(config_type)
     .fetch_optional(pool)
-    .await
-    {
-        Ok(Some(value)) => value == "true",
-        _ => false,
-    }
+    .await?;
+    Ok(value.is_some_and(|value| value == "true"))
 }
 
 // 配置管理接口
@@ -663,7 +868,7 @@ pub async fn get_sso_config<P: AuthProvider>(
     State(state): State<Arc<P>>,
     _user: crate::extractor::AuthUser,
 ) -> Result<Response, AppError> {
-    let resp = match get_sso_config_from_db(&state.pool()?.get_conn()).await {
+    let resp = match get_sso_config_from_db(&state.pool()?.get_conn()).await? {
         Some(config) => SsoConfigResponse {
             enabled: config.enabled,
             issuer_url: config.issuer_url,
@@ -723,7 +928,7 @@ pub async fn update_sso_config<P: AuthProvider>(
     let pool = &state.pool()?.get_conn();
     let client_secret = if req.client_secret.is_empty() {
         get_sso_config_from_db(pool)
-            .await
+            .await?
             .ok_or_else(|| AppError::NotFound(msg("server.sso.not_configured_secret")))?
             .client_secret
     } else {
@@ -754,7 +959,7 @@ pub async fn test_sso_connection<P: AuthProvider>(
     _sysadmin: crate::extractor::SysAdminUser,
 ) -> Result<Response, AppError> {
     let config = get_sso_config_from_db(&state.pool()?.get_conn())
-        .await
+        .await?
         .ok_or_else(|| AppError::NotFound(msg("server.sso.not_configured")))?;
 
     let issuer = IssuerUrl::new(config.issuer_url.clone())

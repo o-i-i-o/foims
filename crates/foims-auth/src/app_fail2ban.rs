@@ -115,6 +115,7 @@ pub fn start_fail2ban_cleanup_task(pool: sqlx::PgPool) {
             interval.tick().await;
             cleanup_expired_records();
             crate::login::cleanup_email_send_records();
+            crate::login::cleanup_challenges();
         }
     });
 }

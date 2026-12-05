@@ -10,18 +10,19 @@ use serde_json::json;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::jwt::hash_password;
 use crate::meta::{RequestMeta, log_op_best_effort};
 use crate::provider::AuthProvider;
 use foims_common::AppJson;
+use foims_common::crypto::hash_password;
 use foims_common::log_info;
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{AppError, msg};
-use foims_models::{User, UserCreate, UserUpdate, is_valid_phone};
+use foims_models::{
+    User, UserCreate, UserUpdate, is_valid_phone, normalize_email, normalize_username,
+};
 
-/// 管理员删除路径的固定咨询锁键（"FOIMS" 魔数 + 序号 2 的 int64 编码，
-/// 仅作为串行化标记，与其他锁键不冲突即可）
-const ADMIN_DELETE_ADVISORY_LOCK_KEY: i64 = 0x464F_494D_5300_0002;
+/// 管理员删除、降权与禁用共用的固定事务咨询锁键（"FOIMS" 魔数 + 序号 2）。
+pub(crate) const ADMIN_MUTATION_ADVISORY_LOCK_KEY: i64 = 0x464F_494D_5300_0002;
 
 /// 手机号格式校验（非空时执行，空串视为未填写；口径同 employees 侧）
 fn validate_phone(phone: &Option<String>) -> Result<(), AppError> {
@@ -136,25 +137,32 @@ pub async fn create_user<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
     account_admin: crate::extractor::AccountAdminUser,
-    AppJson(req): AppJson<UserCreate>,
+    AppJson(mut req): AppJson<UserCreate>,
 ) -> Result<Response, AppError> {
+    // 先规范化再校验和查重，避免首尾空格帮助短标识绕过长度检查。
+    req.username = normalize_username(&req.username);
+    req.email = normalize_email(&req.email);
     req.validate()?;
+    let username = req.username.clone();
+    let email = req.email.clone();
 
     let conn = state.pool()?.get_conn();
 
-    let existing_user = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE username = $1")
-        .bind(&req.username)
-        .fetch_optional(&conn)
-        .await?;
+    let existing_user =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE lower(username) = $1")
+            .bind(&username)
+            .fetch_optional(&conn)
+            .await?;
 
     if existing_user.is_some() {
         return Err(AppError::Conflict(msg("server.user.username_exists")));
     }
 
-    let existing_email = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE email = $1")
-        .bind(&req.email)
-        .fetch_optional(&conn)
-        .await?;
+    let existing_email =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE lower(email) = $1")
+            .bind(&email)
+            .fetch_optional(&conn)
+            .await?;
 
     if existing_email.is_some() {
         return Err(AppError::Conflict(msg("server.user.email_exists")));
@@ -187,9 +195,9 @@ pub async fn create_user<P: AuthProvider>(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
-    .bind(&req.username)
+    .bind(&username)
     .bind(&hashed_password)
-    .bind(&req.email)
+    .bind(&email)
     .bind(&phone)
     .bind(&req.role)
     .bind(true)
@@ -231,15 +239,14 @@ pub async fn create_user<P: AuthProvider>(
 
     tx.commit().await?;
 
-    let details =
-        json!({"username": req.username, "email": req.email, "phone": phone, "role": req.role});
+    let details = json!({"username": username, "email": email, "phone": phone, "role": req.role});
     log_op_best_effort(&conn, &meta, "create_user", "user", Some(&id), &details).await;
-    log_info!("log.user.created", username = req.username, id = id);
+    log_info!("log.user.created", username = username, id = id);
 
     let user = User {
         id,
-        username: req.username.clone(),
-        email: req.email.clone(),
+        username,
+        email,
         phone,
         role: req.role.clone(),
         enabled: true,
@@ -280,9 +287,15 @@ pub async fn update_user<P: AuthProvider>(
     meta: RequestMeta,
     account_admin: crate::extractor::AccountAdminUser,
     Path(id): Path<Uuid>,
-    AppJson(req): AppJson<UserUpdate>,
+    AppJson(mut req): AppJson<UserUpdate>,
 ) -> Result<Response, AppError> {
+    if let Some(email) = req.email.as_mut() {
+        *email = normalize_email(email);
+    }
     req.validate()?;
+
+    // 邮箱仅在本次提交时规范化；None 表示不修改。
+    let email = req.email.clone();
 
     // 手机号三态：字段缺失不修改 / null 清空 / 有值更新；空串规范化为 NULL
     let phone_set = req.phone.is_some();
@@ -290,18 +303,41 @@ pub async fn update_user<P: AuthProvider>(
     validate_phone(&phone)?;
 
     let conn = state.pool()?.get_conn();
+    let mut tx = conn.begin().await?;
 
-    // 提权防护与启用防护判定需要目标当前角色/状态/有效期
+    // 与删除路径共用同一把事务级咨询锁，并锁定目标行后重查角色/状态。
+    // 仅锁目标行无法覆盖“两个不同管理员同时被降权/禁用”的 COUNT 竞态；
+    // 咨询锁将所有末位管理员变更串行化，避免并发使启用管理员归零。
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ADMIN_MUTATION_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
+    // 邮箱更新与创建使用同一 lower(email) 查重口径，排除目标自身。
+    if let Some(new_email) = email.as_deref() {
+        let duplicate = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM users WHERE lower(email) = $1 AND id <> $2",
+        )
+        .bind(new_email)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if duplicate.is_some() {
+            return Err(AppError::Conflict(msg("server.user.email_exists")));
+        }
+    }
+
+    // 提权防护、启用防护与末位保护均以事务内锁定的当前值为准。
     let (current_role, current_enabled, current_expiry_days, password_changed_at): (
         String,
         bool,
         i32,
         chrono::DateTime<Utc>,
     ) = sqlx::query_as(
-        "SELECT role, enabled, password_expiry_days, password_changed_at FROM users WHERE id = $1",
+        "SELECT role, enabled, password_expiry_days, password_changed_at FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
-    .fetch_optional(&conn)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound(msg("server.user.not_found")))?;
 
@@ -343,13 +379,27 @@ pub async fn update_user<P: AuthProvider>(
         )));
     }
 
+    let role_changed = req.role.as_deref().is_some_and(|r| r != current_role);
+    let disabling = req.enabled == Some(false) && current_enabled;
+    let removing_admin = current_enabled
+        && role_changed
+        && matches!(current_role.as_str(), "admin" | "secadmin")
+        && req
+            .role
+            .as_deref()
+            .is_some_and(|role| !matches!(role, "admin" | "secadmin"));
+    let disabling_admin = disabling && matches!(current_role.as_str(), "admin" | "secadmin");
+    if (removing_admin || disabling_admin) && !has_other_admin(&mut tx, id, true).await? {
+        return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
+    }
+
     let now = Utc::now();
 
-    // 管理员重置密码：写入前过等保策略（复杂度 + 与当前密码及历史不重复）
-    // 并预哈希；新密码生效即过期作废，同请求重新启用不再触发上方 409
+    // 管理员重置密码：在已锁定用户行的同一事务连接上加载策略、读取当前
+    // 密码与历史，避免事务外旧读取及两个并发改密同时通过历史检查。
     let new_password_hash = match req.password.as_deref() {
         Some(pw) => {
-            crate::password_policy::validate_password(&conn, id, pw).await?;
+            crate::password_policy::validate_password(&mut tx, id, pw).await?;
             Some(hash_password(pw).await?)
         }
         None => None,
@@ -359,8 +409,6 @@ pub async fn update_user<P: AuthProvider>(
     // 吊销条件必须对比现值：编辑表单总是提交 role，若以"参数是否提供"
     // 判定会每次编辑都吊销——管理员编辑自己的邮箱/密码有效期时会把
     // 自己踢下线，后续请求 401 且 refresh 同样被拒，表现为强制跳登录页
-    let role_changed = req.role.as_deref().is_some_and(|r| r != current_role);
-    let disabling = req.enabled == Some(false) && current_enabled;
     let password_reset = new_password_hash.is_some();
 
     // 权限/启用状态/有效期/密码单语句完成：状态或角色变更时同语句吊销
@@ -368,7 +416,6 @@ pub async fn update_user<P: AuthProvider>(
     // 生效但旧令牌未被强制下线（D-2）。
     // 用户信息更新与密码历史记录同事务：保证「新密码生效 ⇔ 历史已记录」，
     // 失败时整体回滚，避免出现未入历史的密码变更弱化重复使用检查
-    let mut tx = conn.begin().await?;
     sqlx::query(
         "UPDATE users SET
          email = COALESCE($1, email),
@@ -382,7 +429,7 @@ pub async fn update_user<P: AuthProvider>(
          updated_at = $10
          WHERE id = $11",
     )
-    .bind(&req.email)
+    .bind(&email)
     .bind(&req.role)
     .bind(req.enabled)
     .bind(req.password_expiry_days)
@@ -428,6 +475,27 @@ pub async fn update_user<P: AuthProvider>(
     Ok(foims_common::ok_json(user, "server.user.updated"))
 }
 
+/// 末位 admin/secadmin 判定。`enabled_only` 用于禁用/降权保护；
+/// 删除沿用原有“其他管理角色存在即可”口径。调用方持有共享咨询锁与目标行锁。
+async fn has_other_admin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target_id: Uuid,
+    enabled_only: bool,
+) -> Result<bool, AppError> {
+    let sql = if enabled_only {
+        "SELECT COUNT(*) FROM users \
+         WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1"
+    } else {
+        "SELECT COUNT(*) FROM users \
+         WHERE role IN ('admin', 'secadmin') AND id <> $1"
+    };
+    let other_admins: i64 = sqlx::query_scalar(sql)
+        .bind(target_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(other_admins > 0)
+}
+
 /// DELETE /api/users/{id}：删除用户（账户管理员可用；自删转 409；目标不存在
 /// 404；超管账户仅超管可删，否则 403；admin/secadmin 末位保护，删除后管理员
 /// 归零转 409；咨询锁串行化「检查+删除」防并发双删）。
@@ -460,7 +528,7 @@ pub async fn delete_user<P: AuthProvider>(
     // 的删除，两个 secadmin 并发各删一个 admin 时双方计数均为 1，最终
     // 管理员归零。咨询锁使并发的「检查+删除」整体串行执行
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(ADMIN_DELETE_ADVISORY_LOCK_KEY)
+        .bind(ADMIN_MUTATION_ADVISORY_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
 
@@ -481,13 +549,7 @@ pub async fn delete_user<P: AuthProvider>(
             )));
         }
 
-        let other_admins: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM users WHERE role IN ('admin', 'secadmin') AND id <> $1",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if other_admins == 0 {
+        if !has_other_admin(&mut tx, id, false).await? {
             return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
         }
     }

@@ -348,10 +348,6 @@ pub fn get_client_info_from_parts(parts: &axum::http::request::Parts) -> (String
     (ip_address, user_agent)
 }
 
-// 异步密码哈希（spawn_blocking + bcrypt）：真身定义在 foims-common::crypto，
-// 此处再导出保持 `foims_auth::jwt::hash_password` 调用路径稳定
-pub use foims_common::crypto::hash_password;
-
 // Token 黑名单
 
 pub async fn is_token_revoked(pool: &sqlx::PgPool, token: &str) -> Result<bool, sqlx::Error> {
@@ -424,6 +420,7 @@ mod tests {
         Config, DatabaseConfig, InitConfig, JwtConfig as FileJwtConfig, ListenConfig,
         RateLimitConfig, ServerConfig, SnmpConfig,
     };
+    use foims_common::crypto::hash_password;
 
     /// 测试专用密钥（满足 32 字符下限）
     const TEST_SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";

@@ -17,9 +17,12 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::crypto::constant_time_eq;
 use foims_common::msg;
-use foims_models::{EmailLoginRequest, SendLoginCodeRequest, User};
+use foims_models::{EmailLoginRequest, SendLoginCodeRequest, User, normalize_email};
 
-use super::{build_login_response, generate_login_tokens, generate_six_digit_code, log_login};
+use super::{
+    ChallengeSource, build_login_response, generate_login_tokens, generate_six_digit_code,
+    issue_two_factor_challenge, log_login, two_factor_required_response,
+};
 
 /// 每 IP / 每目标标识在窗口内允许的邮件发送次数
 const EMAIL_SEND_LIMIT: usize = 3;
@@ -119,16 +122,17 @@ pub struct EmailCodeLoginRequest {
 pub async fn login_with_email_code<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<EmailCodeLoginRequest>,
+    AppJson(mut req): AppJson<EmailCodeLoginRequest>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    req.base.email = normalize_email(&req.base.email);
     req.base.validate()?;
 
     // 连续失败达到阈值后要求图形验证码（与本地密码登录同阈值逻辑）
     if let Err(key) = crate::captcha::enforce(
         &meta.ip_address,
-        req.base.email.trim(),
+        &req.base.email,
         &req.captcha_id,
         &req.captcha_text,
     ) {
@@ -136,7 +140,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
     }
 
     let req = req.base;
-    let email = req.email.trim();
+    let email = req.email;
 
     // 应用层 fail2ban：邮箱验证码同样纳入 IP/账户维度爆破防护（A-5）
     //（此前仅密码/TOTP 登录有联动，6 位数字码可被不限速爆破）
@@ -148,8 +152,8 @@ pub async fn login_with_email_code<P: AuthProvider>(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
     }
-    if crate::app_fail2ban::is_user_banned(email) {
-        let remaining = crate::app_fail2ban::get_user_ban_remaining(email);
+    if crate::app_fail2ban::is_user_banned(&email) {
+        let remaining = crate::app_fail2ban::get_user_ban_remaining(&email);
         return Err(AppError::Forbidden(
             msg("server.auth.ip_banned").with("seconds", remaining),
         ));
@@ -172,9 +176,9 @@ pub async fn login_with_email_code<P: AuthProvider>(
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, created_at, updated_at FROM users WHERE email = $1",
+        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, created_at, updated_at FROM users WHERE lower(email) = $1",
     )
-    .bind(email)
+    .bind(&email)
     .fetch_optional(&conn)
     .await?
     {
@@ -183,10 +187,10 @@ pub async fn login_with_email_code<P: AuthProvider>(
             // 未注册邮箱：记录失败计入 fail2ban（防止对任意邮箱爆破验证码）
             crate::app_fail2ban::record_login_failure(
                 client_ip,
-                email,
+                &email,
                 "server.login_log.user_not_found",
             );
-            if let Err(e) = log_login(&conn, email, &meta.ip_address, &meta.user_agent, false, Some("server.login_log.user_not_found")).await {
+            if let Err(e) = log_login(&conn, &email, &meta.ip_address, &meta.user_agent, false, Some("server.login_log.user_not_found")).await {
                 foims_common::log_warn!("log.login.record_failed", error = e);
             }
             return Err(AppError::Unauthorized(msg("server.auth.email_or_code_invalid")));
@@ -302,10 +306,8 @@ pub async fn login_with_email_code<P: AuthProvider>(
     }
 
     if two_factor_enabled {
-        return Ok(foims_common::ok_json(
-            serde_json::json!({ "requires_two_factor": true, "username": username }),
-            "server.common.success",
-        ));
+        let challenge = issue_two_factor_challenge(id, ChallengeSource::EmailCode)?;
+        return two_factor_required_response(&username, &challenge);
     }
 
     // 等保密码有效期：与本地密码登录/两步登录一致，签发令牌前检查有效期，
@@ -382,20 +384,20 @@ pub async fn login_with_email_code<P: AuthProvider>(
 pub async fn send_login_code<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<SendLoginCodeRequest>,
+    AppJson(mut req): AppJson<SendLoginCodeRequest>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
-    let email = req.email.trim();
-
+    req.email = normalize_email(&req.email);
     req.validate()?;
+    let email = req.email;
 
     // 邮件轰炸防护：每 IP 与每目标邮箱滑动窗口限频
-    enforce_email_send_limit(&meta.ip_address, email)?;
+    enforce_email_send_limit(&meta.ip_address, &email)?;
 
     let user_row = match sqlx::query_as::<sqlx::Postgres, (Uuid, String, bool)>(
-        "SELECT id, username, enabled FROM users WHERE email = $1",
+        "SELECT id, username, enabled FROM users WHERE lower(email) = $1",
     )
-    .bind(email)
+    .bind(&email)
     .fetch_optional(&conn)
     .await?
     {
@@ -418,7 +420,7 @@ pub async fn send_login_code<P: AuthProvider>(
         .bind(&code).bind(expiry).bind(id).execute(&conn).await?;
 
     let email_body = format!("您的登录验证码是：{code}");
-    foims_notify::smtp::send_email_async(&conn, email, "登录验证码", &email_body).await?;
+    foims_notify::smtp::send_email_async(&conn, &email, "登录验证码", &email_body).await?;
 
     Ok(foims_common::ok_json((), "server.auth.code_sent"))
 }

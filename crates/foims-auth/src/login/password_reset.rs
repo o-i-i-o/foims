@@ -9,13 +9,13 @@ use chrono::Utc;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::jwt::hash_password;
 use crate::meta::{RequestMeta, log_op_best_effort};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
+use foims_common::crypto::hash_password;
 use foims_common::msg;
-use foims_models::{ForgotPasswordRequest, ResetPasswordRequest};
+use foims_models::{ForgotPasswordRequest, ResetPasswordRequest, normalize_email};
 
 use super::email_code::enforce_email_send_limit;
 
@@ -25,25 +25,26 @@ use super::email_code::enforce_email_send_limit;
 pub async fn forgot_password<P: AuthProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
-    AppJson(req): AppJson<ForgotPasswordRequest>,
+    AppJson(mut req): AppJson<ForgotPasswordRequest>,
 ) -> Result<Response, AppError> {
     let conn = state.pool()?.get_conn();
 
+    req.email = normalize_email(&req.email);
     req.validate()?;
-    let email = req.email.trim();
+    let email = req.email;
 
     // 邮件轰炸防护：每 IP 与每目标邮箱滑动窗口限频
-    enforce_email_send_limit(&meta.ip_address, email)?;
+    enforce_email_send_limit(&meta.ip_address, &email)?;
 
     let user_result = sqlx::query_as::<_, (Uuid, String, bool)>(
-        "SELECT id, username, two_factor_enabled FROM users WHERE email = $1",
+        "SELECT id, username, two_factor_enabled FROM users WHERE lower(email) = $1",
     )
-    .bind(email)
+    .bind(&email)
     .fetch_optional(&conn)
     .await;
 
     match user_result {
-        Ok(Some((_user_id, _username, _two_factor_enabled))) => {
+        Ok(Some((user_id, _username, _two_factor_enabled))) => {
             let reset_token = Uuid::new_v4().to_string();
             let expiry = Utc::now() + chrono::Duration::hours(1);
 
@@ -51,11 +52,11 @@ pub async fn forgot_password<P: AuthProvider>(
             // users.reset_token 可被任何能读表的主体直接构造重置链接接管账户，
             // 明文落库把备份/注入泄漏升级为账户接管；邮件中仍携带原始令牌
             if let Err(e) = sqlx::query(
-                "UPDATE users SET reset_token = $1, reset_token_expiry = $2 WHERE email = $3",
+                "UPDATE users SET reset_token = $1, reset_token_expiry = $2 WHERE id = $3",
             )
             .bind(foims_common::net::generate_token_hash(&reset_token))
             .bind(expiry)
-            .bind(email)
+            .bind(user_id)
             .execute(&conn)
             .await
             {
@@ -68,7 +69,7 @@ pub async fn forgot_password<P: AuthProvider>(
                     let reset_link = format!("{base_url}/reset-password?token={reset_token}");
                     let email_body = format!("请点击以下链接重置密码：{reset_link}");
                     if let Err(e) =
-                        foims_notify::smtp::send_email_async(&conn, email, "密码重置", &email_body)
+                        foims_notify::smtp::send_email_async(&conn, &email, "密码重置", &email_body)
                             .await
                     {
                         foims_common::log_error!("log.auth.send_reset_email_failed", error = e);
@@ -111,12 +112,7 @@ pub async fn reset_password<P: AuthProvider>(
     match user_result {
         Some((user_id,)) => {
             // 等保密码策略：复杂度 + 历史重复检查
-            crate::password_policy::validate_password(
-                &state.pool()?.get_conn(),
-                user_id,
-                &req.new_password,
-            )
-            .await?;
+            crate::password_policy::validate_password(&mut tx, user_id, &req.new_password).await?;
 
             let hashed_password = hash_password(&req.new_password).await?;
 
@@ -204,13 +200,16 @@ pub async fn change_password<P: AuthProvider>(
         )));
     }
 
-    // 等保密码策略：复杂度 + 历史重复检查
-    crate::password_policy::validate_password(&conn, user_id, &req.new_password).await?;
-
     let hashed_password = hash_password(&req.new_password).await?;
 
-    // 密码写入与历史记录同事务提交，避免「密码已生效但历史缺失」
+    // 密码写入与历史记录同事务提交；先锁用户行再校验当前密码与历史，
+    // 避免两个并发自助改密同时基于旧密码通过复用检查。
     let mut tx = conn.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    crate::password_policy::validate_password(&mut tx, user_id, &req.new_password).await?;
 
     sqlx::query(
         "UPDATE users SET password_hash = $1, tokens_invalidated_at = NOW(), password_changed_at = NOW(), updated_at = NOW() WHERE id = $2",
