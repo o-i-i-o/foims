@@ -167,11 +167,6 @@ pub async fn update_system_config(
     let trap_updated = req.snmp.is_some();
     if let Some(snmp) = req.snmp {
         let mut snmp_config = snmp;
-        // 掩码还原的来源是 DB 现值（`new_config` 已由 load_effective 合并）
-        foims_agent_service::config_store::restore_trap_secrets(
-            &mut snmp_config.trap.users,
-            &new_config.snmp.trap.users,
-        );
         // 实时采集配置暂未在系统设置页暴露：请求未携带时沿用磁盘值，
         // 避免保存其他 SNMP 设置时被重置为默认值
         if snmp_config.live.is_none() {
@@ -319,10 +314,7 @@ pub async fn restore_config(
     if new_config.agent.enrollment_token == "***" || new_config.agent.enrollment_token.is_empty() {
         new_config.agent.enrollment_token = current_config.agent.enrollment_token.clone();
     }
-    foims_agent_service::config_store::restore_trap_secrets(
-        &mut new_config.snmp.trap.users,
-        &current_config.snmp.trap.users,
-    );
+    // trap USM 密码掩码由 save_trap 按用户名还原为 DB 现值（唯一还原点）
 
     // 备份文件来源不可控（可能缺校验字段或被篡改），必须过落盘校验
     validate_config_for_save(&new_config)?;

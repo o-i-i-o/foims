@@ -776,38 +776,47 @@ impl Config {
             ));
         }
 
-        // `[snmp.trap]` 与 `[agent]` 以数据库为唯一事实源，文件段仅用于
-        // 一次性导入；端口/监听地址在合并 DB 值后由 [`Config::validate_runtime`]
-        // 统一校验，此处不再对文件值提前判定
+        // 监听端口与运行身份约束对齐（普通用户 foims 运行，仅 trap 标准端口
+        // 162 有 cap_net_bind_service 授权）：非法端口落盘会让对应监听
+        // 绑定失败静默失效，启动即拒绝以便及时发现。`[snmp.trap]` 与
+        // `[agent]` 以数据库为唯一事实源，文件段仅用于一次性导入，此处校验
+        // 的文件值会在 DB 合并后由 [`Config::validate_runtime`] 再次校验
+        config.validate_runtime()?;
+
         Ok(config)
     }
 
-    /// 运行时监听参数校验（文件 + DB 合并后、以及保存前调用）。
+    /// 运行时监听参数校验（文件加载、以及 DB 值合并后调用）。
     ///
     /// 服务以普通用户 foims 运行，仅 trap 标准端口 162 有
-    /// `cap_net_bind_service` 授权：非法端口会让监听绑定失败静默失效，
-    /// 必须在启动合并配置后立即拒绝，而不是带着无效配置继续运行。
-    pub fn validate_runtime(&self) -> Result<(), String> {
+    /// `cap_net_bind_service` 授权：非法端口/空监听地址会让监听绑定
+    /// 失败静默失效，必须在启动合并配置后立即拒绝，而不是带着无效
+    /// 配置继续运行。
+    pub fn validate_runtime(&self) -> Result<(), config::ConfigError> {
         if self.snmp.trap.bind_addr.trim().is_empty() {
-            return Err("SNMP trap bind_addr must not be empty".to_string());
+            return Err(config::ConfigError::Message(
+                "SNMP trap bind_addr must not be empty".to_string(),
+            ));
         }
         if !is_valid_trap_port(self.snmp.trap.port) {
-            return Err(format!(
+            return Err(config::ConfigError::Message(format!(
                 "SNMP trap port must be {} or in {}-{}, got {}",
                 SNMP_TRAP_STANDARD_PORT,
                 UNPRIVILEGED_PORT_MIN,
                 UNPRIVILEGED_PORT_MAX,
                 self.snmp.trap.port
-            ));
+            )));
         }
         if self.agent.bind_addr.trim().is_empty() {
-            return Err("Agent bind_addr must not be empty".to_string());
+            return Err(config::ConfigError::Message(
+                "Agent bind_addr must not be empty".to_string(),
+            ));
         }
         if !is_valid_agent_port(self.agent.port) {
-            return Err(format!(
+            return Err(config::ConfigError::Message(format!(
                 "Agent report port must be in {}-{} (non-privileged), got {}",
                 UNPRIVILEGED_PORT_MIN, UNPRIVILEGED_PORT_MAX, self.agent.port
-            ));
+            )));
         }
         Ok(())
     }

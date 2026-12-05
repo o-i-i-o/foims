@@ -86,6 +86,10 @@ retries = 3
 lldp_timeout_secs = 30
 mac_scan_timeout_secs = 10
 
+# SNMP Trap/Inform 接收与主机采集 Agent 接收配置已迁移至数据库（系统设置页
+# 配置，保存后热重载生效）：本文件仅在全新部署首次启动时做一次性导入，
+# 此后数据库为唯一事实源，此处不再保留示例段，修改文件段不会生效
+
 # SNMP 实时采集（秒级定向 GET，结果只进内存快照供实时展示/Top 榜，不落库；
 # 趋势与告警仍由默认 5 分钟全量轮询承担）。整段缺省即按下列默认值启动
 [snmp.live]
@@ -111,4 +115,3 @@ inventory_refresh_secs = 21600
 # 连续失败的最大退避（秒）
 max_backoff_secs = 60
 
-# 主机采集 Agent 接收（[agent] 段）已迁移到数据库，见上方说明。

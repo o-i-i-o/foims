@@ -304,11 +304,11 @@ pub async fn load_effective(pool: Option<&PgPool>) -> Result<Config, AppError> {
             AppError::Internal(msg("server.system.config_load_failed").with("error", e))
         })?;
 
-    match pool {
-        Some(pool) => load_into(&mut config, pool).await?,
-        None => config.validate_runtime().map_err(|e| {
-            AppError::Internal(msg("server.system.config_load_failed").with("error", e))
-        })?,
+    // pool = None（初始化模式）时 `Config::load` 内部已含同口径运行时校验，
+    // 不做 DB 覆盖也不重复校验；pool = Some 时 DB 值覆盖 trap/agent 后
+    // 必须重新校验（数据库为唯一事实源，手工改库可能引入非法监听参数）
+    if let Some(pool) = pool {
+        load_into(&mut config, pool).await?;
     }
     Ok(config)
 }
