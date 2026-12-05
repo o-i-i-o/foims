@@ -178,9 +178,9 @@ pub async fn get_topology_nodes(pool: &PgPool) -> Result<Response, Visualization
                  r.id AS room_id, r.name AS room_name,
                  o.id AS org_id, o.name AS org_name,
                  c.id AS cabinet_id, c.name AS cabinet_name,
-                 (SELECT dm.ip_address::TEXT FROM snmp_arp_entries dm
+                 (SELECT host(dm.ip_address) FROM snmp_arp_entries dm
                    WHERE dm.device_id = d.id
-                   ORDER BY dm.updated_at DESC LIMIT 1) AS ip_address
+                   ORDER BY dm.updated_at DESC, dm.id DESC LIMIT 1) AS ip_address
           FROM topology_nodes tn
           JOIN devices d ON tn.device_id = d.id
           LEFT JOIN workstations w ON d.workstation_id = w.id
@@ -567,6 +567,28 @@ pub async fn get_topology_connections(pool: &PgPool) -> Result<Response, Visuali
 
 // 连线创建/删除
 
+/// 物理连线的一个完整端点：设备与其端口必须作为整体参与无向规范化。
+type PhysicalEndpoint = (Uuid, Option<Uuid>);
+
+/// 将两个端点按 UUID 排序，仅用于重复比较，不改变存储和展示方向。
+///
+/// 不能只规范化设备对后仍保留原端口位置，否则 `(A,p1)->(B,p2)` 与
+/// `(B,p2)->(A,p1)` 会被误判为不同组合。
+fn normalize_physical_endpoints(
+    source_device_id: Uuid,
+    source_port_id: Option<Uuid>,
+    target_device_id: Uuid,
+    target_port_id: Option<Uuid>,
+) -> [PhysicalEndpoint; 2] {
+    let source = (source_device_id, source_port_id);
+    let target = (target_device_id, target_port_id);
+    if source <= target {
+        [source, target]
+    } else {
+        [target, source]
+    }
+}
+
 /// 校验端口列表全部属于指定设备，返回是否合法。
 async fn ports_belong_to_device(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -740,20 +762,51 @@ pub async fn create_topology_connection(
             }
         }
 
-        // 去重：同设备对同端口组合（含 NULL 端口）已存在则拒绝（预检给出
-        // 精确业务文案；并发窗口下的唯一索引冲突 23505 映射为 409 冲突）
+        // 两端作为整体规范化后再双向比较，反向提交时端口随设备一起换向。
+        let [
+            (first_device_id, first_port_id),
+            (second_device_id, second_port_id),
+        ] = normalize_physical_endpoints(
+            req.source_device_id,
+            req.source_device_port_id,
+            req.target_device_id,
+            req.target_device_port_id,
+        );
+
+        // 旧库物理唯一索引只规范化设备对，无法拦住反向端口组合。按完整
+        // 端点对加事务级咨询锁，使本 API 的“查重 + 插入”串行执行；
+        // 其他写入方仍需修正索引（见 DDL 建议）。
+        let first_port_key = first_port_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        let second_port_key = second_port_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        let lock_key = format!(
+            "topology:physical:{first_device_id}:{first_port_key}:{second_device_id}:{second_port_key}"
+        );
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+
         let existing: i64 = sqlx::query_scalar(
             r"SELECT COUNT(*) FROM topology_connections
                WHERE connection_type = 'physical'
-                 AND LEAST(source_device_id, target_device_id) = LEAST($1, $2)
-                 AND GREATEST(source_device_id, target_device_id) = GREATEST($1, $2)
-                 AND source_device_port_id IS NOT DISTINCT FROM $3
-                 AND target_device_port_id IS NOT DISTINCT FROM $4",
+                 AND (
+                   (source_device_id = $1 AND target_device_id = $2
+                    AND source_device_port_id IS NOT DISTINCT FROM $3
+                    AND target_device_port_id IS NOT DISTINCT FROM $4)
+                   OR
+                   (source_device_id = $2 AND target_device_id = $1
+                    AND source_device_port_id IS NOT DISTINCT FROM $4
+                    AND target_device_port_id IS NOT DISTINCT FROM $3)
+                 )",
         )
-        .bind(req.source_device_id)
-        .bind(req.target_device_id)
-        .bind(req.source_device_port_id)
-        .bind(req.target_device_port_id)
+        .bind(first_device_id)
+        .bind(second_device_id)
+        .bind(first_port_id)
+        .bind(second_port_id)
         .fetch_one(&mut *tx)
         .await?;
         if existing > 0 {
@@ -833,16 +886,18 @@ pub struct AutoDiscoverResult {
 /// 自动发现：为设备模块中存在而布局中缺失的设备补齐拓扑节点，
 /// 并基于线路数据派生物理连线。
 ///
-/// 物理连线自 SQL 派生后无需落库，自动发现仅负责补节点；
-/// 同时清理历史遗留的 auto_discovered 物理连线（迁移兜底）。
+/// 物理连线自 SQL 派生后无需落库，自动发现仅负责补节点。
+///
+/// 无来源列可区分本轮自动连线与 CSV 导入的 `auto_discovered` 行，因此
+/// 保守地完全不删除旧存储连线，避免误删导入数据。
 pub async fn auto_discover_all_topology(
     pool: &PgPool,
 ) -> Result<AutoDiscoverResult, VisualizationError> {
     let derived = derive_physical_connections(pool).await?;
+    let mut tx = pool.begin().await?;
 
-    // 坐标分配单语句原子完成：候选设备（devices 中布局缺失的设备）按
-    // 名称排序，以语句内快照的现有节点总数为基偏移计算网格坐标，
-    // 消除"先读节点数、再逐条插入"的先读后写竞态与部分失败残留
+    // 坐标分配单语句完成：候选设备按名称排序，以现有节点总数为基偏移
+    // 计算网格坐标；ON CONFLICT 容忍并发自动发现已补建同一设备节点。
     let added_nodes = sqlx::query_scalar::<_, Uuid>(
         r"WITH candidates AS (
             SELECT d.id, d.name
@@ -864,20 +919,16 @@ pub async fn auto_discover_all_topology(
                200,
                100
         FROM ranked
+        ON CONFLICT (device_id) DO NOTHING
         RETURNING device_id",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?
     .len();
 
-    // 仅清理历史遗留的自动发现「物理」连线（迁移兜底）：CSV 导入同样
-    // 写 auto_discovered 列，无条件删除会把导入的逻辑连线（含级联的
-    // 成员端口）一并清空
-    sqlx::query(
-        "DELETE FROM topology_connections WHERE auto_discovered = TRUE AND connection_type = 'physical'",
-    )
-    .execute(pool)
-    .await?;
+    // 本轮没有新创建的存储连线可清理；节点补建与（未来若恢复的）本轮
+    // 连线清理保持在同一事务内。当前不执行任何旧连线删除。
+    tx.commit().await?;
 
     Ok(AutoDiscoverResult {
         added_nodes,
@@ -885,8 +936,8 @@ pub async fn auto_discover_all_topology(
     })
 }
 
-/// 批量自动发现：按线路数据补建缺失节点并清理历史自动发现连线，
-/// 返回新增节点数与派生连线数。
+/// 批量自动发现：按线路数据补建缺失节点，返回新增节点数与派生连线数；
+/// 不删除来源不可辨的历史存储连线。
 pub async fn trigger_auto_discover(pool: &PgPool) -> Result<Response, VisualizationError> {
     let result = auto_discover_all_topology(pool).await?;
     Ok(ok_json(
@@ -904,6 +955,45 @@ mod tests {
         let mut bytes = [0u8; 16];
         bytes[15] = n;
         Uuid::from_bytes(bytes)
+    }
+
+    #[test]
+    fn 物理端点规范化_反向提交随设备交换端口() {
+        let device_a = uuid(1);
+        let device_b = uuid(2);
+        let port_a = uuid(0xa1);
+        let port_b = uuid(0xb2);
+
+        let forward = normalize_physical_endpoints(device_a, Some(port_a), device_b, Some(port_b));
+        let reverse = normalize_physical_endpoints(device_b, Some(port_b), device_a, Some(port_a));
+
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            forward,
+            [(device_a, Some(port_a)), (device_b, Some(port_b))]
+        );
+    }
+
+    #[test]
+    fn 物理端点规范化_保留空端口并区分不同端口组合() {
+        let device_a = uuid(1);
+        let device_b = uuid(2);
+        let port_a = uuid(0xa1);
+        let port_b = uuid(0xb2);
+
+        let null_forward = normalize_physical_endpoints(device_a, None, device_b, Some(port_b));
+        let null_reverse = normalize_physical_endpoints(device_b, Some(port_b), device_a, None);
+        assert_eq!(null_forward, null_reverse);
+
+        let other_ports =
+            normalize_physical_endpoints(device_a, Some(port_b), device_b, Some(port_a));
+        assert_ne!(
+            null_forward, other_ports,
+            "None 与具体端口不能视为同一端点组合"
+        );
+
+        let both_null = normalize_physical_endpoints(device_a, None, device_b, None);
+        assert_ne!(both_null, null_forward);
     }
 
     #[test]

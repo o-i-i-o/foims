@@ -4,89 +4,38 @@
 //! `foims-models`，本 crate 直接复用；SVG 渲染所需的 i32 取整访问器
 //! 亦随类型定义在 models 中。
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use foims_common::{AppMessage, DbErrorKind, msg};
+use axum::response::Response;
+use foims_common::{AppError, msg};
 use foims_models::LayoutSaveRequest;
 use serde_json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-// 错误类型
+/// 可视化错误直接复用统一应用错误，HTTP 响应只由 `AppError` 提供。
+pub type VisualizationError = AppError;
 
-/// 可视化模块错误类型。
-#[derive(Debug, thiserror::Error)]
-pub enum VisualizationError {
-    #[error("数据库错误: {0}")]
-    Database(AppMessage),
-
-    #[error("资源未找到: {0}")]
-    NotFound(AppMessage),
-
-    #[error("验证失败: {0}")]
-    Validation(AppMessage),
-
-    #[error("冲突: {0}")]
-    Conflict(AppMessage),
-
-    #[error("内部错误: {0}")]
-    Internal(AppMessage),
-}
-
-impl VisualizationError {
-    pub fn status_code(&self) -> StatusCode {
-        match self {
-            VisualizationError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            VisualizationError::NotFound(_) => StatusCode::NOT_FOUND,
-            VisualizationError::Validation(_) => StatusCode::BAD_REQUEST,
-            VisualizationError::Conflict(_) => StatusCode::CONFLICT,
-            VisualizationError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-}
-
-impl IntoResponse for VisualizationError {
-    fn into_response(self) -> Response {
-        let status = self.status_code();
-        let body = match self {
-            VisualizationError::Database(m) => {
-                foims_common::log_error!("log.error.database_detail", detail = m.log_string());
-                Json(foims_common::ApiResponse::<()>::error(msg(
-                    "server.error.database",
-                )))
-            }
-            VisualizationError::Internal(m) => {
-                foims_common::log_error!("log.error.internal_detail", detail = m.log_string());
-                Json(foims_common::ApiResponse::<()>::error(msg(
-                    "server.error.internal",
-                )))
-            }
-            VisualizationError::NotFound(m)
-            | VisualizationError::Validation(m)
-            | VisualizationError::Conflict(m) => Json(foims_common::ApiResponse::<()>::error(m)),
-        };
-        (status, body).into_response()
-    }
-}
-
-impl From<sqlx::Error> for VisualizationError {
-    fn from(err: sqlx::Error) -> Self {
-        match foims_common::classify_db_error(&err) {
-            DbErrorKind::Conflict(m) => VisualizationError::Conflict(m),
-            DbErrorKind::Validation(m) => VisualizationError::Validation(m),
-            DbErrorKind::NotFound => VisualizationError::NotFound(msg("server.common.not_found")),
-            DbErrorKind::Database(m) => VisualizationError::Database(m),
-        }
-    }
-}
-
-// API 响应模型
-
-/// 统一 API 响应结构与成功响应构造（由 foims-common 提供，保持原有路径兼容）。
-pub use foims_common::{ApiResponse, ok_json};
+pub(crate) use foims_common::ok_json;
 
 // 布局管理函数
+
+/// 保存前锁定房间父行，并确认房间存在。
+///
+/// 工位/机柜换房与房间删除均按“房间 → 子项”的顺序加锁；此处沿用同一
+/// 锁序，避免归属校验通过后子项被并发迁走或房间被删除。
+async fn lock_room_for_layout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    room_id: Uuid,
+) -> Result<(), VisualizationError> {
+    let locked_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM rooms WHERE id = $1 FOR UPDATE")
+            .bind(room_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if locked_id.is_none() {
+        return Err(VisualizationError::NotFound(msg("server.room.not_found")));
+    }
+    Ok(())
+}
 
 pub async fn save_layout(
     pool: &PgPool,
@@ -129,21 +78,24 @@ pub async fn save_layout(
             )));
         }
 
-        // 归属校验（与 cabinet 分支同型）：全部工位必须属于该房间，
+        lock_room_for_layout(&mut tx, room_id).await?;
+
+        // 归属校验（与 cabinet 分支同型）：全部工位必须实际属于该房间，
         // 防止跨房间工位被 UPSERT 进当前房间布局（重复 id 去重后再比对）
         let workstation_ids: std::collections::HashSet<Uuid> =
             workstation_items.iter().map(|item| item.id).collect();
         let workstation_ids: Vec<Uuid> = workstation_ids.into_iter().collect();
         if !workstation_ids.is_empty() {
-            let existing_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM workstations WHERE id = ANY($1) AND room_id = $2",
+            let existing_ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM workstations
+                 WHERE id = ANY($1) AND room_id = $2 FOR UPDATE",
             )
             .bind(&workstation_ids)
             .bind(room_id)
-            .fetch_one(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
 
-            if existing_count as usize != workstation_ids.len() {
+            if existing_ids.len() != workstation_ids.len() {
                 return Err(VisualizationError::Validation(msg(
                     "server.visualization.workstation_ids_invalid",
                 )));
@@ -152,21 +104,16 @@ pub async fn save_layout(
 
         // 全量覆盖语义：保存请求即该房间布局的完整期望状态，
         // 未出现在请求中的既有布局行删除（否则画布上已移除的元素
-        // 保存后仍会在下次读取时复活为幽灵元素）
-        if workstation_ids.is_empty() {
-            sqlx::query("DELETE FROM workstation_layouts WHERE room_id = $1")
-                .bind(room_id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            sqlx::query(
-                "DELETE FROM workstation_layouts WHERE room_id = $1 AND workstation_id != ANY($2)",
-            )
-            .bind(room_id)
-            .bind(&workstation_ids)
-            .execute(&mut *tx)
-            .await?;
-        }
+        // 保存后仍会在下次读取时复活为幽灵元素）。请求整体非空不代表
+        // 工位列表非空（例如仅保存门），NOT ANY 在空数组时同样清空工位。
+        sqlx::query(
+            "DELETE FROM workstation_layouts
+             WHERE room_id = $1 AND NOT (workstation_id = ANY($2))",
+        )
+        .bind(room_id)
+        .bind(&workstation_ids)
+        .execute(&mut *tx)
+        .await?;
 
         for item in &workstation_items {
             sqlx::query(
@@ -231,6 +178,7 @@ pub async fn save_layout(
     } else if req.r#type == "cabinet" {
         let room_id = req.room_id;
         let mut tx = pool.begin().await?;
+        lock_room_for_layout(&mut tx, room_id).await?;
 
         // id 先去重：重复条目会使 COUNT != len 误判为"归属非法"
         //（workstation 分支同口径）
@@ -240,39 +188,33 @@ pub async fn save_layout(
                 cabinet_ids.push(item.id);
             }
         }
-        let existing_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM cabinets WHERE id = ANY($1) AND room_id = $2")
-                .bind(&cabinet_ids)
-                .bind(room_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let existing_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM cabinets
+             WHERE id = ANY($1) AND room_id = $2 FOR UPDATE",
+        )
+        .bind(&cabinet_ids)
+        .bind(room_id)
+        .fetch_all(&mut *tx)
+        .await?;
 
-        if existing_count as usize != cabinet_ids.len() {
+        if existing_ids.len() != cabinet_ids.len() {
             return Err(VisualizationError::Validation(msg(
                 "server.visualization.cabinet_ids_invalid",
             )));
         }
 
         // 全量覆盖语义：本房间未随请求提交的机柜布局行删除
-        //（cabinet_layouts 无 room_id，经 cabinets 归属限定作用域）
-        if cabinet_ids.is_empty() {
-            sqlx::query(
-                "DELETE FROM cabinet_layouts cl USING cabinets c
-                 WHERE cl.cabinet_id = c.id AND c.room_id = $1",
-            )
-            .bind(room_id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "DELETE FROM cabinet_layouts cl USING cabinets c
-                 WHERE cl.cabinet_id = c.id AND c.room_id = $1 AND cl.cabinet_id != ANY($2)",
-            )
-            .bind(room_id)
-            .bind(&cabinet_ids)
-            .execute(&mut *tx)
-            .await?;
-        }
+        //（cabinet_layouts 无 room_id，经 cabinets 归属限定作用域）。
+        // 保留空数组分支的等价行为，避免改变“列表非空但移除部分机柜”的语义。
+        sqlx::query(
+            "DELETE FROM cabinet_layouts cl USING cabinets c
+             WHERE cl.cabinet_id = c.id AND c.room_id = $1
+               AND NOT (cl.cabinet_id = ANY($2))",
+        )
+        .bind(room_id)
+        .bind(&cabinet_ids)
+        .execute(&mut *tx)
+        .await?;
 
         for item in &req.layout {
             sqlx::query(
@@ -525,18 +467,6 @@ pub async fn get_room_cabinets_with_positions(
     ))
 }
 
-impl From<VisualizationError> for foims_common::AppError {
-    fn from(err: VisualizationError) -> Self {
-        match err {
-            VisualizationError::Database(m) => foims_common::AppError::Database(m),
-            VisualizationError::NotFound(m) => foims_common::AppError::NotFound(m),
-            VisualizationError::Validation(m) => foims_common::AppError::Validation(m),
-            VisualizationError::Conflict(m) => foims_common::AppError::Conflict(m),
-            VisualizationError::Internal(m) => foims_common::AppError::Internal(m),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,107 +584,5 @@ mod tests {
         assert_eq!(item.position.x_i32(), 1);
         assert_eq!(item.position.height_i32(), 4);
         assert_eq!(item.position.rotation_i32(), 5);
-    }
-
-    /// 各错误变体到 HTTP 状态码的映射
-    #[test]
-    fn 错误状态码_各变体映射() {
-        let m = msg("server.x");
-        let cases: Vec<(VisualizationError, StatusCode)> = vec![
-            (
-                VisualizationError::Database(m.clone()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                VisualizationError::NotFound(m.clone()),
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                VisualizationError::Validation(m.clone()),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                VisualizationError::Conflict(m.clone()),
-                StatusCode::CONFLICT,
-            ),
-            (
-                VisualizationError::Internal(m),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-        ];
-        for (err, expected) in cases {
-            assert_eq!(err.status_code(), expected, "变体 {err}");
-        }
-    }
-
-    #[test]
-    fn from_sqlx_行不存在映射为not_found() {
-        let err = VisualizationError::from(sqlx::Error::RowNotFound);
-        match &err {
-            VisualizationError::NotFound(m) => assert_eq!(m.key(), "server.common.not_found"),
-            other => panic!("应映射为 NotFound，实际 {other}"),
-        }
-    }
-
-    #[test]
-    fn from_sqlx_连接池关闭映射为数据库错误() {
-        let err = VisualizationError::from(sqlx::Error::PoolClosed);
-        assert!(matches!(err, VisualizationError::Database(_)));
-    }
-
-    /// 极简 block_on：响应体为内存数据，忙轮询即可完成
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = std::pin::pin!(fut);
-        loop {
-            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-                return out;
-            }
-        }
-    }
-
-    /// 提取响应体 JSON 文本
-    fn body_string(resp: Response) -> String {
-        let Ok(bytes) = block_on(axum::body::to_bytes(resp.into_body(), usize::MAX)) else {
-            panic!("读取响应体失败");
-        };
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    #[test]
-    fn into_response_校验错误透传key() {
-        let resp = VisualizationError::Validation(msg("server.visualization.room_id_required"))
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = body_string(resp);
-        assert!(body.contains(r#""success":false"#), "响应体: {body}");
-        assert!(
-            body.contains(r#""message":"server.visualization.room_id_required""#),
-            "响应体: {body}"
-        );
-    }
-
-    #[test]
-    fn into_response_数据库错误返回通用key() {
-        let resp = VisualizationError::Database(msg("server.detail.sensitive")).into_response();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = body_string(resp);
-        assert!(
-            body.contains(r#""message":"server.error.database""#),
-            "响应体: {body}"
-        );
-        assert!(!body.contains("sensitive"), "不应透出内部详情: {body}");
-    }
-
-    #[test]
-    fn into_response_内部错误返回通用key() {
-        let resp = VisualizationError::Internal(msg("server.detail.internal")).into_response();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = body_string(resp);
-        assert!(
-            body.contains(r#""message":"server.error.internal""#),
-            "响应体: {body}"
-        );
     }
 }

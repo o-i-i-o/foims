@@ -3,7 +3,7 @@
 //! handler 面向 `P: DbProvider` 泛型编写，由主程序 `AppState` 实现，
 //! 与 resource/organization 的 crate 结构一致。业务与 SQL 位于
 //! `layout` / `topology` 模块；此处负责 axum 提取器解析、审计日志
-//! 与错误转换（`VisualizationError` → `AppError`）。
+//! 与统一错误传播（业务函数直接返回 `AppError`）。
 
 use std::sync::Arc;
 
@@ -28,9 +28,7 @@ pub async fn save_layout<P: DbProvider>(
 ) -> Result<Response, AppError> {
     req.validate()?;
 
-    let result = crate::layout::save_layout(&state.pool()?.get_conn(), req.clone())
-        .await
-        .map_err(AppError::from)?;
+    let result = crate::layout::save_layout(&state.pool()?.get_conn(), req.clone()).await?;
 
     let room_id = req.room_id;
     let details = serde_json::json!({
@@ -58,9 +56,7 @@ pub async fn delete_layout<P: DbProvider>(
     Path(room_id): Path<Uuid>,
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
-    let result = crate::layout::delete_layout(&state.pool()?.get_conn(), room_id)
-        .await
-        .map_err(AppError::from)?;
+    let result = crate::layout::delete_layout(&state.pool()?.get_conn(), room_id).await?;
 
     let details = serde_json::json!({
         "room_id": room_id
@@ -84,9 +80,7 @@ pub async fn delete_positions_layout<P: DbProvider>(
     Path(room_id): Path<Uuid>,
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
-    let result = crate::layout::delete_positions_layout(&state.pool()?.get_conn(), room_id)
-        .await
-        .map_err(AppError::from)?;
+    let result = crate::layout::delete_positions_layout(&state.pool()?.get_conn(), room_id).await?;
 
     let details = serde_json::json!({
         "room_id": room_id
@@ -110,9 +104,7 @@ pub async fn get_layout<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(room_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
-    crate::layout::get_layout(&state.pool()?.get_conn(), room_id)
-        .await
-        .map_err(AppError::from)
+    crate::layout::get_layout(&state.pool()?.get_conn(), room_id).await
 }
 
 /// GET /api/resources/layouts/positions/{room_id}：读取房间的机柜布局
@@ -121,9 +113,7 @@ pub async fn get_positions_layout<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(room_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
-    crate::layout::get_positions_layout(&state.pool()?.get_conn(), room_id)
-        .await
-        .map_err(AppError::from)
+    crate::layout::get_positions_layout(&state.pool()?.get_conn(), room_id).await
 }
 
 /// GET /api/resources/layouts/room-cabinets/{room_id}：读取房间内机柜及其
@@ -132,9 +122,7 @@ pub async fn get_room_cabinets_with_positions<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(room_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
-    crate::layout::get_room_cabinets_with_positions(&state.pool()?.get_conn(), room_id)
-        .await
-        .map_err(AppError::from)
+    crate::layout::get_room_cabinets_with_positions(&state.pool()?.get_conn(), room_id).await
 }
 
 /// GET /api/resources/topology/nodes：读取拓扑节点（联表回填设备、工位、
@@ -142,9 +130,7 @@ pub async fn get_room_cabinets_with_positions<P: DbProvider>(
 pub async fn get_topology_nodes<P: DbProvider>(
     State(state): State<Arc<P>>,
 ) -> Result<Response, AppError> {
-    crate::topology::get_topology_nodes(&state.pool()?.get_conn())
-        .await
-        .map_err(AppError::from)
+    crate::topology::get_topology_nodes(&state.pool()?.get_conn()).await
 }
 
 /// POST /api/resources/topology/nodes：保存拓扑节点坐标（`nodes` 非空、
@@ -157,9 +143,7 @@ pub async fn save_topology_nodes<P: DbProvider>(
     // 节点坐标范围校验（0<=坐标<=100000、0<宽高<=10000）
     req.validate()?;
 
-    crate::topology::save_topology_nodes(&state.pool()?.get_conn(), req)
-        .await
-        .map_err(AppError::from)
+    crate::topology::save_topology_nodes(&state.pool()?.get_conn(), req).await
 }
 
 /// DELETE /api/resources/topology/nodes/{device_id}：删除设备的拓扑节点
@@ -168,9 +152,7 @@ pub async fn delete_topology_node<P: DbProvider>(
     State(state): State<Arc<P>>,
     device_id: Path<Uuid>,
 ) -> Result<Response, AppError> {
-    crate::topology::delete_topology_node(&state.pool()?.get_conn(), device_id)
-        .await
-        .map_err(AppError::from)
+    crate::topology::delete_topology_node(&state.pool()?.get_conn(), device_id).await
 }
 
 /// GET /api/resources/topology/connections：读取连线（线路数据实时派生的
@@ -178,9 +160,7 @@ pub async fn delete_topology_node<P: DbProvider>(
 pub async fn get_topology_connections<P: DbProvider>(
     State(state): State<Arc<P>>,
 ) -> Result<Response, AppError> {
-    crate::topology::get_topology_connections(&state.pool()?.get_conn())
-        .await
-        .map_err(AppError::from)
+    crate::topology::get_topology_connections(&state.pool()?.get_conn()).await
 }
 
 /// POST /api/resources/topology/connections：创建连线（类型仅 physical/
@@ -190,9 +170,7 @@ pub async fn create_topology_connection<P: DbProvider>(
     State(state): State<Arc<P>>,
     AppJson(req): AppJson<TopologyConnectionRequest>,
 ) -> Result<Response, AppError> {
-    crate::topology::create_topology_connection(&state.pool()?.get_conn(), req)
-        .await
-        .map_err(AppError::from)
+    crate::topology::create_topology_connection(&state.pool()?.get_conn(), req).await
 }
 
 /// DELETE /api/resources/topology/connections/{id}：删除连线（不存在 404）。
@@ -200,17 +178,13 @@ pub async fn delete_topology_connection<P: DbProvider>(
     State(state): State<Arc<P>>,
     id: Path<Uuid>,
 ) -> Result<Response, AppError> {
-    crate::topology::delete_topology_connection(&state.pool()?.get_conn(), id)
-        .await
-        .map_err(AppError::from)
+    crate::topology::delete_topology_connection(&state.pool()?.get_conn(), id).await
 }
 
 /// POST /api/resources/topology/auto-discover：按线路数据批量补建缺失的
-/// 拓扑节点并清理历史自动发现连线，返回新增节点数与派生连线数。
+/// 拓扑节点，返回新增节点数与派生连线数；不删除历史存储连线。
 pub async fn trigger_auto_discover<P: DbProvider>(
     State(state): State<Arc<P>>,
 ) -> Result<Response, AppError> {
-    crate::topology::trigger_auto_discover(&state.pool()?.get_conn())
-        .await
-        .map_err(AppError::from)
+    crate::topology::trigger_auto_discover(&state.pool()?.get_conn()).await
 }
