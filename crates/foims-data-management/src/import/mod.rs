@@ -11,12 +11,13 @@ pub mod resolve;
 pub mod rows;
 
 use crate::modules::MODULES;
-use crate::spec::{self, COMPOSITE_NAME_TABLES, Col, TableSpec};
-use crate::types::{DataError, DataProvider, DataResult, ok_json};
+use crate::spec::{self, COMPOSITE_NAME_TABLES, Col, DEVICE_SECRET_COLUMNS, TableSpec};
+use crate::types::{DataError, DataProvider, DataResult};
 use axum::extract::Multipart;
 use axum::response::Response;
 use foims_common::msg;
-use resolve::{ResolvedValues, Resolver, key_tuple, upsert_row};
+use foims_common::ok_json;
+use resolve::{ResolvedValues, Resolver, key_tuple, normalize_row_key, upsert_row};
 use rows::{
     CsvRow, TableBundle, TableMeta, detect_by_header, ensure_header_matches, fetch_table_meta,
     parse_csv, validate_value,
@@ -25,10 +26,6 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-
-/// devices 表中明文传入、落库前需加密的凭据列（与导出端对应）。
-pub(crate) const DEVICE_SECRET_COLUMNS: &[&str] =
-    &["snmp_community", "snmp_auth_password", "snmp_priv_password"];
 
 /// 枚举列白名单：`(表, 列, 大小写不敏感, 允许值)`。与建表 CHECK 约束及
 /// API 白名单同步维护——CHECK 违反整批回滚且只有通用文案，导入在入库前
@@ -185,9 +182,11 @@ pub async fn import_csv<P: DataProvider>(
 
             let meta = fetch_table_meta(&mut tx, table).await?;
             let mut resolver = Resolver::new();
-            // 组织模板 levels 全集（懒加载）：organizations.type_path 的
-            // 可解析性校验需要在模板表导入完成后读取全部模板 levels
-            let mut template_levels: Option<Vec<serde_json::Value>> = None;
+            resolver.preload(&mut tx, spec).await?;
+            // 组织模板 levels 与父节点上下文按 id 缓存；仅组织表使用。
+            let mut org_templates: HashMap<String, serde_json::Value> = HashMap::new();
+            let mut org_parents: HashMap<String, (Option<String>, String, Option<String>)> =
+                HashMap::new();
             let mut inserted = 0u64;
             let mut updated = 0u64;
             // 组织树按父路径深度排序，保证父节点先入库：
@@ -213,17 +212,34 @@ pub async fn import_csv<P: DataProvider>(
 
             let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
             let mut room_cidr_cache: HashMap<String, Vec<Option<String>>> = HashMap::new();
+            let mut subnet_cidr_cache: HashMap<String, (Option<String>, Option<String>)> =
+                HashMap::new();
+            let mut interface_room_cache: HashMap<String, String> = HashMap::new();
+            let mut imported_device_ids: Vec<String> = Vec::new();
+            let mut power_limit_ids: Vec<(String, i32)> = Vec::new();
+            let mut location_room_cache: HashMap<String, Option<bool>> = HashMap::new();
             for row in &ordered {
-                let values =
+                let mut values =
                     resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                normalize_row_key(table, &mut values);
                 // 组织结构校验（与 API 端口径对齐，防止导入病态数据使
                 // 组织相关接口持续报错）：模板 levels 结构、组织 type_path 可解析性
                 match *table {
                     "org_templates" => validate_template_levels(&values, row)?,
                     "organizations" => {
-                        validate_org_type_path(&mut tx, &mut template_levels, &values, row).await?
+                        validate_org_type_path(
+                            &mut tx,
+                            &mut org_templates,
+                            &mut org_parents,
+                            &mut values,
+                            row,
+                        )
+                        .await?
                     }
-                    "devices" => validate_device_location(&mut tx, &values, row).await?,
+                    "devices" => {
+                        validate_device_location(&mut tx, &mut location_room_cache, &values, row)
+                            .await?
+                    }
                     _ => {}
                 }
                 if !seen_keys.insert(key_tuple(spec, &values)) {
@@ -234,7 +250,15 @@ pub async fn import_csv<P: DataProvider>(
                     ));
                 }
                 if *table == "interface_ips" {
-                    validate_ip_in_room(&mut tx, &mut room_cidr_cache, &values, row).await?;
+                    validate_ip_in_room(
+                        &mut tx,
+                        &mut room_cidr_cache,
+                        &mut subnet_cidr_cache,
+                        &mut interface_room_cache,
+                        &values,
+                        row,
+                    )
+                    .await?;
                 }
                 let (row_id, is_update) = upsert_row(&mut tx, spec, &meta, &values).await?;
                 if is_update {
@@ -247,11 +271,27 @@ pub async fn import_csv<P: DataProvider>(
                 // 校验"含本行后不超上限"。双向覆盖使模块导入顺序不影响
                 // 最终不变量；错误消息沿用 API 端 power_exceeded 系列
                 match *table {
-                    "rooms" => validate_room_power(&mut tx, &row_id, &values).await?,
-                    "cabinets" => validate_cabinet_power(&mut tx, &row_id, &values).await?,
-                    "devices" => validate_device_power(&mut tx, &row_id).await?,
+                    "rooms" | "cabinets" => {
+                        if let Some(total) = values
+                            .get("total_power_watts")
+                            .cloned()
+                            .flatten()
+                            .and_then(|total| total.parse::<i32>().ok())
+                        {
+                            power_limit_ids.push((row_id, total));
+                        }
+                    }
+                    "devices" => imported_device_ids.push(row_id),
                     _ => {}
                 }
+            }
+            match *table {
+                "rooms" => validate_room_power_batch(&mut tx, &power_limit_ids).await?,
+                "cabinets" => validate_cabinet_power_batch(&mut tx, &power_limit_ids).await?,
+                "devices" if !imported_device_ids.is_empty() => {
+                    validate_devices_power(&mut tx, &imported_device_ids).await?;
+                }
+                _ => {}
             }
             summary.push(json!({
                 "table": table,
@@ -635,6 +675,8 @@ async fn resolve_row<P: DataProvider>(
 async fn validate_ip_in_room(
     conn: &mut PgConnection,
     room_cidr_cache: &mut HashMap<String, Vec<Option<String>>>,
+    subnet_cidr_cache: &mut HashMap<String, (Option<String>, Option<String>)>,
+    interface_room_cache: &mut HashMap<String, String>,
     values: &ResolvedValues,
     row: &CsvRow,
 ) -> DataResult<()> {
@@ -666,19 +708,32 @@ async fn validate_ip_in_room(
         .flatten()
         .unwrap_or_default();
     if !subnet_id.is_empty() {
-        let contained: bool = sqlx::query_scalar(
-            r"SELECT EXISTS(
-                SELECT 1 FROM network_cidrs
-                WHERE id = $1::uuid
-                  AND ((ipv4_cidr IS NOT NULL AND CAST($2 AS INET) <<= ipv4_cidr::inet)
-                    OR (ipv6_cidr IS NOT NULL AND CAST($2 AS INET) <<= ipv6_cidr::inet))
-            )",
-        )
-        .bind(&subnet_id)
-        .bind(&ip_str)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(DataError::from)?;
+        let cidrs = if let Some(hit) = subnet_cidr_cache.get(&subnet_id) {
+            hit.clone()
+        } else {
+            let hit: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT ipv4_cidr::text, ipv6_cidr::text FROM network_cidrs WHERE id = $1::uuid",
+            )
+            .bind(&subnet_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(DataError::from)?;
+            let Some(cidrs) = hit else {
+                return Err(DataError::Validation(
+                    msg("server.import_export.ref_not_found")
+                        .with("table", "interface_ips")
+                        .with("row", row.row_no)
+                        .with("column", "network_name")
+                        .with("value", &subnet_id),
+                ));
+            };
+            subnet_cidr_cache.insert(subnet_id.clone(), cidrs.clone());
+            cidrs
+        };
+        let contained = [cidrs.0, cidrs.1].into_iter().flatten().any(|cidr| {
+            crate::names::parse_cidr(&cidr)
+                .is_some_and(|(net, prefix)| crate::names::ip_in_cidr(ip, net, prefix))
+        });
         if !contained {
             return Err(DataError::Validation(
                 msg("server.ip.not_in_subnet")
@@ -689,17 +744,23 @@ async fn validate_ip_in_room(
         }
     }
 
-    let Some((_, room_id)) = resolve::interface_owner(conn, &interface_id).await? else {
-        return Err(DataError::Validation(
-            msg("server.import_export.ref_not_found")
-                .with("table", "interface_ips")
-                .with("row", row.row_no)
-                .with("column", "interface_name")
-                .with(
-                    "value",
-                    row.cells.get("interface_name").cloned().unwrap_or_default(),
-                ),
-        ));
+    let room_id = if let Some(room_id) = interface_room_cache.get(&interface_id) {
+        room_id.clone()
+    } else {
+        let Some((_, room_id)) = resolve::interface_owner(conn, &interface_id).await? else {
+            return Err(DataError::Validation(
+                msg("server.import_export.ref_not_found")
+                    .with("table", "interface_ips")
+                    .with("row", row.row_no)
+                    .with("column", "interface_name")
+                    .with(
+                        "value",
+                        row.cells.get("interface_name").cloned().unwrap_or_default(),
+                    ),
+            ));
+        };
+        interface_room_cache.insert(interface_id, room_id.clone());
+        room_id
     };
 
     let cidrs = if let Some(hit) = room_cidr_cache.get(&room_id) {
@@ -743,6 +804,7 @@ async fn validate_ip_in_room(
 /// 缺省列（CSV 未提供）不做约束，由库侧触发器/CHECK 兜底。
 async fn validate_device_location(
     conn: &mut PgConnection,
+    cache: &mut HashMap<String, Option<bool>>,
     values: &ResolvedValues,
     row: &CsvRow,
 ) -> DataResult<()> {
@@ -764,30 +826,40 @@ async fn validate_device_location(
         return Ok(());
     }
 
-    // 父级房间与 room_id 不一致视为病态数据（应用层写入会联动更新，
-    // 导入无联动能力，只能拒绝）
-    let mismatch = if !workstation_id.is_empty() {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT room_id IS DISTINCT FROM $2::uuid FROM workstations WHERE id = $1::uuid",
-        )
-        .bind(&workstation_id)
-        .bind(&room_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(DataError::from)?
+    // 父级房间与 room_id 不一致视为病态数据；同一挂载点跨行复用结果。
+    let location_id = if !workstation_id.is_empty() {
+        format!("workstation:{workstation_id}:{room_id}")
     } else if !position_id.is_empty() {
-        sqlx::query_scalar::<_, bool>(
-            r"SELECT c.room_id IS DISTINCT FROM $2::uuid
-               FROM positions p JOIN cabinets c ON p.cabinet_id = c.id
-               WHERE p.id = $1::uuid",
-        )
-        .bind(&position_id)
-        .bind(&room_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(DataError::from)?
+        format!("position:{position_id}:{room_id}")
     } else {
-        None
+        return Ok(());
+    };
+    let mismatch = if let Some(hit) = cache.get(&location_id) {
+        *hit
+    } else {
+        let queried = if !workstation_id.is_empty() {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT room_id IS DISTINCT FROM $2::uuid FROM workstations WHERE id = $1::uuid",
+            )
+            .bind(&workstation_id)
+            .bind(&room_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(DataError::from)?
+        } else {
+            sqlx::query_scalar::<_, bool>(
+                r"SELECT c.room_id IS DISTINCT FROM $2::uuid
+                   FROM positions p JOIN cabinets c ON p.cabinet_id = c.id
+                   WHERE p.id = $1::uuid",
+            )
+            .bind(&position_id)
+            .bind(&room_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(DataError::from)?
+        };
+        cache.insert(location_id, queried);
+        queried
     };
 
     match mismatch {
@@ -803,164 +875,229 @@ async fn validate_device_location(
     }
 }
 
-/// 专项校验：房间总功率上限不得低于已分配功耗合计（upsert 落库后
-/// 按 DB 最终状态校验，超限整批回滚）。仅在 CSV 携带 total_power_watts
-/// 列时校验（未携带表示上限不变）；清空上限（NULL）不限制。
-async fn validate_room_power(
+/// 房间功率上限批量复核：一次 SUM 取出本批涉及房间的最终分配值。
+async fn validate_room_power_batch(
     conn: &mut PgConnection,
-    row_id: &str,
-    values: &ResolvedValues,
+    limits: &[(String, i32)],
 ) -> DataResult<()> {
-    if !values.contains_key("total_power_watts") {
+    if limits.is_empty() {
         return Ok(());
     }
-    let total: Option<i32> = values
-        .get("total_power_watts")
-        .cloned()
-        .flatten()
-        .and_then(|t| t.parse().ok());
-    let Some(total) = total else {
-        // 清空上限不限制；非数值由列类型转换拒绝，此处跳过
-        return Ok(());
-    };
-    let allocated: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(power_watts), 0) FROM devices WHERE room_id = $1::uuid",
+    let ids = limits
+        .iter()
+        .filter_map(|(id, _)| uuid::Uuid::parse_str(id).ok())
+        .collect::<Vec<_>>();
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT room_id::text, COALESCE(SUM(power_watts), 0) \
+         FROM devices WHERE room_id = ANY($1::uuid[]) GROUP BY room_id",
     )
-    .bind(row_id)
-    .fetch_one(&mut *conn)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
     .await
     .map_err(DataError::from)?;
-    if allocated > i64::from(total) {
-        return Err(DataError::Validation(
-            msg("server.room.power_exceeded")
-                .with("allocated", allocated)
-                .with("total", total),
-        ));
+    let allocated = rows.into_iter().collect::<HashMap<_, _>>();
+    for (room_id, total) in limits {
+        let used = allocated.get(room_id).copied().unwrap_or_default();
+        if used > i64::from(*total) {
+            return Err(DataError::Validation(
+                msg("server.room.power_exceeded")
+                    .with("allocated", used)
+                    .with("total", total),
+            ));
+        }
     }
     Ok(())
 }
 
-/// 专项校验：机柜总功率上限不得低于其机位关联设备的功耗合计
-///（校验口径与 API 端一致，upsert 落库后按 DB 最终状态校验，
-/// 超限整批回滚）。仅在 CSV 携带 total_power_watts 列时校验。
-async fn validate_cabinet_power(
+/// 机柜功率上限批量复核：一次 SUM 取出本批涉及机柜的最终分配值。
+async fn validate_cabinet_power_batch(
     conn: &mut PgConnection,
-    row_id: &str,
-    values: &ResolvedValues,
+    limits: &[(String, i32)],
 ) -> DataResult<()> {
-    if !values.contains_key("total_power_watts") {
+    if limits.is_empty() {
         return Ok(());
     }
-    let total: Option<i32> = values
-        .get("total_power_watts")
-        .cloned()
-        .flatten()
-        .and_then(|t| t.parse().ok());
-    let Some(total) = total else {
-        return Ok(());
-    };
-    let allocated: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(d.power_watts), 0) \
+    let ids = limits
+        .iter()
+        .filter_map(|(id, _)| uuid::Uuid::parse_str(id).ok())
+        .collect::<Vec<_>>();
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.cabinet_id::text, COALESCE(SUM(d.power_watts), 0) \
          FROM devices d JOIN positions p ON d.position_id = p.id \
-         WHERE p.cabinet_id = $1::uuid",
+         WHERE p.cabinet_id = ANY($1::uuid[]) GROUP BY p.cabinet_id",
     )
-    .bind(row_id)
-    .fetch_one(&mut *conn)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
     .await
     .map_err(DataError::from)?;
-    if allocated > i64::from(total) {
-        return Err(DataError::Validation(
-            msg("server.cabinet.power_exceeded")
-                .with("allocated", allocated)
-                .with("total", total),
-        ));
+    let allocated = rows.into_iter().collect::<HashMap<_, _>>();
+    for (cabinet_id, total) in limits {
+        let used = allocated.get(cabinet_id).copied().unwrap_or_default();
+        if used > i64::from(*total) {
+            return Err(DataError::Validation(
+                msg("server.cabinet.power_exceeded")
+                    .with("allocated", used)
+                    .with("total", total),
+            ));
+        }
     }
     Ok(())
 }
 
-/// 专项校验：设备功耗（含本次导入后的最终状态）不得超过所在房间/
-/// 机柜总功率上限。upsert 落库后 SUM 已含本行，直接与上限比对；
-/// 房间行 → 机柜行 FOR UPDATE 与 API 端同锁序，与并发设备写入
-/// 串行化，避免导入与外部写入交错产生超限。
-async fn validate_device_power(conn: &mut PgConnection, row_id: &str) -> DataResult<()> {
-    let (room_id, position_id, power_watts): (String, Option<String>, Option<i32>) =
-        sqlx::query_as(
-            "SELECT room_id::text, position_id::text, power_watts \
-             FROM devices WHERE id = $1::uuid",
-        )
-        .bind(row_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(DataError::from)?;
+/// 本批设备功率的集合校验。所有 upsert 已落库，SUM 包含最终状态；
+/// 房间→机柜的锁序与 API 一致，避免与并发设备写入交错。
+async fn validate_devices_power(conn: &mut PgConnection, device_ids: &[String]) -> DataResult<()> {
+    let ids = device_ids
+        .iter()
+        .map(|id| {
+            uuid::Uuid::parse_str(id).map_err(|e| {
+                DataError::Internal(msg("server.import_export.spec_missing").with("error", e))
+            })
+        })
+        .collect::<DataResult<Vec<_>>>()?;
+    let devices: Vec<(String, Option<String>, Option<i32>)> = sqlx::query_as(
+        "SELECT room_id::text, position_id::text, power_watts \
+         FROM devices WHERE id = ANY($1::uuid[])",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
 
-    let Some(power) = power_watts.filter(|w| *w > 0) else {
-        return Ok(()); // 无功耗或 0，不占容量
-    };
+    let mut room_ids: HashSet<String> = HashSet::new();
+    let mut position_ids: HashSet<String> = HashSet::new();
+    let mut room_max_power: HashMap<String, i32> = HashMap::new();
+    let mut position_power: HashMap<String, i32> = HashMap::new();
+    for (room_id, position_id, power) in devices {
+        let power = power.unwrap_or(0).max(0);
+        room_ids.insert(room_id.clone());
+        *room_max_power.entry(room_id).or_default() = room_max_power
+            .get(&room_id)
+            .copied()
+            .unwrap_or_default()
+            .max(power);
+        if let Some(position_id) = position_id {
+            position_ids.insert(position_id.clone());
+            position_power.insert(position_id, power);
+        }
+    }
 
-    // 房间上限（锁序 1：房间行）
-    let room_limit: Option<i32> =
-        sqlx::query_scalar("SELECT total_power_watts FROM rooms WHERE id = $1::uuid FOR UPDATE")
-            .bind(&room_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(DataError::from)?;
-    if let Some(total) = room_limit {
-        let allocated: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(power_watts), 0) FROM devices WHERE room_id = $1::uuid",
-        )
-        .bind(&room_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(DataError::from)?;
+    let mut room_ids = room_ids.into_iter().collect::<Vec<_>>();
+    room_ids.sort();
+    let room_uuids = room_ids
+        .iter()
+        .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+        .collect::<Vec<_>>();
+    let room_limits: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT id::text, total_power_watts FROM rooms \
+         WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+    )
+    .bind(&room_uuids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let room_allocated: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT room_id::text, COALESCE(SUM(power_watts), 0) \
+         FROM devices WHERE room_id = ANY($1::uuid[]) GROUP BY room_id",
+    )
+    .bind(&room_uuids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let room_allocated = room_allocated.into_iter().collect::<HashMap<_, _>>();
+    for (room_id, total) in room_limits {
+        let Some(total) = total else {
+            continue;
+        };
+        let allocated = room_allocated.get(&room_id).copied().unwrap_or_default();
         if allocated > i64::from(total) {
             return Err(DataError::Validation(
                 msg("server.device.room_power_exceeded")
                     .with("allocated", allocated)
-                    .with("power", power)
+                    .with(
+                        "power",
+                        room_max_power.get(&room_id).copied().unwrap_or_default(),
+                    )
                     .with("total", total),
             ));
         }
     }
 
-    // 机柜上限（锁序 2：机柜行）；未挂机位或机位未归属机柜仅校验房间
-    let Some(pos_id) = position_id else {
+    if position_ids.is_empty() {
         return Ok(());
-    };
-    let cabinet_id: Option<String> =
-        sqlx::query_scalar("SELECT cabinet_id::text FROM positions WHERE id = $1::uuid")
-            .bind(&pos_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(DataError::from)?;
-    let Some(cabinet_id) = cabinet_id else {
-        return Ok(());
-    };
-    let cabinet_limit: Option<i32> =
-        sqlx::query_scalar("SELECT total_power_watts FROM cabinets WHERE id = $1::uuid FOR UPDATE")
-            .bind(&cabinet_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(DataError::from)?;
-    if let Some(total) = cabinet_limit {
-        let allocated: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(d.power_watts), 0) \
-             FROM devices d JOIN positions p ON d.position_id = p.id \
-             WHERE p.cabinet_id = $1::uuid",
-        )
-        .bind(&cabinet_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(DataError::from)?;
+    }
+    let position_ids = position_ids.into_iter().collect::<Vec<_>>();
+    let positions: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id::text, cabinet_id::text FROM positions WHERE id = ANY($1::uuid[])",
+    )
+    .bind(
+        position_ids
+            .iter()
+            .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let positions_map = positions.into_iter().collect::<HashMap<_, _>>();
+    let cabinet_ids = positions_map
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>();
+    let cabinet_ids = cabinet_ids.into_iter().collect::<Vec<_>>();
+    let cabinet_uuids = cabinet_ids
+        .iter()
+        .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+        .collect::<Vec<_>>();
+    let cabinet_limits: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT id::text, total_power_watts FROM cabinets \
+         WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+    )
+    .bind(&cabinet_uuids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let cabinet_allocated: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.cabinet_id::text, COALESCE(SUM(d.power_watts), 0) \
+         FROM devices d JOIN positions p ON d.position_id = p.id \
+         WHERE p.cabinet_id = ANY($1::uuid[]) GROUP BY p.cabinet_id",
+    )
+    .bind(&cabinet_uuids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let cabinet_allocated = cabinet_allocated.into_iter().collect::<HashMap<_, _>>();
+    let mut cabinet_max_power: HashMap<String, i32> = HashMap::new();
+    for (position_id, power) in position_power {
+        if let Some(Some(cabinet_id)) = positions_map.get(&position_id) {
+            let current = cabinet_max_power.entry(cabinet_id.clone()).or_default();
+            *current = (*current).max(power);
+        }
+    }
+    for (cabinet_id, total) in cabinet_limits {
+        let Some(total) = total else {
+            continue;
+        };
+        let allocated = cabinet_allocated
+            .get(&cabinet_id)
+            .copied()
+            .unwrap_or_default();
         if allocated > i64::from(total) {
             return Err(DataError::Validation(
                 msg("server.device.cabinet_power_exceeded")
                     .with("allocated", allocated)
-                    .with("power", power)
+                    .with(
+                        "power",
+                        cabinet_max_power
+                            .get(&cabinet_id)
+                            .copied()
+                            .unwrap_or_default(),
+                    )
                     .with("total", total),
             ));
         }
     }
-
     Ok(())
 }
 
@@ -994,26 +1131,141 @@ fn validate_template_levels(values: &ResolvedValues, row: &CsvRow) -> DataResult
 /// 不可解析拒绝该行，避免存量节点在组织编辑接口持续报错。
 async fn validate_org_type_path(
     conn: &mut PgConnection,
-    cache: &mut Option<Vec<serde_json::Value>>,
-    values: &ResolvedValues,
+    templates: &mut HashMap<String, serde_json::Value>,
+    parents: &mut HashMap<String, (Option<String>, String, Option<String>)>,
+    values: &mut ResolvedValues,
     row: &CsvRow,
 ) -> DataResult<()> {
-    let Some(Some(type_path)) = values.get("type_path") else {
-        return Ok(());
+    let type_path = match values.get("type_path").cloned().flatten() {
+        Some(path) if !path.is_empty() => path,
+        None if values.get("parent_id").cloned().flatten().is_none() => {
+            // 根节点 type_path 有数据库默认值 "0"，缺省时显式补齐，
+            // 同时保证后续模板解析使用同一值。
+            values.insert("type_path".to_string(), Some("0".to_string()));
+            "0".to_string()
+        }
+        _ => {
+            return Err(DataError::Validation(
+                msg("server.import_export.required_field_missing")
+                    .with("table", "organizations")
+                    .with("row", row.row_no)
+                    .with("column", "type_path"),
+            ));
+        }
     };
-    if cache.is_none() {
-        let levels: Vec<serde_json::Value> = sqlx::query_scalar("SELECT levels FROM org_templates")
-            .fetch_all(&mut *conn)
+    let parent_id = values
+        .get("parent_id")
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    let explicit_template = values.get("template_id").cloned().flatten();
+
+    // 根节点 type_path 只能为 "0"。新建根必须显式选择模板；更新既有根
+    // 省略 template_name 时沿用库内模板，避免全量导出缺列场景误伤更新。
+    if parent_id.is_empty() {
+        if type_path != "0" {
+            return Err(DataError::Validation(
+                msg("server.organization.root_type_path_invalid")
+                    .with("table", "organizations")
+                    .with("row", row.row_no)
+                    .with("column", "type_path")
+                    .with("value", &type_path),
+            ));
+        }
+        if explicit_template.is_none() {
+            let name = values.get("name").cloned().flatten().unwrap_or_default();
+            let existing_template: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT template_id::text FROM organizations \
+                 WHERE parent_id IS NULL AND name = $1",
+            )
+            .bind(&name)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(DataError::from)?;
-        *cache = Some(levels);
+            match existing_template {
+                Some(Some(template_id)) => {
+                    values.insert("template_id".to_string(), Some(template_id));
+                }
+                Some(None) | None => {
+                    validate_root_org(None, &type_path).map_err(|message| {
+                        DataError::Validation(
+                            message
+                                .with("table", "organizations")
+                                .with("row", row.row_no),
+                        )
+                    })?;
+                }
+            }
+        }
     }
-    let resolvable = cache.as_ref().is_some_and(|levels| {
-        levels
-            .iter()
-            .any(|l| foims_common::org_levels::resolve_type_name(l, type_path).is_ok())
-    });
-    if !resolvable {
+
+    // 父组织上下文只查一次；父节点可能是本事务先前导入的行。
+    if !parent_id.is_empty() && !parents.contains_key(&parent_id) {
+        let parent = sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
+            "SELECT template_id::text, type_path, description FROM organizations WHERE id = $1::uuid",
+        )
+        .bind(&parent_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DataError::from)?;
+        if let Some(parent) = parent {
+            parents.insert(parent_id.clone(), parent);
+        }
+    }
+    let parent = parents.get(&parent_id).cloned();
+    if !parent_id.is_empty() {
+        let Some((parent_template, parent_path, _)) = parent else {
+            // 父引用不存在时由外键/引用解析给出错误，这里不重复报。
+            return Ok(());
+        };
+        let Some(parent_template) = parent_template else {
+            return Err(DataError::Validation(
+                msg("server.organization.parent_template_missing")
+                    .with("table", "organizations")
+                    .with("row", row.row_no),
+            ));
+        };
+        if let Err(message) = inherit_child_template(explicit_template.as_deref(), &parent_template)
+        {
+            return Err(DataError::Validation(
+                message
+                    .with("table", "organizations")
+                    .with("row", row.row_no),
+            ));
+        }
+        // API 强制子节点继承父模板；CSV 省略 template_name 时自动补齐。
+        values.insert("template_id".to_string(), Some(parent_template.clone()));
+        let levels = load_org_template(conn, templates, &parent_template).await?;
+        let parent_type = foims_common::org_levels::resolve_type_name(&levels, &parent_path)
+            .map_err(|_| {
+                DataError::Validation(
+                    msg("server.import_export.template_unresolved")
+                        .with("table", "organizations")
+                        .with("row", row.row_no)
+                        .with("column", "parent_path")
+                        .with("value", &parent_path),
+                )
+            })?;
+        let expected = allowed_child_paths(&levels, &parent_type, &parent_path);
+        if !expected.contains(&type_path) {
+            return Err(DataError::Validation(
+                msg("server.organization.type_path_mismatch")
+                    .with("table", "organizations")
+                    .with("row", row.row_no)
+                    .with("column", "type_path")
+                    .with("type", parent_type)
+                    .with("expected", expected.join("、"))
+                    .with("actual", &type_path),
+            ));
+        }
+    }
+
+    // 最终按本行实际模板验证路径可解析，阻止跨模板或越界索引。
+    let Some(template_id) = values.get("template_id").cloned().flatten() else {
+        return Ok(());
+    };
+    let levels = load_org_template(conn, templates, &template_id).await?;
+    if foims_common::org_levels::resolve_type_name(&levels, &type_path).is_err() {
         return Err(DataError::Validation(
             msg("server.import_export.template_unresolved")
                 .with("table", "organizations")
@@ -1022,42 +1274,133 @@ async fn validate_org_type_path(
                 .with("value", type_path),
         ));
     }
+    Ok(())
+}
 
-    // 子路径必须是父路径的直属子级（type_path 形如 "0.1.2"）：
-    // parent_path 指向的节点 type_path 必须恰好是它去掉末段的前缀。
-    // 否则组织树父子关系与类型路径指向不同分支，后续树接口/类型解析混乱
-    let parent_id = values
-        .get("parent_id")
-        .cloned()
-        .flatten()
-        .unwrap_or_default();
-    let parent_type_path: Option<String> = if parent_id.is_empty() {
-        None
-    } else {
-        sqlx::query_scalar("SELECT type_path FROM organizations WHERE id = $1::uuid")
-            .bind(&parent_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(DataError::from)?
-    };
-    let is_direct_child = match parent_type_path.as_deref() {
-        // 根节点：type_path 不能带分隔符
-        None if parent_id.is_empty() => !type_path.contains('.'),
-        // parent_path 指向的组织在本批之前不存在（外键将报错），不在此重复报
-        None => true,
-        Some(prefix) => type_path
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.')),
-    };
-    if !is_direct_child {
-        return Err(DataError::Validation(
-            msg("server.import_export.type_path_not_direct_child")
-                .with("table", "organizations")
-                .with("row", row.row_no)
-                .with("column", "type_path")
-                .with("value", type_path),
-        ));
+/// 根组织必须显式指定模板且 type_path 为 "0"。
+fn validate_root_org(
+    template_id: Option<&str>,
+    type_path: &str,
+) -> Result<(), foims_common::AppMessage> {
+    if template_id.is_none() {
+        return Err(
+            msg("server.organization.root_template_required").with("column", "template_name")
+        );
+    }
+    if type_path != "0" {
+        return Err(msg("server.organization.root_type_path_invalid")
+            .with("column", "type_path")
+            .with("value", type_path));
     }
     Ok(())
+}
+
+/// 子节点模板必须继承父模板；返回最终应写入的模板 id。
+fn inherit_child_template(
+    explicit: Option<&str>,
+    parent_template: &str,
+) -> Result<String, foims_common::AppMessage> {
+    if let Some(explicit) = explicit
+        && explicit != parent_template
+    {
+        return Err(msg("server.organization.type_path_mismatch")
+            .with("column", "template_name")
+            .with("actual", explicit));
+    }
+    Ok(parent_template.to_string())
+}
+
+/// 按模板中父类型的子级顺序计算 API 允许的直接子路径。
+fn allowed_child_paths(
+    levels: &serde_json::Value,
+    parent_type: &str,
+    parent_path: &str,
+) -> Vec<String> {
+    levels
+        .as_object()
+        .and_then(|map| map.get(parent_type))
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("{parent_path}.{index}"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 读取并缓存单个组织模板的 levels，数据库错误原样传播。
+async fn load_org_template(
+    conn: &mut PgConnection,
+    cache: &mut HashMap<String, serde_json::Value>,
+    template_id: &str,
+) -> DataResult<serde_json::Value> {
+    if let Some(levels) = cache.get(template_id) {
+        return Ok(levels.clone());
+    }
+    let levels = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT levels FROM org_templates WHERE id = $1::uuid",
+    )
+    .bind(template_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(DataError::from)?
+    .ok_or_else(|| {
+        DataError::Validation(msg("server.org_template.not_found").with("id", template_id))
+    })?;
+    cache.insert(template_id.to_string(), levels.clone());
+    Ok(levels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 组织根节点必须有模板且路径为零() {
+        assert!(validate_root_org(Some("template-a"), "0").is_ok());
+        let missing = validate_root_org(None, "0");
+        assert_eq!(
+            missing.map_err(|e| e.key().to_string()).unwrap_err(),
+            "server.organization.root_template_required"
+        );
+        let bad_path = validate_root_org(Some("template-a"), "0.1");
+        assert_eq!(
+            bad_path.map_err(|e| e.key().to_string()).unwrap_err(),
+            "server.organization.root_type_path_invalid"
+        );
+    }
+
+    #[test]
+    fn 子组织模板继承或必须与父模板一致() {
+        assert_eq!(
+            inherit_child_template(None, "parent-template").as_deref(),
+            Ok("parent-template")
+        );
+        assert_eq!(
+            inherit_child_template(Some("parent-template"), "parent-template").as_deref(),
+            Ok("parent-template")
+        );
+        assert_eq!(
+            inherit_child_template(Some("other-template"), "parent-template")
+                .map_err(|e| e.key().to_string())
+                .unwrap_err(),
+            "server.organization.type_path_mismatch"
+        );
+    }
+
+    #[test]
+    fn 子路径按父模板子级顺序计算() {
+        let levels = serde_json::json!({
+            "公司": ["部门", "科室"],
+            "部门": [],
+            "科室": []
+        });
+        assert_eq!(
+            allowed_child_paths(&levels, "公司", "0"),
+            vec!["0.0", "0.1"]
+        );
+        assert!(allowed_child_paths(&levels, "部门", "0.0").is_empty());
+    }
 }

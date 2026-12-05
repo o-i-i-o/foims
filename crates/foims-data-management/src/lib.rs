@@ -6,6 +6,7 @@
 
 pub mod backup;
 pub mod export;
+mod file_response;
 pub mod import;
 pub mod logs;
 pub mod modules;

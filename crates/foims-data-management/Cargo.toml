@@ -30,6 +30,7 @@ csv = { workspace = true }
 
 # Async
 tokio = { workspace = true }
+futures-core = "0.3.34"
 
 # Date/Time
 chrono = { workspace = true }

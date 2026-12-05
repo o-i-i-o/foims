@@ -47,8 +47,9 @@ pub fn udt_cast(udt: &str) -> String {
 
 /// 读取表元数据（类型、可空、默认值、字符长度）。
 pub async fn fetch_table_meta(conn: &mut PgConnection, table: &str) -> DataResult<TableMeta> {
-    let rows: Vec<(String, String, String, Option<i32>)> = sqlx::query_as(
-        r"SELECT column_name, udt_name, is_nullable, character_maximum_length
+    let rows: Vec<(String, String, String, Option<i32>, bool)> = sqlx::query_as(
+        r"SELECT column_name, udt_name, is_nullable, character_maximum_length,
+                  column_default IS NOT NULL
            FROM information_schema.columns
            WHERE table_schema = 'public' AND table_name = $1",
     )
@@ -63,22 +64,10 @@ pub async fn fetch_table_meta(conn: &mut PgConnection, table: &str) -> DataResul
         ));
     }
 
-    // 默认值存在性单独查询（column_default 可能为 NULL）
-    let defaults: Vec<(String, bool)> = sqlx::query_as(
-        r"SELECT column_name, column_default IS NOT NULL
-           FROM information_schema.columns
-           WHERE table_schema = 'public' AND table_name = $1",
-    )
-    .bind(table)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(DataError::from)?;
-
     Ok(TableMeta {
         columns: rows
             .into_iter()
-            .map(|(name, udt, nullable, char_len)| {
-                let has_default = defaults.iter().any(|(c, d)| c == &name && *d);
+            .map(|(name, udt, nullable, char_len, has_default)| {
                 let meta = ColumnMeta {
                     udt,
                     nullable: nullable == "YES",

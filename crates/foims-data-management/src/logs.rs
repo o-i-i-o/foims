@@ -1,18 +1,21 @@
 //! 日志清理与统计。
 
-use crate::types::{ClearLogsRequest, DataError, DataProvider, DataResult, ok_json};
+use crate::types::{ClearLogsRequest, DataError, DataProvider, DataResult};
 use axum::response::Response;
 use foims_common::msg;
+use foims_common::ok_json;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, QueryBuilder};
 use validator::Validate;
 
 /// 清理目标清单：(log_type 取值, 表名)。单类型与 all 分支共用同一白名单，
 /// 替代原先每张表两份 days 分支共 6 段重复 DELETE SQL。
-const LOG_TARGETS: &[(&str, &str)] = &[
-    ("operation", "operation_logs"),
-    ("login", "login_logs"),
-    ("notification", "notifications"),
+const LOG_TARGETS: &[(&str, &str, &str)] = &[
+    ("operation", "operation_logs", "created_at"),
+    ("login", "login_logs", "created_at"),
+    ("notification", "notifications", "created_at"),
+    // 任务日志使用 start_time；清理后仍保留近期执行历史。
+    ("task", "task_logs", "start_time"),
 ];
 
 /// 保留天数上限（约 10 年）：手动清理允许 0..=MAX_KEEP_DAYS（0=删除全部），
@@ -20,13 +23,15 @@ const LOG_TARGETS: &[(&str, &str)] = &[
 const MAX_KEEP_DAYS: i32 = 3650;
 
 /// log_type → 目标表清单：all 展开全部，单类型按白名单查表，未命中拒绝。
-fn resolve_log_targets(log_type: &str) -> DataResult<Vec<(&'static str, &'static str)>> {
+fn resolve_log_targets(
+    log_type: &str,
+) -> DataResult<Vec<(&'static str, &'static str, &'static str)>> {
     match log_type {
         "all" => Ok(LOG_TARGETS.to_vec()),
         _ => LOG_TARGETS
             .iter()
-            .find(|(key, _)| *key == log_type)
-            .map(|(key, table)| vec![(*key, *table)])
+            .find(|(key, _, _)| *key == log_type)
+            .map(|(key, table, time_column)| vec![(*key, *table, *time_column)])
             .ok_or(DataError::Validation(msg("server.logs.type_invalid"))),
     }
 }
@@ -46,27 +51,40 @@ fn parse_clear_request(req: &ClearLogsRequest) -> DataResult<i32> {
 
 /// 追加保留期过滤：days=0 不追加（针对全表），否则限定 created_at 早于
 /// days 天前。表名来自 LOG_TARGETS 编译期白名单，天数阈值参数化绑定。
-fn push_retention_clause(qb: &mut QueryBuilder<sqlx::Postgres>, days: i32) {
+fn push_retention_clause(qb: &mut QueryBuilder<sqlx::Postgres>, time_column: &str, days: i32) {
     if days != 0 {
-        qb.push(" WHERE created_at < NOW() - INTERVAL '1 day' * ")
+        // time_column 来自 LOG_TARGETS 编译期白名单，不接受客户端输入。
+        qb.push(" WHERE ")
+            .push(time_column)
+            .push(" < NOW() - INTERVAL '1 day' * ")
             .push_bind(days);
     }
 }
 
 /// 单表清理：days=0 全表删除，否则删除早于 days 天的记录，返回删除行数。
-async fn clear_table(conn: &mut PgConnection, table: &str, days: i32) -> DataResult<u64> {
+async fn clear_table(
+    conn: &mut PgConnection,
+    table: &str,
+    time_column: &str,
+    days: i32,
+) -> DataResult<u64> {
     let mut qb = QueryBuilder::<sqlx::Postgres>::new("DELETE FROM ");
     qb.push(table);
-    push_retention_clause(&mut qb, days);
+    push_retention_clause(&mut qb, time_column, days);
     let result = qb.build().execute(conn).await.map_err(DataError::from)?;
     Ok(result.rows_affected())
 }
 
 /// 统计单表中将被清理的记录数（与 clear_table 完全同一过滤口径）。
-async fn count_clearable_rows(pool: &PgPool, table: &str, days: i32) -> DataResult<i64> {
+async fn count_clearable_rows(
+    pool: &PgPool,
+    table: &str,
+    time_column: &str,
+    days: i32,
+) -> DataResult<i64> {
     let mut qb = QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) FROM ");
     qb.push(table);
-    push_retention_clause(&mut qb, days);
+    push_retention_clause(&mut qb, time_column, days);
     let count = qb
         .build_query_scalar()
         .fetch_one(pool)
@@ -87,8 +105,8 @@ pub async fn clear_logs_core(pool: &PgPool, days: i32, log_type: &str) -> DataRe
 
     let mut tx = pool.begin().await.map_err(DataError::from)?;
     let mut deleted = 0u64;
-    for (_, table) in &targets {
-        deleted += clear_table(&mut tx, table, days).await?;
+    for (_, table, time_column) in &targets {
+        deleted += clear_table(&mut tx, table, time_column, days).await?;
     }
     tx.commit().await.map_err(DataError::from)?;
     Ok(deleted)
@@ -126,8 +144,8 @@ pub async fn preview_logs_clear<P: DataProvider>(
 
     let mut items = Vec::with_capacity(targets.len());
     let mut total = 0i64;
-    for (log_type, table) in &targets {
-        let count = count_clearable_rows(&pool, table, days).await?;
+    for (log_type, table, time_column) in &targets {
+        let count = count_clearable_rows(&pool, table, time_column, days).await?;
         total += count;
         items.push(json!({ "log_type": log_type, "count": count }));
     }
@@ -198,9 +216,10 @@ mod tests {
         assert_eq!(
             resolve_log_targets("all").map_err(|_| ()).as_deref(),
             Ok(&[
-                ("operation", "operation_logs"),
-                ("login", "login_logs"),
-                ("notification", "notifications")
+                ("operation", "operation_logs", "created_at"),
+                ("login", "login_logs", "created_at"),
+                ("notification", "notifications", "created_at"),
+                ("task", "task_logs", "start_time")
             ][..])
         );
     }
@@ -209,7 +228,7 @@ mod tests {
     fn 目标解析_单类型命中白名单() {
         assert_eq!(
             resolve_log_targets("login").map_err(|_| ()).as_deref(),
-            Ok(&[("login", "login_logs")][..])
+            Ok(&[("login", "login_logs", "created_at")][..])
         );
     }
 

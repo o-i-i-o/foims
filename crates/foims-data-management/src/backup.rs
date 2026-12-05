@@ -1,22 +1,16 @@
 //! 数据库备份与恢复。
 
 use crate::types::{DataError, DataProvider, DataResult};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use foims_common::config::DatabaseConfig;
 use foims_common::{log_error, log_info, log_warn, msg};
+use std::path::Path;
+use std::process::Stdio;
 
-/// 执行 pg_dump 并返回原始 SQL 字节
-pub fn pg_dump_raw(config: &crate::types::DatabaseConfig) -> DataResult<Vec<u8>> {
-    let pgpass = foims_common::pgpass::PgPassFile::create(
-        &config.host,
-        config.port,
-        &config.database,
-        &config.username,
-        &config.password,
-    )
-    .map_err(DataError::Internal)?;
-
-    let output = std::process::Command::new("pg_dump")
+/// 构造 pg_dump 命令。调用方负责为 stdout/stderr 配置文件或管道。
+fn pg_dump_command(config: &DatabaseConfig, pgpass: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("pg_dump");
+    command
         .arg("-h")
         .arg(&config.host)
         .arg("-p")
@@ -29,30 +23,63 @@ pub fn pg_dump_raw(config: &crate::types::DatabaseConfig) -> DataResult<Vec<u8>>
         .arg("--no-acl")
         .arg("--clean")
         .arg("--if-exists")
-        .env("PGPASSFILE", pgpass.path())
-        .output()
+        .env("PGPASSFILE", pgpass);
+    command
+}
+
+/// 执行 pg_dump，stdout 直接写入已创建的目标文件。
+///
+/// 仅收集 stderr 用于失败诊断，不把整库 SQL 读入内存。`target` 由调用方
+/// 以 `create_new` 和 0600 打开；失败或空输出时删除该文件。
+pub fn pg_dump_to_file(
+    config: &DatabaseConfig,
+    target: &Path,
+    stdout: std::fs::File,
+) -> DataResult<()> {
+    let pgpass = foims_common::pgpass::PgPassFile::create(
+        &config.host,
+        config.port,
+        &config.database,
+        &config.username,
+        &config.password,
+    )
+    .map_err(|error| {
+        let _ = std::fs::remove_file(target);
+        DataError::Internal(error)
+    })?;
+    let child = pg_dump_command(config, pgpass.path())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
+            let _ = std::fs::remove_file(target);
             DataError::Internal(msg("server.backup.pg_dump_exec_failed").with("error", e))
         })?;
-
+    let output = child.wait_with_output().map_err(|e| {
+        let _ = std::fs::remove_file(target);
+        DataError::Internal(msg("server.backup.pg_dump_failed").with("error", e))
+    })?;
     if !output.status.success() {
+        let _ = std::fs::remove_file(target);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(DataError::Internal(
             msg("server.backup.pg_dump_failed").with("error", stderr),
         ));
     }
-
-    let sql_content = output.stdout;
-    if sql_content.is_empty() {
+    let metadata = std::fs::metadata(target).map_err(|e| {
+        let _ = std::fs::remove_file(target);
+        DataError::Internal(msg("server.backup.file_write_failed").with("error", e))
+    })?;
+    if metadata.len() == 0 {
+        let _ = std::fs::remove_file(target);
         return Err(DataError::Internal(msg("server.backup.dump_empty")));
     }
-
-    Ok(sql_content)
+    Ok(())
 }
 
 /// 执行 pg_dump 并将结果写入文件，返回备份文件路径
 pub fn backup_to_file(
-    config: &crate::types::DatabaseConfig,
+    config: &DatabaseConfig,
     backup_dir: &str,
     file_prefix: &str,
 ) -> DataResult<String> {
@@ -76,77 +103,56 @@ pub fn backup_to_file(
     // 秒级文件名会在 create_new 上直接冲突报错
     let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f").to_string();
 
-    let sql_content = pg_dump_raw(config)?;
-
-    // 以 0600 原子创建写入（I-6）：备份含全库数据，避免先写后 chmod 的暴露窗口。
-    // create_new 冲突（同一毫秒内并发备份）时递增序号 `_1`..`_99` 有界重试
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut handle = None;
-        let mut backup_file = format!("{backup_dir}/{file_prefix}_{timestamp}.sql");
-        for seq in 0..=99u32 {
-            if seq > 0 {
-                backup_file = format!("{backup_dir}/{file_prefix}_{timestamp}_{seq}.sql");
-            }
-            match std::fs::OpenOptions::new()
-                .mode(0o600)
-                .write(true)
-                .create_new(true)
-                .open(&backup_file)
-            {
-                Ok(file) => {
-                    handle = Some(file);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(DataError::Internal(
-                        msg("server.backup.file_write_failed").with("error", e),
-                    ));
-                }
-            }
-        }
-        let Some(mut file) = handle else {
-            return Err(DataError::Internal(
-                msg("server.backup.file_write_failed").with("error", "备份文件名冲突超过重试上限"),
-            ));
+    // 以 0600 原子创建（I-6），pg_dump 直接写该文件；同一毫秒并发冲突时
+    // 递增序号 `_1`..`_99` 有界重试。
+    let mut last_conflict = None;
+    for seq in 0..=99u32 {
+        let backup_file = if seq == 0 {
+            format!("{backup_dir}/{file_prefix}_{timestamp}.sql")
+        } else {
+            format!("{backup_dir}/{file_prefix}_{timestamp}_{seq}.sql")
         };
-        if let Err(e) = file.write_all(&sql_content) {
-            // 写盘中断（磁盘满等）会留下半截备份，恢复误用有风险：
-            // 失败路径尽力删除，删除失败记 warn 不掩盖原错误
-            if let Err(remove_err) = std::fs::remove_file(&backup_file) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.open(&backup_file) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_conflict = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(DataError::Internal(
+                    msg("server.backup.file_write_failed").with("error", e),
+                ));
+            }
+        };
+        if let Err(error) = pg_dump_to_file(config, Path::new(&backup_file), file) {
+            if let Err(remove_err) = std::fs::remove_file(&backup_file)
+                && remove_err.kind() != std::io::ErrorKind::NotFound
+            {
                 log_warn!(
                     "log.backup.backup_file_remove_failed",
                     path = backup_file,
                     error = remove_err
                 );
             }
-            return Err(DataError::Internal(
-                msg("server.backup.file_write_failed").with("error", e),
-            ));
+            return Err(error);
         }
-        Ok(backup_file)
+        return Ok(backup_file);
     }
-    #[cfg(not(unix))]
-    {
-        let backup_file = format!("{backup_dir}/{file_prefix}_{timestamp}.sql");
-        if let Err(e) = std::fs::write(&backup_file, &sql_content) {
-            // 写盘中断会留下半截备份：失败路径尽力删除（不掩盖原错误）
-            if let Err(remove_err) = std::fs::remove_file(&backup_file) {
-                log_warn!(
-                    "log.backup.backup_file_remove_failed",
-                    path = backup_file,
-                    error = remove_err
-                );
-            }
-            return Err(DataError::Internal(
-                msg("server.backup.file_write_failed").with("error", e),
-            ));
-        }
-        Ok(backup_file)
-    }
+    Err(DataError::Internal(
+        msg("server.backup.file_write_failed")
+            .with("error", "备份文件名冲突超过重试上限")
+            .with(
+                "detail",
+                last_conflict.map(|e| e.to_string()).unwrap_or_default(),
+            ),
+    ))
 }
 
 /// 清理超过 keep_days 天的旧备份文件
@@ -187,26 +193,40 @@ pub fn cleanup_old_backup_files(backup_dir: &str, keep_days: u64) -> DataResult<
 /// 附件（pg_dump 缺失、执行失败或输出为空均 500）。
 pub async fn export_database<P: DataProvider>(provider: P) -> DataResult<Response> {
     let db_config = provider.database_config();
+    let path = std::env::temp_dir().join(format!(
+        "foims_database_export_{}.sql",
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|e| {
+        DataError::Internal(msg("server.backup.file_write_failed").with("error", e))
+    })?;
+    let dump_path = path.clone();
+    let dump_file = file.try_clone().map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        DataError::Internal(msg("server.backup.file_write_failed").with("error", e))
+    })?;
 
-    let sql_content = tokio::task::spawn_blocking(move || pg_dump_raw(&db_config))
+    tokio::task::spawn_blocking(move || pg_dump_to_file(&db_config, &dump_path, dump_file))
         .await
         .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
             DataError::Internal(msg("server.backup.pg_dump_task_failed").with("error", e))
         })??;
 
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/sql".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!(
-                    "attachment; filename=foims_backup_{}.sql",
-                    chrono::Utc::now().format("%Y%m%d_%H%M%S")
-                ),
-            ),
-        ],
-        sql_content,
+    crate::file_response::file_response(
+        file,
+        path,
+        "application/sql",
+        &format!(
+            "foims_backup_{}.sql",
+            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+        ),
     )
-        .into_response())
 }

@@ -63,11 +63,15 @@ pub enum Target {
     /// 的名称路径（device_interface="房间/设备:端口名"、net_outlet=
     /// "信息点名"、patch_panel="房间/机柜/配线架名"）。
     Endpoint { type_col: &'static str },
-    /// 行内 `source_device`/`target_device`/`connection_type` 伴随列组合，
-    /// 指向 topology_connections（仅成员表使用；物理连接无唯一约束，
-    /// 匹配 earliest 一条，尽力而为）。
+    /// 行内 `source_device`/`target_device`/`source_port`/`target_port`/
+    /// `connection_type`/`label` 按连接类型组成完整匹配键，指向
+    /// topology_connections（仅成员表使用）。
     TopologyConnection,
 }
+
+/// devices 表中明文导入、导出脱敏的凭据列（导入与导出必须共用同一清单）。
+pub(crate) const DEVICE_SECRET_COLUMNS: &[&str] =
+    &["snmp_community", "snmp_auth_password", "snmp_priv_password"];
 
 /// 一张表的 CSV 规格。
 pub struct TableSpec {
@@ -469,7 +473,14 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             Col::Plain("length_m"),
             Col::Plain("tested"),
         ],
-        key: &["a_endpoint_id", "b_endpoint_id"],
+        // 与 uq_cable_links_endpoint_pair 一致：不同端点类型可能持有相同
+        // UUID，必须把类型纳入业务键；link_type/cable_label 不参与唯一性。
+        key: &[
+            "a_endpoint_type",
+            "a_endpoint_id",
+            "b_endpoint_type",
+            "b_endpoint_id",
+        ],
     },
     // 可视化模块
     TableSpec {
@@ -576,11 +587,15 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             Col::Plain("auto_discovered"),
             Col::Plain("connection_type"),
         ],
+        // 唯一约束按类型区分：逻辑连接为无序设备对（忽略端口）；物理连接
+        // 为无序设备对加有方向的源/目标端口（NULL 端口也参与唯一性）。
+        // label 只是展示文本，不能区分端口组合。运行时键匹配见 resolve.rs。
         key: &[
             "source_device_id",
             "target_device_id",
+            "source_device_port_id",
+            "target_device_port_id",
             "connection_type",
-            "label",
         ],
     },
     TableSpec {
@@ -588,6 +603,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         columns: &[
             Col::Info("source_device"),
             Col::Info("target_device"),
+            Col::Info("source_port"),
+            Col::Info("target_port"),
             Col::Info("connection_type"),
             Col::Ref {
                 csv: "connection",

@@ -7,8 +7,9 @@
 //! 密文形式离开本实例（跨实例迁移需在新实例手工补录，导入端空值落 NULL）。
 //! 文件带 UTF-8 BOM，便于 Excel 直接打开中文内容。
 
+use crate::file_response::remove_temp_file;
 use crate::modules::{MODULES, ModuleDef};
-use crate::spec::{Col, TABLE_SPECS, Target, headers};
+use crate::spec::{Col, DEVICE_SECRET_COLUMNS, TABLE_SPECS, Target, headers};
 use crate::types::{DataError, DataProvider, DataResult};
 use axum::extract::Query;
 use axum::http::{StatusCode, header};
@@ -20,13 +21,6 @@ use sqlx::{Connection, PgConnection};
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
-
-/// devices 表中密文存储的凭据列：导出时一律置空（redact），
-/// 不以明文或密文形式离开本实例——密文跨实例密钥不同无法解密，
-/// 明文导出则把 SNMP 口令暴露在 ZIP 文件里。列头保留以维持表结构
-/// 匹配，导入端空值落 NULL（如需迁移凭据请在新实例手工补录）。
-const DEVICE_SECRET_COLUMNS: &[&str] =
-    &["snmp_community", "snmp_auth_password", "snmp_priv_password"];
 
 /// 将多个文件打包为 ZIP 字节流。
 pub(crate) fn zip_files(files: Vec<(String, Vec<u8>)>) -> DataResult<Vec<u8>> {
@@ -51,7 +45,23 @@ pub(crate) fn zip_files(files: Vec<(String, Vec<u8>)>) -> DataResult<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-/// ZIP 下载响应。
+/// 创建仅当前用户可读写的临时导出文件；调用方负责清理。
+fn create_temp_file(prefix: &str) -> DataResult<(std::path::PathBuf, std::fs::File)> {
+    let path = std::env::temp_dir().join(format!("foims_{prefix}_{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|e| {
+        DataError::Internal(msg("server.import_export.zip_create_failed").with("error", e))
+    })?;
+    Ok((path, file))
+}
+
+/// ZIP 字节下载响应（仅用于不含业务数据的空模板）。
 fn zip_response(data: Vec<u8>, filename: String) -> Response {
     (
         StatusCode::OK,
@@ -82,6 +92,27 @@ fn resolve_modules(export_type: &str) -> DataResult<Vec<&'static ModuleDef>> {
     }
 }
 
+/// 拓扑连接数据库行。
+#[derive(sqlx::FromRow)]
+struct ConnectionRow {
+    id: String,
+    source_device_id: String,
+    target_device_id: String,
+    connection_type: String,
+    source_device_port_id: Option<String>,
+    target_device_port_id: Option<String>,
+}
+
+/// 拓扑连接导出所需的端点信息。
+#[derive(Clone)]
+struct ConnectionNames {
+    source_device_id: String,
+    target_device_id: String,
+    connection_type: String,
+    source_port_id: Option<String>,
+    target_port_id: Option<String>,
+}
+
 /// 名称上下文：导出时 UUID → 业务名称的映射集合。
 struct NameContext {
     /// 单列名称表：rooms / net_outlets / org_templates / device_templates / network_regions
@@ -104,8 +135,8 @@ struct NameContext {
     nics: HashMap<String, String>,
     /// device_interfaces：id → (设备 id, 接口名)
     interfaces: HashMap<String, (String, String)>,
-    /// topology_connections：id → (源设备 id, 目标设备 id, 类型)
-    connections: HashMap<String, (String, String, String)>,
+    /// topology_connections：id → (源设备 id, 目标设备 id, 类型, 源端口, 目标端口)
+    connections: HashMap<String, ConnectionNames>,
 }
 
 impl NameContext {
@@ -228,8 +259,9 @@ async fn load_name_context(conn: &mut PgConnection) -> DataResult<NameContext> {
             .fetch_all(&mut *conn)
             .await?;
 
-    let connections: Vec<(String, String, String, String)> = sqlx::query_as(
-        r"SELECT id::text, source_device_id::text, target_device_id::text, connection_type
+    let connection_rows: Vec<ConnectionRow> = sqlx::query_as(
+        r"SELECT id::text, source_device_id::text, target_device_id::text,
+                 connection_type, source_device_port_id::text, target_device_port_id::text
            FROM topology_connections",
     )
     .fetch_all(&mut *conn)
@@ -249,9 +281,20 @@ async fn load_name_context(conn: &mut PgConnection) -> DataResult<NameContext> {
             .into_iter()
             .map(|(i, d, n)| (i, (d, n)))
             .collect(),
-        connections: connections
+        connections: connection_rows
             .into_iter()
-            .map(|(i, s, t, ty)| (i, (s, t, ty)))
+            .map(|row| {
+                (
+                    row.id,
+                    ConnectionNames {
+                        source_device_id: row.source_device_id,
+                        target_device_id: row.target_device_id,
+                        connection_type: row.connection_type,
+                        source_port_id: row.source_device_port_id,
+                        target_port_id: row.target_device_port_id,
+                    },
+                )
+            })
             .collect(),
     })
 }
@@ -337,17 +380,21 @@ fn ref_to_csv(ctx: &NameContext, target: &Target, row: &Value, db_col: &str) -> 
             // 值由伴随列表达，本列输出可读回显
             ctx.connections
                 .get(id)
-                .map(|(s, t, _)| {
+                .map(|connection| {
                     // 关键字段（设备名）缺失时告警而非静默占位 "?"，
                     // 便于发现导出数据不完整的行
-                    let name_of = |sid: &str| match ctx.devices.get(sid) {
+                    let name_of = |device_id: &str| match ctx.devices.get(device_id) {
                         Some(n) => n.clone(),
                         None => {
-                            log_warn!("log.import_export.export_ref_missing", id = sid);
+                            log_warn!("log.import_export.export_ref_missing", id = device_id);
                             "?".to_string()
                         }
                     };
-                    format!("{} -> {}", name_of(s), name_of(t))
+                    format!(
+                        "{} -> {}",
+                        name_of(&connection.source_device_id),
+                        name_of(&connection.target_device_id)
+                    )
                 })
                 .unwrap_or_default()
         }
@@ -418,37 +465,67 @@ fn info_to_csv(ctx: &NameContext, table: &str, csv_col: &str, row: &Value) -> Da
             &id_of("connection_id"),
             ctx.connections
                 .get(&id_of("connection_id"))
-                .and_then(|(s, _, _)| ctx.devices.get(s).cloned()),
+                .and_then(|connection| ctx.devices.get(&connection.source_device_id).cloned()),
         )),
         ("topology_connection_members", "target_device") => Ok(resolve_or_warn(
             &id_of("connection_id"),
             ctx.connections
                 .get(&id_of("connection_id"))
-                .and_then(|(_, t, _)| ctx.devices.get(t).cloned()),
+                .and_then(|connection| ctx.devices.get(&connection.target_device_id).cloned()),
         )),
+        ("topology_connection_members", "source_port") => {
+            let connection_id = id_of("connection_id");
+            let port_id = ctx
+                .connections
+                .get(&connection_id)
+                .and_then(|connection| connection.source_port_id.clone());
+            Ok(resolve_or_warn(
+                port_id.as_deref().unwrap_or_default(),
+                port_id.as_deref().and_then(|id| ctx.port_path(id)),
+            ))
+        }
+        ("topology_connection_members", "target_port") => {
+            let connection_id = id_of("connection_id");
+            let port_id = ctx
+                .connections
+                .get(&connection_id)
+                .and_then(|connection| connection.target_port_id.clone());
+            Ok(resolve_or_warn(
+                port_id.as_deref().unwrap_or_default(),
+                port_id.as_deref().and_then(|id| ctx.port_path(id)),
+            ))
+        }
         ("topology_connection_members", "connection_type") => Ok(resolve_or_warn(
             &id_of("connection_id"),
             ctx.connections
                 .get(&id_of("connection_id"))
-                .map(|(_, _, ty)| ty.clone()),
+                .map(|connection| connection.connection_type.clone()),
         )),
         _ => Ok(String::new()),
     }
 }
 
-/// 读取一张表的全部行（JSON 对象数组），按主键排序保证导出稳定。
-async fn fetch_table_rows(conn: &mut PgConnection, table: &str) -> DataResult<Vec<Value>> {
-    // table 来自规格静态白名单，经 QueryBuilder push 拼接
-    let rows: Vec<sqlx::types::Json<Value>> =
-        sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT to_jsonb(t) FROM ")
-            .push(table)
-            .push(" t ORDER BY id")
-            .build_query_scalar()
-            .persistent(false)
-            .fetch_all(conn)
-            .await
-            .map_err(DataError::from)?;
-    Ok(rows.into_iter().map(|j| j.0).collect())
+/// 按主键游标读取一批表行（JSON 对象），避免整表同时驻留内存。
+async fn fetch_table_batch(
+    conn: &mut PgConnection,
+    table: &str,
+    after_id: Option<&str>,
+    limit: i64,
+) -> DataResult<Vec<(String, Value)>> {
+    // table 来自规格静态白名单；游标 id 与批量大小均为绑定参数。
+    let rows: Vec<(String, sqlx::types::Json<Value>)> = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id::text, to_jsonb(t) FROM (SELECT * FROM ",
+    )
+    .push(table)
+    .push(" WHERE ($1::uuid IS NULL OR id > $1::uuid) ORDER BY id LIMIT $2) t")
+    .build_query_as()
+    .persistent(false)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
+    .map_err(DataError::from)?;
+    Ok(rows.into_iter().map(|(id, row)| (id, row.0)).collect())
 }
 
 /// CSV 公式注入防护：以 = + - @（及 Tab/CR）开头的单元格前置单引号，
@@ -468,50 +545,33 @@ fn escape_csv_formula(cell: &str) -> String {
     }
 }
 
-/// 将一张表写成 CSV 字节流（UTF-8 BOM + 表头 + 数据行）。
-fn write_table_csv(
+/// 将一行写入 CSV writer（调用方负责 BOM 与表头）。
+fn write_csv_row<W: Write>(
+    writer: &mut csv::Writer<W>,
     spec: &crate::spec::TableSpec,
-    rows: &[Value],
     ctx: &NameContext,
-) -> DataResult<Vec<u8>> {
-    let mut out = Cursor::new(Vec::new());
-    out.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| {
-        DataError::Internal(msg("server.import_export.csv_build_failed").with("error", e))
-    })?;
-    let mut writer = csv::Writer::from_writer(out);
-
-    writer.write_record(headers(spec)).map_err(|e| {
-        DataError::Internal(msg("server.import_export.csv_build_failed").with("error", e))
-    })?;
-
-    for row in rows {
-        let mut record: Vec<String> = Vec::with_capacity(spec.columns.len());
-        for col in spec.columns {
-            let value = match col {
-                Col::Plain(db_col) => value_to_csv(row.get(*db_col).unwrap_or(&Value::Null)),
-                Col::Ref { csv: _, db, target } => ref_to_csv(ctx, target, row, db)?,
-                Col::Info(csv_col) => info_to_csv(ctx, spec.table, csv_col, row)?,
-            };
-            record.push(escape_csv_formula(&value));
-        }
-        writer.write_record(&record).map_err(|e| {
-            DataError::Internal(msg("server.import_export.csv_build_failed").with("error", e))
-        })?;
+    row: &mut Value,
+) -> DataResult<()> {
+    if spec.table == "devices" {
+        redact_device_secrets(row);
     }
-
-    let bytes = writer
-        .into_inner()
-        .map_err(|e| {
-            DataError::Internal(
-                msg("server.import_export.csv_build_failed").with("error", e.to_string()),
-            )
-        })?
-        .into_inner();
-    Ok(bytes)
+    let mut record: Vec<String> = Vec::with_capacity(spec.columns.len());
+    for col in spec.columns {
+        let value = match col {
+            Col::Plain(db_col) => value_to_csv(row.get(*db_col).unwrap_or(&Value::Null)),
+            Col::Ref { csv: _, db, target } => ref_to_csv(ctx, target, row, db)?,
+            Col::Info(csv_col) => info_to_csv(ctx, spec.table, csv_col, row)?,
+        };
+        record.push(escape_csv_formula(&value));
+    }
+    writer.write_record(&record).map_err(|e| {
+        DataError::Internal(msg("server.import_export.csv_build_failed").with("error", e))
+    })?;
+    Ok(())
 }
 
 /// 置空设备行中的 SNMP 凭据字段（导出脱敏，空值跳过）。
-async fn redact_device_secrets(row: &mut Value) {
+fn redact_device_secrets(row: &mut Value) {
     let Some(obj) = row.as_object_mut() else {
         return;
     };
@@ -546,36 +606,87 @@ pub async fn export_csv<P: DataProvider>(
         .map_err(DataError::from)?;
     let ctx = load_name_context(&mut tx).await?;
 
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    for module in selected {
-        for table in module.tables {
-            let spec = crate::spec::find_spec(table).ok_or_else(|| {
-                DataError::Internal(msg("server.import_export.spec_missing").with("table", table))
-            })?;
-            let mut rows = fetch_table_rows(&mut tx, table).await?;
-            // 设备凭据列脱敏置空：凭据不随导出文件离开本实例
-            if *table == "devices" {
-                for row in &mut rows {
-                    redact_device_secrets(row).await;
+    let (zip_path, zip_file) = create_temp_file("export")?;
+    let response_file = zip_file.try_clone().map_err(|e| {
+        remove_temp_file(&zip_path);
+        DataError::Internal(msg("server.import_export.zip_create_failed").with("error", e))
+    })?;
+    let export_result = async {
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        let mut zip = ZipWriter::new(zip_file);
+        for module in selected {
+            for table in module.tables {
+                let spec = crate::spec::find_spec(table).ok_or_else(|| {
+                    DataError::Internal(
+                        msg("server.import_export.spec_missing").with("table", table),
+                    )
+                })?;
+                zip.start_file(format!("{table}.csv"), options)
+                    .map_err(|e| {
+                        DataError::Internal(
+                            msg("server.import_export.zip_create_failed").with("error", e),
+                        )
+                    })?;
+                zip.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| {
+                    DataError::Internal(
+                        msg("server.import_export.csv_build_failed").with("error", e),
+                    )
+                })?;
+                let mut csv = csv::Writer::from_writer(&mut zip);
+                csv.write_record(headers(spec)).map_err(|e| {
+                    DataError::Internal(
+                        msg("server.import_export.csv_build_failed").with("error", e),
+                    )
+                })?;
+                csv.flush().map_err(|e| {
+                    DataError::Internal(
+                        msg("server.import_export.csv_build_failed").with("error", e),
+                    )
+                })?;
+                let mut after_id: Option<String> = None;
+                loop {
+                    let mut batch =
+                        fetch_table_batch(&mut tx, table, after_id.as_deref(), 500).await?;
+                    let Some((last_id, _)) = batch.last().cloned() else {
+                        break;
+                    };
+                    for (_, row) in &mut batch {
+                        write_csv_row(&mut csv, spec, &ctx, row)?;
+                    }
+                    csv.flush().map_err(|e| {
+                        DataError::Internal(
+                            msg("server.import_export.csv_build_failed").with("error", e),
+                        )
+                    })?;
+                    after_id = Some(last_id);
                 }
             }
-            let csv_data = write_table_csv(spec, &rows, &ctx)?;
-            files.push((format!("{table}.csv"), csv_data));
         }
+        zip.finish().map_err(|e| {
+            DataError::Internal(msg("server.import_export.zip_finish_failed").with("error", e))
+        })?;
+        Ok::<(), DataError>(())
+    }
+    .await;
+    if let Err(error) = export_result {
+        remove_temp_file(&zip_path);
+        return Err(error);
     }
 
-    tx.commit().await.map_err(DataError::from)?;
+    tx.commit().await.map_err(|error| {
+        remove_temp_file(&zip_path);
+        DataError::from(error)
+    })?;
 
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let zip_data = tokio::task::spawn_blocking(move || zip_files(files))
-        .await
-        .map_err(|e| {
-            DataError::Internal(msg("server.import_export.zip_create_failed").with("error", e))
-        })??;
-    Ok(zip_response(
-        zip_data,
-        format!("foims_export_{export_type}_{timestamp}.zip"),
-    ))
+    crate::file_response::file_response(
+        response_file,
+        zip_path,
+        "application/zip",
+        &format!("foims_export_{export_type}_{timestamp}.zip"),
+    )
 }
 
 /// GET /api/system/import-export/template：下载所选模块的空 CSV 模板 ZIP
