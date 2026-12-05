@@ -28,6 +28,10 @@ pub struct Employee {
 pub struct EmployeeCreate {
     pub org_id: Uuid,
     #[validate(length(min = 1, max = 50, message = "server.employee.validation.name_length"))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name",
+        message = "server.employee.validation.name_length"
+    ))]
     pub name: String,
     /// male / female / unknown，缺省 unknown
     #[validate(length(max = 10, message = "server.employee.validation.gender_invalid"))]
@@ -46,6 +50,10 @@ pub struct EmployeeCreate {
 #[ts(export)]
 pub struct EmployeeUpdate {
     #[validate(length(min = 1, max = 50, message = "server.employee.validation.name_length"))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name_option",
+        message = "server.employee.validation.name_length"
+    ))]
     pub name: Option<String>,
     #[validate(length(max = 10, message = "server.employee.validation.gender_invalid"))]
     pub gender: Option<String>,
@@ -186,6 +194,18 @@ mod tests {
         let req: EmployeeUpdate =
             serde_json::from_value(serde_json::json!({ "gender": "female" }))?;
         assert_eq!(req.normalized_gender().as_deref(), Some("female"));
+        Ok(())
+    }
+
+    #[test]
+    fn 员工名称_纯空白拒绝() -> Result<(), serde_json::Error> {
+        let create: EmployeeCreate = serde_json::from_value(serde_json::json!({
+            "org_id": Uuid::new_v4(),
+            "name": "   "
+        }))?;
+        assert!(create.validate().is_err());
+        let update: EmployeeUpdate = serde_json::from_value(serde_json::json!({ "name": "\t " }))?;
+        assert!(update.validate().is_err());
         Ok(())
     }
 

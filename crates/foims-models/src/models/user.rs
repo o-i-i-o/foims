@@ -7,6 +7,17 @@ use sqlx::FromRow;
 use uuid::Uuid;
 use validator::Validate;
 
+/// 用户名统一去除首尾空白并转小写，避免仅大小写不同的重复账户。
+pub fn normalize_username(username: &str) -> String {
+    // 用户名不区分大小写：与 lower(username) 唯一索引及登录查询同口径。
+    username.trim().to_lowercase()
+}
+
+/// 邮箱统一去除首尾空白并转小写；登录查询另对存量混合大小写数据做兼容。
+pub fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct User {
@@ -147,15 +158,19 @@ pub struct ResetPasswordRequest {
 pub struct TwoFactorLoginRequest {
     #[validate(length(min = 3, max = 50, message = "server.user.validation.username_length"))]
     pub username: String,
-    #[validate(length(min = 8, message = "server.user.validation.password_length"))]
     #[validate(custom(
-        function = "crate::models::validate_password_max_bytes_option",
-        message = "server.user.validation.password_max_length"
+        function = "crate::models::validate_two_factor_password",
+        message = "server.user.validation.password_length"
     ))]
     pub password: Option<String>,
     #[validate(length(min = 6, max = 6, message = "server.auth.validation.code_length"))]
     pub two_factor_code: String,
     pub remember_me: Option<bool>,
+    /// 邮箱验证码或 SSO 首因素成功后签发的短期一次性挑战；
+    /// 携带时跳过密码校验，但仍必须通过第二因素。
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub challenge: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
@@ -168,6 +183,10 @@ pub struct SendTwoFactorCodeRequest {
         message = "server.user.validation.password_max_length"
     ))]
     pub password: Option<String>,
+    /// 邮箱或 SSO 首因素返回的挑战；与密码二选一，用于请求邮箱第二因素。
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub challenge: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
@@ -220,6 +239,31 @@ mod tests {
             "email": "alice@example.com",
             "role": "admin"
         })
+    }
+
+    #[test]
+    fn 用户名和邮箱均去首尾空白并转小写() {
+        assert_eq!(normalize_username("  Alice Zhang  "), "alice zhang");
+        assert_eq!(normalize_username("  Älice  "), "älice");
+        assert_eq!(normalize_email("  User@Example.COM  "), "user@example.com");
+        assert_eq!(normalize_email("USER@例え.テスト"), "user@例え.テスト");
+    }
+
+    #[test]
+    fn 规范化后的创建请求通过长度与邮箱校验() -> Result<(), serde_json::Error> {
+        let mut req: UserCreate = serde_json::from_value(serde_json::json!({
+            "username": "  alice  ",
+            "password": "password123",
+            "email": "  Alice@Example.COM  ",
+            "role": "user"
+        }))?;
+        req.username = normalize_username(&req.username);
+        req.email = normalize_email(&req.email);
+        req.validate()
+            .unwrap_or_else(|errors| panic!("规范化后应通过校验: {errors:?}"));
+        assert_eq!(req.username, "alice");
+        assert_eq!(req.email, "alice@example.com");
+        Ok(())
     }
 
     #[test]
@@ -534,6 +578,21 @@ mod tests {
             "two_factor_code": "123456"
         }))?;
         assert!(ok.validate().is_ok());
+
+        // 邮箱首因素旧前端的空密码可通过字段校验，由 handler 要求有效 challenge；
+        // 非空短密码仍按原长度策略拒绝。
+        let empty_password: TwoFactorLoginRequest = serde_json::from_value(serde_json::json!({
+            "username": "alice",
+            "password": "",
+            "two_factor_code": "123456"
+        }))?;
+        assert!(empty_password.validate().is_ok());
+        let short_password: TwoFactorLoginRequest = serde_json::from_value(serde_json::json!({
+            "username": "alice",
+            "password": "short",
+            "two_factor_code": "123456"
+        }))?;
+        assert!(short_password.validate().is_err());
 
         // 5 位验证码拒绝
         let short: TwoFactorLoginRequest = serde_json::from_value(serde_json::json!({

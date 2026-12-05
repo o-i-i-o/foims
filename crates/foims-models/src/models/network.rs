@@ -7,6 +7,59 @@ use sqlx::FromRow;
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
+/// 名称与 CIDR 在 validator 之前去除首尾空白，避免仅空格绕过非空长度校验，
+/// 也避免同一 CIDR 因书写空白形成重复展示或重复预检。
+fn deserialize_trimmed_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(value.trim().to_string())
+}
+
+fn deserialize_optional_trimmed_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.map(|value| value.trim().to_string()))
+}
+
+fn deserialize_nullable_trimmed_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Option<String>> = crate::models::deserialize_some(deserializer)?;
+    Ok(value.map(|inner| inner.map(|value| value.trim().to_string())))
+}
+
+fn trim_cidrs(cidrs: Vec<String>) -> Vec<String> {
+    cidrs
+        .into_iter()
+        .map(|cidr| cidr.trim().to_string())
+        .collect()
+}
+
+fn deserialize_trimmed_cidrs<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(value.map(trim_cidrs))
+}
+
+fn deserialize_nullable_trimmed_cidrs<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = crate::models::deserialize_some(deserializer)?;
+    Ok(value.map(|inner| inner.map(trim_cidrs)))
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct NetworkRegion {
@@ -29,26 +82,38 @@ pub struct NetworkRegionCreate {
         max = 20,
         message = "server.network.validation.region_name_length"
     ))]
+    #[serde(deserialize_with = "deserialize_trimmed_string")]
     pub name: String,
     #[validate(length(max = 255, message = "server.common.validation.description_length"))]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_cidrs")]
     pub ipv4_cidrs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_cidrs")]
     pub ipv6_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct NetworkRegionUpdate {
+    #[serde(default, deserialize_with = "deserialize_optional_trimmed_string")]
     #[validate(length(
         min = 1,
         max = 20,
         message = "server.network.validation.region_name_length"
     ))]
     pub name: Option<String>,
-    #[validate(length(max = 255, message = "server.common.validation.description_length"))]
-    pub description: Option<String>,
-    pub ipv4_cidrs: Option<Vec<String>>,
-    pub ipv6_cidrs: Option<Vec<String>>,
+    /// 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::validate_description_opt",
+        message = "server.common.validation.description_length"
+    ))]
+    pub description: Option<Option<String>>,
+    /// 双层 Option：缺省保留原列表、null 置 NULL、数组（含空数组）整体替换。
+    #[serde(default, deserialize_with = "deserialize_nullable_trimmed_cidrs")]
+    pub ipv4_cidrs: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_trimmed_cidrs")]
+    pub ipv6_cidrs: Option<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
@@ -86,10 +151,13 @@ pub struct NetworkInfo {
 #[ts(export)]
 #[validate(schema(function = "validate_network_create"))]
 pub struct NetworkCreate {
+    #[serde(deserialize_with = "deserialize_trimmed_string")]
     #[validate(length(min = 1, max = 50, message = "server.network.validation.name_length"))]
     pub name: String,
     pub network_region_id: Uuid,
+    #[serde(default, deserialize_with = "deserialize_optional_trimmed_string")]
     pub ipv4_cidr: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_trimmed_string")]
     pub ipv6_cidr: Option<String>,
     pub ipv4_gateway: Option<String>,
     pub ipv6_gateway: Option<String>,
@@ -119,19 +187,23 @@ pub struct NetworkCreate {
 #[ts(export)]
 #[validate(schema(function = "validate_network_update"))]
 pub struct NetworkUpdate {
+    #[serde(default, deserialize_with = "deserialize_optional_trimmed_string")]
     #[validate(length(min = 1, max = 50, message = "server.network.validation.name_length"))]
     pub name: Option<String>,
     pub network_region_id: Option<Uuid>,
-    /// 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值
-    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    /// 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值；
+    /// 新值在格式校验前 trim。
+    #[serde(default, deserialize_with = "deserialize_nullable_trimmed_string")]
     pub ipv4_cidr: Option<Option<String>>,
-    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[serde(default, deserialize_with = "deserialize_nullable_trimmed_string")]
     pub ipv6_cidr: Option<Option<String>>,
     /// 双层 Option：null 清空网关
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     pub ipv4_gateway: Option<Option<String>>,
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     pub ipv6_gateway: Option<Option<String>>,
+    /// 双层 Option：缺省保留原 DNS 列表、null 置 NULL、数组（含空数组）整体替换。
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     #[validate(custom(
         function = "crate::models::validate_dns_count",
         message = "server.network.validation.dns_count"
@@ -140,7 +212,8 @@ pub struct NetworkUpdate {
         function = "crate::models::validate_ipv4_dns_entries",
         message = "server.network.validation.dns_invalid"
     ))]
-    pub ipv4_dns: Option<Vec<String>>,
+    pub ipv4_dns: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     #[validate(custom(
         function = "crate::models::validate_dns_count",
         message = "server.network.validation.dns_count"
@@ -149,9 +222,14 @@ pub struct NetworkUpdate {
         function = "crate::models::validate_ipv6_dns_entries",
         message = "server.network.validation.dns_invalid"
     ))]
-    pub ipv6_dns: Option<Vec<String>>,
-    #[validate(length(max = 255, message = "server.common.validation.description_length"))]
-    pub description: Option<String>,
+    pub ipv6_dns: Option<Option<Vec<String>>>,
+    /// 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::validate_description_opt",
+        message = "server.common.validation.description_length"
+    ))]
+    pub description: Option<Option<String>>,
 }
 
 /// CIDR 与网关校验（复用 foims-common 的 net 辅助，与 handler 同口径）：
@@ -456,6 +534,72 @@ mod tests {
     }
 
     #[test]
+    fn test_network_update_description_dns_three_states() -> Result<(), serde_json::Error> {
+        let missing: NetworkUpdate = serde_json::from_value(serde_json::json!({}))?;
+        assert_eq!(missing.description, None);
+        assert_eq!(missing.ipv4_dns, None);
+        assert_eq!(missing.ipv6_dns, None);
+
+        let cleared: NetworkUpdate = serde_json::from_value(serde_json::json!({
+            "description": null,
+            "ipv4_dns": null,
+            "ipv6_dns": []
+        }))?;
+        assert_eq!(cleared.description, Some(None));
+        assert_eq!(cleared.ipv4_dns, Some(None));
+        assert_eq!(cleared.ipv6_dns, Some(Some(Vec::new())));
+        assert!(cleared.validate().is_ok());
+
+        let set: NetworkUpdate = serde_json::from_value(serde_json::json!({
+            "description": "新描述",
+            "ipv4_dns": ["1.1.1.1"],
+            "ipv6_dns": ["2400:3200::9"]
+        }))?;
+        assert_eq!(set.description, Some(Some("新描述".to_string())));
+        assert_eq!(set.ipv4_dns, Some(Some(vec!["1.1.1.1".to_string()])));
+        assert!(set.validate().is_ok());
+
+        let too_long: NetworkUpdate = serde_json::from_value(serde_json::json!({
+            "description": "D".repeat(256)
+        }))?;
+        assert!(too_long.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_region_update_description_cidrs_three_states() -> Result<(), serde_json::Error> {
+        let missing: NetworkRegionUpdate = serde_json::from_value(serde_json::json!({}))?;
+        assert_eq!(missing.description, None);
+        assert_eq!(missing.ipv4_cidrs, None);
+        assert_eq!(missing.ipv6_cidrs, None);
+
+        let cleared: NetworkRegionUpdate = serde_json::from_value(serde_json::json!({
+            "description": null,
+            "ipv4_cidrs": null,
+            "ipv6_cidrs": []
+        }))?;
+        assert_eq!(cleared.description, Some(None));
+        assert_eq!(cleared.ipv4_cidrs, Some(None));
+        assert_eq!(cleared.ipv6_cidrs, Some(Some(Vec::new())));
+        assert!(cleared.validate().is_ok());
+
+        let set: NetworkRegionUpdate = serde_json::from_value(serde_json::json!({
+            "description": "新描述",
+            "ipv4_cidrs": [" 10.0.0.0/8 "],
+            "ipv6_cidrs": ["2001:db8::/32"]
+        }))?;
+        assert_eq!(set.description, Some(Some("新描述".to_string())));
+        assert_eq!(set.ipv4_cidrs, Some(Some(vec!["10.0.0.0/8".to_string()])));
+        assert!(set.validate().is_ok());
+
+        let too_long: NetworkRegionUpdate = serde_json::from_value(serde_json::json!({
+            "description": "D".repeat(256)
+        }))?;
+        assert!(too_long.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_network_update_invalid() -> Result<(), serde_json::Error> {
         // 超长名称 + 超量 DNS 应同时报两个字段错误
         let dns_list: Vec<String> = (0..6).map(|i| format!("8.8.8.{i}")).collect();
@@ -469,6 +613,72 @@ mod tests {
         assert!(errors.errors().contains_key("name"));
         assert!(errors.errors().contains_key("ipv4_dns"));
         Ok(())
+    }
+
+    #[test]
+    fn test_network_names_and_cidrs_trimmed_before_validation() -> Result<(), serde_json::Error> {
+        let create: NetworkCreate = serde_json::from_value(serde_json::json!({
+            "name": "  办公网  ",
+            "network_region_id": Uuid::new_v4(),
+            "ipv4_cidr": " 10.1.0.0/24 ",
+            "ipv6_cidr": " 2001:db8::/32 "
+        }))?;
+        assert_eq!(create.name, "办公网");
+        assert_eq!(create.ipv4_cidr.as_deref(), Some("10.1.0.0/24"));
+        assert_eq!(create.ipv6_cidr.as_deref(), Some("2001:db8::/32"));
+        assert!(create.validate().is_ok());
+
+        let update: NetworkUpdate = serde_json::from_value(serde_json::json!({
+            "name": "  新名称  ",
+            "ipv4_cidr": " 10.2.0.0/24 "
+        }))?;
+        assert_eq!(update.name.as_deref(), Some("新名称"));
+        assert_eq!(update.ipv4_cidr, Some(Some("10.2.0.0/24".to_string())));
+        assert!(update.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_network_region_name_and_cidrs_trimmed() -> Result<(), serde_json::Error> {
+        let create: NetworkRegionCreate = serde_json::from_value(serde_json::json!({
+            "name": "  办公区  ",
+            "ipv4_cidrs": [" 10.0.0.0/8 "],
+            "ipv6_cidrs": [" 2001:db8::/32 "]
+        }))?;
+        assert_eq!(create.name, "办公区");
+        assert_eq!(
+            create.ipv4_cidrs.as_deref(),
+            Some(&["10.0.0.0/8".to_string()][..])
+        );
+        assert_eq!(
+            create.ipv6_cidrs.as_deref(),
+            Some(&["2001:db8::/32".to_string()][..])
+        );
+        assert!(create.validate().is_ok());
+
+        let update: NetworkRegionUpdate = serde_json::from_value(serde_json::json!({
+            "name": " 新区域 ",
+            "ipv4_cidrs": ["10.0.0.0/8"]
+        }))?;
+        assert_eq!(update.name.as_deref(), Some("新区域"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_network_cidr_family_mismatch_rejected() {
+        let v4_field: NetworkCreate = serde_json::from_value(serde_json::json!({
+            "name": "办公网",
+            "network_region_id": Uuid::new_v4(),
+            "ipv4_cidr": "2001:db8::/32"
+        }))
+        .unwrap_or_else(|error| panic!("反序列化失败: {error}"));
+        assert!(v4_field.validate().is_err());
+
+        let v6_field: NetworkUpdate = serde_json::from_value(serde_json::json!({
+            "ipv6_cidr": "10.0.0.0/8"
+        }))
+        .unwrap_or_else(|error| panic!("反序列化失败: {error}"));
+        assert!(v6_field.validate().is_err());
     }
 
     #[test]

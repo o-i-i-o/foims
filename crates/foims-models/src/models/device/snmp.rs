@@ -153,13 +153,3 @@ pub struct DeviceLldp {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DeviceLldpCreate {
-    pub local_port: String,
-    pub neighbor_chassis_id: Option<String>,
-    pub neighbor_port_id: Option<String>,
-    pub neighbor_port_desc: Option<String>,
-    pub neighbor_sys_name: Option<String>,
-    pub neighbor_sys_desc: Option<String>,
-}

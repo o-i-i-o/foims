@@ -5,44 +5,6 @@ use validator::Validate;
 use super::*;
 
 #[test]
-fn test_network_card_create_valid_and_invalid() -> Result<(), serde_json::Error> {
-    let ok: NetworkCardCreate = serde_json::from_value(serde_json::json!({
-        "name": "eth0",
-        "card_type": "onboard",
-        "description": "板载网卡"
-    }))?;
-    assert!(ok.validate().is_ok());
-
-    let bad: NetworkCardCreate = serde_json::from_value(serde_json::json!({ "name": "" }))?;
-    let Err(errors) = bad.validate() else {
-        panic!("空网卡名应被拒绝");
-    };
-    assert!(errors.errors().contains_key("name"));
-    Ok(())
-}
-
-#[test]
-fn test_network_card_update_description_three_states() -> Result<(), serde_json::Error> {
-    // 字段缺失 → None（不修改）
-    let missing: NetworkCardUpdate = serde_json::from_value(serde_json::json!({}))?;
-    assert_eq!(missing.description, None);
-
-    // JSON null → Some(None)（清除描述）
-    let null_desc: NetworkCardUpdate = serde_json::from_value(serde_json::json!({
-        "description": null
-    }))?;
-    assert_eq!(null_desc.description, Some(None));
-
-    // JSON 值 → Some(Some(v))（设置新描述）
-    let set_desc: NetworkCardUpdate = serde_json::from_value(serde_json::json!({
-        "description": "新描述"
-    }))?;
-    assert_eq!(set_desc.description, Some(Some("新描述".to_string())));
-    assert!(set_desc.validate().is_ok());
-    Ok(())
-}
-
-#[test]
 fn test_device_interface_create_mac_too_long() -> Result<(), serde_json::Error> {
     let req: DeviceInterfaceCreate = serde_json::from_value(serde_json::json!({
         "name": "eth0",

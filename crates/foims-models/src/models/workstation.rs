@@ -2,6 +2,7 @@
 //! 以及房间/机柜下子资源（工位、机位、信息点、配线架）的整体同步请求。
 
 use super::ip::IpDetail;
+use super::room::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -43,6 +44,7 @@ pub struct WorkstationWithDetails {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct WorkstationCreate {
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
@@ -59,6 +61,7 @@ pub struct WorkstationCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct WorkstationUpdate {
+    #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(
         min = 1,
         max = 50,
@@ -82,6 +85,7 @@ pub struct WorkstationUpdate {
 #[ts(export)]
 pub struct WorkstationSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
@@ -96,6 +100,7 @@ pub struct WorkstationSyncItem {
 #[ts(export)]
 pub struct CabinetSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
     pub name: String,
     #[validate(range(
@@ -146,6 +151,7 @@ pub struct PatchPanelBrief {
 #[validate(schema(function = "validate_position_sync_u_order"))]
 pub struct PositionSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.position.validation.name_length"))]
     pub name: String,
     #[validate(range(
@@ -251,6 +257,37 @@ mod tests {
         }))?;
         assert_eq!(no_manager.manager_employee_id, None);
         assert!(no_manager.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_workstation_and_sync_names_trimmed() -> Result<(), serde_json::Error> {
+        let create: WorkstationCreate = serde_json::from_value(serde_json::json!({
+            "name": " 研发-01 ",
+            "room_id": Uuid::new_v4()
+        }))?;
+        assert!(create.validate().is_ok());
+        assert_eq!(create.name, "研发-01");
+
+        let update: WorkstationUpdate =
+            serde_json::from_value(serde_json::json!({ "name": " 研发-02\t" }))?;
+        assert!(update.validate().is_ok());
+        assert_eq!(update.name.as_deref(), Some("研发-02"));
+
+        let ws: WorkstationSyncItem =
+            serde_json::from_value(serde_json::json!({ "name": " 研发-03 " }))?;
+        assert_eq!(ws.name, "研发-03");
+        let cabinet: CabinetSyncItem =
+            serde_json::from_value(serde_json::json!({ "name": " A 柜 ", "capacity": 42 }))?;
+        assert_eq!(cabinet.name, "A 柜");
+        let position: PositionSyncItem = serde_json::from_value(serde_json::json!({
+            "name": " U1 ", "start_u": 1, "end_u": 1
+        }))?;
+        assert_eq!(position.name, "U1");
+
+        let blank: WorkstationSyncItem =
+            serde_json::from_value(serde_json::json!({ "name": "  " }))?;
+        assert!(blank.validate().is_err());
         Ok(())
     }
 

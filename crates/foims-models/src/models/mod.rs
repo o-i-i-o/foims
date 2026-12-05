@@ -143,6 +143,20 @@ pub fn validate_password_max_bytes_option(password: &&String) -> Result<(), Vali
     validate_password_max_bytes(password)
 }
 
+/// 2FA 密码与 challenge 二选一：None/空串允许进入 handler 校验 challenge；
+/// 有密码时仍执行至少 8 字符与 bcrypt 72 字节上限，避免绕过输入约束。
+pub fn validate_two_factor_password(password: &&String) -> Result<(), ValidationError> {
+    if password.is_empty() {
+        return Ok(());
+    }
+    if password.chars().count() < 8 {
+        return Err(ValidationError::new(
+            "server.user.validation.password_length",
+        ));
+    }
+    validate_password_max_bytes(password)
+}
+
 // 双层 Option 长度校验
 //
 // validator 的 #[validate(length)] 对 Option<Option<String>> 字段完全不生效
@@ -168,19 +182,6 @@ pub fn validate_description_opt(value: &&String) -> Result<(), ValidationError> 
 /// EmployeeUpdate.phone（VARCHAR(20)）
 pub fn validate_phone_opt(value: &&String) -> Result<(), ValidationError> {
     validate_length_str(value, 20, "server.employee.validation.phone_length")
-}
-
-/// EmployeeUpdate.email：双层 Option 包裹时 custom 函数自动解包，
-/// Some(Some(v)) 才做格式校验（与 #[validate(email)] 单层口径一致）
-pub fn validate_email_opt(value: &&String) -> Result<(), ValidationError> {
-    use validator::ValidateEmail;
-    if value.validate_email() {
-        Ok(())
-    } else {
-        Err(ValidationError::new(
-            "server.common.validation.email_format",
-        ))
-    }
 }
 
 /// 员工邮箱校验（EmployeeCreate/EmployeeUpdate 共用）：trim 后为空串
@@ -311,13 +312,9 @@ fn validate_ipmi_auth_algo_str(algo: &str) -> Result<(), ValidationError> {
     }
 }
 
-/// DeviceCreate.ipmi_auth_algo（单层 Option<String>，derive 按 &&String 传入）
+/// DeviceCreate/DeviceUpdate.ipmi_auth_algo 共用：validator 对单层与双层
+/// Option 的 custom 字段均按 &&String 传入。
 pub fn validate_ipmi_auth_algo_option(algo: &&String) -> Result<(), ValidationError> {
-    validate_ipmi_auth_algo_str(algo.as_str())
-}
-
-/// DeviceUpdate.ipmi_auth_algo（双层 Option<Option<String>>，derive 解包后按 &&String 传入）
-pub fn validate_ipmi_auth_algo_opt(algo: &&String) -> Result<(), ValidationError> {
     validate_ipmi_auth_algo_str(algo.as_str())
 }
 
@@ -375,8 +372,6 @@ where
 }
 
 // API 响应模型
-
-pub use foims_common::ApiResponse;
 
 pub mod cabinet;
 pub mod cable_link;
@@ -657,13 +652,6 @@ mod tests {
         assert!(validate_length_m_opt(-0.1).is_err());
         assert!(validate_length_m_opt(10000.1).is_err());
         assert!(validate_length_m_opt(f64::NAN).is_err());
-    }
-
-    #[test]
-    fn test_validate_email_opt() {
-        // Some(Some(v)) 解包后按引用传入：合法与非法邮箱各一
-        assert!(validate_email_opt(&&"a@b.com".to_string()).is_ok());
-        assert!(validate_email_opt(&&"not-an-email".to_string()).is_err());
     }
 
     #[test]

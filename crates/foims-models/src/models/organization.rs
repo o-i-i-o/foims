@@ -37,6 +37,10 @@ pub struct OrgTemplateCreate {
         max = 100,
         message = "server.org_template.validation.name_length"
     ))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name",
+        message = "server.org_template.validation.name_length"
+    ))]
     pub name: String,
     pub levels: serde_json::Value,
     pub icons: Option<serde_json::Value>,
@@ -52,11 +56,20 @@ pub struct OrgTemplateUpdate {
         max = 100,
         message = "server.org_template.validation.name_length"
     ))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name_option",
+        message = "server.org_template.validation.name_length"
+    ))]
     pub name: Option<String>,
     pub levels: Option<serde_json::Value>,
     pub icons: Option<serde_json::Value>,
-    #[validate(length(max = 255, message = "server.common.validation.description_length"))]
-    pub description: Option<String>,
+    // 双层 Option：缺省保留、null 清空、字符串覆盖
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::validate_description_opt",
+        message = "server.common.validation.description_length"
+    ))]
+    pub description: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
@@ -116,12 +129,32 @@ pub fn validate_type_path_option(type_path: &&String) -> Result<(), ValidationEr
     validate_type_path(type_path)
 }
 
+/// 组织、模板与员工名称共用的非空白校验；具体错误消息由各字段属性覆盖。
+pub fn validate_non_blank_name(name: &str) -> Result<(), ValidationError> {
+    if name.trim().is_empty() {
+        Err(ValidationError::new(
+            "server.common.validation.name_required",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Option<String> 名称字段的校验入口；None 由 validator 跳过。
+pub fn validate_non_blank_name_option(name: &&String) -> Result<(), ValidationError> {
+    validate_non_blank_name(name)
+}
+
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct OrganizationCreate {
     #[validate(length(
         min = 1,
         max = 100,
+        message = "server.organization.validation.name_length"
+    ))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name",
         message = "server.organization.validation.name_length"
     ))]
     pub name: String,
@@ -144,19 +177,29 @@ pub struct OrganizationUpdate {
         max = 100,
         message = "server.organization.validation.name_length"
     ))]
+    #[validate(custom(
+        function = "crate::models::validate_non_blank_name_option",
+        message = "server.organization.validation.name_length"
+    ))]
     pub name: Option<String>,
     #[validate(custom(
         function = "crate::models::validate_type_path_option",
         message = "server.organization.validation.type_path_invalid"
     ))]
     pub type_path: Option<String>,
-    #[validate(length(max = 255, message = "server.common.validation.description_length"))]
-    pub description: Option<String>,
+    // 双层 Option：缺省保留、null 清空、字符串覆盖；空白串由 handler 归一为 NULL
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::validate_description_opt",
+        message = "server.common.validation.description_length"
+    ))]
+    pub description: Option<Option<String>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use validator::Validate;
 
     #[test]
@@ -308,6 +351,44 @@ mod tests {
         // 全缺省通过
         let empty: OrganizationUpdate = serde_json::from_value(serde_json::json!({}))?;
         assert!(empty.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn 组织与模板更新_描述三态() -> Result<(), serde_json::Error> {
+        let missing_org: OrganizationUpdate = serde_json::from_value(json!({}))?;
+        assert_eq!(missing_org.description, None);
+        let null_org: OrganizationUpdate = serde_json::from_value(json!({"description": null}))?;
+        assert_eq!(null_org.description, Some(None));
+        let text_org: OrganizationUpdate =
+            serde_json::from_value(json!({"description": " 说明 "}))?;
+        assert_eq!(text_org.description, Some(Some(" 说明 ".to_string())));
+
+        let missing_tpl: OrgTemplateUpdate = serde_json::from_value(json!({}))?;
+        assert_eq!(missing_tpl.description, None);
+        let null_tpl: OrgTemplateUpdate = serde_json::from_value(json!({"description": null}))?;
+        assert_eq!(null_tpl.description, Some(None));
+        let text_tpl: OrgTemplateUpdate =
+            serde_json::from_value(json!({"description": " 模板说明 "}))?;
+        assert_eq!(text_tpl.description, Some(Some(" 模板说明 ".to_string())));
+
+        // null 与空串均通过长度校验；空串由 handler 归一为 NULL。
+        assert!(null_org.validate().is_ok());
+        assert!(null_tpl.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn 组织与模板名称_纯空白拒绝() -> Result<(), serde_json::Error> {
+        let org: OrganizationCreate =
+            serde_json::from_value(json!({"name": "   ", "type_path": "0"}))?;
+        assert!(org.validate().is_err());
+        let org_update: OrganizationUpdate = serde_json::from_value(json!({"name": "\t "}))?;
+        assert!(org_update.validate().is_err());
+        let tpl: OrgTemplateCreate = serde_json::from_value(json!({"name": "  ", "levels": {}}))?;
+        assert!(tpl.validate().is_err());
+        let tpl_update: OrgTemplateUpdate = serde_json::from_value(json!({"name": "  "}))?;
+        assert!(tpl_update.validate().is_err());
         Ok(())
     }
 

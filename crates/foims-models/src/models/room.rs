@@ -9,6 +9,24 @@ use sqlx::FromRow;
 use uuid::Uuid;
 use validator::Validate;
 
+/// 空间资源必填名称：反序列化时先去除首尾空白，再进入长度/非空校验与查重。
+pub fn deserialize_trimmed_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    Ok(name.trim().to_string())
+}
+
+/// 空间资源可选名称：缺失/null 保持 None，有值则去除首尾空白。
+pub fn deserialize_trimmed_name_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = Option::<String>::deserialize(deserializer)?;
+    Ok(name.map(|value| value.trim().to_string()))
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct Room {
@@ -97,6 +115,7 @@ pub struct PositionBrief {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct RoomCreate {
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.room.validation.name_length"))]
     pub name: String,
     /// 房间类型白名单（大小写不敏感）：OFFICE/LOBBY/RECEPTION/DATA_CENTER/TELECOM_CLOSET/OTHER
@@ -121,6 +140,7 @@ pub struct RoomCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct RoomUpdate {
+    #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(min = 1, max = 50, message = "server.room.validation.name_length"))]
     pub name: Option<String>,
     /// 房间类型白名单（大小写不敏感）：OFFICE/LOBBY/RECEPTION/DATA_CENTER/TELECOM_CLOSET/OTHER
@@ -140,8 +160,13 @@ pub struct RoomUpdate {
         message = "server.common.validation.power_range"
     ))]
     pub total_power_watts: Option<Option<i32>>,
-    #[validate(length(max = 255, message = "server.common.validation.description_length"))]
-    pub description: Option<String>,
+    /// 双层 Option：缺省保留原描述、null 清空、字符串设置新值。
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::validate_description_opt",
+        message = "server.common.validation.description_length"
+    ))]
+    pub description: Option<Option<String>>,
 }
 
 #[cfg(test)]
@@ -160,6 +185,31 @@ mod tests {
         }))?;
         assert!(req.validate().is_ok());
         assert_eq!(req.subnet_ids.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_room_names_trimmed_before_validation() -> Result<(), serde_json::Error> {
+        let create: RoomCreate = serde_json::from_value(serde_json::json!({
+            "name": "  301 会议室\t",
+            "room_type": "office",
+            "org_id": Uuid::new_v4(),
+            "subnet_ids": []
+        }))?;
+        assert!(create.validate().is_ok());
+        assert_eq!(create.name, "301 会议室");
+
+        let update: RoomUpdate = serde_json::from_value(serde_json::json!({ "name": " 302 " }))?;
+        assert!(update.validate().is_ok());
+        assert_eq!(update.name.as_deref(), Some("302"));
+
+        let blank: RoomCreate = serde_json::from_value(serde_json::json!({
+            "name": " \t ",
+            "room_type": "office",
+            "org_id": Uuid::new_v4(),
+            "subnet_ids": []
+        }))?;
+        assert!(blank.validate().is_err(), "纯空白名称应拒绝");
         Ok(())
     }
 
@@ -252,6 +302,29 @@ mod tests {
         };
         assert!(errors.errors().contains_key("room_type"));
         assert!(errors.errors().contains_key("description"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_room_update_description_three_states() -> Result<(), serde_json::Error> {
+        let missing: RoomUpdate = serde_json::from_value(serde_json::json!({}))?;
+        assert_eq!(missing.description, None);
+
+        let cleared: RoomUpdate =
+            serde_json::from_value(serde_json::json!({ "description": null }))?;
+        assert_eq!(cleared.description, Some(None));
+        assert!(cleared.validate().is_ok());
+
+        let set: RoomUpdate = serde_json::from_value(serde_json::json!({
+            "description": "新描述"
+        }))?;
+        assert_eq!(set.description, Some(Some("新描述".to_string())));
+        assert!(set.validate().is_ok());
+
+        let too_long: RoomUpdate = serde_json::from_value(serde_json::json!({
+            "description": "D".repeat(256)
+        }))?;
+        assert!(too_long.validate().is_err());
         Ok(())
     }
 

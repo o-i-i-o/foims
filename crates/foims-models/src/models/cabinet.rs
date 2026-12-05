@@ -1,7 +1,7 @@
 //! 机柜领域模型：机柜行模型、创建/更新请求，及聚合机位、配线架与功耗
 //! 统计的详情响应。
 
-use super::room::PositionBrief;
+use super::room::{PositionBrief, deserialize_trimmed_name, deserialize_trimmed_name_option};
 use super::workstation::PatchPanelBrief;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,7 @@ pub struct CabinetWithNetworks {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct CabinetCreate {
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
     pub name: String,
     pub room_id: Uuid,
@@ -70,6 +71,7 @@ pub struct CabinetCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct CabinetUpdate {
+    #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
     pub name: Option<String>,
     pub room_id: Option<Uuid>,
@@ -110,6 +112,26 @@ mod tests {
             "description": "主机柜"
         }))?;
         assert!(req.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cabinet_names_trimmed_and_blank_rejected() -> Result<(), serde_json::Error> {
+        let create: CabinetCreate = serde_json::from_value(serde_json::json!({
+            "name": " A 机柜 ",
+            "room_id": Uuid::new_v4(),
+            "capacity": 42
+        }))?;
+        assert!(create.validate().is_ok());
+        assert_eq!(create.name, "A 机柜");
+
+        let update: CabinetUpdate =
+            serde_json::from_value(serde_json::json!({ "name": " B 机柜\t" }))?;
+        assert!(update.validate().is_ok());
+        assert_eq!(update.name.as_deref(), Some("B 机柜"));
+
+        let blank: CabinetUpdate = serde_json::from_value(serde_json::json!({ "name": " \n " }))?;
+        assert!(blank.validate().is_err());
         Ok(())
     }
 

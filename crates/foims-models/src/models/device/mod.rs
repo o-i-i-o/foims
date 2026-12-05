@@ -26,6 +26,38 @@ pub use snmp::*;
 pub use template::*;
 pub use update::*;
 
+use validator::ValidationError;
+
+// DeviceUpdate 新增双层 Option 文本字段的长度校验。
+// validator 对 Option<Option<String>> 自动解包后按 &&String 传入。
+fn validate_device_text_length(
+    value: &str,
+    max_chars: usize,
+    key: &'static str,
+) -> Result<(), ValidationError> {
+    if value.chars().count() > max_chars {
+        Err(ValidationError::new(key))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_brand_opt(value: &&String) -> Result<(), ValidationError> {
+    validate_device_text_length(value, 50, "server.device.validation.brand_length")
+}
+
+pub fn validate_model_opt(value: &&String) -> Result<(), ValidationError> {
+    validate_device_text_length(value, 100, "server.device.validation.model_length")
+}
+
+pub fn validate_serial_number_opt(value: &&String) -> Result<(), ValidationError> {
+    validate_device_text_length(value, 100, "server.device.validation.serial_number_length")
+}
+
+pub fn validate_seller_opt(value: &&String) -> Result<(), ValidationError> {
+    validate_device_text_length(value, 50, "server.device.validation.seller_length")
+}
+
 #[cfg(test)]
 mod tests_device;
 #[cfg(test)]

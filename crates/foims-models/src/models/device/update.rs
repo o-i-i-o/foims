@@ -23,19 +23,40 @@ pub struct DeviceUpdate {
         message = "server.device.validation.type_invalid"
     ))]
     pub device_type: Option<String>,
-    #[validate(length(max = 50, message = "server.device.validation.brand_length"))]
-    pub brand: Option<String>,
-    #[validate(length(max = 100, message = "server.device.validation.model_length"))]
-    pub model: Option<String>,
-    #[validate(length(max = 100, message = "server.device.validation.serial_number_length"))]
-    pub serial_number: Option<String>,
+    /// 双层 Option：缺省保留、null 清空；空串沿用原语义作为新值写入
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::device::validate_brand_opt",
+        message = "server.device.validation.brand_length"
+    ))]
+    pub brand: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::device::validate_model_opt",
+        message = "server.device.validation.model_length"
+    ))]
+    pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::device::validate_serial_number_opt",
+        message = "server.device.validation.serial_number_length"
+    ))]
+    pub serial_number: Option<Option<String>>,
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     pub workstation_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     pub position_id: Option<Option<Uuid>>,
     pub room_id: Option<Uuid>,
-    #[validate(length(max = 50, message = "server.device.validation.seller_length"))]
-    pub seller: Option<String>,
+    /// 双层 Option：缺省保留、null 清空；空串沿用原语义作为新值写入
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    #[validate(custom(
+        function = "crate::models::device::validate_seller_opt",
+        message = "server.device.validation.seller_length"
+    ))]
+    pub seller: Option<Option<String>>,
+    /// 双层 Option：null 解除模板关联；保存为模板后由响应回读真实新模板 id
+    #[serde(default, deserialize_with = "crate::models::deserialize_some")]
+    pub template_id: Option<Option<Uuid>>,
     /// SNMP 版本白名单：v1/v2c/v3（DB CHECK chk_devices_snmp_version）
     #[validate(custom(
         function = "crate::models::validate_snmp_version_option",
@@ -114,7 +135,7 @@ pub struct DeviceUpdate {
     /// 双层 Option：null 清空（IPMI 认证算法 sha1|sha256）
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]
     #[validate(custom(
-        function = "crate::models::validate_ipmi_auth_algo_opt",
+        function = "crate::models::validate_ipmi_auth_algo_option",
         message = "server.device.validation.ipmi_auth_algo_invalid"
     ))]
     pub ipmi_auth_algo: Option<Option<String>>,

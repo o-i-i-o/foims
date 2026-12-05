@@ -125,6 +125,62 @@ fn test_device_update_text_fields_three_states() -> Result<(), serde_json::Error
 }
 
 #[test]
+fn test_device_update_template_and_text_three_states() -> Result<(), serde_json::Error> {
+    let template_id = Uuid::new_v4();
+    let missing: DeviceUpdate = serde_json::from_value(serde_json::json!({}))?;
+    assert_eq!(missing.template_id, None);
+    assert_eq!(missing.brand, None);
+    assert_eq!(missing.model, None);
+    assert_eq!(missing.serial_number, None);
+    assert_eq!(missing.seller, None);
+
+    let cleared: DeviceUpdate = serde_json::from_value(serde_json::json!({
+        "template_id": null,
+        "brand": null,
+        "model": null,
+        "serial_number": null,
+        "seller": null
+    }))?;
+    assert_eq!(cleared.template_id, Some(None));
+    assert_eq!(cleared.brand, Some(None));
+    assert_eq!(cleared.model, Some(None));
+    assert_eq!(cleared.serial_number, Some(None));
+    assert_eq!(cleared.seller, Some(None));
+
+    let set: DeviceUpdate = serde_json::from_value(serde_json::json!({
+        "template_id": template_id,
+        "brand": "H3C",
+        "model": "S6520",
+        "serial_number": "",
+        "seller": "代理商"
+    }))?;
+    assert_eq!(set.template_id, Some(Some(template_id)));
+    assert_eq!(set.brand, Some(Some("H3C".to_string())));
+    assert_eq!(set.model, Some(Some("S6520".to_string())));
+    assert_eq!(set.serial_number, Some(Some(String::new())));
+    assert_eq!(set.seller, Some(Some("代理商".to_string())));
+    assert!(set.validate().is_ok());
+    Ok(())
+}
+
+#[test]
+fn test_device_update_double_option_length_validated() -> Result<(), serde_json::Error> {
+    for (field, value) in [
+        ("brand", "b".repeat(51)),
+        ("model", "m".repeat(101)),
+        ("serial_number", "s".repeat(101)),
+        ("seller", "s".repeat(51)),
+    ] {
+        let req: DeviceUpdate = serde_json::from_value(serde_json::json!({ field: value }))?;
+        let Err(errors) = req.validate() else {
+            panic!("{field} 超长应被拒绝");
+        };
+        assert!(errors.errors().contains_key(field), "应校验 {field}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_device_power_watts_three_states() -> Result<(), serde_json::Error> {
     // 创建路径：缺省/null 均为 None（未记录），数值经范围校验
     let missing: DeviceCreate = serde_json::from_value(valid_device_create_json())?;
@@ -261,17 +317,6 @@ fn test_lldp_neighbor_serde_roundtrip() -> Result<(), serde_json::Error> {
     let back: LldpNeighbor = serde_json::from_value(first.clone())?;
     let second = serde_json::to_value(&back)?;
     assert_eq!(first, second);
-    Ok(())
-}
-
-#[test]
-fn test_device_lldp_create_deserialize() -> Result<(), serde_json::Error> {
-    let req: DeviceLldpCreate = serde_json::from_value(serde_json::json!({
-        "local_port": "G1/0/1",
-        "neighbor_sys_name": "ap-01"
-    }))?;
-    assert_eq!(req.local_port, "G1/0/1");
-    assert_eq!(req.neighbor_sys_name.as_deref(), Some("ap-01"));
     Ok(())
 }
 
