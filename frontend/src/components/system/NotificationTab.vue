@@ -2,7 +2,7 @@
 /**
  * 通知配置页签：SMTP 服务器卡片（未配置属正常业务态）+ 邮件通知卡片
  * （每收件人独立订阅通知类型）+ Webhook 通知卡片（多目标表格仅展示，
- * 新增/编辑走 WebhookTargetModal 弹窗，统一落库由"保存"承担）。
+ * 新增/编辑走 WebhookTargetModal 弹窗，确认即落库；删除二次确认后即时落库）。
  * 两渠道彼此独立、互不依赖。
  */
 import { computed, ref, watch } from "vue";
@@ -21,6 +21,7 @@ import {
 import { listUsersForPicker } from "../../api/users";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
+import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import WebhookTargetModal from "./WebhookTargetModal.vue";
 import type { WebhookTargetDraft, WebhookTargetFormResult } from "./WebhookTargetModal.vue";
@@ -161,7 +162,6 @@ watch(
       url: target.url,
       secret: "",
       hasSecret: Boolean(target.has_secret),
-      saved: true,
       language: target.language,
       template: target.template ?? "",
       ipChange: target.ip_change !== false,
@@ -185,41 +185,59 @@ function openEditTarget(index: number): void {
   showTargetModal.value = true;
 }
 
-/** 弹窗确认：写回目标草稿（未落库目标保存后才有 saved 标记，方可测试） */
-function handleTargetConfirm(result: WebhookTargetFormResult): void {
-  showTargetModal.value = false;
+// 落库进行中标记：确认/删除即时提交期间禁用相关操作，避免并发覆盖
+const persisting = ref(false);
+
+/** 弹窗确认：立即落库（新增/编辑即时生效），成功后关闭弹窗 */
+async function handleTargetConfirm(result: WebhookTargetFormResult): Promise<void> {
   const index = editingTargetIndex.value;
+  let next: WebhookTargetDraft[];
   if (index < 0) {
-    webhookTargets.value.push({
-      id: crypto.randomUUID(),
+    next = [
+      ...webhookTargets.value,
+      { id: crypto.randomUUID(), ...result, hasSecret: result.secret !== "" }
+    ];
+  } else {
+    const draft = webhookTargets.value[index];
+    if (!draft) {
+      return;
+    }
+    next = webhookTargets.value.slice();
+    next[index] = {
+      ...draft,
       ...result,
-      hasSecret: result.secret !== "",
-      saved: false
-    });
-    return;
+      // 密钥留空表示保留已存密钥（与 SMTP 密码同口径）
+      secret: result.secret !== "" ? result.secret : draft.secret,
+      hasSecret: draft.hasSecret || result.secret !== ""
+    };
   }
-  const draft = webhookTargets.value[index];
-  if (!draft) {
-    return;
+  if (await persistWebhookTargets(next, "save")) {
+    webhookTargets.value = next;
+    showTargetModal.value = false;
   }
-  webhookTargets.value[index] = {
-    ...draft,
-    name: result.name,
-    channel: result.channel,
-    url: result.url,
-    // 密钥留空表示保留已存密钥（与 SMTP 密码同口径）
-    secret: result.secret !== "" ? result.secret : draft.secret,
-    hasSecret: draft.hasSecret || result.secret !== "",
-    language: result.language,
-    template: result.template,
-    ipChange: result.ipChange,
-    agentAlert: result.agentAlert,
-    snmpEvent: result.snmpEvent
-  };
 }
 
-function removeWebhookTarget(index: number): void {
-  webhookTargets.value.splice(index, 1);
+// 删除前二次确认：确认后立即落库，不再等待独立保存
+const deleteTargetIndex = ref<number | null>(null);
+
+function requestRemoveTarget(index: number): void {
+  if (persisting.value) {
+    return;
+  }
+  deleteTargetIndex.value = index;
+}
+
+async function confirmRemoveTarget(): Promise<void> {
+  const index = deleteTargetIndex.value;
+  deleteTargetIndex.value = null;
+  if (index === null) {
+    return;
+  }
+  const next = webhookTargets.value.slice();
+  next.splice(index, 1);
+  if (await persistWebhookTargets(next, "delete")) {
+    webhookTargets.value = next;
+  }
 }
 
 /** 接收内容列展示文本（未勾选任何类型显示占位符） */
@@ -237,16 +255,18 @@ function scopeText(target: WebhookTargetDraft): string {
   return parts.join(", ");
 }
 
-const savingWebhook = ref(false);
-
-async function saveWebhookConfig(): Promise<void> {
-  if (savingWebhook.value) {
-    return;
+/** 全量落库目标列表；失败保留原状并提示，返回是否成功 */
+async function persistWebhookTargets(
+  targets: WebhookTargetDraft[],
+  action: "save" | "delete"
+): Promise<boolean> {
+  if (persisting.value) {
+    return false;
   }
-  savingWebhook.value = true;
+  persisting.value = true;
   try {
     const payload: UpdateWebhookConfigRequest = {
-      targets: webhookTargets.value.map((target) => ({
+      targets: targets.map((target) => ({
         id: target.id,
         name: target.name,
         channel: target.channel,
@@ -262,20 +282,24 @@ async function saveWebhookConfig(): Promise<void> {
     };
     const result = await updateWebhookConfig(payload);
     if (result.success) {
-      showToast(t("webhook.save_success"), "success");
+      showToast(t(action === "save" ? "webhook.save_success" : "webhook.delete_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["webhook-config"] });
-    } else {
-      showToast(`${t("webhook.save_failed")}: ${result.message}`, "error");
+      return true;
     }
+    showToast(
+      `${t(action === "save" ? "webhook.save_failed" : "webhook.delete_failed")}: ${result.message}`,
+      "error"
+    );
+    return false;
   } finally {
-    savingWebhook.value = false;
+    persisting.value = false;
   }
 }
 
 const testingTargetId = ref("");
 
 async function testWebhookTarget(target: WebhookTargetDraft): Promise<void> {
-  if (testingTargetId.value !== "" || !target.saved) {
+  if (testingTargetId.value !== "" || persisting.value) {
     return;
   }
   testingTargetId.value = target.id;
@@ -526,15 +550,17 @@ async function saveRecipients(): Promise<void> {
       <div class="form-hint">{{ t("notification.recipients_hint") }}</div>
       </SystemSectionCard>
 
-      <!-- Webhook 通知设置（多目标：表格仅展示，新增/编辑走弹窗） -->
+      <!-- Webhook 通知设置（多目标：新增/编辑走弹窗，确认与删除即时落库） -->
       <SystemSectionCard icon="link" :title="t('webhook.settings')">
         <template #actions>
           <div v-if="!readonly" class="card-header-actions">
-            <button type="button" class="btn btn-secondary btn-sm" @click="openAddTarget">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="persisting"
+              @click="openAddTarget"
+            >
               {{ t("webhook.add_target") }}
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="savingWebhook" @click="saveWebhookConfig">
-              {{ t("common.save") }}
             </button>
           </div>
         </template>
@@ -570,7 +596,7 @@ async function saveRecipients(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="readonly"
+                :disabled="readonly || persisting"
                 @click="openEditTarget(index)"
               >
                 {{ t("common.edit") }}
@@ -578,8 +604,7 @@ async function saveRecipients(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="readonly || !target.saved || testingTargetId !== ''"
-                :title="target.saved ? '' : t('webhook.target_unsaved')"
+                :disabled="readonly || persisting || testingTargetId !== ''"
                 @click="testWebhookTarget(target)"
               >
                 {{ t("webhook.test") }}
@@ -587,8 +612,8 @@ async function saveRecipients(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-danger btn-sm"
-                :disabled="readonly"
-                @click="removeWebhookTarget(index)"
+                :disabled="readonly || persisting"
+                @click="requestRemoveTarget(index)"
               >
                 {{ t("common.delete") }}
               </button>
@@ -600,12 +625,23 @@ async function saveRecipients(): Promise<void> {
       </SystemSectionCard>
     </div>
 
-    <!-- Webhook 目标新增/编辑弹窗（确认仅写回草稿，统一落库由"保存"承担） -->
+    <!-- Webhook 目标新增/编辑弹窗（确认即落库，成功后由父组件关闭） -->
     <WebhookTargetModal
       v-if="showTargetModal"
       :target="editingTargetIndex >= 0 ? webhookTargets[editingTargetIndex] ?? null : null"
+      :saving="persisting"
       @confirm="handleTargetConfirm"
       @close="showTargetModal = false"
+    />
+
+    <!-- 删除目标二次确认 -->
+    <ConfirmModal
+      v-if="deleteTargetIndex !== null"
+      :message="t('webhook.confirm_delete')"
+      :title="t('common.confirm')"
+      danger
+      @confirm="confirmRemoveTarget"
+      @cancel="deleteTargetIndex = null"
     />
   </div>
 </template>

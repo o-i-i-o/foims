@@ -1099,9 +1099,11 @@
     "dingtalk_secret_input": "Sign secret from bot security settings (starts with SEC)",
     "scope_label": "Received Content",
     "test": "Test",
-    "target_unsaved": "Save the new target before testing",
+    "confirm_delete": "Delete this webhook target? The change takes effect immediately.",
     "save_success": "Webhook configuration saved successfully",
     "save_failed": "Failed to save webhook configuration",
+    "delete_success": "Webhook target deleted successfully",
+    "delete_failed": "Failed to delete webhook target",
     "test_success": "Webhook test message sent successfully",
     "test_failed": "Failed to send webhook test message"
   },

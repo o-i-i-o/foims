@@ -4,7 +4,7 @@
  * 原生表单校验）+ 通用渠道自定义推送模板（仅 generic 渠道展示）+
  * 钉钉加签密钥（仅钉钉渠道展示，留空保留已存密钥）+
  * 通知语言（推送文案按目标设置的语言取值）+ 接收内容订阅范围。
- * 确认仅回写页面草稿，统一落库由通知页"保存"承担。
+ * 确认由父组件立即落库，成功后关闭弹窗；落库期间禁用确认按钮。
  */
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";
@@ -21,8 +21,6 @@ export interface WebhookTargetDraft {
   secret: string;
   /** 是否已有落库密钥（决定密钥输入框 placeholder 口径） */
   hasSecret: boolean;
-  /** 是否已随配置落库（未保存目标不可测试） */
-  saved: boolean;
   /** 通知语言（推送文案按目标设置的语言取值） */
   language: NotifyLang;
   /** 通用渠道自定义推送 JSON 模板（{{title}}/{{message}} 占位符；空 = 默认格式） */
@@ -32,7 +30,7 @@ export interface WebhookTargetDraft {
   snmpEvent: boolean;
 }
 
-/** 弹窗确认回传：表单可编辑字段（id/saved 由列表侧维护） */
+/** 弹窗确认回传：表单可编辑字段（id 由列表侧维护） */
 export interface WebhookTargetFormResult {
   name: string;
   channel: WebhookChannel;
@@ -45,9 +43,10 @@ export interface WebhookTargetFormResult {
   snmpEvent: boolean;
 }
 
-const props = withDefaults(defineProps<{ target?: WebhookTargetDraft | null }>(), {
-  target: null
-});
+const props = withDefaults(
+  defineProps<{ target?: WebhookTargetDraft | null; saving?: boolean }>(),
+  { target: null, saving: false }
+);
 
 const emit = defineEmits<{ close: []; confirm: [result: WebhookTargetFormResult] }>();
 
@@ -194,7 +193,7 @@ function handleConfirm(): void {
       <button type="button" class="btn-secondary" @click="emit('close')">
         {{ t("common.cancel") }}
       </button>
-      <button type="button" class="btn-primary" @click="handleConfirm">
+      <button type="button" class="btn-primary" :disabled="props.saving" @click="handleConfirm">
         {{ t("common.confirm") }}
       </button>
     </template>

@@ -1099,9 +1099,11 @@
     "dingtalk_secret_input": "机器人安全设置的加签密钥（SEC 开头）",
     "scope_label": "接收内容",
     "test": "测试",
-    "target_unsaved": "新增目标需先保存再测试",
+    "confirm_delete": "确认删除该 Webhook 推送目标？删除后立即生效。",
     "save_success": "Webhook配置保存成功",
     "save_failed": "Webhook配置保存失败",
+    "delete_success": "Webhook目标删除成功",
+    "delete_failed": "Webhook目标删除失败",
     "test_success": "Webhook测试消息发送成功",
     "test_failed": "Webhook测试消息发送失败"
   },
