@@ -283,16 +283,23 @@ async function regenerateToken(): Promise<void> {
         <input id="agent-report-url-override" v-model="agentReportOverride" type="text" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
       </div>
     </div>
-    <!-- 注册令牌：字段撑满、重新生成动作右置（field-action-row 通用模式） -->
-    <div class="field-action-row">
-      <dl class="config-field">
-        <dt>{{ t("system.agent_enrollment_token") }}</dt>
-        <!-- 加载失败显式提示（渲染为字段文案，避免查询重试风暴） -->
-        <dd class="field-value">{{ tokenQuery.isError.value ? t("system.agent_token_load_failed") : enrollmentToken || t("system.agent_token_missing") }}</dd>
-      </dl>
-      <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
-        {{ t("system.agent_token_regenerate") }}
-      </button>
+    <!-- 注册令牌：系统页通用双栏布局，字段与重新生成动作各占一栏 -->
+    <div class="form-row form-row-2col">
+      <div class="form-group">
+        <label for="agent-enrollment-token">{{ t("system.agent_enrollment_token") }}</label>
+        <!-- 加载失败显式提示（渲染为只读字段，避免查询重试风暴） -->
+        <input
+          id="agent-enrollment-token"
+          type="text"
+          readonly
+          :value="tokenQuery.isError.value ? t('system.agent_token_load_failed') : enrollmentToken || t('system.agent_token_missing')"
+        >
+      </div>
+      <div class="form-group">
+        <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
+          {{ t("system.agent_token_regenerate") }}
+        </button>
+      </div>
     </div>
     <div class="form-row">
       <div class="form-group">

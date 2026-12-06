@@ -208,12 +208,14 @@ function openCreate(): void {
   <div class="tab-content system-list-tab" :class="{ active: props.active }">
     <SystemSectionCard icon="clock" :title="t('system.scheduled_tasks')">
       <template #actions>
-        <button type="button" class="btn btn-secondary btn-sm" @click="showBuiltinModal = true">
-          {{ t("scheduled_tasks.builtin") }}
-        </button>
-        <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
-          {{ t("scheduled_tasks.create") }}
-        </button>
+        <div class="card-header-actions">
+          <button type="button" class="btn btn-secondary btn-sm" @click="showBuiltinModal = true">
+            {{ t("scheduled_tasks.builtin") }}
+          </button>
+          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
+            {{ t("scheduled_tasks.create") }}
+          </button>
+        </div>
       </template>
       <div class="table-container">
       <!-- id 对应 tables.css 的 #scheduled-tasks-table fixed 列宽（迁移时丢失，补回） -->

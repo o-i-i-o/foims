@@ -807,3 +807,11 @@ v0.107.3
 v0.107.4
 2026120615364001
 Agent 配置下拉框样式统一（仅前端，界面调整 z 段 +1）：数据管理-Agent 配置的操作系统与包格式两个下拉框移除 .form-control 工具类，改由系统配置面板的 .system-config-section .form-group select 规则接管，与安全/日志等系统子页下拉框一致（不再受 140px 最大宽度限制，占满所在表单列并沿用同一聚焦、禁用与自定义箭头样式）；数据绑定与切换逻辑不变。验证：npm run build、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.5
+2026120615472001
+Agent 配置注册令牌行改为系统页通用双栏（仅前端，界面调整 z 段 +1）：①注册令牌由 field-action-row + dl.config-field 专用行改为 form-row form-row-2col 双栏，第一栏为「注册令牌 + 只读输入框」，第二栏为「重新生成令牌」按钮（只读角色隐藏按钮），窄屏由既有 576px 媒体查询回落单列；②删除随之无引用的 .field-action-row、.config-field/.field-value 样式及其移动端规则；数据绑定、重新生成确认弹窗与接口调用不变。验证：npm run typecheck、npm run build、biome check（system.css）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.6
+2026120615531001
+定时任务头部按钮间距修复（仅前端，界面调整 z 段 +1）：内置任务与新增任务按钮此前作为卡片头部的两个直接子项，被 .config-card-header 的 space-between 分散到标题两侧；改用 .card-header-actions 包裹后两按钮作为一组紧贴排列在标题右侧，与系统其他卡片头部一致。验证：npm run build、biome check frontend、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
