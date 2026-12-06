@@ -899,3 +899,7 @@ v0.115.0
 v0.115.1
 20261207001323
 设备 SNMP 硬件清单表格列宽调整（z 段，仅前端）：实体表 `EntityModal.vue` 增加 `entity-table` 类，device-modals.css 对 `.lldp-table.entity-table` 启用固定布局并按 11 列百分比分配列宽（索引 6%、类别 9%、名称 9%、描述 12%、型号 14%、序列号 11%、制造商 8%、硬件版本 10%、固件版本 8%、软件版本 8%、FRU 5%，合计 100%），名称/描述列收窄、型号/硬件版本列加宽，传感器页签表格不受影响。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段不联动 frontend/package.json 与 Cargo.toml。
+
+v0.115.2
+20261207003319
+机柜模态框机位表格列宽调整（z 段，仅前端）：dynamic-lists.css 为机位列表的名称/起始U/结束U列补充 flex 比例（名称 1.6、起始U 0.7、结束U 0.7，描述列保持 1），名称列由 25% 增至 40%，起始U与结束U由 25% 收窄至 17.5%，列标题行与输入行共用同一组比例保证逐列对齐；配线架列表（dyn-columns-header）不受影响。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段不联动 frontend/package.json 与 Cargo.toml。

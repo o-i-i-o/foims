@@ -159,6 +159,20 @@
     width: auto;
   }
 
+  /* 机位表格列宽：名称列加宽，起始U/结束U收窄（描述列与操作列保持原占比，
+     列标题与输入行使用同一组 flex 比例以保证逐列对齐） */
+  .cabinet-columns-header > span:nth-child(1),
+  .cabinet-position-item .form-row > .form-group:nth-child(1) {
+    flex: 1.5;
+  }
+
+  .cabinet-columns-header > span:nth-child(2),
+  .cabinet-columns-header > span:nth-child(3),
+  .cabinet-position-item .form-row > .form-group:nth-child(2),
+  .cabinet-position-item .form-row > .form-group:nth-child(3) {
+    flex: 0.5;
+  }
+
   /* 窄屏：动态配置行纵向堆叠（原 responsive.css 组件级规则迁回） */
   @media (width <= 768px) {
     .network-config-item .form-row {
