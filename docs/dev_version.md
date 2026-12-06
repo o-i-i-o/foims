@@ -823,3 +823,7 @@ v0.107.7
 v0.107.8
 2026120617042001
 设备编辑弹窗 SNMP 操作合并（仅前端，界面调整 z 段 +1）：移除页脚「从SNMP获取信息」按钮，其拉取品牌/型号/主机名的行为并入「测试SNMP」——测试失败直接提示并终止；测试成功后编辑态（已有 device_id）继续调用 /devices/{id}/snmp-info 回填三项并提示获取结果，新增设备尚未落库仅执行连接测试。同步删除不再引用的 get_snmp_info、save_before_snmp 中英文案键与 fetchingSnmp 状态，fetching_snmp 键保留供统一端口弹窗复用。验证：npm run typecheck、npm run build、biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；i18n zh/en 各 3018 键对齐；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.9
+2026120617310301
+SNMP profile 前缀包含关系日志降级（仅后端，日志调整 z 段 +1）：注册表校验中的 sysobjectid 前缀包含关系（如 unifi 与 airos-af60 这类正常层级匹配）由 tracing::info! 降为 tracing::debug!，避免导入的 LibreNMS 层级数据在每次加载时刷出大量常态日志；完全重复的告警日志与其他校验逻辑不变。验证：cargo fmt、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、Cargo 版本与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml

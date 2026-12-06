@@ -275,7 +275,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
         }
         // sysobjectid 前缀：完全重复 = 告警（一次性导入的 LibreNMS 数据存在
         // 30 组重复，属上游常态；裁决由 identify 的注册表顺序兜底，行为确定）；
-        // 包含关系 = 信息（层级匹配常态）
+        // 包含关系 = 调试（层级匹配常态）
         let mut prefixes: Vec<(Vec<u32>, &str)> = Vec::new();
         for profile in profiles.iter() {
             let Some(matcher) = &profile.matcher else {
@@ -292,7 +292,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
                     let contained = prefix.starts_with(other.as_slice())
                         || other.starts_with(prefix.as_slice());
                     if contained {
-                        tracing::info!(
+                        tracing::debug!(
                             "SNMP profile 前缀层级: {} 与 {other_owner} 存在包含关系（正常层级匹配）",
                             profile.id
                         );
