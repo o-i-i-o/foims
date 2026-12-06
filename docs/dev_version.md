@@ -819,3 +819,7 @@ v0.107.6
 v0.107.7
 2026120616001001
 机柜可视化柜体圆角修复（仅前端，界面调整 z 段 +1）：.cabinet-element rect 的 rx/ry 由无单位数值 4 改为 10px——CSS 长度必须带单位，原声明被浏览器判为非法丢弃，柜体一直呈直角；现按整柜宽度 150 取 10px 圆角，与全局拓扑房间/机柜分组圆角量级一致。填充、描边、U 位刻度与机位渲染不变。验证：npm run build、biome check（visualization.css）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.8
+2026120617042001
+设备编辑弹窗 SNMP 操作合并（仅前端，界面调整 z 段 +1）：移除页脚「从SNMP获取信息」按钮，其拉取品牌/型号/主机名的行为并入「测试SNMP」——测试失败直接提示并终止；测试成功后编辑态（已有 device_id）继续调用 /devices/{id}/snmp-info 回填三项并提示获取结果，新增设备尚未落库仅执行连接测试。同步删除不再引用的 get_snmp_info、save_before_snmp 中英文案键与 fetchingSnmp 状态，fetching_snmp 键保留供统一端口弹窗复用。验证：npm run typecheck、npm run build、biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；i18n zh/en 各 3018 键对齐；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动

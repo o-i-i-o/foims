@@ -7,7 +7,7 @@
  * - 网卡配置：NetworkCardEditor 三级嵌套（网卡 → 网口 → IP）；
  * - SNMP 双版本：v2c 团体名 / v3 用户名+认证+加密，凭据密文不出 API，
  *   编辑回显按后端 snmp_configured 计算标记以掩码占位；
- * - 底部：测试 SNMP / 从 SNMP 获取信息 / 保存。
+ * - 底部：测试 SNMP（编辑态成功后自动拉取设备信息）/ 保存。
  * 编辑回显：先取房间详情对齐组织/房型筛选，再五路并行加载下拉与房间网段。
  */
 import { onMounted, reactive, ref } from "vue";
@@ -493,6 +493,38 @@ function firstCardIpAddress(): string | null {
 
 const testingSnmp = ref(false);
 
+/** GET /devices/{id}/snmp-info 载荷 */
+interface SnmpInfo {
+  brand: string | null;
+  model: string | null;
+  hostname: string | null;
+}
+
+/** 拉取 SNMP 设备信息并回填品牌/型号/主机名（测试成功后自动执行） */
+async function loadSnmpInfo(deviceId: string): Promise<void> {
+  const result = await apiGet<SnmpInfo>(`/api/resources/devices/${deviceId}/snmp-info`);
+  if (result.success && result.data) {
+    const info = result.data;
+    if (info.brand) {
+      form.brand = info.brand;
+    }
+    if (info.model) {
+      form.model = info.model;
+    }
+    // 主机名只读，仅由 SNMP 拉取填充
+    if (info.hostname) {
+      form.hostname = info.hostname;
+    }
+    showToast(t("device.snmp_info_success"), "success");
+  } else {
+    showToast(`${t("device.snmp_info_failed")}: ${result.message}`, "error");
+  }
+}
+
+/**
+ * 测试 SNMP 连接；测试通过后编辑态继续从 SNMP 拉取设备信息回填。
+ * 新增设备尚未落库，snmp-info 依赖已存配置，仅测试不拉取。
+ */
 async function testSnmpConnection(): Promise<void> {
   const ip = firstCardIpAddress();
   if (!ip) {
@@ -533,10 +565,13 @@ async function testSnmpConnection(): Promise<void> {
       }
     }
     const result = await apiPost("/api/resources/devices/test-snmp", data);
-    if (result.success) {
-      showToast(t("device.snmp_test_success"), "success");
-    } else {
+    if (!result.success) {
       showToast(`${t("device.snmp_test_failed")}: ${result.message}`, "error");
+      return;
+    }
+    showToast(t("device.snmp_test_success"), "success");
+    if (props.device?.id) {
+      await loadSnmpInfo(props.device.id);
     }
   } finally {
     testingSnmp.value = false;
@@ -569,49 +604,6 @@ async function testIpmiConnection(): Promise<void> {
     }
   } finally {
     testingIpmi.value = false;
-  }
-}
-
-const fetchingSnmp = ref(false);
-
-/** GET /devices/{id}/snmp-info 载荷 */
-interface SnmpInfo {
-  brand: string | null;
-  model: string | null;
-  hostname: string | null;
-}
-
-async function getDeviceInfoFromSnmp(): Promise<void> {
-  if (!props.device?.id) {
-    // 未保存设备：有 IP 时提示先保存，无 IP 时提示先填 IP
-    if (!firstCardIpAddress()) {
-      showToast(t("device.ip_required"), "warning");
-      return;
-    }
-    showToast(t("device.save_before_snmp"), "warning");
-    return;
-  }
-  fetchingSnmp.value = true;
-  try {
-    const result = await apiGet<SnmpInfo>(`/api/resources/devices/${props.device.id}/snmp-info`);
-    if (result.success && result.data) {
-      const info = result.data;
-      if (info.brand) {
-        form.brand = info.brand;
-      }
-      if (info.model) {
-        form.model = info.model;
-      }
-      // 主机名只读，仅由 SNMP 拉取填充
-      if (info.hostname) {
-        form.hostname = info.hostname;
-      }
-      showToast(t("device.snmp_info_success"), "success");
-    } else {
-      showToast(`${t("device.snmp_info_failed")}: ${result.message}`, "error");
-    }
-  } finally {
-    fetchingSnmp.value = false;
   }
 }
 
@@ -1029,9 +1021,6 @@ onMounted(async () => {
       </button>
       <button type="button" class="btn-secondary" :disabled="testingIpmi" @click="testIpmiConnection">
         {{ testingIpmi ? t("common.testing") : t("device.test_ipmi") }}
-      </button>
-      <button type="button" class="btn-primary" :disabled="fetchingSnmp" @click="getDeviceInfoFromSnmp">
-        {{ fetchingSnmp ? t("device.fetching_snmp") : t("device.get_snmp_info") }}
       </button>
       <button type="button" class="btn-primary" :disabled="saving" @click="submit">
         {{ saving ? t("common.saving") : t("common.save") }}
