@@ -239,10 +239,10 @@ async function regenerateToken(): Promise<void> {
 <template>
   <SystemSectionCard icon="agents" :title="t('system.agent_config_card')">
     <template #actions>
-      <div v-if="!readonly" class="config-switch">
-        <label for="agent-service-enabled">
-          <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :aria-label="t('agent_service.enabled')">
+      <div v-if="!readonly" class="card-header-actions">
+        <label class="form-switch" for="agent-service-enabled">
           <span>{{ t("agent_service.enabled") }}</span>
+          <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :aria-label="t('agent_service.enabled')">
         </label>
         <button type="button" class="btn btn-primary btn-sm" :disabled="savingAgent" @click="saveAgentConfig">
           {{ t("common.save") }}

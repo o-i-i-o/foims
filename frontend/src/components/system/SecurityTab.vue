@@ -47,7 +47,7 @@ const configQuery = useQuery({
   enabled: computed(() => props.active)
 });
 
-const rateEnabled = ref("true");
+const rateEnabled = ref(true);
 const rateIpLimit = ref("100");
 const rateUserLimit = ref("200");
 const rateLoginLimit = ref("5");
@@ -63,7 +63,7 @@ watch(
       return;
     }
     // enabled 缺省视为开启（与后端 serde 默认值一致）
-    rateEnabled.value = String(rateLimit.enabled !== false);
+    rateEnabled.value = rateLimit.enabled !== false;
     rateIpLimit.value = String(rateLimit.ip_limit || 100);
     rateUserLimit.value = String(rateLimit.user_limit || 200);
     rateLoginLimit.value = String(rateLimit.login_limit || 5);
@@ -83,7 +83,7 @@ async function saveRateLimitConfig(): Promise<void> {
   try {
     const payload: { rate_limit: RateLimitSection } = {
       rate_limit: {
-        enabled: rateEnabled.value === "true",
+        enabled: rateEnabled.value,
         ip_limit: Number.parseInt(rateIpLimit.value, 10) || 100,
         user_limit: Number.parseInt(rateUserLimit.value, 10) || 200,
         login_limit: Number.parseInt(rateLoginLimit.value, 10) || 5,
@@ -110,21 +110,16 @@ async function saveRateLimitConfig(): Promise<void> {
       <!-- 限流设置 -->
       <SystemSectionCard icon="zap" :title="t('config.rate_limit_settings')">
         <template #actions>
-          <div v-if="!readonly" class="card-header-actions">
-            <button type="button" class="btn btn-primary btn-sm" :disabled="savingRateLimit" @click="saveRateLimitConfig">
+          <div class="card-header-actions">
+            <label class="form-switch" for="rate-limit-enabled">
+              <span>{{ t("config.rate_limit_enabled") }}</span>
+              <input id="rate-limit-enabled" v-model="rateEnabled" type="checkbox" :disabled="readonly" :aria-label="t('config.rate_limit_enabled')">
+            </label>
+            <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRateLimit" @click="saveRateLimitConfig">
               {{ t("common.save") }}
             </button>
           </div>
         </template>
-        <div class="form-row">
-          <div class="form-group">
-            <label for="rate-limit-enabled">{{ t("config.rate_limit_enabled") }}</label>
-            <select id="rate-limit-enabled" v-model="rateEnabled" :disabled="readonly" :aria-label="t('config.rate_limit_enabled')">
-              <option value="true">{{ t("common.yes") }}</option>
-              <option value="false">{{ t("common.no") }}</option>
-            </select>
-          </div>
-        </div>
 
         <!-- 连接：普通 API 请求的 IP / 用户维度限额与统计窗口 -->
         <div class="section-title-row">

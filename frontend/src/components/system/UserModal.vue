@@ -38,7 +38,7 @@ const phone = ref("");
 const password = ref("");
 const passwordConfirm = ref("");
 const role = ref("user");
-const enabled = ref("true");
+const enabled = ref(true);
 const passwordExpiryDays = ref("0");
 
 // 编辑时记录的 2FA 启用状态：进入第二页时决定展示管理页还是设置页
@@ -71,7 +71,7 @@ watch(
     email.value = user.email || "";
     phone.value = user.phone || "";
     role.value = user.role || "user";
-    enabled.value = String(Boolean(user.enabled));
+    enabled.value = Boolean(user.enabled);
     passwordExpiryDays.value = String(user.password_expiry_days ?? 0);
     password.value = "";
     passwordConfirm.value = "";
@@ -222,7 +222,7 @@ async function handleSave(): Promise<void> {
     // 空串提交表示清空手机号，后端规范化为 NULL
     phone: phone.value.trim(),
     role: role.value,
-    enabled: enabled.value === "true",
+    enabled: enabled.value,
     password_expiry_days: Number.parseInt(passwordExpiryDays.value, 10) || 0
   };
   if (password.value) {
@@ -276,11 +276,10 @@ async function handleSave(): Promise<void> {
             >
           </div>
           <div class="form-group">
-            <label for="user-status">{{ t("user.status") }}<span class="required">*</span></label>
-            <select id="user-status" v-model="enabled" name="enabled" required>
-              <option value="true">{{ t("user.status_enabled") }}</option>
-              <option value="false">{{ t("user.status_disabled") }}</option>
-            </select>
+            <label class="form-switch" for="user-status">
+              <span>{{ t("user.status") }}</span>
+              <input id="user-status" v-model="enabled" type="checkbox">
+            </label>
           </div>
         </div>
         <div class="form-row">

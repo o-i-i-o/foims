@@ -302,10 +302,10 @@ async function testSsoConnection(): Promise<void> {
       <!-- LDAP 配置 -->
       <SystemSectionCard icon="users" :title="t('ldap.title')">
         <template #actions>
-          <div v-if="!readonly" class="config-switch">
-            <label for="ldap-enabled">
-              <input id="ldap-enabled" v-model="ldapEnabled" type="checkbox" :aria-label="t('ldap.enabled')">
+          <div v-if="!readonly" class="card-header-actions">
+            <label class="form-switch" for="ldap-enabled">
               <span>{{ t("ldap.enabled") }}</span>
+              <input id="ldap-enabled" v-model="ldapEnabled" type="checkbox" :aria-label="t('ldap.enabled')">
             </label>
             <button type="button" class="btn btn-secondary btn-sm" :disabled="testingLdap" @click="testLdapConnection">
               {{ t("ldap.test_connection") }}
@@ -356,10 +356,10 @@ async function testSsoConnection(): Promise<void> {
       <!-- SSO（OIDC）配置 -->
       <SystemSectionCard icon="unlock" :title="t('sso.title')">
         <template #actions>
-          <div v-if="!readonly" class="config-switch">
-            <label for="sso-enabled">
-              <input id="sso-enabled" v-model="ssoEnabled" type="checkbox" :aria-label="t('sso.enabled')">
+          <div v-if="!readonly" class="card-header-actions">
+            <label class="form-switch" for="sso-enabled">
               <span>{{ t("sso.enabled") }}</span>
+              <input id="sso-enabled" v-model="ssoEnabled" type="checkbox" :aria-label="t('sso.enabled')">
             </label>
             <button type="button" class="btn btn-secondary btn-sm" :disabled="testingSso" @click="testSsoConnection">
               {{ t("sso.test_connection") }}

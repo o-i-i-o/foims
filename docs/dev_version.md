@@ -764,3 +764,7 @@ v0.104.1
 v0.105.0
 2026120613232901
 前端速率限制卡片按维度细分（仅前端，功能优化 y 段 +1）：安全页签速率限制卡片在总开关下拆为「连接 / 登录 / 邮件」三个二级分组（section-title-row），连接组含 IP 限制、用户限制与时间窗口，登录组含登录限制（与连接共用时间窗口），邮件组含邮件发送限制与邮件限制窗口；表单绑定、保存载荷与后端 rate_limit 字段完全不变，仅调整展示分组；i18n zh/en 各新增 3 个分组标题键并保持键数对齐（3015）。验证：npm run typecheck、npm run build 通过；biome check frontend、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖。frontend/package.json 0.6.0→0.7.0、package-lock 根版本同步；Cargo.toml 不联动
+
+v0.106.0
+2026120613390301
+系统子页布尔控件统一为滑块开关（仅前端，功能优化 y 段 +1）：①将 LDAP/SSO、Agent 服务、SNMP Trap 卡片头部的勾选框改为既有 .form-switch 滑块开关，并统一以 card-header-actions 承载开关与按钮；②速率限制「启用」与登录锁定（Fail2ban）「启用」由 true/false 下拉框改为开关，且移入各自卡片头部的按钮区（只读角色显示禁用态开关）；③日志外发启用、用户状态由布尔下拉改为开关，用户状态下拉不再参与原生 required 校验；④通知收件人的三类邮件订阅、Webhook 订阅范围、密码策略四项复杂度、定时任务启用等复选框统一改为滑块开关，保留多选设备列表的复选框语义；⑤清理已无引用的 .config-switch 及其移动端规则、收件人表与 Webhook 范围的 checkbox 尺寸覆盖，表单绑定与保存载荷字段保持不变。验证：npm run typecheck、npm run build 通过；biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖。frontend/package.json 0.7.0→0.8.0、package-lock 根版本同步；Cargo.toml 不联动

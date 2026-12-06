@@ -487,31 +487,37 @@ async function saveRecipients(): Promise<void> {
               </select>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).ip_change"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_ip_change')}`"
-                @change="setScope(user.id, 'ip_change', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).ip_change"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_ip_change')}`"
+                  @change="setScope(user.id, 'ip_change', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).agent_alert"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_agent_alert')}`"
-                @change="setScope(user.id, 'agent_alert', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).agent_alert"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_agent_alert')}`"
+                  @change="setScope(user.id, 'agent_alert', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).snmp_event"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_snmp_event')}`"
-                @change="setScope(user.id, 'snmp_event', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).snmp_event"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_snmp_event')}`"
+                  @change="setScope(user.id, 'snmp_event', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
           </tr>
         </tbody>

@@ -93,27 +93,27 @@ async function save(): Promise<void> {
     </div>
     <div class="form-row">
       <div class="form-group">
-        <label class="checkbox-label">
-          <input v-model="requireUpper" type="checkbox" class="form-checkbox" :disabled="readonly">
+        <label class="form-switch">
           <span>{{ t("config.password_require_upper") }}</span>
+          <input v-model="requireUpper" type="checkbox" :disabled="readonly">
         </label>
       </div>
       <div class="form-group">
-        <label class="checkbox-label">
-          <input v-model="requireLower" type="checkbox" class="form-checkbox" :disabled="readonly">
+        <label class="form-switch">
           <span>{{ t("config.password_require_lower") }}</span>
+          <input v-model="requireLower" type="checkbox" :disabled="readonly">
         </label>
       </div>
       <div class="form-group">
-        <label class="checkbox-label">
-          <input v-model="requireDigit" type="checkbox" class="form-checkbox" :disabled="readonly">
+        <label class="form-switch">
           <span>{{ t("config.password_require_digit") }}</span>
+          <input v-model="requireDigit" type="checkbox" :disabled="readonly">
         </label>
       </div>
       <div class="form-group">
-        <label class="checkbox-label">
-          <input v-model="requireSpecial" type="checkbox" class="form-checkbox" :disabled="readonly">
+        <label class="form-switch">
           <span>{{ t("config.password_require_special") }}</span>
+          <input v-model="requireSpecial" type="checkbox" :disabled="readonly">
         </label>
       </div>
     </div>

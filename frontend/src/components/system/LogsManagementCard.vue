@@ -131,7 +131,7 @@ async function doClearLogs(): Promise<void> {
   }
 }
 
-const forwardingEnabled = ref("false");
+const forwardingEnabled = ref(false);
 const forwardingProtocol = ref("udp");
 const forwardingHost = ref("");
 const forwardingPort = ref("514");
@@ -155,7 +155,7 @@ watch(
       return;
     }
     // 未配置时后端返回默认值：关闭
-    forwardingEnabled.value = config.enabled ? "true" : "false";
+    forwardingEnabled.value = Boolean(config.enabled);
     forwardingProtocol.value = (config.protocol || "udp").toLowerCase();
     forwardingHost.value = config.host || "";
     forwardingPort.value = String(config.port || 514);
@@ -171,7 +171,7 @@ async function saveLogForwarding(): Promise<void> {
   savingForwarding.value = true;
   try {
     const payload: LogForwarding = {
-      enabled: forwardingEnabled.value === "true",
+      enabled: forwardingEnabled.value,
       protocol: forwardingProtocol.value || "udp",
       host: forwardingHost.value.trim(),
       port: Number.parseInt(forwardingPort.value, 10) || 514
@@ -259,11 +259,10 @@ async function testLogForwarding(): Promise<void> {
     </div>
     <div class="form-row form-row-2col">
       <div class="form-group">
-        <label for="log-forwarding-enabled">{{ t("logs.forwarding_enabled") }}</label>
-        <select id="log-forwarding-enabled" v-model="forwardingEnabled" :disabled="readonly" :aria-label="t('logs.forwarding_enabled')">
-          <option value="true">{{ t("common.yes") }}</option>
-          <option value="false">{{ t("common.no") }}</option>
-        </select>
+        <label class="form-switch" for="log-forwarding-enabled">
+          <span>{{ t("logs.forwarding_enabled") }}</span>
+          <input id="log-forwarding-enabled" v-model="forwardingEnabled" type="checkbox" :disabled="readonly" :aria-label="t('logs.forwarding_enabled')">
+        </label>
       </div>
       <div class="form-group">
         <label for="log-forwarding-protocol">{{ t("logs.forwarding_protocol") }}</label>

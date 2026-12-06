@@ -421,10 +421,10 @@ async function saveSnmpTrapConfig(): Promise<void> {
 <template>
   <SystemSectionCard icon="snmp" :title="t('snmp_trap.title')">
     <template #actions>
-      <div v-if="!readonly" class="config-switch">
-        <label>
-          <input v-model="trapEnabled" type="checkbox">
+      <div v-if="!readonly" class="card-header-actions">
+        <label class="form-switch" for="snmp-trap-enabled">
           <span>{{ t("snmp_trap.enabled") }}</span>
+          <input id="snmp-trap-enabled" v-model="trapEnabled" type="checkbox" :aria-label="t('snmp_trap.enabled')">
         </label>
         <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSnmpTrapConfig">
           {{ t("common.save") }}

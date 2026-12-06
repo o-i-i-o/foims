@@ -172,17 +172,17 @@ function handleConfirm(): void {
         <div class="form-group">
           <label>{{ t("webhook.scope_label") }}</label>
           <div class="webhook-scope">
-            <label class="webhook-scope-item">
+            <label class="form-switch webhook-scope-item">
+              <span>{{ t("notification.type_ip_change") }}</span>
               <input v-model="ipChange" type="checkbox">
-              {{ t("notification.type_ip_change") }}
             </label>
-            <label class="webhook-scope-item">
+            <label class="form-switch webhook-scope-item">
+              <span>{{ t("notification.type_agent_alert") }}</span>
               <input v-model="agentAlert" type="checkbox">
-              {{ t("notification.type_agent_alert") }}
             </label>
-            <label class="webhook-scope-item">
+            <label class="form-switch webhook-scope-item">
+              <span>{{ t("notification.type_snmp_event") }}</span>
               <input v-model="snmpEvent" type="checkbox">
-              {{ t("notification.type_snmp_event") }}
             </label>
           </div>
         </div>

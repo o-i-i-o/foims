@@ -542,32 +542,7 @@
     text-decoration: underline;
   }
 
-  /* 认证配置卡片头部的启用开关（LDAP / SSO） */
-  .config-switch {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-xs);
-    font-size: 0.85rem;
-    color: var(--color-text-secondary);
-    cursor: pointer;
-  }
-
-  .config-switch > label {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-xs);
-    white-space: nowrap;
-  }
-
-  .config-switch input[type="checkbox"] {
-    width: 16px;
-    height: 16px;
-    accent-color: var(--color-primary);
-    cursor: pointer;
-  }
-
-  /* 复选开关：Agent 上报地址模式使用滑块开关而非勾选框 */
+  /* 滑块开关：系统配置中的布尔项统一使用（复选开关） */
   .form-switch {
     display: inline-flex;
     align-items: center;
@@ -782,7 +757,7 @@
     overflow-wrap: anywhere;
   }
 
-  /* 接收内容 checkbox 组（Webhook 目标弹窗内订阅范围） */
+  /* 接收内容开关组（Webhook 目标弹窗内订阅范围） */
   .webhook-scope {
     display: flex;
     flex-wrap: wrap;
@@ -800,12 +775,7 @@
     white-space: nowrap;
   }
 
-  .webhook-scope-item input[type="checkbox"] {
-    width: 16px;
-    height: 16px;
-  }
-
-  /* 邮件收件人订阅表：每收件人独立勾选接收的通知类型 */
+  /* 邮件收件人订阅表：每收件人独立开关接收的通知类型 */
   .recipients-table {
     width: 100%;
     min-width: 640px;
@@ -842,16 +812,6 @@
 
   .recipients-table td:first-child {
     min-width: 12rem;
-  }
-
-  .recipients-table input[type="checkbox"] {
-    accent-color: var(--color-primary);
-  }
-
-  .recipients-table input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-    vertical-align: middle;
   }
 
   /* 收件人通知语言下拉：限制宽度避免撑宽表格列 */
@@ -1046,13 +1006,11 @@
       align-items: stretch;
     }
 
-    .card-header-actions,
-    .config-switch {
+    .card-header-actions {
       width: 100%;
     }
 
-    .card-header-actions > .btn,
-    .config-switch > .btn {
+    .card-header-actions > .btn {
       flex: 1 1 auto;
     }
 
