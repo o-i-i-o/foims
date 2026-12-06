@@ -815,3 +815,7 @@ Agent 配置注册令牌行改为系统页通用双栏（仅前端，界面调�
 v0.107.6
 2026120615531001
 定时任务头部按钮间距修复（仅前端，界面调整 z 段 +1）：内置任务与新增任务按钮此前作为卡片头部的两个直接子项，被 .config-card-header 的 space-between 分散到标题两侧；改用 .card-header-actions 包裹后两按钮作为一组紧贴排列在标题右侧，与系统其他卡片头部一致。验证：npm run build、biome check frontend、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.7
+2026120616001001
+机柜可视化柜体圆角修复（仅前端，界面调整 z 段 +1）：.cabinet-element rect 的 rx/ry 由无单位数值 4 改为 10px——CSS 长度必须带单位，原声明被浏览器判为非法丢弃，柜体一直呈直角；现按整柜宽度 150 取 10px 圆角，与全局拓扑房间/机柜分组圆角量级一致。填充、描边、U 位刻度与机位渲染不变。验证：npm run build、biome check（visualization.css）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
