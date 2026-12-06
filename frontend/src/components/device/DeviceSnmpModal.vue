@@ -11,7 +11,7 @@ import { ref } from "vue";
 import { useI18n } from "vue-i18n";
 import ModalShell from "../ModalShell.vue";
 import UnifiedDevicePortsModal from "./UnifiedDevicePortsModal.vue";
-import ArpModal from "./ArpModal.vue";
+import NeighborModal from "./NeighborModal.vue";
 import LldpModal from "./LldpModal.vue";
 import EntityModal from "./EntityModal.vue";
 import VlanLedgerModal from "./VlanLedgerModal.vue";
@@ -71,7 +71,7 @@ const activeTab = ref<TabId>("ports");
       :device-id="props.deviceId"
       :device-name="props.deviceName"
     />
-    <ArpModal v-else-if="activeTab === 'mac'" embedded :device-id="props.deviceId" />
+    <NeighborModal v-else-if="activeTab === 'mac'" embedded :device-id="props.deviceId" />
     <LldpModal v-else-if="activeTab === 'lldp'" embedded :device-id="props.deviceId" />
     <EntityModal v-else-if="activeTab === 'entity'" embedded :device-id="props.deviceId" />
     <VlanLedgerModal v-else-if="activeTab === 'vlan'" embedded :device-id="props.deviceId" />

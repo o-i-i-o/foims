@@ -9,6 +9,6 @@ export type DeviceLocateResult = { device_id: string, device_name: string | null
  */
 registered: boolean, 
 /**
- * 命中来源：arp（ARP/FDB 学到）/ static（网口 mac_address 直查）
+ * 命中来源：neighbor（IPv4 ARP / IPv6 NDP 学到）/ static（网口 mac_address 直查）
  */
 source: string, occurred_at: string | null, updated_at: string | null, };

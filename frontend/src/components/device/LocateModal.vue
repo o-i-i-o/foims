@@ -3,7 +3,7 @@
  * 终端定位弹窗：
  * - MAC / IP 单输入切换（二选一，均空时禁止查询）；
  * - GET /api/snmp/locate?mac=...|ip=... 返回命中行数组，展示设备/端口/VLAN/IP/MAC/登记/来源/时间；
- * - registered=false 标为「未知终端」徽标（warning），source 区分 arp 学习 / static 网口直查；
+ * - registered=false 标为「未知终端」徽标（warning），source 区分 neighbor 邻居表学习 / static 网口直查；
  * - 从 MAC 表「定位此终端」进入时预填 mac 并立即查询。
  */
 import { nextTick, onMounted, ref } from "vue";
@@ -63,7 +63,7 @@ function switchMode(next: Mode): void {
 }
 
 function sourceLabel(source: string): string {
-  return source === "static" ? t("device.locate.source_static") : t("device.locate.source_arp");
+  return source === "static" ? t("device.locate.source_static") : t("device.locate.source_neighbor");
 }
 
 onMounted(() => {

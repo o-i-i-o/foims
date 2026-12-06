@@ -152,7 +152,7 @@
 }
 
 /* ==================== MAC 表 / LLDP 邻居表（模态内明细表） ====================
-   自 tables.css 迁入：仅 ARP/LLDP/实体/POE/CDP/LAG/VLAN 台账等设备数据表模态使用。
+   自 tables.css 迁入：仅邻居表/LLDP/实体/POE/CDP/LAG/VLAN 台账等设备数据表模态使用。
    保持 @layer components（迁移前的层序语义不变），基础规则在前、列级变体在后
    （biome noDescendingSpecificity 约定） */
 

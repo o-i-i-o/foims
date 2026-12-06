@@ -178,7 +178,7 @@ pub async fn get_topology_nodes(pool: &PgPool) -> Result<Response, Visualization
                  r.id AS room_id, r.name AS room_name,
                  o.id AS org_id, o.name AS org_name,
                  c.id AS cabinet_id, c.name AS cabinet_name,
-                 (SELECT host(dm.ip_address) FROM snmp_arp_entries dm
+                 (SELECT host(dm.ip_address) FROM snmp_neighbor_entries dm
                    WHERE dm.device_id = d.id
                    ORDER BY dm.updated_at DESC, dm.id DESC LIMIT 1) AS ip_address
           FROM topology_nodes tn

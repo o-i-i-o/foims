@@ -182,7 +182,7 @@ function toggleGroup(network: string): void {
   expandedGroups.value = next;
 }
 
-// 终端定位：从某条 ARP 记录跳转定位弹窗，预填该 MAC 并自动查询
+// 终端定位：从某条邻居表记录跳转定位弹窗，预填该 MAC 并自动查询
 const locateModal = reactive({ open: false, mac: "" });
 function openLocate(mac: string): void {
   locateModal.mac = mac;

@@ -149,7 +149,8 @@ fn mac_match_forms(mac_norm: &str) -> Vec<String> {
 /// GET /api/snmp/locate?mac=...|ip=...：终端定位（mac 与 ip 至少给一个，
 /// 全缺或 ip 非合法 IP 字面量即 400）。
 ///
-/// ARP/FDB 学习条目（source='arp'）与网口静态 MAC 直查（source='static'）并集，
+/// 邻居表学习条目（IPv4 ARP / IPv6 NDP，source='neighbor'）与网口静态 MAC 直查
+/// （source='static'）并集，
 /// `registered` 标记该 IP 是否已在 interface_ips 登记为资产。
 pub async fn locate_device<P: DbProvider>(
     State(state): State<Arc<P>>,
@@ -202,10 +203,10 @@ pub async fn locate_device<P: DbProvider>(
                    SELECT 1 FROM interface_ips ii
                    WHERE ii.ip_address = a.ip_address
                ) AS registered,
-               'arp' AS source,
+               'neighbor' AS source,
                a.updated_at AS occurred_at,
                a.updated_at
-          FROM snmp_arp_entries a
+          FROM snmp_neighbor_entries a
           JOIN devices d ON d.id = a.device_id
          WHERE ($1::text[] IS NOT NULL AND a.mac_address = ANY($1))
             OR ($2::text IS NOT NULL AND a.ip_address = CAST($2 AS INET))

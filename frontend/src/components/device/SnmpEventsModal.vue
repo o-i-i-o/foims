@@ -109,9 +109,9 @@ function deviceName(id: string): string {
 const EVENT_TYPES = [
   "link_flip",
   "device_reboot",
-  "arp_added",
-  "arp_removed",
-  "arp_conflict",
+  "neighbor_added",
+  "neighbor_removed",
+  "neighbor_conflict",
   "unknown_device"
 ] as const;
 

@@ -1,6 +1,6 @@
-//! ARP/FDB 表纯采集（IPv4 arpEntries + IPv6 ipNetToPhysical 双表 + VLAN 映射）。
+//! 邻居表纯采集（IPv4 ARP arpEntries + IPv6 NDP ipNetToPhysical 双表 + VLAN 映射）。
 //!
-//! 采集返回结构化条目，snmp_arp_entries 落库 SQL 与 handler 留在资源域调用方。
+//! 采集返回结构化条目，snmp_neighbor_entries 落库 SQL 与 handler 留在资源域调用方。
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +8,7 @@ use async_snmp::{Client, oid};
 use tracing::debug;
 
 use foims_common::log_warn;
-use foims_models::ArpEntry;
+use foims_models::NeighborEntry;
 
 use crate::collect::walk::{WalkError, walk_index_value_map, walk_varbinds};
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
@@ -124,9 +124,12 @@ async fn walk_vlan_map(client: &Client) -> HashMap<String, Option<i32>> {
 /// 该表索引为 (ifIndex, addrType, addr)（RFC 4293）：addr 是变长
 /// OCTET STRING，SNMP 实例标识按「类型弧 + 长度弧 + 地址字节」编码，
 /// 故完整布局为 `[base_len]=ifIndex`、`[base_len+1]=addrType`、
-/// `[base_len+2]=addr_len`、`[base_len+3..]` 为地址字节
-///（实测 snmpwalk 输出形如 `.ifIndex.2.16.<16 字节>`，总弧长 29）。
-/// IPv4（addr_len=4）与 IPv6（addr_len=16）行均解析，其余返回 None。
+/// `[base_len+2]=addr_len`、`[base_len+3..]` 为地址字节。
+///
+/// 除标准 IPv4(4)/IPv6(16) 外，部分设备（实测华为 VRP）使用带 zone 的
+/// ipv4z(addr_len=8)/ipv6z(addr_len=20)：前 4/16 字节为地址，末尾 4 字节
+/// 为 zone（通常是 ifIndex）。zone 不入 IP 文本（PostgreSQL inet 不接受
+/// `%zone`），接口归属已由索引中的 ifIndex 单独保留。
 fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
     let base_len = 10;
     if oid_parts.len() < base_len + 3 {
@@ -142,14 +145,15 @@ fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
         .iter()
         .map(|&b| b as u8)
         .collect();
+    // 长度决定地址族：4/8 取前 4 字节为 IPv4，16/20 取前 16 字节为 IPv6
     let ip_addr = match addr_len {
-        4 => format!(
+        4 | 8 => format!(
             "{}.{}.{}.{}",
             addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]
         ),
-        16 => {
+        16 | 20 => {
             let mut octets = [0u8; 16];
-            octets.copy_from_slice(&addr_bytes);
+            octets.copy_from_slice(&addr_bytes[..16]);
             std::net::Ipv6Addr::from(octets).to_string()
         }
         _ => return None,
@@ -157,12 +161,14 @@ fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
     Some((if_index, ip_addr))
 }
 
-/// 采集 ARP/FDB 表：IPv4 arpEntries 与 IPv6 ipNetToPhysical 双表 walk 后
-/// 按 (ip, mac) 去重合并；接口名取 ifName，VLAN 由 Q-BRIDGE 表按 MAC 归属。
+/// 采集邻居表：IPv4 经 ARP（arpEntries）+ IPv6 经 NDP（ipNetToPhysical）
+/// 双表 walk 后按 (ip, mac) 去重合并；接口名取 ifName，VLAN 由 Q-BRIDGE 表按 MAC 归属。
 ///
 /// 任一 walk 迭代出错即整体失败（区别于 [`walk_if_name_map`] 等辅助表的
-/// 缺失降级），避免半张 ARP 表被当成完整快照参与差异比对。
-pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>, SnmpError> {
+/// 缺失降级），避免半张邻居表被当成完整快照参与差异比对。
+pub async fn get_neighbor_table_via_snmp(
+    params: &SnmpParams,
+) -> Result<Vec<NeighborEntry>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
     let if_name_map = walk_if_name_map(&client).await;
@@ -211,7 +217,7 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
                         .as_ref()
                         .and_then(|i| parse_vlan_from_interface(i))
                         .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
-                    entries.push(ArpEntry {
+                    entries.push(NeighborEntry {
                         ip_address: ip_addr,
                         mac_address: mac_addr,
                         interface,
@@ -247,7 +253,7 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
                     .as_ref()
                     .and_then(|i| parse_vlan_from_interface(i))
                     .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
-                entries.push(ArpEntry {
+                entries.push(NeighborEntry {
                     ip_address: ip_addr,
                     mac_address: mac_addr,
                     interface,
@@ -261,32 +267,32 @@ pub async fn get_arp_table_via_snmp(params: &SnmpParams) -> Result<Vec<ArpEntry>
     Ok(entries)
 }
 
-/// 比对上一轮与本轮 ARP/FDB 条目，产出新增/移除/冲突/未知设备观测事件（纯函数）。
+/// 比对上一轮与本轮邻居条目，产出新增/移除/冲突/未知设备观测事件（纯函数）。
 ///
-/// - `old`：设备现有 snmp_arp_entries 行（`(ip_host, mac)` 列表）；
+/// - `old`：设备现有 snmp_neighbor_entries 行（`(ip_host, mac)` 列表）；
 /// - `new`：本轮 SNMP 采集条目；
 /// - `known_macs`：已登记设备网口 MAC（[`foims_common::net::normalize_mac`] 归一集，
 ///   MAC 为物理实体、IP 为虚拟实体：未知与否按 MAC 判定，不看不登记的 IP）；
-/// - `baseline`：设备此前无任何条目（首轮同步）为 true——仅逐条落 `arp_added`
+/// - `baseline`：设备此前无任何条目（首轮同步）为 true——仅逐条落 `neighbor_added`
 ///   （severity=info），不发未知设备/冲突事件，避免首次全量同步造成通知风暴。
-pub fn diff_arp_entries(
+pub fn diff_neighbor_entries(
     old: &[(String, String)],
-    new: &[ArpEntry],
+    new: &[NeighborEntry],
     known_macs: &HashSet<String>,
     baseline: bool,
 ) -> Vec<ObsEvent> {
     use foims_models::{
-        SNMP_EVENT_ARP_ADDED, SNMP_EVENT_ARP_CONFLICT, SNMP_EVENT_ARP_REMOVED,
+        SNMP_EVENT_NEIGHBOR_ADDED, SNMP_EVENT_NEIGHBOR_CONFLICT, SNMP_EVENT_NEIGHBOR_REMOVED,
         SNMP_EVENT_UNKNOWN_DEVICE, SNMP_SEVERITY_INFO, SNMP_SEVERITY_WARNING,
     };
 
     let mut events = Vec::new();
 
-    // 基线只建立观测面、不判定接入合法性，故未知 MAC 也按 arp_added 落表
+    // 基线只建立观测面、不判定接入合法性，故未知 MAC 也按 neighbor_added 落表
     if baseline {
         for entry in new {
             events.push(ObsEvent::new(
-                SNMP_EVENT_ARP_ADDED,
+                SNMP_EVENT_NEIGHBOR_ADDED,
                 entry.interface.clone(),
                 SNMP_SEVERITY_INFO,
                 serde_json::json!({ "ip": entry.ip_address, "mac": entry.mac_address }),
@@ -301,7 +307,7 @@ pub fn diff_arp_entries(
         .collect();
     let new_ips: HashSet<&str> = new.iter().map(|e| e.ip_address.as_str()).collect();
 
-    // 应管尽管：未登记设备接入才报未知，已登记 MAC 的漂移 IP 归 arp_added，
+    // 应管尽管：未登记设备接入才报未知，已登记 MAC 的漂移 IP 归 neighbor_added，
     // 其 MAC 移动由拉取侧 IP 变更检测覆盖
     // 同一新增 MAC 多 IP 时仅按首个条目产出一条事件，避免风暴（冲突另有专门事件）
     let mut handled_new_macs: HashSet<&str> = HashSet::new();
@@ -318,7 +324,7 @@ pub fn diff_arp_entries(
         }
         if known_macs.contains(&foims_common::net::normalize_mac(&entry.mac_address)) {
             events.push(ObsEvent::new(
-                SNMP_EVENT_ARP_ADDED,
+                SNMP_EVENT_NEIGHBOR_ADDED,
                 entry.interface.clone(),
                 SNMP_SEVERITY_INFO,
                 serde_json::json!({ "ip": entry.ip_address, "mac": entry.mac_address }),
@@ -340,7 +346,7 @@ pub fn diff_arp_entries(
     for (ip, mac) in old {
         if !new_ips.contains(ip.as_str()) {
             events.push(ObsEvent::new(
-                SNMP_EVENT_ARP_REMOVED,
+                SNMP_EVENT_NEIGHBOR_REMOVED,
                 None,
                 SNMP_SEVERITY_INFO,
                 serde_json::json!({ "ip": ip, "mac": mac }),
@@ -361,7 +367,7 @@ pub fn diff_arp_entries(
         macs.dedup();
         if macs.len() > 1 {
             events.push(ObsEvent::new(
-                SNMP_EVENT_ARP_CONFLICT,
+                SNMP_EVENT_NEIGHBOR_CONFLICT,
                 None,
                 SNMP_SEVERITY_WARNING,
                 serde_json::json!({ "ip": ip, "macs": macs }),
@@ -398,6 +404,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_neighbor_index_ipv6z_with_zone() {
+        // 实测华为 VRP 的 IPv6 邻居行：addrType=4（ipv6z）、addrLen=20，
+        // 前 16 字节 fe80::a:1，末尾 4 字节 zone（此处等于 ifIndex=18）
+        let oid: Vec<u32> = vec![
+            1, 3, 6, 1, 2, 1, 4, 35, 1, 4, 18, 4, 20, 254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            10, 0, 1, 0, 0, 0, 18,
+        ];
+        let (if_index, ip) = parse_ipnet_to_physical_index(&oid)
+            .unwrap_or_else(|| panic!("IPv6z 邻居 OID 应解析成功"));
+        assert_eq!(if_index, 18);
+        assert_eq!(ip, "fe80::a:1");
+    }
+
+    #[test]
+    fn test_parse_neighbor_index_ipv4z_with_zone() {
+        // ipv4z：前 4 字节 10.0.0.6，末尾 4 字节 zone
+        let oid = neighbor_oid(2, 3, &[10, 0, 0, 6, 0, 0, 0, 2]);
+        let (if_index, ip) = parse_ipnet_to_physical_index(&oid)
+            .unwrap_or_else(|| panic!("IPv4z 邻居 OID 应解析成功"));
+        assert_eq!(if_index, 2);
+        assert_eq!(ip, "10.0.0.6");
+    }
+
+    #[test]
     fn test_parse_neighbor_index_ipv4() {
         // 同表也携带 IPv4 行（ifIndex=2, addrType=1, addrLen=4）
         let oid = neighbor_oid(2, 1, &[10, 0, 0, 6]);
@@ -419,8 +449,8 @@ mod tests {
         assert!(parse_ipnet_to_physical_index(&odd).is_none());
     }
 
-    fn arp_entry(ip: &str, mac: &str) -> ArpEntry {
-        ArpEntry {
+    fn neighbor_entry(ip: &str, mac: &str) -> NeighborEntry {
+        NeighborEntry {
             ip_address: ip.to_string(),
             mac_address: mac.to_string(),
             interface: Some("ge0/0/1".to_string()),
@@ -430,11 +460,11 @@ mod tests {
 
     #[test]
     fn diff_baseline_only_records_added() {
-        let new = vec![arp_entry("10.0.0.5", "AA:BB:CC:DD:EE:01")];
+        let new = vec![neighbor_entry("10.0.0.5", "AA:BB:CC:DD:EE:01")];
         let known = HashSet::new();
-        let events = diff_arp_entries(&[], &new, &known, true);
+        let events = diff_neighbor_entries(&[], &new, &known, true);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "arp_added");
+        assert_eq!(events[0].event_type, "neighbor_added");
         assert_eq!(events[0].severity, "info");
     }
 
@@ -447,19 +477,19 @@ mod tests {
         ];
         // 本轮：10.0.0.1（未变）、新增已知 MAC 10.0.0.2、新增未知 MAC 10.0.0.3
         let new = vec![
-            arp_entry("10.0.0.1", "AA:01"),
-            arp_entry("10.0.0.2", "AA:02"),
-            arp_entry("10.0.0.3", "AA:03"),
+            neighbor_entry("10.0.0.1", "AA:01"),
+            neighbor_entry("10.0.0.2", "AA:02"),
+            neighbor_entry("10.0.0.3", "AA:03"),
         ];
         let known: HashSet<String> = ["AA:01", "AA:02"]
             .iter()
             .map(|s| foims_common::net::normalize_mac(s))
             .collect();
-        let events = diff_arp_entries(&old, &new, &known, false);
+        let events = diff_neighbor_entries(&old, &new, &known, false);
         let types: Vec<&str> = events.iter().map(|e| e.event_type).collect();
-        assert!(types.contains(&"arp_added"), "应有已知 MAC 新增");
+        assert!(types.contains(&"neighbor_added"), "应有已知 MAC 新增");
         assert!(types.contains(&"unknown_device"), "应有未知 MAC 新增");
-        assert!(types.contains(&"arp_removed"), "应有移除");
+        assert!(types.contains(&"neighbor_removed"), "应有移除");
         assert_eq!(
             events
                 .iter()
@@ -474,20 +504,20 @@ mod tests {
     fn diff_known_mac_at_new_ip_is_not_unknown_device() {
         let old = vec![("10.0.0.1".to_string(), "AA:01".to_string())];
         let new = vec![
-            arp_entry("10.0.0.1", "AA:01"),
-            arp_entry("10.0.0.2", "AA:01"),
+            neighbor_entry("10.0.0.1", "AA:01"),
+            neighbor_entry("10.0.0.2", "AA:01"),
         ];
         let known: HashSet<String> = [foims_common::net::normalize_mac("AA:01")]
             .into_iter()
             .collect();
-        let events = diff_arp_entries(&old, &new, &known, false);
+        let events = diff_neighbor_entries(&old, &new, &known, false);
         assert!(
             events.iter().all(|e| e.event_type != "unknown_device"),
             "已知 MAC 不应报未知设备"
         );
         let added: Vec<&ObsEvent> = events
             .iter()
-            .filter(|e| e.event_type == "arp_added")
+            .filter(|e| e.event_type == "neighbor_added")
             .collect();
         assert_eq!(added.len(), 1);
     }
@@ -497,17 +527,17 @@ mod tests {
         // 同一 IP 本轮学到两个不同 MAC → 冲突（其中未知 MAC 另报未知设备）
         let old = vec![("10.0.0.1".to_string(), "AA:01".to_string())];
         let new = vec![
-            arp_entry("10.0.0.1", "AA:01"),
-            arp_entry("10.0.0.1", "BB:02"),
+            neighbor_entry("10.0.0.1", "AA:01"),
+            neighbor_entry("10.0.0.1", "BB:02"),
         ];
         let known: HashSet<String> = [foims_common::net::normalize_mac("AA:01")]
             .into_iter()
             .collect();
-        let events = diff_arp_entries(&old, &new, &known, false);
+        let events = diff_neighbor_entries(&old, &new, &known, false);
         assert!(
             events
                 .iter()
-                .any(|e| e.event_type == "arp_conflict" && e.severity == "warning"),
+                .any(|e| e.event_type == "neighbor_conflict" && e.severity == "warning"),
             "应检出同 IP 多 MAC 冲突"
         );
     }

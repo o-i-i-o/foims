@@ -38,13 +38,13 @@ pub const MODULES: &[ModuleDef] = &[
         name: "cabinet",
         tables: &["cabinets", "positions", "patch_panels"],
     },
-    // 设备模块：设备模板 + 设备 + MAC/LLDP/网卡/统一端口接口 + IP
+    // 设备模块：设备模板 + 设备 + 邻居表/LLDP/网卡/统一端口接口 + IP
     ModuleDef {
         name: "device",
         tables: &[
             "device_templates",
             "devices",
-            "snmp_arp_entries",
+            "snmp_neighbor_entries",
             "device_lldps",
             "device_nics",
             "device_interfaces",

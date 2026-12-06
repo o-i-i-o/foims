@@ -42,7 +42,7 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         "devices",
         "device_nics",
         "device_interfaces",
-        "snmp_arp_entries",
+        "snmp_neighbor_entries",
         "device_lldps",
         "cable_links",
         "interface_ips",

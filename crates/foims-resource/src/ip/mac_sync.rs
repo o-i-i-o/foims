@@ -1,4 +1,4 @@
-//! 交换机 SNMP ARP 观测同步：网口 MAC 落库、IP 判活与换机通知。
+//! 交换机 SNMP 邻居表观测同步：网口 MAC 落库、IP 判活与换机通知。
 
 use chrono::{DateTime, Utc};
 use foims_common::{AppError, log_error, log_info, log_warn, msg};
@@ -54,7 +54,7 @@ struct DeviceSwapNotice {
     source_device: String,
 }
 
-/// 以交换机 SNMP ARP 观测同步设备网口 MAC 与 IP 判活，单事务落库、通知在事务外下发（空观测时回滚判活翻转）。
+/// 以交换机 SNMP 邻居表观测同步设备网口 MAC 与 IP 判活，单事务落库、通知在事务外下发（空观测时回滚判活翻转）。
 pub(super) async fn sync_switch_macs(
     pool: &sqlx::PgPool,
     device_id: Uuid,
@@ -74,28 +74,28 @@ pub(super) async fn sync_switch_macs(
         }
     }
 
-    // 设备 ARP 缓存总量：为 0 说明该设备从未同步过观测数据，无观测即无
+    // 设备邻居表总量：为 0 说明该设备从未同步过观测数据，无观测即无
     // 判活依据，直接按空态返回（不翻转任何地址，避免误杀）
     let total_macs: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM snmp_arp_entries WHERE device_id = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM snmp_neighbor_entries WHERE device_id = $1")
             .bind(device_id)
             .fetch_one(&mut *tx)
             .await?;
 
-    let observed = load_arp_observations(&mut tx, device_id, subnet_id).await?;
+    let observed = load_neighbor_observations(&mut tx, device_id, subnet_id).await?;
 
     // IP 判活
     // 判活范围：指定子网取该子网；全部子网模式仅取本次观测触达的子网
-    //（设备 ARP 表未覆盖的网段不参与判活，避免误杀无关网段地址）。
+    //（设备邻居表未覆盖的网段不参与判活，避免误杀无关网段地址）。
     // 范围内未被本次观测命中的 active 地址判为失活；未命中行不刷新
     // last_seen（保留真实最后在线时间）。
-    // 空观测无法区分“ARP 表确实清空”和“本轮采集不完整”，保守跳过判活；
+    // 空观测无法区分“邻居表确实清空”和“本轮采集不完整”，保守跳过判活；
     // 仍继续执行变更检测，但不做任何批量 inactive 翻转。
     let deactivated_count = if observed.is_empty() {
         tracing::warn!(
             device_id = %device_id,
             subnet_id = ?subnet_id,
-            "ARP 观测为空，视为不可判定并跳过本轮 IP 判活"
+            "邻居表观测为空，视为不可判定并跳过本轮 IP 判活"
         );
         0
     } else {
@@ -239,11 +239,11 @@ enum MacApplyOutcome {
     },
 }
 
-/// 读取设备在本轮 ARP 观测中命中已登记 IP 的行（可选按子网过滤）。
+/// 读取设备在本轮邻居表观测中命中已登记 IP 的行（可选按子网过滤）。
 ///
 /// subnet_id 为 None（全部子网）时不对 interface_ips.subnet_id 过滤；
 /// interface_ips.ip_address 全局唯一，同一观测行至多命中一条 IP 记录。
-async fn load_arp_observations(
+async fn load_neighbor_observations(
     tx: &mut sqlx::PgConnection,
     device_id: Uuid,
     subnet_id: Option<Uuid>,
@@ -255,7 +255,7 @@ async fn load_arp_observations(
                       i.id AS ip_row_id, i.subnet_id AS ip_subnet_id,
                       di.id AS iface_id, di.mac_address AS iface_mac,
                       di.device_id AS iface_device_id, dv.workstation_id AS workstation_id
-              FROM snmp_arp_entries sm
+              FROM snmp_neighbor_entries sm
               INNER JOIN interface_ips i ON sm.ip_address = i.ip_address AND i.subnet_id = $2
               INNER JOIN device_interfaces di ON i.device_interface_id = di.id
               INNER JOIN devices dv ON di.device_id = dv.id
@@ -272,7 +272,7 @@ async fn load_arp_observations(
                       i.id AS ip_row_id, i.subnet_id AS ip_subnet_id,
                       di.id AS iface_id, di.mac_address AS iface_mac,
                       di.device_id AS iface_device_id, dv.workstation_id AS workstation_id
-              FROM snmp_arp_entries sm
+              FROM snmp_neighbor_entries sm
               INNER JOIN interface_ips i ON sm.ip_address = i.ip_address
               INNER JOIN device_interfaces di ON i.device_interface_id = di.id
               INNER JOIN devices dv ON di.device_id = dv.id
@@ -297,7 +297,7 @@ async fn deactivate_unobserved(
     }
     let observed_ip_ids: Vec<Uuid> = observed.iter().map(|r| r.ip_row_id).collect();
     // 判活范围：指定子网取该子网；全部子网模式仅取本次观测触达的子网
-    //（设备 ARP 表未覆盖的网段不参与判活，避免误杀无关网段地址）。
+    //（设备邻居表未覆盖的网段不参与判活，避免误杀无关网段地址）。
     let flip_scope: Vec<Uuid> = match subnet_id {
         Some(subnet_id) => vec![subnet_id],
         None => {

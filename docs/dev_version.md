@@ -827,3 +827,23 @@ v0.107.8
 v0.107.9
 2026120617310301
 SNMP profile 前缀包含关系日志降级（仅后端，日志调整 z 段 +1）：注册表校验中的 sysobjectid 前缀包含关系（如 unifi 与 airos-af60 这类正常层级匹配）由 tracing::info! 降为 tracing::debug!，避免导入的 LibreNMS 层级数据在每次加载时刷出大量常态日志；完全重复的告警日志与其他校验逻辑不变。验证：cargo fmt、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、Cargo 版本与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
+
+v0.108.0
+2026120618050001
+修复华为 VRP 设备 IPv6 邻居 MAC 无法采集（功能 bug，y 段 +1）：实测 S5735-L8P4S-A1 的 ipNetToPhysicalPhysAddress 表以 ipv6z 编码返回 IPv6 邻居（addrType=4、addrLen=20 = 16 字节地址 + 4 字节 zone），而 parse_ipnet_to_physical_index 仅接受 addrLen=4/16，整行被丢弃。现同时接受 ipv4z(8)/ipv6z(20)：按长度取前 4/16 字节构造地址，zone 后缀不入 IP 文本（PostgreSQL inet 不接受 %zone），接口归属仍由索引 ifIndex 保留；补充真实华为 OID 的 ipv6z 与 ipv4z 单测。验证：cargo fmt、cargo test -p foims-snmp、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端与生成 API 类型，未新增依赖；Cargo.toml 0.33.42→0.33.43、foims-snmp 0.1.21→0.1.22 联动
+
+v0.109.0
+2026120618252201
+邻居表命名重构（IPv4 ARP + IPv6 NDP 统一语义，y 段 +1）：原 arp.rs 只描述 IPv4 ARP，实际同时承载 IPv6 NDP（ipNetToPhysical），故全链路改为邻居语义——文件 arp.rs→neighbor_table.rs、模块 collect::topology::neighbor_table；模型 ArpEntry→NeighborEntry；采集/差异函数 get_arp_table_via_snmp→get_neighbor_table_via_snmp、diff_arp_entries→diff_neighbor_entries；事件常量 SNMP_EVENT_ARP_ADDED/REMOVED/CONFLICT→SNMP_EVENT_NEIGHBOR_*，值改为 neighbor_added/neighbor_removed/neighbor_conflict；表 snmp_arp_entries→snmp_neighbor_entries，索引 idx_snmp_neighbor_entries_*、唯一约束与 trg_*_updated_at 触发器同步改名；终端定位来源 source 'arp'→'neighbor'；前端 ArpModal.vue→NeighborModal.vue（DeviceSnmpModal 引用同步），i18n type_arp_*/source_arp/arp_fetch_failed/body_arp_conflict→neighbor_* 并重生成 DeviceLocateResult/SnmpMac 类型。新增 upgrade/1.0/neighbor-rename.sql：幂等完成表/主键与普通索引/唯一约束/触发器改名，并迁移 snmp_events 存量 arp_* 事件值。验证：cargo fmt、cargo test -p foims-snmp -p foims-models -p foims-resource（121 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings、npm run typecheck、npm run build、biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过。Cargo.toml 0.33.43→0.33.44；foims-models 0.2.23→0.2.24、foims-snmp 0.1.22→0.1.23、foims-resource 0.1.26→0.1.27、foims-init 0.1.26→0.1.27、foims-visualization 0.2.8→0.2.9、foims-data-management 0.2.13→0.2.14 联动；前端仅改名/i18n 按 z 段不联动 package.json
+
+v0.110.0
+2026120619003701
+聚合口采集整改——支持华为手工负载分担 Eth-Trunk（功能 bug/增强，y 段 +1）：此前只按 ifTable.ifType==161 识别聚合口并只收录 LACP 已附加成员，实测 S5735-L8P4S-A1 的 manual load-balance Eth-Trunk（Eth-Trunk100）ifType 非 161，该聚合口整体缺失。现聚合口识别改为三源并集：①ifType==161；②华为 HUAWEI-IF-EXT-MIB hwTrunkIfTable（hwTrunkIfType=ethTrunk(1) + hwTrunkIfIndex，排除 ipTrunk）；③常见命名兜底（Eth-Trunk/Port-Channel/Bridge-Aggregation/bond）。成员归属在原标准 dot3adAggPortAttachedAggID 与华为 CE 变体列基础上，增加 hwTrunkMemTable.hwTrunkValidEntry=valid(1) 按 (hwTrunkIndex,hwTrunkMemifIndex) 补齐手工聚合成员（LACP 列已给出的成员优先）。厂商扩展仅对 sysDescr 含 huawei/vrp 的设备发起，未知 OID 失败仅 debug 留痕，不影响主流程；新增命名识别、以太聚合过滤、有效成员映射单测。验证：cargo fmt、cargo test -p foims-snmp（124 项通过）、cargo clippy -p foims-snmp --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；Cargo.toml 0.33.44→0.33.45、foims-snmp 0.1.23→0.1.24 联动（device_lags 模型注释同步，无结构变更）
+
+v0.110.1
+2026120619123101
+聚合口成员为空修复（z 段）：根因有两处——①HUAWEI-IF-EXT-MIB 的 hwTrunkIndex 是表内行索引（如 Eth-Trunk10 的 hwTrunkIndex=1），并非 Trunk 编号，部分平台不实现 hwTrunkIfIndex，原实现强依赖 hwTrunkIfType+hwTrunkIfIndex，映射结果为空后直接跳过成员表；②厂商扩展仅凭 sysDescr 含 huawei/vrp 启用，FutureMatrix 子品牌 sysDescr 可能不含这两个关键字，扩展表从未遍历。修复：gate 增加“ifDescr 含 Eth-Trunk 即启用”；新增 hwTrunkIfID（.1.3.3.1.2）与 ifDescr 的 `Eth-Trunk{id}` 名称兜底映射；hwTrunkIfType 缺失时不再排除，存在且非 ethTrunk 才排除；valid/类型判断改用 as_u32；新增每次同步一条 INFO 汇总（ifType/厂商表/命名命中与成员数）。验证：cargo fmt、cargo test -p foims-snmp（125 项通过）、cargo clippy -p foims-snmp --all-targets -- -D warnings 通过；未改数据库/前端/生成类型；Cargo.toml 0.33.45→0.33.46、foims-snmp 0.1.24→0.1.25 联动
+
+v0.110.2
+2026120619215901
+聚合口成员采集增加 ifStackTable 兜底（z 段）：实测 S5735-L8P4S-A1 日志为「厂商表 0、成员 0」，而设备配置存在 Eth-Trunk100（manual，成员 GE0/0/3、GE0/0/4）与 Eth-Trunk110（lacp，成员 GE0/0/9、GE0/0/10）；dot3ad 成员列与 HUAWEI-IF-EXT-MIB hwTrunkMemTable 在该机型/链路状态下均无可用数据。新增标准 IF-MIB ifStackStatus（1.3.6.1.2.1.31.1.2.1.3）成员兜底：末 2 弧为（高层 ifIndex, 低层 ifIndex），仅收录 active(1) 且“高层=已识别聚合口、低层=非聚合口并存在于 ifDescr”的关系，避免 VLAN 子接口噪声；成员合并统一走 merge_members（已有来源优先，仅补缺）。同步日志追加 ifStack 成员数，便于判断该设备是否暴露层叠关系。验证：cargo fmt、cargo test -p foims-snmp（126 项通过）、cargo clippy -p foims-snmp --all-targets -- -D warnings 通过；未改数据库/前端/生成类型；Cargo.toml 0.33.46→0.33.47、foims-snmp 0.1.25→0.1.26 联动

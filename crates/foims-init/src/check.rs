@@ -34,7 +34,7 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "devices",
         "device_nics",
         "device_interfaces",
-        "snmp_arp_entries",
+        "snmp_neighbor_entries",
         "device_lldps",
         "snmp_events",
         "snmp_unknown_devices",
@@ -321,7 +321,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
         ],
     );
     columns.insert(
-        "snmp_arp_entries",
+        "snmp_neighbor_entries",
         vec![
             "id",
             "device_id",
@@ -1213,7 +1213,7 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         // 去重均依赖该唯一索引兜底
         ("uq_interface_ips_ip_address", "interface_ips", true),
         // 网口 MAC 归一后全域唯一（indexes.rs 表达式部分索引）：
-        // 设备网卡同步/ARP 拉取/导入的 MAC 判重均依赖该唯一索引兜底
+        // 设备网卡同步/邻居表拉取/导入的 MAC 判重均依赖该唯一索引兜底
         ("uq_device_interfaces_mac_key", "device_interfaces", true),
         // 每设备至多一个实时采集端口（indexes.rs 部分唯一索引）：
         // 并发设置采集端口时回退到唯一索引兜底，避免多端口速率叠加
@@ -1228,8 +1228,8 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         ("idx_task_logs_start_time", "task_logs", false),
         ("idx_task_logs_name_start_time", "task_logs", false),
         (
-            "idx_snmp_arp_entries_device_time",
-            "snmp_arp_entries",
+            "idx_snmp_neighbor_entries_device_time",
+            "snmp_neighbor_entries",
             false,
         ),
         // 同机重复安装判重：machine_id 仅对已回填行唯一（agents.rs 部分唯一索引）

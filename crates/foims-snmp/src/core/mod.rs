@@ -45,7 +45,7 @@ pub struct SnmpTuning {
     pub retries: u32,
     /// LLDP 邻居采集超时（秒）
     pub lldp_timeout_secs: u64,
-    /// MAC/ARP 表采集超时（秒）
+    /// MAC/邻居表采集超时（秒）
     pub mac_scan_timeout_secs: u64,
 }
 

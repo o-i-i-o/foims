@@ -126,7 +126,7 @@ pub async fn get_room_cabinets_with_positions<P: DbProvider>(
 }
 
 /// GET /api/resources/topology/nodes：读取拓扑节点（联表回填设备、工位、
-/// 房间、组织、机柜及最近一次 ARP 学习到的 IP）。
+/// 房间、组织、机柜及最近一次邻居表学习到的 IP）。
 pub async fn get_topology_nodes<P: DbProvider>(
     State(state): State<Arc<P>>,
 ) -> Result<Response, AppError> {

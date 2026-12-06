@@ -2,7 +2,7 @@
 //!（`FromRow` + `Serialize` + `ts_rs::TS`，供 GET 读库与同步回填）与
 //! 采集原始记录（供 foims-snmp::collect 返回、资源域 handler 落库）。
 //!
-//! 设计口径与第一层 LLDP/ARP 完全同构：
+//! 设计口径与第一层 LLDP/邻居表完全同构：
 //! - 采集原始类型（`*Record`）只含 SNMP 可得的数据列，不含 id/device_id/
 //!   时间戳——它们由落库 handler 补齐；
 //! - 数据库行类型（`Device*`）与 `schema/tables/device_inventory.rs` 建表
@@ -142,7 +142,8 @@ pub struct LagRecord {
     pub lacp_state: Option<String>,
 }
 
-/// `device_lags` 表行模型：设备 LACP 聚合口台账（成员以 JSONB 数组落库）。
+/// `device_lags` 表行模型：设备聚合口台账（含 LACP 与手工负载分担，
+/// 成员以 JSONB 数组落库）。
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceLag {

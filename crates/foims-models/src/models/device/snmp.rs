@@ -1,4 +1,4 @@
-//! SNMP/IPMI 探测请求、MIB 对照、ARP/LLDP 观测与观测行模型。
+//! SNMP/IPMI 探测请求、MIB 对照、邻居（ARP/NDP）与 LLDP 观测及观测行模型。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -103,9 +103,9 @@ pub struct MibEntry {
     pub description: String,
 }
 
-/// ARP/FDB 实时观测原始条目（不落库，供轮询比对与拉取回显）
+/// 邻居表实时观测原始条目（IPv4 ARP / IPv6 NDP，不落库，供轮询比对与拉取回显）
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ArpEntry {
+pub struct NeighborEntry {
     pub ip_address: String,
     pub mac_address: String,
     pub interface: Option<String>,
@@ -123,7 +123,8 @@ pub struct LldpNeighbor {
     pub neighbor_sys_desc: Option<String>,
 }
 
-/// SNMP 观测表 snmp_arp_entries 行模型：设备 ARP/FDB 学到的 IP ↔ MAC 条目
+/// SNMP 观测表 snmp_neighbor_entries 行模型：设备邻居表（IPv4 ARP / IPv6 NDP）
+/// 学到的 IP ↔ MAC 条目
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct SnmpMac {

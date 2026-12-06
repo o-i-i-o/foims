@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use foims_common::{log_error, log_info, log_warn};
 use foims_models::{
-    SNMP_EVENT_ARP_CONFLICT, SNMP_EVENT_DEVICE_REBOOT, SNMP_EVENT_LINK_FLIP, SNMP_EVENT_POE_OFF,
-    SNMP_EVENT_UNKNOWN_DEVICE,
+    SNMP_EVENT_DEVICE_REBOOT, SNMP_EVENT_LINK_FLIP, SNMP_EVENT_NEIGHBOR_CONFLICT,
+    SNMP_EVENT_POE_OFF, SNMP_EVENT_UNKNOWN_DEVICE,
 };
 use foims_notify::{
     LocalizedText, NotificationRow, NotifyKind, active_admin_ids, create_notifications_batch,
@@ -61,7 +61,7 @@ impl ObsEvent {
             .to_string()
     }
 
-    /// detail.macs 数组拼接为逗号分隔串：ARP 冲突事件的 MAC 列表在
+    /// detail.macs 数组拼接为逗号分隔串：邻居表冲突事件的 MAC 列表在
     /// `macs` 数组而非 `mac` 字段，通知模板的 `{{mac}}` 须取自本函数。
     fn macs_field(&self) -> String {
         self.detail
@@ -81,7 +81,7 @@ impl ObsEvent {
 type NotifyParams = fn(&ObsEvent, &str, &str) -> Vec<(&'static str, String)>;
 
 /// 关键事件通知元数据：正文 i18n key + 插值参数构造。表外事件只落表不通知
-///（arp_added/arp_removed/cdp_*），新增关键事件只改本表一处。
+///（neighbor_added/neighbor_removed/cdp_*），新增关键事件只改本表一处。
 struct EventNotifyMeta {
     event_type: &'static str,
     body_key: &'static str,
@@ -105,9 +105,9 @@ const EVENT_NOTIFY_META: &[EventNotifyMeta] = &[
         params: unknown_device_params,
     },
     EventNotifyMeta {
-        event_type: SNMP_EVENT_ARP_CONFLICT,
-        body_key: "server.notification.snmp_event.body_arp_conflict",
-        params: arp_conflict_params,
+        event_type: SNMP_EVENT_NEIGHBOR_CONFLICT,
+        body_key: "server.notification.snmp_event.body_neighbor_conflict",
+        params: neighbor_conflict_params,
     },
     EventNotifyMeta {
         event_type: SNMP_EVENT_POE_OFF,
@@ -123,7 +123,7 @@ fn notify_meta(event_type: &str) -> Option<&'static EventNotifyMeta> {
         .find(|m| m.event_type == event_type)
 }
 
-/// 是否需要发站内通知（仅关键事件；arp_added/arp_removed/cdp_* 只落表不通知）。
+/// 是否需要发站内通知（仅关键事件；neighbor_added/neighbor_removed/cdp_* 只落表不通知）。
 fn should_notify(event_type: &str) -> bool {
     notify_meta(event_type).is_some()
 }
@@ -152,7 +152,11 @@ fn unknown_device_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'sta
     ]
 }
 
-fn arp_conflict_params(ev: &ObsEvent, device: &str, iface: &str) -> Vec<(&'static str, String)> {
+fn neighbor_conflict_params(
+    ev: &ObsEvent,
+    device: &str,
+    iface: &str,
+) -> Vec<(&'static str, String)> {
     vec![
         ("device", device.to_string()),
         ("interface", iface.to_string()),
@@ -228,7 +232,7 @@ pub async fn record_events(
 
     let window_start =
         chrono::Utc::now() - chrono::Duration::minutes(EVENT_SUPPRESSION_WINDOW_MINUTES);
-    // 只取本轮候选事件涉及的类型：首轮 ARP 全量同步时若拉整窗全部事件，
+    // 只取本轮候选事件涉及的类型：首轮邻居表全量同步时若拉整窗全部事件，
     // 数百行详情会被反复读出；按类型收窄后抑制比对仍在类型粒度内等价。
     let mut types: Vec<String> = events.iter().map(|e| e.event_type.to_string()).collect();
     types.sort_unstable();
@@ -261,7 +265,7 @@ pub async fn record_events(
         return Ok(());
     }
 
-    // 单语句 UNNEST 批量插入：逐行插入在首轮全量 arp_added 场景下会放大成
+    // 单语句 UNNEST 批量插入：逐行插入在首轮全量 neighbor_added 场景下会放大成
     // 数百次网络往返
     let occurred_at = chrono::Utc::now();
     let ids: Vec<Uuid> = pending.iter().map(|_| Uuid::new_v4()).collect();
@@ -392,9 +396,9 @@ mod tests {
         assert!(should_notify(SNMP_EVENT_LINK_FLIP));
         assert!(should_notify(SNMP_EVENT_DEVICE_REBOOT));
         assert!(should_notify(SNMP_EVENT_UNKNOWN_DEVICE));
-        assert!(should_notify(SNMP_EVENT_ARP_CONFLICT));
-        assert!(!should_notify("arp_added"));
-        assert!(!should_notify("arp_removed"));
+        assert!(should_notify(SNMP_EVENT_NEIGHBOR_CONFLICT));
+        assert!(!should_notify("neighbor_added"));
+        assert!(!should_notify("neighbor_removed"));
     }
 
     #[test]
@@ -403,7 +407,7 @@ mod tests {
             notify_meta(SNMP_EVENT_LINK_FLIP).map(|m| m.body_key),
             Some("server.notification.snmp_event.body_link_flip")
         );
-        assert!(notify_meta("arp_added").is_none());
+        assert!(notify_meta("neighbor_added").is_none());
     }
 
     #[test]
@@ -421,7 +425,7 @@ mod tests {
     #[test]
     fn obs_event_macs_field_joins_array() {
         let ev = ObsEvent::new(
-            SNMP_EVENT_ARP_CONFLICT,
+            SNMP_EVENT_NEIGHBOR_CONFLICT,
             None,
             "warning",
             serde_json::json!({ "ip": "10.0.0.1", "macs": ["AA:01", "BB:02"] }),

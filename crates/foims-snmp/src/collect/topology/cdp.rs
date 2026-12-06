@@ -136,7 +136,7 @@ pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRe
 /// - `prev`：设备现有 device_cdps 行；`cur`：本轮 SNMP 采集记录；
 /// - 自然键 `(local_port, neighbor_device_id)`：新增落 `cdp_neighbor_added`、
 ///   消失落 `cdp_neighbor_removed`，均为 info（控噪，不发通知）；
-/// - 首轮基线（prev 空）逐条落 added，与 ARP 基线口径一致。
+/// - 首轮基线（prev 空）逐条落 added，与邻居表基线口径一致。
 #[must_use]
 pub fn diff_cdp_neighbors(prev: &[DeviceCdp], cur: &[CdpRecord]) -> Vec<ObsEvent> {
     let key_of = |port: &str, dev: Option<&str>| (port.to_string(), dev.unwrap_or("").to_string());

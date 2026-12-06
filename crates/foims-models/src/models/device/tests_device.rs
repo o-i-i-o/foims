@@ -289,15 +289,15 @@ fn test_snmp_test_request_deserialize() -> Result<(), serde_json::Error> {
 }
 
 #[test]
-fn test_arp_entry_serde_roundtrip() -> Result<(), serde_json::Error> {
-    let entry = ArpEntry {
+fn test_neighbor_entry_serde_roundtrip() -> Result<(), serde_json::Error> {
+    let entry = NeighborEntry {
         ip_address: "192.168.1.10".to_string(),
         mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
         interface: Some("G1/0/1".to_string()),
         vlan_id: Some(100),
     };
     let first = serde_json::to_value(&entry)?;
-    let back: ArpEntry = serde_json::from_value(first.clone())?;
+    let back: NeighborEntry = serde_json::from_value(first.clone())?;
     let second = serde_json::to_value(&back)?;
     assert_eq!(first, second);
     Ok(())

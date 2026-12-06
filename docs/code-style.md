@@ -132,7 +132,7 @@ let total: i64 = builder
 #### 数据库命名规范（强制）
 
 - **表名用语义实体命名**，不绑定实现载体：表名应描述其存储的领域实体
-  （如 `monitored_hosts`、`snmp_arp_entries`、`interface_ips`），禁止用
+  （如 `monitored_hosts`、`snmp_neighbor_entries`、`interface_ips`），禁止用
   过窄的实现载体命名（如 `agents`、`ips` 这类同名异义或缩写歧义词）。
   索引/约束/视图/触发器名随表名联动。
 - **布尔列用形容词命名**（`enabled`、`success`、`active`、`read`），

@@ -353,7 +353,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         key: &["room_id", "name"],
     },
     TableSpec {
-        table: "snmp_arp_entries",
+        table: "snmp_neighbor_entries",
         columns: &[
             Col::Ref {
                 csv: "device",

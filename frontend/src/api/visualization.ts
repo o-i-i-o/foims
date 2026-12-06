@@ -131,7 +131,7 @@ export function deviceInterfacesPath(deviceId: string): string {
   return `/api/resources/devices/${encodeURIComponent(deviceId)}/interfaces`;
 }
 
-/** 设备 MAC/ARP 表，裸数组响应 */
+/** 设备 MAC/邻居表，裸数组响应 */
 export function getDeviceMacs(deviceId: string): Promise<ApiResult<SnmpMac[]>> {
   return apiGet<SnmpMac[]>(`/api/resources/devices/${encodeURIComponent(deviceId)}/macs`);
 }

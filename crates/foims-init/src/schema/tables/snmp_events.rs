@@ -1,7 +1,7 @@
 //! SNMP 观测事件表（snmp_events）结构创建。
 //!
 //! 存储轮询与 MAC 同步路径产出的观测事件（链路翻转/设备重启/
-//! ARP 增删冲突/未知终端），detail 为 JSONB 事件上下文；
+//! 邻居表增删冲突/未知终端），detail 为 JSONB 事件上下文；
 //! 事件为事实源，通知仅是其派生出口。
 
 pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {

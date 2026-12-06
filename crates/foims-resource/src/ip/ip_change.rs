@@ -25,11 +25,11 @@ struct IpChangeRow {
 
 /// 检测「已知绑定 MAC 出现在非登记 IP」的移动事件（IP 变更通知用）。
 ///
-/// device 作用域：仅依据本轮该来源设备 `snmp_arp_entries` 的观测，与判活
+/// device 作用域：仅依据本轮该来源设备 `snmp_neighbor_entries` 的观测，与判活
 /// 的 interface_ips 内连解耦——MAC 移到未登记 IP 时内连观测为空，此处仍能
 /// 检出。MAC 比对先归一（剔 `:`/`-`/`.`/空格、转大写，等价 normalize_mac）再比较：
 /// 台账 device_interfaces.mac_address 多由人工录入/CSV 导入（小写、分隔符不一），
-/// 观测 snmp_arp_entries 为采集写入的大写冒号，二者不同源，裸 `=` 永不命中。
+/// 观测 snmp_neighbor_entries 为采集写入的大写冒号，二者不同源，裸 `=` 永不命中。
 /// 观测 IP 剔除 IPv6 链路本地/组播与 IPv4 链路本地/组播（非登记地址族，避免误报）。
 /// 登记 IP 集合按 MAC 跨网口取并集，观测 IP 命中并集
 /// 视为登记位置、不通知；按 (MAC, 观测 IP) 去重，多设备重复观测同一 IP 只通知一次。
@@ -44,7 +44,7 @@ where
     let rows: Vec<IpChangeRow> = sqlx::query_as(
         r"WITH obs AS (
              SELECT DISTINCT mac_address, host(ip_address) AS observed_ip
-             FROM snmp_arp_entries
+             FROM snmp_neighbor_entries
              WHERE device_id = $1 AND mac_address IS NOT NULL AND mac_address <> ''
                AND NOT (ip_address <<= 'fe80::/10')
                AND NOT (ip_address <<= 'ff00::/8')

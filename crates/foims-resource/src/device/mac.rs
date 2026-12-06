@@ -1,5 +1,5 @@
-//! 设备 MAC 地址表入库与查询（ARP/FDB 采集在 foims-snmp::collect::arp，
-//! 本模块保留 handler 与 snmp_arp_entries 落库 SQL）。
+//! 设备 MAC 地址表入库与查询（邻居表采集在 foims-snmp::collect::neighbor_table，
+//! 本模块保留 handler 与 snmp_neighbor_entries 落库 SQL）。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,14 +16,16 @@ use foims_common::{AppError, msg};
 use foims_models::SnmpMac;
 
 use foims_common::net::normalize_mac;
-use foims_snmp::collect::topology::arp::{diff_arp_entries, get_arp_table_via_snmp};
+use foims_snmp::collect::topology::neighbor_table::{
+    diff_neighbor_entries, get_neighbor_table_via_snmp,
+};
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 use foims_snmp::events::record_events;
 
-/// snmp_arp_entries.interface 列宽（VARCHAR(50)，与建表契约一致）
+/// snmp_neighbor_entries.interface 列宽（VARCHAR(50)，与建表契约一致）
 const INTERFACE_MAX_CHARS: usize = 50;
 
-/// POST /api/resources/devices/{id}/macs/sync：经 SNMP 采集设备 ARP 表并落库
+/// POST /api/resources/devices/{id}/macs/sync：经 SNMP 采集设备邻居表并落库
 /// （逐行 SAVEPOINT 容错单行失败，采集成功即整体清理陈旧行）；未配 IP 与采集
 /// 失败均 400；观测事件落库为尽力而为旁路，不影响台账写入结果。
 pub async fn get_device_mac_table<P: ConfigProvider>(
@@ -40,17 +42,19 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         ip_address.ok_or_else(|| AppError::Validation(msg("server.device.no_ip_configured")))?;
 
     let mut snmp_params = switch.to_snmp_params_async(&ip_address).await?;
-    // ARP/MAC 表规模大且设备响应慢，使用独立的扫描超时
+    // 邻居/MAC 表规模大且设备响应慢，使用独立的扫描超时
     snmp_params.timeout_secs = mac_scan_timeout_secs;
 
-    let entries = get_arp_table_via_snmp(&snmp_params)
+    let entries = get_neighbor_table_via_snmp(&snmp_params)
         .await
-        .map_err(|e| AppError::Snmp(msg("server.device.snmp.arp_fetch_failed").with("error", e)))?;
+        .map_err(|e| {
+            AppError::Snmp(msg("server.device.snmp.neighbor_fetch_failed").with("error", e))
+        })?;
 
     // 基线读取也在锁内，避免与后完成的批次交叉 diff 出错误事件
     let sync_guard = super::sync::lock_fresh_sync(device_id, "mac", generation).await?;
     let old_rows: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
-        "SELECT host(ip_address), mac_address FROM snmp_arp_entries WHERE device_id = $1",
+        "SELECT host(ip_address), mac_address FROM snmp_neighbor_entries WHERE device_id = $1",
     )
     .bind(device_id)
     .fetch_all(&conn)
@@ -64,7 +68,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .into_iter()
     .map(|mac| normalize_mac(&mac))
     .collect();
-    let obs_events = diff_arp_entries(&old_rows, &entries, &known_macs, baseline);
+    let obs_events = diff_neighbor_entries(&old_rows, &entries, &known_macs, baseline);
 
     let now = Utc::now();
     let mut upserted_count = 0usize;
@@ -85,12 +89,12 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         // 事务保持可用后继续处理后续行，恢复"sync_partial 部分成功"语义；
         // 此前任一行失败会令 PostgreSQL 事务进入 aborted 状态，后续语句全部失败
         let query = sqlx::query(
-            r"INSERT INTO snmp_arp_entries (id, device_id, ip_address, mac_address, interface, vlan_id, created_at, updated_at)
+            r"INSERT INTO snmp_neighbor_entries (id, device_id, ip_address, mac_address, interface, vlan_id, created_at, updated_at)
                VALUES ($1, $2, CAST($3 AS INET), $4, $5, $6, $7, $7)
                ON CONFLICT (device_id, ip_address)
                DO UPDATE SET mac_address = EXCLUDED.mac_address,
-                             interface = COALESCE(EXCLUDED.interface, snmp_arp_entries.interface),
-                             vlan_id = COALESCE(EXCLUDED.vlan_id, snmp_arp_entries.vlan_id),
+                             interface = COALESCE(EXCLUDED.interface, snmp_neighbor_entries.interface),
+                             vlan_id = COALESCE(EXCLUDED.vlan_id, snmp_neighbor_entries.vlan_id),
                              updated_at = EXCLUDED.updated_at",
         )
         .bind(id)
@@ -121,10 +125,10 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
 
     // 删除本次同步中未出现的陈旧记录（A2：采集成功即以太表为准，
     // 空表时 seen_ips 为空数组，NOT IN 恒真→全部清理；此前
-    // `!seen_ips.is_empty()` 守卫会让设备清空 ARP 表后旧行永不清理，
-    // 陈旧行持续触发 arp_removed 事件不收敛）
+    // `!seen_ips.is_empty()` 守卫会让设备清空邻居表后旧行永不清理，
+    // 陈旧行持续触发 neighbor_removed 事件不收敛）
     sqlx::query(
-        "DELETE FROM snmp_arp_entries WHERE device_id = $1 AND host(ip_address) NOT IN (SELECT unnest($2::text[]))",
+        "DELETE FROM snmp_neighbor_entries WHERE device_id = $1 AND host(ip_address) NOT IN (SELECT unnest($2::text[]))",
     )
     .bind(device_id)
     .bind(&seen_ips)
@@ -146,7 +150,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
 
     let saved_macs: Vec<SnmpMac> = sqlx::query_as::<_, SnmpMac>(
         r"SELECT id, device_id, host(ip_address) as ip_address, mac_address, interface, vlan_id, created_at, updated_at
-           FROM snmp_arp_entries WHERE device_id = $1 ORDER BY ip_address",
+           FROM snmp_neighbor_entries WHERE device_id = $1 ORDER BY ip_address",
     )
     .bind(device_id)
     .fetch_all(&state.pool()?.get_conn())
@@ -181,7 +185,7 @@ pub async fn get_device_macs_from_db<P: DbProvider>(
 
     let macs: Vec<SnmpMac> = sqlx::query_as::<_, SnmpMac>(
         r"SELECT id, device_id, host(ip_address) as ip_address, mac_address, interface, vlan_id, created_at, updated_at
-           FROM snmp_arp_entries WHERE device_id = $1 ORDER BY ip_address",
+           FROM snmp_neighbor_entries WHERE device_id = $1 ORDER BY ip_address",
     )
     .bind(device_id)
     .fetch_all(&conn)
