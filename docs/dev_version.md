@@ -887,3 +887,7 @@ v0.112.3
 v0.113.0
 2026120622150001
 Webhook 目标配置改为即时落库（y 段，仅前端）：通知页 Webhook 卡片移除独立「保存」按钮，新增/编辑弹窗点击确认即全量提交目标列表并在成功后关闭，失败保留弹窗与输入值并提示；行内删除改为二次确认弹窗，确认后立即提交剩余列表。落库期间统一置 persisting 禁用新增/编辑/测试/删除按钮并在弹窗禁用确认，避免并发全量覆盖；保存与删除分别使用独立成功/失败文案（webhook.delete_success/delete_failed），新增 webhook.confirm_delete 文案并移除已无用的 target_unsaved 键（中英文案各 3023 键对齐）。后端接口与 ts-rs 生成类型未变。验证：npm run typecheck、npm run build、biome check frontend、oxlint（0 警告 0 错误）、git diff --check 全部通过；y 段联动 frontend/package.json 0.2.4→0.2.5，未改后端与数据库，不联动 Cargo.toml
+
+v0.114.0
+20261206231025
+SMTP 服务器配置支持多服务器（y 段，前后端混合）：通知页 SMTP 卡片由单服务器表单改为服务器列表（名称/地址/发件人/连接类型/操作），标题行改为「新增服务器」并经 SmtpServerModal 弹窗配置，测试按钮下沉到行内按服务器测试；存储由 smtp 逐项 key-value 改为 smtp.servers JSON 数组（密码 AES-GCM 密文、留空按 id 保留），列表第一台为默认服务器，供密码重置/验证码等系统邮件使用；邮件通知表格在「用户」与「通知语言」之间新增「邮件服务器」列，每个收件人独立选择发信服务器（MailRecipient.smtp_server_id，空=默认），发送时按「服务器+语言」分组，所选服务器被删除时回落默认。新增 GET/PUT /api/system/smtp/config 列表载荷、POST /api/system/smtp/test 改按 server_id；升级脚本 upgrade/1.0/smtp-servers.sql 幂等转换旧配置。验证：cargo fmt、cargo test -p foims-notify（28 项）、workspace clippy --release --all-targets -D warnings、gen-ts-types（TS_RS_LARGE_INT=number）、npm run typecheck/build、biome、oxlint、中英文案各 3212 键对齐、git diff --check 全部通过。版本联动：根 Cargo.toml 0.33.49→0.33.50，foims-notify 0.1.2→0.1.3，foims-auth 0.1.12→0.1.13，frontend 0.2.5→0.2.6。

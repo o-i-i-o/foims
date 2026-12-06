@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /**
- * 通知配置页签：SMTP 服务器卡片（未配置属正常业务态）+ 邮件通知卡片
- * （每收件人独立订阅通知类型）+ Webhook 通知卡片（多目标表格仅展示，
- * 新增/编辑走 WebhookTargetModal 弹窗，确认即落库；删除二次确认后即时落库）。
- * 两渠道彼此独立、互不依赖。
+ * 通知配置页签：SMTP 服务器列表卡片（多服务器，新增/编辑走
+ * SmtpServerModal 弹窗，确认与删除即时落库）+ 邮件通知卡片
+ * （每收件人独立订阅通知类型，并选择发信服务器）+ Webhook 通知卡片
+ * （多目标表格仅展示，新增/编辑走 WebhookTargetModal 弹窗，确认即落库；
+ * 删除二次确认后即时落库）。两渠道彼此独立、互不依赖。
  */
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
@@ -23,7 +24,9 @@ import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
+import SmtpServerModal from "./SmtpServerModal.vue";
 import WebhookTargetModal from "./WebhookTargetModal.vue";
+import type { SmtpServerDraft, SmtpServerFormResult } from "./SmtpServerModal.vue";
 import type { WebhookTargetDraft, WebhookTargetFormResult } from "./WebhookTargetModal.vue";
 import type { UpdateSmtpConfigRequest } from "../../types/api/generated/UpdateSmtpConfigRequest";
 import type { UpdateWebhookConfigRequest } from "../../types/api/generated/UpdateWebhookConfigRequest";
@@ -39,14 +42,9 @@ const queryClient = useQueryClient();
 
 const readonly = isSectionReadonly("system");
 
-const smtpHost = ref("");
-const smtpPort = ref("587");
-const smtpUsername = ref("");
-const smtpPassword = ref("");
-const smtpFrom = ref("");
-// 下拉三态（none/ssl/starttls），提交时折叠为 secure 布尔
-const secureType = ref("none");
-const smtpHasPassword = ref(false);
+// ---- SMTP 服务器列表（多服务器：新增/编辑走弹窗，确认与删除即时落库） ----
+
+const smtpServers = ref<SmtpServerDraft[]>([]);
 
 const smtpQuery = useQuery({
   queryKey: ["smtp-config"],
@@ -66,71 +64,150 @@ watch(
     if (!config) {
       return;
     }
-    if (config.configured) {
-      smtpHost.value = config.host || "";
-      smtpPort.value = String(config.port || 587);
-      smtpUsername.value = config.username || "";
-      smtpFrom.value = config.from || "";
-      secureType.value = config.secure ? "ssl" : "none";
-      smtpHasPassword.value = Boolean(config.has_password);
-    } else {
-      // 未配置：清空表单（未配置是正常业务状态）
-      smtpHost.value = "";
-      smtpPort.value = "587";
-      smtpUsername.value = "";
-      smtpFrom.value = "";
-      secureType.value = "none";
-      smtpHasPassword.value = false;
-    }
-    smtpPassword.value = "";
+    smtpServers.value = (config.servers ?? []).map((server) => ({
+      id: server.id,
+      name: server.name,
+      host: server.host,
+      port: String(server.port || 587),
+      username: server.username,
+      password: "",
+      hasPassword: Boolean(server.has_password),
+      from: server.from,
+      secure: server.secure
+    }));
   }
 );
 
-const savingSmtp = ref(false);
+// 新增/编辑弹窗：editingServerIndex = -1 表示新增，>=0 表示编辑对应行草稿
+const showServerModal = ref(false);
+const editingServerIndex = ref(-1);
 
-async function saveSmtpConfig(): Promise<void> {
-  if (savingSmtp.value) {
-    return;
-  }
-  savingSmtp.value = true;
-  try {
-    const payload: UpdateSmtpConfigRequest = {
-      host: smtpHost.value,
-      port: Number.parseInt(smtpPort.value, 10),
-      username: smtpUsername.value,
-      password: smtpPassword.value,
-      from: smtpFrom.value,
-      secure: secureType.value !== "none"
-    };
-    const result = await updateSmtpConfig(payload);
-    if (result.success) {
-      showToast(t("smtp.save_success"), "success");
-      queryClient.invalidateQueries({ queryKey: ["smtp-config"] });
-    } else {
-      showToast(`${t("smtp.save_failed")}: ${result.message}`, "error");
+function openAddServer(): void {
+  editingServerIndex.value = -1;
+  showServerModal.value = true;
+}
+
+function openEditServer(index: number): void {
+  editingServerIndex.value = index;
+  showServerModal.value = true;
+}
+
+// 落库进行中标记：确认/删除即时提交期间禁用相关操作，避免并发覆盖
+const persistingSmtp = ref(false);
+
+/** 弹窗确认：立即落库（新增/编辑即时生效），成功后关闭弹窗 */
+async function handleServerConfirm(result: SmtpServerFormResult): Promise<void> {
+  const index = editingServerIndex.value;
+  let next: SmtpServerDraft[];
+  if (index < 0) {
+    next = [
+      ...smtpServers.value,
+      { id: crypto.randomUUID(), ...result, hasPassword: result.password !== "" }
+    ];
+  } else {
+    const draft = smtpServers.value[index];
+    if (!draft) {
+      return;
     }
-  } finally {
-    savingSmtp.value = false;
+    next = smtpServers.value.slice();
+    next[index] = {
+      ...draft,
+      ...result,
+      // 密码留空表示保留已存密码（与 Webhook 加签密钥同口径）
+      password: result.password !== "" ? result.password : draft.password,
+      hasPassword: draft.hasPassword || result.password !== ""
+    };
+  }
+  if (await persistSmtpServers(next, "save")) {
+    smtpServers.value = next;
+    showServerModal.value = false;
   }
 }
 
-const testingSmtp = ref(false);
+// 删除前二次确认：确认后立即落库，不再等待独立保存
+const deleteServerIndex = ref<number | null>(null);
 
-async function testSmtpConnection(): Promise<void> {
-  if (testingSmtp.value) {
+function requestRemoveServer(index: number): void {
+  if (persistingSmtp.value) {
     return;
   }
-  testingSmtp.value = true;
+  deleteServerIndex.value = index;
+}
+
+async function confirmRemoveServer(): Promise<void> {
+  const index = deleteServerIndex.value;
+  deleteServerIndex.value = null;
+  if (index === null) {
+    return;
+  }
+  const next = smtpServers.value.slice();
+  next.splice(index, 1);
+  if (await persistSmtpServers(next, "delete")) {
+    smtpServers.value = next;
+  }
+}
+
+/** 全量落库服务器列表；失败保留原状并提示，返回是否成功 */
+async function persistSmtpServers(
+  servers: SmtpServerDraft[],
+  action: "save" | "delete"
+): Promise<boolean> {
+  if (persistingSmtp.value) {
+    return false;
+  }
+  persistingSmtp.value = true;
   try {
-    const result = await requestSmtpTest();
+    const payload: UpdateSmtpConfigRequest = {
+      servers: servers.map((server) => ({
+        id: server.id,
+        name: server.name,
+        host: server.host,
+        port: Number.parseInt(server.port, 10),
+        username: server.username,
+        // 留空表示保留已存密码（后端按 id 合并）
+        password: server.password,
+        from: server.from,
+        secure: server.secure
+      }))
+    };
+    const result = await updateSmtpConfig(payload);
+    if (result.success) {
+      showToast(t(action === "save" ? "smtp.save_success" : "smtp.delete_success"), "success");
+      queryClient.invalidateQueries({ queryKey: ["smtp-config"] });
+      return true;
+    }
+    showToast(
+      `${t(action === "save" ? "smtp.save_failed" : "smtp.delete_failed")}: ${result.message}`,
+      "error"
+    );
+    return false;
+  } finally {
+    persistingSmtp.value = false;
+  }
+}
+
+const testingServerId = ref("");
+
+async function testSmtpServer(server: SmtpServerDraft): Promise<void> {
+  if (testingServerId.value !== "" || persistingSmtp.value) {
+    return;
+  }
+  testingServerId.value = server.id;
+  try {
+    const result = await requestSmtpTest(server.id);
     if (result.success) {
       showToast(t("smtp.test_success"), "success");
     } else {
       showToast(`${t("smtp.test_failed")}: ${result.message}`, "error");
     }
   } finally {
-    testingSmtp.value = false;
+    testingServerId.value = "";
   }
+}
+
+/** 连接类型展示（配置只持久化布尔 secure，无法区分 SSL/STARTTLS） */
+function secureLabel(secure: boolean): string {
+  return t(secure ? "smtp.secure_yes" : "smtp.secure_no");
 }
 
 // ---- Webhook 通知（多目标：每条独立渠道 / 地址 / 加签密钥 / 订阅范围） ----
@@ -354,12 +431,14 @@ const usersQuery = useQuery({
 
 const notifyUsers = computed<User[]>(() => usersQuery.data.value?.items ?? []);
 
-/** 用户的订阅范围：未出现在收件人列表中视为全不订阅（不接收），语言按中文起底 */
+/** 用户的订阅范围：未出现在收件人列表中视为全不订阅（不接收），语言按中文、
+ * 服务器按默认（空）起底 */
 function scopeOf(userId: string): MailRecipient {
   return (
     recipients.value.find((r) => r.user_id === userId) ?? {
       user_id: userId,
       language: "zh",
+      smtp_server_id: "",
       ip_change: false,
       agent_alert: false,
       snmp_event: false
@@ -388,6 +467,10 @@ function setScope(userId: string, field: ScopeField, value: boolean): void {
 
 function setLanguage(userId: string, value: NotifyLang): void {
   updateRecipient(userId, { language: value });
+}
+
+function setSmtpServer(userId: string, value: string): void {
+  updateRecipient(userId, { smtp_server_id: value });
 }
 
 const savingRecipients = ref(false);
@@ -420,54 +503,73 @@ async function saveRecipients(): Promise<void> {
 <template>
   <div class="tab-content" :class="{ active: props.active }">
     <div class="system-config-section">
-      <!-- SMTP 服务器设置 -->
+      <!-- SMTP 服务器列表（多服务器：新增/编辑走弹窗，确认与删除即时落库） -->
       <SystemSectionCard icon="mail" :title="t('smtp.server_settings')">
         <template #actions>
           <div v-if="!readonly" class="card-header-actions">
-            <button type="button" class="btn btn-secondary btn-sm" :disabled="testingSmtp" @click="testSmtpConnection">
-              {{ t("smtp.test_connection") }}
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="savingSmtp" @click="saveSmtpConfig">
-              {{ t("common.save") }}
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="persistingSmtp"
+              @click="openAddServer"
+            >
+              {{ t("smtp.add_server") }}
             </button>
           </div>
         </template>
-      <div class="form-row">
-        <div class="form-group">
-          <label for="smtp-host">{{ t("smtp.host") }}</label>
-          <input id="smtp-host" v-model="smtpHost" type="text" :placeholder="t('smtp.host_placeholder')" :aria-label="t('smtp.host')">
-        </div>
-        <div class="form-group">
-          <label for="smtp-port">{{ t("smtp.port") }}</label>
-          <input id="smtp-port" v-model="smtpPort" type="number" placeholder="587" :aria-label="t('smtp.port')">
-        </div>
-        <div class="form-group">
-          <label for="smtp-username">{{ t("smtp.username") }}</label>
-          <input id="smtp-username" v-model="smtpUsername" type="text" :placeholder="t('smtp.username_placeholder')" :aria-label="t('smtp.username')" autocomplete="off">
-        </div>
-        <div class="form-group">
-          <label for="smtp-password">{{ t("smtp.password") }}</label>
-          <input
-            id="smtp-password"
-            v-model="smtpPassword"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="t(smtpHasPassword ? 'smtp.password_configured' : 'smtp.password_input')"
-            :aria-label="t('smtp.password')"
-          >
-        </div>
-        <div class="form-group">
-          <label for="smtp-from">{{ t("smtp.from") }}</label>
-          <input id="smtp-from" v-model="smtpFrom" type="email" :placeholder="t('smtp.from_placeholder')" :aria-label="t('smtp.from')" autocomplete="off">
-        </div>
-        <div class="form-group">
-          <label for="smtp-secure-type">{{ t("smtp.secure_type") }}</label>
-          <select id="smtp-secure-type" v-model="secureType" :aria-label="t('smtp.secure_type')">
-            <option value="none">{{ t("smtp.ssl_none") }}</option>
-            <option value="ssl">{{ t("smtp.ssl_ssl") }}</option>
-            <option value="starttls">{{ t("smtp.ssl_starttls") }}</option>
-          </select>
-        </div>
+      <div class="table-container">
+        <table class="data-table smtp-table">
+          <thead>
+            <tr>
+              <th>{{ t("smtp.server_name") }}</th>
+              <th>{{ t("smtp.host") }}</th>
+              <th>{{ t("smtp.from") }}</th>
+              <th class="col-center">{{ t("smtp.secure_type") }}</th>
+              <th class="col-center">{{ t("common.actions") }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="smtpServers.length === 0" class="empty-row">
+              <td colspan="5" class="text-center">{{ t("smtp.empty") }}</td>
+            </tr>
+            <tr v-for="(server, index) in smtpServers" v-else :key="server.id">
+              <td>
+                <span v-if="server.name" class="smtp-server-name">{{ server.name }}</span>
+                <span v-else class="cell-muted">—</span>
+                <span v-if="index === 0" class="smtp-default-tag">{{ t("smtp.default_tag") }}</span>
+              </td>
+              <td>{{ server.host }}:{{ server.port }}</td>
+              <td>{{ server.from }}</td>
+              <td class="col-center">{{ secureLabel(server.secure) }}</td>
+              <td class="col-center smtp-actions-cell">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="readonly || persistingSmtp"
+                  @click="openEditServer(index)"
+                >
+                  {{ t("common.edit") }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="readonly || persistingSmtp || testingServerId !== ''"
+                  @click="testSmtpServer(server)"
+                >
+                  {{ t("smtp.test") }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  :disabled="readonly || persistingSmtp"
+                  @click="requestRemoveServer(index)"
+                >
+                  {{ t("common.delete") }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
       </SystemSectionCard>
 
@@ -483,6 +585,7 @@ async function saveRecipients(): Promise<void> {
         <thead>
           <tr>
             <th>{{ t("notification.col_user") }}</th>
+            <th>{{ t("notification.smtp_server") }}</th>
             <th>{{ t("notification.language_label") }}</th>
             <th>{{ t("notification.type_ip_change") }}</th>
             <th>{{ t("notification.type_agent_alert") }}</th>
@@ -491,12 +594,26 @@ async function saveRecipients(): Promise<void> {
         </thead>
         <tbody>
           <tr v-if="notifyUsers.length === 0" class="empty-row">
-            <td colspan="5" class="text-center">{{ t("common.no_data") }}</td>
+            <td colspan="6" class="text-center">{{ t("common.no_data") }}</td>
           </tr>
           <tr v-for="user in notifyUsers" v-else :key="user.id">
             <td>
               <span class="user-name">{{ user.username }}</span>
               <span class="user-email">{{ user.email }}</span>
+            </td>
+            <td>
+              <select
+                :value="scopeOf(user.id).smtp_server_id"
+                class="form-control recipient-server-select"
+                :disabled="readonly"
+                :aria-label="`${user.username} ${t('notification.smtp_server')}`"
+                @change="setSmtpServer(user.id, ($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">{{ t("notification.smtp_server_default") }}</option>
+                <option v-for="server in smtpServers" :key="server.id" :value="server.id">
+                  {{ server.name || `${server.host}:${server.port}` }}
+                </option>
+              </select>
             </td>
             <td>
               <select
@@ -624,6 +741,25 @@ async function saveRecipients(): Promise<void> {
       </div>
       </SystemSectionCard>
     </div>
+
+    <!-- SMTP 服务器新增/编辑弹窗（确认即落库，成功后由父组件关闭） -->
+    <SmtpServerModal
+      v-if="showServerModal"
+      :server="editingServerIndex >= 0 ? smtpServers[editingServerIndex] ?? null : null"
+      :saving="persistingSmtp"
+      @confirm="handleServerConfirm"
+      @close="showServerModal = false"
+    />
+
+    <!-- 删除 SMTP 服务器二次确认 -->
+    <ConfirmModal
+      v-if="deleteServerIndex !== null"
+      :message="t('smtp.confirm_delete')"
+      :title="t('common.confirm')"
+      danger
+      @confirm="confirmRemoveServer"
+      @cancel="deleteServerIndex = null"
+    />
 
     <!-- Webhook 目标新增/编辑弹窗（确认即落库，成功后由父组件关闭） -->
     <WebhookTargetModal

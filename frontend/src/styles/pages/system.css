@@ -704,6 +704,38 @@
     white-space: nowrap;
   }
 
+  /* SMTP 服务器表：五列（名称/地址/发件人/连接类型/操作），自动布局 */
+  .smtp-table .cell-muted {
+    color: var(--color-text-muted);
+  }
+
+  .smtp-server-name {
+    color: var(--color-text);
+    overflow-wrap: anywhere;
+  }
+
+  /* 默认服务器标签：列表第一台（系统邮件使用） */
+  .smtp-default-tag {
+    display: inline-flex;
+    margin-left: 6px;
+    padding: 0.1rem 0.45rem;
+    border: 1px solid var(--color-info-border);
+    border-radius: 999px;
+    background: var(--color-info-bg);
+    color: var(--color-info-text);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    vertical-align: middle;
+  }
+
+  .smtp-actions-cell {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
   .webhook-target-name,
   .webhook-scope-text {
     color: var(--color-text);
@@ -731,7 +763,7 @@
   /* 邮件收件人订阅表：每收件人独立开关接收的通知类型 */
   .recipients-table {
     width: 100%;
-    min-width: 640px;
+    min-width: 760px;
     border-collapse: separate;
     border-spacing: 0;
     border: 1px solid var(--glass-border);
@@ -767,9 +799,10 @@
     min-width: 12rem;
   }
 
-  /* 收件人通知语言下拉：限制宽度避免撑宽表格列 */
-  .recipients-table td select.recipient-lang-select {
-    max-width: 9rem;
+  /* 收件人通知语言/邮件服务器下拉：限制宽度避免撑宽表格列 */
+  .recipients-table td select.recipient-lang-select,
+  .recipients-table td select.recipient-server-select {
+    max-width: 10rem;
   }
 
   .recipients-table .user-name {

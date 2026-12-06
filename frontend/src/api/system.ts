@@ -15,7 +15,9 @@ import type { LdapConfigResponse } from "../types/api/generated/LdapConfigRespon
 import type { NotificationRecipients } from "../types/api/generated/NotificationRecipients";
 import type { PasswordPolicy } from "../types/api/generated/PasswordPolicy";
 import type { SsoConfigResponse } from "../types/api/generated/SsoConfigResponse";
+import type { SmtpConfigResponse } from "../types/api/generated/SmtpConfigResponse";
 import type { SystemInfo } from "../types/api/generated/SystemInfo";
+import type { TestSmtpRequest } from "../types/api/generated/TestSmtpRequest";
 import type { UnbanIpRequest } from "../types/api/generated/UnbanIpRequest";
 import type { TestWebhookRequest } from "../types/api/generated/TestWebhookRequest";
 import type { UpdateFail2banConfigRequest } from "../types/api/generated/UpdateFail2banConfigRequest";
@@ -28,17 +30,6 @@ import type { WebhookConfigResponse } from "../types/api/generated/WebhookConfig
 /** 封禁/解封响应载荷（后端 json! 动态构造，仅取提示文案） */
 export interface BanActionResponse {
   message?: string;
-}
-
-/** SMTP 配置响应（后端未生成 ts-rs 类型；未配置属正常业务态） */
-export interface SmtpConfigResponse {
-  configured?: boolean;
-  host?: string | null;
-  port?: number | null;
-  username?: string | null;
-  from?: string | null;
-  secure?: boolean;
-  has_password?: boolean;
 }
 
 /** 单个 systemd 服务状态（后端未生成 ts-rs 类型） */
@@ -133,8 +124,10 @@ export function updateSmtpConfig(payload: UpdateSmtpConfigRequest): Promise<ApiR
   return apiPut<unknown, UpdateSmtpConfigRequest>("/api/system/smtp/config", payload);
 }
 
-export function testSmtpConnection(): Promise<ApiResult<unknown>> {
-  return apiPost("/api/system/smtp/test", {});
+/** 向指定 SMTP 服务器发送测试邮件（依赖已保存配置，server_id 由后端约定） */
+export function testSmtpConnection(serverId: string): Promise<ApiResult<unknown>> {
+  const payload: TestSmtpRequest = { server_id: serverId };
+  return apiPost<unknown, TestSmtpRequest>("/api/system/smtp/test", payload);
 }
 
 export function getNotificationRecipients(): Promise<ApiResult<NotificationRecipients>> {

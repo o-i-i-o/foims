@@ -11,24 +11,26 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::msg;
 
-/// 通知邮件收件人载荷（GET / PUT /api/system/notification/recipients 同构）。
+/// 通知邮件配置载荷（GET / PUT /api/system/notification/recipients 同构）。
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct NotificationRecipients {
-    /// 收件人及其订阅的通知类型（每收件人独立配置，与 Webhook 渠道互不影响）
+    /// 收件人及其订阅的通知类型、语言与发信服务器（每收件人独立配置，
+    /// 与 Webhook 渠道互不影响）
     pub recipients: Vec<foims_notify::smtp::MailRecipient>,
 }
 
-/// GET /api/system/notification/recipients：读取邮件收件人及其订阅的通知类型。
+/// GET /api/system/notification/recipients：读取邮件收件人及订阅。
 pub async fn get_notification_recipients(
     State(state): State<Arc<AppState>>,
     _user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
+    let pool = state.pool()?.get_conn();
     let recipients =
         match sqlx::query_scalar::<_, String>(
             "SELECT value FROM system_configs WHERE config_type = 'notification' AND key = 'email_recipients'",
         )
-        .fetch_optional(&state.pool()?.get_conn())
+        .fetch_optional(&pool)
         .await
         {
             Ok(Some(value)) => serde_json::from_str(&value).map_err(|e| {
@@ -53,21 +55,34 @@ pub async fn get_notification_recipients(
     ))
 }
 
-/// PUT /api/system/notification/recipients：保存邮件收件人及其订阅（全量替换）。
+/// PUT /api/system/notification/recipients：保存邮件收件人及订阅
+/// （全量替换）。
 pub async fn update_notification_recipients(
     State(state): State<Arc<AppState>>,
     _sysadmin: foims_auth::extractor::SysAdminUser,
     AppJson(req): AppJson<NotificationRecipients>,
 ) -> Result<Response, AppError> {
+    // 服务器 ID 来自前端下拉，边界处限制长度避免写入异常值
+    if req
+        .recipients
+        .iter()
+        .any(|recipient| recipient.smtp_server_id.chars().count() > 64)
+    {
+        return Err(AppError::Validation(msg(
+            "server.smtp.validation.id_length",
+        )));
+    }
+
     let value = serde_json::to_string(&req.recipients)
         .map_err(|e| AppError::Internal(msg("server.system.serialize_failed").with("error", e)))?;
 
+    let pool = state.pool()?.get_conn();
     sqlx::query(
         "INSERT INTO system_configs (config_type, key, value) VALUES ('notification', 'email_recipients', $1)
          ON CONFLICT (config_type, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
-    .bind(&value)
-    .execute(&state.pool()?.get_conn())
+    .bind(value)
+    .execute(&pool)
     .await
     .map_err(|e| AppError::Database(msg("server.db.operation_failed").with("error", e)))?;
 

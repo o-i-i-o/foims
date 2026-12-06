@@ -2,10 +2,11 @@
 import type { MailRecipient } from "./MailRecipient";
 
 /**
- * 通知邮件收件人载荷（GET / PUT /api/system/notification/recipients 同构）。
+ * 通知邮件配置载荷（GET / PUT /api/system/notification/recipients 同构）。
  */
 export type NotificationRecipients = { 
 /**
- * 收件人及其订阅的通知类型（每收件人独立配置，与 Webhook 渠道互不影响）
+ * 收件人及其订阅的通知类型、语言与发信服务器（每收件人独立配置，
+ * 与 Webhook 渠道互不影响）
  */
 recipients: Array<MailRecipient>, };
