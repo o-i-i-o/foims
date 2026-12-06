@@ -260,8 +260,9 @@
   }
 
   .org-node-type-badge[data-type="building"] {
-    background: color-mix(in srgb, var(--color-blue) 10%, transparent);
-    color: var(--color-blue);
+    background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+    /* 强调色向文字色深化，保证小字号徽章达到 AA 对比度 */
+    color: color-mix(in srgb, var(--color-accent) 55%, var(--color-text));
   }
 
   .org-node-type-badge[data-type="floor"] {

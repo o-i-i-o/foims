@@ -21,11 +21,11 @@
   }
 
   .login-body {
-    /* 角色专用色：瞳孔与眼白使用稳定主色，避免深色主题反白后失去对比 */
-    --char-purple: var(--color-primary-hover);
-    --char-black: var(--color-primary-element);
-    --char-ink: var(--color-primary-element);
-    --char-eye: var(--color-primary-element-text);
+    /* 角色专用色：固定 lime 家族色，避免随明暗主题翻转后失去对比 */
+    --char-purple: #74b816;
+    --char-black: #66a80f;
+    --char-ink: #2b3a12;
+    --char-eye: #fff;
     --char-orange: #ffa94d;
     --char-yellow: #fcc419;
 
@@ -106,7 +106,7 @@
     right: 15%;
     width: 260px;
     height: 260px;
-    background: rgb(173 181 189 / 25%);
+    background: rgb(192 235 117 / 18%);
     border-radius: 50%;
     filter: blur(80px);
   }
@@ -118,7 +118,7 @@
     left: 10%;
     width: 350px;
     height: 350px;
-    background: rgb(173 181 189 / 20%);
+    background: rgb(169 227 75 / 12%);
     border-radius: 50%;
     filter: blur(100px);
   }
@@ -654,7 +654,7 @@
     color: var(--color-primary-element-light-text);
     text-decoration: none;
     padding: 2px 8px;
-    border: 1px solid color-mix(in srgb, var(--color-blue) 25%, transparent);
+    border: 1px solid color-mix(in srgb, var(--color-accent) 25%, transparent);
     border-radius: 6px;
     transition:
       background var(--transition-normal),
@@ -662,7 +662,7 @@
   }
 
   .ca-download-link:hover {
-    background: color-mix(in srgb, var(--color-blue) 8%, transparent);
+    background: color-mix(in srgb, var(--color-accent) 8%, transparent);
   }
 
   /* ============================================================

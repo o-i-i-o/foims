@@ -2,7 +2,7 @@
 
 @layer variables {
   /**
-   * FOIMS design tokens — Nextcloud/AIO visual language.
+   * FOIMS design tokens — Open Color lime theme.
    * 层序固定：variables < reset < components < modals < layouts < pages < responsive。
    * 业务状态色、图表色和端口色保留独立语义；表面色随明暗主题切换。
    */
@@ -10,30 +10,30 @@
     color-scheme: light;
 
     /* Brand and text */
-    --color-primary: #006fa8;
-    --color-primary-hover: #005b87;
-    --color-primary-light: #eaf4fa;
-    --color-primary-element: #006fa8;
-    --color-primary-element-hover: #005b87;
-    --color-primary-element-text: #fff;
+    --color-primary: #4a760a;
+    --color-primary-hover: #3c6008;
+    --color-primary-light: #f4fce3;
+    --color-primary-element: #82c91e;
+    --color-primary-element-hover: #74b816;
+    --color-primary-element-text: #1f2d06;
     --color-info-fill: #007e96;
     --color-info-fill-hover: #00647a;
     --color-danger-fill: #d93025;
     --color-danger-fill-hover: #b42318;
-    --color-primary-element-light: #eaf4fa;
-    --color-primary-element-light-hover: #e1eef6;
-    --color-primary-element-light-text: #005b87;
+    --color-primary-element-light: #e9fac8;
+    --color-primary-element-light-hover: #d8f5a2;
+    --color-primary-element-light-text: #4a760a;
     --color-text-on-accent: #fff;
-    --color-secondary: #536773;
-    --color-secondary-hover: #344b59;
+    --color-secondary: #5a6b4c;
+    --color-secondary-hover: #3f4d33;
 
-    --color-main-text: #172b3a;
-    --color-text: #172b3a;
-    --color-text-secondary: #3d5361;
-    --color-text-maxcontrast: #536773;
-    --color-text-muted: #5d7180;
-    --color-text-placeholder: #7d8f9b;
-    --color-text-light: #263f4f;
+    --color-main-text: #1c2416;
+    --color-text: #1c2416;
+    --color-text-secondary: #45523b;
+    --color-text-maxcontrast: #5a684c;
+    --color-text-muted: #69765b;
+    --color-text-placeholder: #8c9880;
+    --color-text-light: #2e3a25;
 
     /* Status */
     --color-success: #35a853;
@@ -58,51 +58,51 @@
     --color-info-border: rgb(0 100 122 / 24%);
 
     /* Surfaces and borders */
-    --color-main-background: #f4f8fb;
-    --color-bg: #eef5f9;
+    --color-main-background: #f7faf0;
+    --color-bg: #f1f6e8;
     --color-bg-white: #fff;
-    --color-bg-secondary: rgb(31 74 100 / 7%);
-    --color-bg-hover: rgb(31 74 100 / 9%);
+    --color-bg-secondary: rgb(76 118 10 / 7%);
+    --color-bg-hover: rgb(76 118 10 / 9%);
     --color-background-hover: rgb(255 255 255 / 44%);
-    --color-background-dark: rgb(31 74 100 / 9%);
-    --color-background-darker: rgb(31 74 100 / 15%);
-    --color-border: rgb(28 70 96 / 13%);
-    --color-border-light: rgb(28 70 96 / 9%);
-    --color-border-dark: rgb(28 70 96 / 22%);
-    --color-border-maxcontrast: #667d8b;
+    --color-background-dark: rgb(76 118 10 / 9%);
+    --color-background-darker: rgb(76 118 10 / 15%);
+    --color-border: rgb(76 106 16 / 13%);
+    --color-border-light: rgb(76 106 16 / 9%);
+    --color-border-dark: rgb(76 106 16 / 22%);
+    --color-border-maxcontrast: #6b7d5e;
 
-    --glass-surface: rgb(246 251 255 / 62%);
-    --glass-surface-strong: rgb(250 253 255 / 86%);
-    --glass-surface-soft: rgb(240 248 253 / 52%);
+    --glass-surface: rgb(251 254 245 / 62%);
+    --glass-surface-strong: rgb(253 255 249 / 86%);
+    --glass-surface-soft: rgb(246 252 238 / 52%);
     --glass-card: rgb(255 255 255 / 43%);
-    --glass-table: rgb(249 252 255 / 76%);
+    --glass-table: rgb(251 254 247 / 76%);
     --glass-control: rgb(255 255 255 / 48%);
     --glass-hover: rgb(255 255 255 / 48%);
-    --glass-active: rgb(0 130 201 / 13%);
+    --glass-active: rgb(130 201 30 / 16%);
     --glass-border: rgb(255 255 255 / 62%);
     --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 56%);
     --glass-shadow:
-      0 18px 48px rgb(0 43 70 / 16%), 0 2px 8px rgb(0 43 70 / 7%),
+      0 18px 48px rgb(46 60 22 / 16%), 0 2px 8px rgb(46 60 22 / 7%),
       var(--glass-highlight);
     --glass-blur: blur(28px) saturate(155%);
     --glass-blur-small: blur(12px) saturate(140%);
     --sidebar-bg: var(--glass-surface);
-    --shadow-modal: 0 24px 70px rgb(0 27 46 / 28%);
+    --shadow-modal: 0 24px 70px rgb(30 40 14 / 28%);
 
     /* Controls */
     --control-bg: var(--glass-control);
-    --control-bg-muted: rgb(31 74 100 / 6%);
+    --control-bg-muted: rgb(76 118 10 / 6%);
     --control-border: var(--color-border-dark);
     --control-border-hover: var(--color-border-maxcontrast);
     --control-border-focus: var(--color-primary);
     --control-radius: 8px;
     --control-padding-x: 0.55rem;
     --control-padding-y: 0.4rem;
-    --control-shadow: 0 0 0 3px rgb(0 130 201 / 20%);
+    --control-shadow: 0 0 0 3px rgb(130 201 30 / 24%);
     --btn-height: 34px;
     --btn-padding-x: 1rem;
-    --shadow-sm: 0 2px 8px rgb(0 43 70 / 8%);
-    --shadow-md: 0 8px 24px rgb(0 43 70 / 13%);
+    --shadow-sm: 0 2px 8px rgb(46 60 22 / 8%);
+    --shadow-md: 0 8px 24px rgb(46 60 22 / 13%);
     --shadow-xl: var(--shadow-modal);
 
     /* Shape and spacing */
@@ -141,7 +141,7 @@
 
     /* Existing accent/status aliases */
     --color-ipv6: #7048e8;
-    --color-blue: #0082c9;
+    --color-accent: #74b816;
     --color-pink: #d6336c;
     --color-success-alt: #40c057;
     --color-orange: #e8590c;
@@ -152,8 +152,8 @@
     --color-status-neutral-text: var(--color-text-muted);
 
     /* Port semantics */
-    --port-hover-border: #0082c9;
-    --port-hover-bg: #e7f5ff;
+    --port-hover-border: #74b816;
+    --port-hover-bg: #f4fce3;
     --port-up-border: #2f9e44;
     --port-up-bg: #ebfbee;
     --port-down-border: #e03131;
@@ -162,16 +162,16 @@
     --port-admin-down-bg: #fff9db;
 
     /* Canvas/chart palette */
-    --chart-grid-line: rgb(28 70 96 / 14%);
-    --chart-grid-label: #667d8b;
-    --chart-node-bg: #f1f5f8;
-    --chart-node-border: #93a5b1;
-    --chart-node-border-strong: #667d8b;
-    --chart-blue-bg: #e7f5ff;
-    --chart-blue-border: #228be6;
-    --chart-blue-bg-hover: #d0ebff;
-    --chart-blue-border-strong: #1971c2;
-    --chart-blue-border-strongest: #1864ab;
+    --chart-grid-line: rgb(76 106 16 / 14%);
+    --chart-grid-label: #6b7d5e;
+    --chart-node-bg: #f6faee;
+    --chart-node-border: #9aa88c;
+    --chart-node-border-strong: #6b7d5e;
+    --chart-lime-bg: #f4fce3;
+    --chart-lime-border: #82c91e;
+    --chart-lime-bg-hover: #e9fac8;
+    --chart-lime-border-strong: #66a80f;
+    --chart-lime-border-strongest: #4a760a;
     --chart-green-bg: #ebfbee;
     --chart-green-border: #2f9e44;
     --chart-orange-bg: #fff4e6;
@@ -188,9 +188,9 @@
     --chart-indigo-border: #4c6ef5;
     --chart-yellow-bg: #fff9db;
     --chart-cable-label: #0b7285;
-    --chart-position-bg: #339af0;
-    --chart-position-bg-hover: #228be6;
-    --chart-link: #7c8f9b;
+    --chart-position-bg: #82c91e;
+    --chart-position-bg-hover: #74b816;
+    --chart-link: #7c8f6b;
 
     /* Wallpaper and z-index */
     --wallpaper-light: url("../assets/wallpaper-light.webp");
@@ -207,25 +207,26 @@
 
   [data-theme="dark"] {
     color-scheme: dark;
-    --color-primary: #43ade8;
-    --color-primary-hover: #6bc0ef;
-    --color-primary-light: rgb(64 178 245 / 15%);
-    --color-primary-element: #006fa8;
-    --color-primary-element-hover: #005b87;
-    --color-primary-element-light: rgb(64 178 245 / 15%);
-    --color-primary-element-light-hover: rgb(64 178 245 / 23%);
-    --color-primary-element-light-text: #9bddff;
+    --color-primary: #c0eb75;
+    --color-primary-hover: #d8f5a2;
+    --color-primary-light: rgb(130 201 30 / 15%);
+    --color-primary-element: #82c91e;
+    --color-primary-element-hover: #74b816;
+    --color-primary-element-text: #1f2d06;
+    --color-primary-element-light: rgb(130 201 30 / 18%);
+    --color-primary-element-light-hover: rgb(130 201 30 / 26%);
+    --color-primary-element-light-text: #c0eb75;
     --color-text-on-accent: #fff;
-    --color-secondary: #a8bcc9;
-    --color-secondary-hover: #c6d6e0;
+    --color-secondary: #b2c1a4;
+    --color-secondary-hover: #d0dcc4;
 
-    --color-main-text: #eaf3f9;
-    --color-text: #eaf3f9;
-    --color-text-secondary: #c3d4df;
-    --color-text-maxcontrast: #a8bcc9;
-    --color-text-muted: #9bb0bf;
-    --color-text-placeholder: #8299a9;
-    --color-text-light: #d6e4ed;
+    --color-main-text: #eef4e6;
+    --color-text: #eef4e6;
+    --color-text-secondary: #cfd9c4;
+    --color-text-maxcontrast: #b2c1a4;
+    --color-text-muted: #a3b295;
+    --color-text-placeholder: #8b9a7d;
+    --color-text-light: #dfe8d3;
 
     --color-success: #5bc977;
     --color-success-text: #9be0ad;
@@ -252,39 +253,39 @@
     --color-info-bg: rgb(70 190 220 / 12%);
     --color-info-border: rgb(142 219 234 / 24%);
 
-    --color-main-background: #14212b;
-    --color-bg: #0e1a24;
-    --color-bg-white: #102331;
-    --color-bg-secondary: rgb(180 215 235 / 8%);
+    --color-main-background: #161f12;
+    --color-bg: #10170d;
+    --color-bg-white: #1a2413;
+    --color-bg-secondary: rgb(192 235 117 / 8%);
     --color-bg-hover: rgb(255 255 255 / 8%);
     --color-background-hover: rgb(255 255 255 / 7%);
-    --color-background-dark: rgb(180 215 235 / 10%);
-    --color-background-darker: rgb(180 215 235 / 16%);
-    --color-border: rgb(210 235 250 / 11%);
-    --color-border-light: rgb(210 235 250 / 7%);
-    --color-border-dark: rgb(210 235 250 / 19%);
-    --color-border-maxcontrast: #829aa9;
+    --color-background-dark: rgb(192 235 117 / 10%);
+    --color-background-darker: rgb(192 235 117 / 16%);
+    --color-border: rgb(220 240 200 / 11%);
+    --color-border-light: rgb(220 240 200 / 7%);
+    --color-border-dark: rgb(220 240 200 / 19%);
+    --color-border-maxcontrast: #93a88a;
 
-    --glass-surface: rgb(10 24 36 / 64%);
-    --glass-surface-strong: rgb(14 30 43 / 90%);
-    --glass-surface-soft: rgb(9 25 38 / 48%);
-    --glass-card: rgb(185 218 238 / 6%);
-    --glass-table: rgb(13 29 42 / 80%);
-    --glass-control: rgb(210 235 250 / 8%);
+    --glass-surface: rgb(18 27 14 / 64%);
+    --glass-surface-strong: rgb(24 34 18 / 90%);
+    --glass-surface-soft: rgb(15 23 11 / 48%);
+    --glass-card: rgb(200 235 160 / 6%);
+    --glass-table: rgb(21 31 16 / 80%);
+    --glass-control: rgb(220 240 200 / 8%);
     --glass-hover: rgb(255 255 255 / 8%);
-    --glass-active: rgb(64 178 245 / 17%);
-    --glass-border: rgb(210 235 250 / 14%);
+    --glass-active: rgb(169 227 75 / 17%);
+    --glass-border: rgb(220 240 200 / 14%);
     --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 7%);
     --glass-shadow:
       0 20px 55px rgb(0 0 0 / 28%), 0 2px 8px rgb(0 0 0 / 16%),
       var(--glass-highlight);
     --shadow-modal: 0 24px 70px rgb(0 0 0 / 55%);
-    --control-shadow: 0 0 0 3px rgb(64 178 245 / 24%);
+    --control-shadow: 0 0 0 3px rgb(169 227 75 / 26%);
     --shadow-sm: 0 2px 8px rgb(0 0 0 / 20%);
     --shadow-md: 0 8px 24px rgb(0 0 0 / 28%);
 
-    --port-hover-border: #4dabf7;
-    --port-hover-bg: rgb(77 171 247 / 16%);
+    --port-hover-border: #a9e34b;
+    --port-hover-bg: rgb(169 227 75 / 16%);
     --port-up-border: #51cf66;
     --port-up-bg: rgb(81 207 102 / 15%);
     --port-down-border: #ff6b6b;
@@ -292,16 +293,16 @@
     --port-admin-down-border: #ffd43b;
     --port-admin-down-bg: rgb(255 212 59 / 14%);
 
-    --chart-grid-line: rgb(210 235 250 / 13%);
-    --chart-grid-label: #9bb0bf;
-    --chart-node-bg: #1b3343;
-    --chart-node-border: #6d8798;
-    --chart-node-border-strong: #9bb0bf;
-    --chart-blue-bg: rgb(34 139 230 / 18%);
-    --chart-blue-border: #74c0fc;
-    --chart-blue-bg-hover: rgb(34 139 230 / 30%);
-    --chart-blue-border-strong: #4dabf7;
-    --chart-blue-border-strongest: #a5d8ff;
+    --chart-grid-line: rgb(220 240 200 / 13%);
+    --chart-grid-label: #a3b295;
+    --chart-node-bg: #22301b;
+    --chart-node-border: #7c8f6b;
+    --chart-node-border-strong: #a3b295;
+    --chart-lime-bg: rgb(130 201 30 / 18%);
+    --chart-lime-border: #a9e34b;
+    --chart-lime-bg-hover: rgb(130 201 30 / 30%);
+    --chart-lime-border-strong: #c0eb75;
+    --chart-lime-border-strongest: #e9fac8;
     --chart-green-bg: rgb(47 158 68 / 17%);
     --chart-green-border: #8ce99a;
     --chart-orange-bg: rgb(232 89 12 / 17%);
@@ -318,9 +319,10 @@
     --chart-indigo-border: #91a7ff;
     --chart-yellow-bg: rgb(245 159 0 / 15%);
     --chart-cable-label: #99e9f2;
-    --chart-position-bg: #1971c2;
-    --chart-position-bg-hover: #1c7ed6;
-    --chart-link: #8da5b5;
+    --chart-position-bg: #82c91e;
+    --chart-position-bg-hover: #94d82d;
+    --chart-link: #93a88a;
+    --color-accent: #a9e34b;
     --wallpaper-current: var(--wallpaper-dark);
   }
 
@@ -333,13 +335,13 @@
 
   @media (prefers-reduced-transparency: reduce) {
     :root {
-      --glass-surface: #f2f7fa;
-      --glass-surface-strong: #f8fbfd;
-      --glass-surface-soft: #edf3f6;
-      --glass-card: #f4f8fa;
-      --glass-table: #f8fbfd;
+      --glass-surface: #f4f9ec;
+      --glass-surface-strong: #f9fdf3;
+      --glass-surface-soft: #eff6e4;
+      --glass-card: #f7fbf1;
+      --glass-table: #f9fcf5;
       --glass-control: #fff;
-      --glass-hover: #eaf1f5;
+      --glass-hover: #edf5e1;
       --glass-border: var(--color-border);
       --glass-highlight: none;
       --glass-blur: none;
@@ -347,13 +349,13 @@
     }
 
     [data-theme="dark"] {
-      --glass-surface: #10212e;
-      --glass-surface-strong: #0d1c27;
-      --glass-surface-soft: #162a38;
-      --glass-card: #142836;
-      --glass-table: #102331;
-      --glass-control: #1a3040;
-      --glass-hover: #203849;
+      --glass-surface: #1a2414;
+      --glass-surface-strong: #151e10;
+      --glass-surface-soft: #202b17;
+      --glass-card: #1e2a16;
+      --glass-table: #192312;
+      --glass-control: #24311b;
+      --glass-hover: #2b3a20;
       --glass-border: var(--color-border);
       --glass-highlight: none;
     }

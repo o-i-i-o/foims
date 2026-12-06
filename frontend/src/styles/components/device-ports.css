@@ -81,14 +81,14 @@
     background-color: var(--port-admin-down-bg);
   }
 
-  /* NIC 接口项用蓝色调区分（仍沿用 .port-item 的方块样式） */
+  /* NIC 接口项用 lime 强调色区分（仍沿用 .port-item 的方块样式） */
   .port-item.nic-interface {
-    border-color: var(--color-blue);
+    border-color: var(--color-accent);
     background-color: var(--color-info-bg);
   }
 
   .port-item.nic-interface:hover {
-    border-color: var(--color-blue);
+    border-color: var(--color-accent);
     background-color: var(--color-info-bg);
   }
 

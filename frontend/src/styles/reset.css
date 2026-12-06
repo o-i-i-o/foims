@@ -17,7 +17,7 @@
     font-size: var(--default-font-size);
     line-height: 1.5;
     color: var(--color-text);
-    background-color: #8ab8d4;
+    background-color: #cfe7ae;
     background-image: var(--wallpaper-current);
     background-position: center;
     background-size: cover;
@@ -27,15 +27,15 @@
   }
 
   [data-theme="dark"] body {
-    background-color: #0b1824;
+    background-color: #121a0c;
   }
 
   body.no-wallpaper {
-    background-image: linear-gradient(135deg, #dceaf3, #b8d2e3);
+    background-image: linear-gradient(135deg, #f2f9e2, #cfe5aa);
   }
 
   [data-theme="dark"] body.no-wallpaper {
-    background-image: linear-gradient(135deg, #142433, #08131e);
+    background-image: linear-gradient(135deg, #1b2612, #0c1207);
   }
 
   #app {

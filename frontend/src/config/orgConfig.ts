@@ -168,7 +168,7 @@ export const ORG_ICONS: Record<string, OrgIconShape[]> = {
 /**
  * 图标 key → 语义配色（引用主题 CSS 变量）。
  * 与类型徽章（org-node-type-badge[data-type]）的配色体系对齐：
- * 业务组织层级以主色为主（科室/小组、岗位/人员用成功色），物理地点蓝/青色系，功能空间按既有徽章语义色。
+ * 业务组织层级以主色为主（科室/小组、岗位/人员用成功色），物理地点使用强调色/青色系，功能空间按既有徽章语义色。
  */
 export const ORG_ICON_COLORS: Record<string, string> = {
   // 业务组织层级
@@ -180,10 +180,10 @@ export const ORG_ICON_COLORS: Record<string, string> = {
   team: "var(--color-success)",
   person: "var(--color-success)",
   // 物理地点层级
-  region: "var(--color-blue)",
-  city: "var(--color-blue)",
+  region: "var(--color-accent)",
+  city: "var(--color-accent)",
   campus: "var(--color-success-alt)",
-  building: "var(--color-blue)",
+  building: "var(--color-accent)",
   floor: "var(--color-info)",
   zone: "var(--color-info)",
   // 功能空间

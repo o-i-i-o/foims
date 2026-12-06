@@ -342,7 +342,7 @@
       inset: 0;
       z-index: calc(var(--z-modal) - 1);
       border-radius: var(--radius-container);
-      background: rgb(3 17 27 / 45%);
+      background: rgb(10 18 4 / 45%);
       backdrop-filter: blur(2px);
     }
 

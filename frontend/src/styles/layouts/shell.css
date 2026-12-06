@@ -13,11 +13,15 @@
     height: var(--header-height);
     padding: 0 12px;
     border-bottom: 1px solid rgb(255 255 255 / 13%);
-    background: linear-gradient(180deg, rgb(4 30 48 / 80%), rgb(4 30 48 / 68%));
+    background: linear-gradient(
+      180deg,
+      rgb(30 40 16 / 82%),
+      rgb(24 33 13 / 70%)
+    );
     color: #fff;
     backdrop-filter: var(--glass-blur-small);
     -webkit-backdrop-filter: var(--glass-blur-small);
-    text-shadow: 0 1px 8px rgb(0 25 44 / 24%);
+    text-shadow: 0 1px 8px rgb(10 16 4 / 24%);
     user-select: none;
   }
 
@@ -154,7 +158,7 @@
     flex: 0 0 30px;
     border-radius: 50%;
     background: rgb(255 255 255 / 92%);
-    color: var(--color-primary-element);
+    color: var(--color-primary-element-text);
     font-size: 13px;
     font-weight: 700;
   }

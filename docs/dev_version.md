@@ -780,3 +780,11 @@ Agent 客户端上报地址开关独立成标题行（仅前端，界面调整 z
 v0.106.3
 2026120614060301
 Agent 服务配置标题行布局回调（仅前端，界面调整 z 段 +1）：将「实际监听 / 重载状态」提示并入「服务端服务参数」二级标题行（标题左、提示右），将「使用公共URL作为上报地址」开关及其文案并入「Agent 客户端配置」二级标题行，删除上一轮新建的独立标题行；开关关闭时下方仍显示「上报地址」输入框，输入框保留在内容区，数据绑定与保存逻辑不变；补充标题行内 .form-hint 外边距归零规则。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段修复不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.106.4
+2026120614151601
+壁纸替换为程序化原创抽象渐变（仅前端，界面调整 z 段 +1）：登录页、初始化向导与主界面共用的 wallpaper-light.webp / wallpaper-dark.webp 由外部来源图片替换为本地程序化生成的 3840×2160 WebP（浅色为柔和天蓝流动渐变，深色为深海军蓝丝绸层次与青色光斑），配色对齐现有主题令牌与无壁纸回退渐变；生成脚本位于仓库外，不引入第三方素材与依赖；CSS 变量、壁纸切换逻辑、i18n 与资源文件名均保持不变。验证：npm run build 通过且产物包含新壁纸；git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.0
+2026120614230601
+前端全站主题迁移至 Open Color lime 色系（仅前端，功能优化 y 段 +1）：①variables.css 明暗两套令牌整体换色——主色/悬停/浅色底、主按钮（lime-6 底 + 深墨文字）、文字与中性色、玻璃表面/边框/阴影/焦点环、端口悬停、图表节点与连线全部改为 lime 家族；②图表蓝色令牌更名 --chart-lime-*，--color-blue 更名 --color-accent，并同步 visualization.css、orgConfig.ts、login.css、device-ports.css、organization.css、SubnetUsageModal.vue 的引用；③登录页角色改用固定 lime 家族色，装饰光斑、CA 下载链接、组织建筑徽章与 NIC 接口强调色同步；④顶栏半透明底色、侧栏遮罩、reset 无壁纸回退渐变改为深橄榄/浅 lime；⑤wallpaper-light/dark.webp 按 lime 色板程序化重绘（3840×2160，38–39KB）。关键对比度校验：主色/白 5.40、按钮文字/lime-6 7.19、位置标记文字 6.00、深色主色/背景 12.42，均达 AA。验证：npm run typecheck、npm run build 通过；biome check frontend、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖。frontend/package.json 0.8.0→0.9.0、package-lock 根版本同步；Cargo.toml 不联动

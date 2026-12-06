@@ -138,8 +138,8 @@
   }
 
   .workstation-element rect {
-    fill: var(--chart-blue-bg);
-    stroke: var(--chart-blue-border);
+    fill: var(--chart-lime-bg);
+    stroke: var(--chart-lime-border);
     stroke-width: 1;
     rx: 4;
     ry: 4;
@@ -157,7 +157,7 @@
 
   .cabinet-position-element rect {
     fill: var(--chart-position-bg);
-    stroke: var(--chart-blue-border-strong);
+    stroke: var(--chart-lime-border-strong);
     stroke-width: 1;
     rx: 3;
     ry: 3;
@@ -187,8 +187,8 @@
    无 IP 时为 status-unknown）：active 显式声明与基础态相同（同时屏蔽 badges.css
    全局 .status-active 组合类对 SVG <g> 的误命中） */
   .workstation-element.status-active rect {
-    fill: var(--chart-blue-bg);
-    stroke: var(--chart-blue-border);
+    fill: var(--chart-lime-bg);
+    stroke: var(--chart-lime-border);
   }
 
   .workstation-element text {
@@ -215,8 +215,8 @@
   }
 
   .workstation-element:hover rect {
-    fill: var(--chart-blue-bg-hover);
-    stroke: var(--chart-blue-border-strong);
+    fill: var(--chart-lime-bg-hover);
+    stroke: var(--chart-lime-border-strong);
   }
 
   /* 选中态（虚线主色描边）：三类节点共用。
@@ -257,7 +257,7 @@
   }
 
   .cabinet-position-element text {
-    fill: #fff;
+    fill: var(--color-primary-element-text);
     font-size: 12px;
     text-anchor: middle;
     dominant-baseline: middle;
@@ -266,7 +266,7 @@
 
   .cabinet-position-element:hover rect {
     fill: var(--chart-position-bg-hover);
-    stroke: var(--chart-blue-border-strongest);
+    stroke: var(--chart-lime-border-strongest);
     stroke-width: 2;
   }
 
@@ -314,13 +314,13 @@
   }
 
   .topology-device-node.type-switch rect {
-    fill: var(--chart-blue-bg);
-    stroke: var(--chart-blue-border-strong);
+    fill: var(--chart-lime-bg);
+    stroke: var(--chart-lime-border-strong);
   }
 
   .topology-device-node.type-network_device rect {
-    fill: var(--chart-blue-bg);
-    stroke: var(--chart-blue-border-strongest);
+    fill: var(--chart-lime-bg);
+    stroke: var(--chart-lime-border-strongest);
   }
 
   .topology-device-node.type-server rect {
@@ -394,8 +394,8 @@
   }
 
   .port-anchor:hover {
-    fill: var(--chart-blue-border-strong);
-    stroke: var(--chart-blue-border-strongest);
+    fill: var(--chart-lime-border-strong);
+    stroke: var(--chart-lime-border-strongest);
   }
 
   .port-anchor.connection-source {
@@ -412,7 +412,7 @@
   }
 
   .topology-connection:hover {
-    stroke: var(--chart-blue-border-strong);
+    stroke: var(--chart-lime-border-strong);
     stroke-width: 3;
   }
 
@@ -571,11 +571,11 @@
   }
 
   .topology-device-node.type-switch .device-type-icon {
-    color: var(--chart-blue-border-strong);
+    color: var(--chart-lime-border-strong);
   }
 
   .topology-device-node.type-network_device .device-type-icon {
-    color: var(--chart-blue-border-strongest);
+    color: var(--chart-lime-border-strongest);
   }
 
   .topology-device-node.type-server .device-type-icon {
@@ -775,7 +775,7 @@
   }
 
   .topology-container {
-    fill: color-mix(in srgb, var(--chart-blue-border-strong) 4%, transparent);
+    fill: color-mix(in srgb, var(--chart-lime-border-strong) 4%, transparent);
     stroke: var(--chart-grid-label);
     stroke-width: 1.2;
     stroke-dasharray: 8 4;
