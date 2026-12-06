@@ -1254,6 +1254,8 @@
     "label_errors": "错误",
     "sensor_temp": "温度",
     "sensor_fan": "风扇",
+    "sensor_fan_absent": "未检测到风扇（该型号允许风扇不在位）",
+    "sensor_fan_fault": "风扇缺失或故障（该型号必须配备风扇）",
     "sensor_volt": "电压",
     "chart_heading": "历史趋势",
     "chart_range_label": "曲线时间范围",

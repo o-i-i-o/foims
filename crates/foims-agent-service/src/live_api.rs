@@ -113,6 +113,8 @@ pub struct LiveSummaryRow {
     pub power_on: Option<bool>,
     /// 风扇读数列表：SNMP 详情档取自传感器明细，IPMI 取自 BMC
     pub fans: Vec<LiveSensorRow>,
+    /// 厂商设计是否必须配备风扇：为 true 且 fans 为空时前端按故障展示
+    pub fans_required: bool,
     /// IPMI 电压读数列表（SNMP 行为空）
     pub volts: Vec<LiveSensorRow>,
 }
@@ -182,6 +184,7 @@ fn summary_row(device: &LiveDeviceSnapshot) -> LiveSummaryRow {
                 unit: "rpm".to_string(),
             })
             .collect(),
+        fans_required: snapshot.fans_required,
         volts: Vec::new(),
     }
 }
@@ -217,6 +220,7 @@ fn ipmi_summary_row(device: &IpmiLiveDeviceSnapshot) -> LiveSummaryRow {
         partial: false,
         power_on: Some(snapshot.power_on),
         fans: snapshot.fans.iter().map(map_sensor).collect(),
+        fans_required: false,
         volts: snapshot.volts.iter().map(map_sensor).collect(),
     }
 }
@@ -247,6 +251,7 @@ fn agent_summary_row(host: &AgentLiveDeviceSnapshot) -> LiveSummaryRow {
         partial: false,
         power_on: None,
         fans: Vec::new(),
+        fans_required: false,
         volts: Vec::new(),
     }
 }
@@ -506,6 +511,7 @@ mod tests {
                 mem_usage_pct: Some(25.0),
                 temperature_c: Some(41.0),
                 sensors: Vec::new(),
+                fans_required: false,
                 uptime_secs: Some(3600),
                 monitor_if: Some("Gi0/1".to_string()),
                 ports: vec![
@@ -591,6 +597,7 @@ mod tests {
     #[test]
     fn 摘要_风扇取自有扇传感器() {
         let mut device = sample_snapshot("sw-fan");
+        device.snapshot.fans_required = true;
         device.snapshot.sensors = vec![
             LiveSensorSnapshot {
                 name: "FAN1".to_string(),
@@ -608,6 +615,7 @@ mod tests {
         assert_eq!(row.fans[0].name, "FAN1");
         assert_eq!(row.fans[0].unit, "rpm");
         assert_eq!(row.fans[0].value, 4200.0);
+        assert!(row.fans_required);
     }
 
     #[test]

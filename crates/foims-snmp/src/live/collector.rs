@@ -239,6 +239,7 @@ impl LiveCollector {
             mem_usage_pct,
             temperature_c,
             sensors,
+            fans_required: identity.profile.fans_required,
             uptime_secs,
             monitor_if: self.target.as_ref().map(|port| port.name.clone()),
             ports,

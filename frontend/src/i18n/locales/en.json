@@ -1254,6 +1254,8 @@
     "label_errors": "Errors",
     "sensor_temp": "Temperature",
     "sensor_fan": "Fan",
+    "sensor_fan_absent": "No fan detected (fan may be absent on this model)",
+    "sensor_fan_fault": "Fan missing or faulty (required on this model)",
     "sensor_volt": "Voltage",
     "chart_heading": "History Trend",
     "chart_range_label": "Chart time range",

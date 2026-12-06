@@ -129,6 +129,8 @@ pub struct LiveSnapshot {
     pub temperature_c: Option<f64>,
     /// 传感器明细（仅详情档；基线/列表/仪表盘档为空）
     pub sensors: Vec<LiveSensorSnapshot>,
+    /// 厂商设计是否必须配备风扇（缺失即故障）
+    pub fans_required: bool,
     pub uptime_secs: Option<i64>,
     /// 本轮实际采集流量的端口名（配置端口未命中时回落探测结果首端口）。
     pub monitor_if: Option<String>,

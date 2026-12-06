@@ -106,6 +106,9 @@ pub struct OsProfile {
     /// kind=Group 时为 None。
     pub matcher: Option<Matcher>,
     pub collect: CollectPlan,
+    /// 厂商设计是否必须配备风扇（缺失即视为故障）。
+    /// 无风扇型号或允许风扇不在位的设计保持 false。
+    pub fans_required: bool,
     /// 来源文件（仅日志：内置嵌入名或现场覆盖路径）。
     pub source: String,
 }
@@ -481,6 +484,9 @@ pub(super) struct ProfileToml {
     pub match_: Option<MatchToml>,
     #[serde(default)]
     pub collect: Option<CollectToml>,
+    /// 厂商设计必须配备风扇：采集不到风扇读数即视为故障。
+    #[serde(default)]
+    pub fans_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -1009,6 +1015,7 @@ pub(super) fn build_profile(context: &str, p: ProfileToml) -> BuildResult<OsProf
         display_name,
         matcher,
         collect,
+        fans_required: p.fans_required,
         source: context.to_string(),
     })
 }

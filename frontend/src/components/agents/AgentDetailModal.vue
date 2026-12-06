@@ -323,6 +323,23 @@ const trendSensors = computed(() =>
     return !(kind === "fan" && liveFanNames.value.has(sensor.label || ""));
   })
 );
+/** 是否存在风扇读数；缺失可能是有型号无风扇，也可能是风扇被拔除，提示但不告警 */
+const hasFanData = computed(
+  () =>
+    liveFanRows.value.length > 0 ||
+    trendSensors.value.some((sensor) => String(sensor.kind || "").toLowerCase() === "fan")
+);
+/** 厂商设计是否必须配备风扇（profile 元数据）；必须配备但采集不到即按故障展示 */
+const fansRequired = computed(() => {
+  if (!liveFresh.value) {
+    return false;
+  }
+  if (agent.value?.source === "snmp") {
+    return Boolean(snmpDetail.value?.summary.fans_required);
+  }
+  return Boolean(live.value?.fans_required);
+});
+const fanFault = computed(() => !hasFanData.value && fansRequired.value);
 
 const displayCpu = computed(() => liveCpu.value ?? raw.value.cpu?.usage_pct ?? null);
 const displayMemPct = computed(() => liveMemPct.value ?? agent.value?.mem_usage_pct ?? null);
@@ -806,11 +823,11 @@ function formatUnit(unit: string): (value: number) => string {
               <span class="agent-sensor-kind">{{ t("agents.live_realtime") }}</span>
               <span class="agent-sensor-value">{{ formatFanRpm(fan.value) }}</span>
             </div>
-            <p
-              v-if="!trendSensors.length && liveTemp == null && !liveFanRows.length"
-              class="agent-detail-empty"
-            >
-              {{ t("common.no_data") }}
+            <p v-if="fanFault" class="agent-detail-empty agent-fan-fault">
+              {{ t("agents.sensor_fan_fault") }}
+            </p>
+            <p v-else-if="!hasFanData" class="agent-detail-empty">
+              {{ t("agents.sensor_fan_absent") }}
             </p>
             <div v-for="(sensor, index) in trendSensors" :key="index" class="agent-sensor-row">
               <span class="agent-sensor-label">{{ sensor.label || "-" }}</span>

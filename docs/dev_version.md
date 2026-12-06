@@ -867,3 +867,15 @@ v0.110.6
 v0.111.0
 20261206204133
 主机监控弹窗「温度/风扇」模块实现 SNMP 风扇转速实时采集（y 段）：此前实时快照只含温度汇总，风表明细仅 5 分钟趋势轮询落库后由 `raw.sensors` 展示，SNMP 实时摘要的 `fans` 恒为空。本次在 `LiveSnapshot` 增加 `sensors` 明细（`LiveSensorSnapshot{name,kind,value}`），仅在详情档（`LiveSampleSpec::sensors`，DETAIL=true，基线/列表/仪表盘档不采集）经 `ResourceReader::sensors()` 读取，首轮 walk、后续轮复用索引缓存定向 GET；`snmp_summary_row` 将 kind=fan 的读数映射为 `LiveSummaryRow.fans`（unit=rpm）。前端 AgentDetailModal 的「温度/风扇」卡新增实时风扇行（RPM 取整），并按名称去重趋势传感器中的同名风扇，避免实时与 5 分钟口径重复展示。当前环境设备 192.168.10.10（S5735-L8P4S-A1）实体表未暴露风扇实体（无风扇表，判定为无风扇型号），故本机不产生风扇行；支持 ENTITY-SENSOR-MIB 或厂商风扇表并声明 sensors 候选的设备将展示实时转速。新增 `摘要_风扇取自有扇传感器` 测试；重新生成 TS 类型。版本联动：根 Cargo.toml 0.33.47→0.33.48，foims-snmp 0.1.26→0.1.27，foims-agent-service 0.1.42→0.1.43，frontend 0.2.2→0.2.3。验证：cargo fmt、cargo test（foims-snmp 128 项、foims-agent-service 114 项）、cargo clippy --release --workspace --all-targets -- -D warnings、npm run typecheck、npm run build、oxlint、git diff --check 全部通过；未改数据库
+
+v0.112.0
+20261206210051
+风扇缺失/故障的识别与提示（y 段）：现场核实 FutureMatrix S5735-L8P4S-A1 在风扇被物理取走后，SNMP 代理会把风扇实体/表整体隐藏（实体状态表无风扇行、56813 实体子树无风扇表），轮询侧与「无风扇型号」完全一致，采不到不能等同于故障。设备在 56813.5.25.180 暴露风扇 Trap 定义（FMFanRemove/FMFanFail/FMFanInvalid/FMFanUnusable）与插拔 Trap，硬件事件只能经 Trap 感知。Trap 接收端新增 `fan_event` 识别：优先匹配厂商告警标识，未命中再按 fan+remov/fail/invalid/unusable 英文描述兜底，命中后使用专用 i18n 标题/正文（`server.notification.snmp_trap.fan_title/fan_body`）写入站内通知，其余 Trap 仍走通用通知。前端「温度/风扇」卡在无任何风扇读数时显示「未检测到风扇（该型号无风扇或风扇已移除）」，不再静默留空；普通缺失不告警，避免无风扇型号误报。新增 `风扇trap_按标识与描述识别` 测试。版本联动：根 Cargo.toml 0.33.48→0.33.49，foims-agent-service 0.1.43→0.1.44，frontend 0.2.3→0.2.4；中英文案各 3021 键对齐。验证：cargo fmt、cargo test -p foims-agent-service（115 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings、npm run typecheck、npm run build、oxlint、git diff --check 全部通过；未改数据库与 foims-snmp
+
+v0.112.1
+20261206211455
+风扇缺失语义修正：按厂商设计必须配备风扇时，缺失视为故障（z 段）。此前仅以中性提示“未检测到风扇”展示，无法区分设计允许不在位与故障。现于 vendor profile 增加 `fans_required` 元数据（默认 false，表示设计允许不在位/无风扇），FutureMatrix 置 true；`OsProfile` 解析该字段并由实时采集写入 `LiveSnapshot.fans_required`，摘要行新增 `fans_required` 下发前端。前端「温度/风扇」卡：必须配备且采集不到风扇读数时以故障态（危险色块）显示“风扇缺失或故障（该型号必须配备风扇）”；设计允许不在位时保留中性提示。风扇插拔/故障的持续告警仍由 FMFanRemove/FMFanFail 等 Trap 生成站内通知。新增摘要映射断言。验证：cargo fmt、cargo test -p foims-snmp（128 项）、cargo test -p foims-agent-service（115 项）、cargo clippy --release --workspace --all-targets -- -D warnings、npm run typecheck、npm run build、oxlint、中英文案各 3022 键对齐、git diff --check 全部通过；z 段不联动 Cargo.toml/package.json
+
+v0.112.2
+20261206214141
+去除风扇 Trap 映射（z 段）：Trap 接收端不再识别 FMFanRemove/FMFanFail/FMFanInvalid/FMFanUnusable，也不按 fan+故障描述兜底，所有 Trap 统一走通用 SNMP Trap 通知；删除专用标题/正文文案键（中英文案各回落至 3020 键）及对应测试。风扇缺失判定改由 profile 的 `fans_required` 与实时采集驱动：必须配备风扇的型号在模态框中以故障态提示，设计允许不在位时保持中性提示。验证：cargo fmt、cargo test -p foims-agent-service（114 项）、cargo clippy --release --workspace --all-targets -- -D warnings、中英文案对齐、git diff --check 全部通过；未改数据库与其它 crate，z 段不联动版本文件
