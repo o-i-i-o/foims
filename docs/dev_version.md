@@ -791,3 +791,11 @@ v0.106.4
 v0.107.0
 2026120614230601
 前端全站主题迁移至 Open Color lime 色系（仅前端，功能优化 y 段 +1）：①variables.css 明暗两套令牌整体换色——主色/悬停/浅色底、主按钮（lime-6 底 + 深墨文字）、文字与中性色、玻璃表面/边框/阴影/焦点环、端口悬停、图表节点与连线全部改为 lime 家族；②图表蓝色令牌更名 --chart-lime-*，--color-blue 更名 --color-accent，并同步 visualization.css、orgConfig.ts、login.css、device-ports.css、organization.css、SubnetUsageModal.vue 的引用；③登录页角色改用固定 lime 家族色，装饰光斑、CA 下载链接、组织建筑徽章与 NIC 接口强调色同步；④顶栏半透明底色、侧栏遮罩、reset 无壁纸回退渐变改为深橄榄/浅 lime；⑤wallpaper-light/dark.webp 按 lime 色板程序化重绘（3840×2160，38–39KB）。关键对比度校验：主色/白 5.40、按钮文字/lime-6 7.19、位置标记文字 6.00、深色主色/背景 12.42，均达 AA。验证：npm run typecheck、npm run build 通过；biome check frontend、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖。frontend/package.json 0.8.0→0.9.0、package-lock 根版本同步；Cargo.toml 不联动
+
+v0.107.1
+2026120614564001
+系统页面板布局微调（仅前端，界面调整 z 段 +1）：①数据管理-SNMP Trap 接收新增「Trap 接收配置」二级标题行，将「实际监听 / 重载状态」提示从表单行之后移入该标题行右侧（与 Agent 服务配置同构），新增 snmp_trap.section_service 中英文案；②日志管理-日志外发设置将「启用外发」开关从表单行移入外发二级标题行，与发送测试、保存按钮同处右侧操作区，表单行仅保留协议、采集主机、端口，action-buttons 增加垂直居中；只读角色仍显示禁用态开关；③安全-登录锁定移除与开关重复的状态徽章，「启用 / 未启用」文案直接作为开关标签并随切换实时变化，删除无引用的 security.enabled 键。验证：npm run typecheck、npm run build 通过；biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；i18n zh/en 各 3021 键对齐；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.2
+2026120615165101
+系统信息页三处调整（仅前端，缺陷修复与界面调整 z 段 +1）：①移除「版本与运行」标题行右侧的「运行正常 / 运行异常」状态徽章，仅保留刷新按钮，同步删除不再引用的 status_running、status_abnormal 文案键；②修复运行时长静态显示——以服务端上报的 uptime_seconds 锚定服务启动时刻，页签激活时每秒递增刷新（切走停止计时、切回立即校准），不再固定为查询瞬间的值；③「许可与支持」的原「系统配置」跳转按钮改为占位的「检查更新」，点击提示「检查更新功能暂未开放」，删除无引用的 system.system_config 键与 useRouter 跳转逻辑。验证：npm run typecheck、npm run build 通过；biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；i18n zh/en 各 3020 键对齐；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动

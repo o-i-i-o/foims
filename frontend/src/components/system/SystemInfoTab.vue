@@ -4,9 +4,8 @@
  * 存储与资源 / 许可与支持。数据均来自现有接口；服务端未采集的主机
  * 资源指标（CPU/内存/磁盘）如实显示「未采集」，不伪造数值。
  */
-import { computed, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import OpenSourceModal from "./OpenSourceModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
@@ -14,6 +13,7 @@ import { apiGet } from "../../api/client";
 import { getCertificateInventory, getSystemConfig, getSystemInfo, getSystemServices } from "../../api/system";
 import { listScheduledTasks } from "../../api/scheduledTasks";
 import { formatDate, formatDateTime, formatUptime } from "../../utils/formatter";
+import { showToast } from "../../composables/useToast";
 import { useAuthStore } from "../../stores/auth";
 import type { DashboardStats } from "../../types/api/generated/DashboardStats";
 import type { SystemInfo } from "../../types/api/generated/SystemInfo";
@@ -48,7 +48,6 @@ const props = withDefaults(
 );
 
 const { t } = useI18n();
-const router = useRouter();
 const auth = useAuthStore();
 
 const infoQuery = useQuery({
@@ -140,7 +139,6 @@ const agentsQuery = useQuery({
 });
 
 const info = computed<Partial<SystemInfo>>(() => infoQuery.data.value ?? {});
-const databaseConnected = computed(() => info.value.database_status === "connected");
 const databaseStatusText = computed<string>(() => {
   if (infoQuery.isPending.value) {
     return t("common.loading");
@@ -159,10 +157,51 @@ const databaseStatusText = computed<string>(() => {
 });
 
 const foimsService = computed(() => (servicesQuery.data.value ?? []).find((service) => service.name === "foims"));
-const systemRunning = computed(() => databaseConnected.value && (foimsService.value?.active ?? true));
+
+// 运行时长：以服务端上报的秒数锚定启动时刻，页签激活时每秒递增，
+// 避免仅展示查询瞬间的静态值
+const clock = ref(Date.now());
+const uptimeBase = ref<number | null>(null);
+let uptimeTimer: number | null = null;
+
+watch(
+  () => foimsService.value?.uptime_seconds,
+  (seconds) => {
+    uptimeBase.value = seconds == null ? null : Date.now() - seconds * 1000;
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.active,
+  (active) => {
+    if (uptimeTimer !== null) {
+      window.clearInterval(uptimeTimer);
+      uptimeTimer = null;
+    }
+    if (active) {
+      clock.value = Date.now();
+      uptimeTimer = window.setInterval(() => {
+        clock.value = Date.now();
+      }, 1000);
+    }
+  },
+  { immediate: true }
+);
+
+onUnmounted(() => {
+  if (uptimeTimer !== null) {
+    window.clearInterval(uptimeTimer);
+    uptimeTimer = null;
+  }
+});
+
 const uptimeText = computed(() => {
-  const seconds = foimsService.value?.uptime_seconds;
-  return seconds == null ? "-" : formatUptime(seconds);
+  const base = uptimeBase.value;
+  if (base == null) {
+    return "-";
+  }
+  return formatUptime(Math.max(0, Math.floor((clock.value - base) / 1000)));
 });
 
 const agentSection = computed(() => configQuery.data.value?.agent);
@@ -260,8 +299,9 @@ function refreshAll(): void {
   }
 }
 
-function openSystemTab(tab: string): void {
-  void router.push({ name: "system", query: { tab } });
+// 检查更新为占位入口：服务端暂无版本源，仅提示暂未开放
+function checkForUpdates(): void {
+  showToast(t("system.check_update_unavailable"), "info");
 }
 
 const showOpenSource = ref(false);
@@ -278,9 +318,6 @@ const showOpenSource = ref(false);
     <div class="system-info-grid">
       <SystemSectionCard icon="system" :title="t('system.info_version_runtime')" class="info-panel">
         <template #actions>
-          <span class="svc-badge" :class="systemRunning ? 'svc-active' : 'svc-failed'">
-            {{ systemRunning ? t("system.status_running") : t("system.status_abnormal") }}
-          </span>
           <button type="button" class="btn btn-secondary btn-sm" @click="refreshAll">
             {{ t("common.refresh") }}
           </button>
@@ -374,8 +411,8 @@ const showOpenSource = ref(false);
             <button type="button" class="btn btn-secondary btn-sm" @click="showOpenSource = true">
               {{ t("system.open_source_components") }}
             </button>
-            <button type="button" class="btn btn-primary btn-sm" @click="openSystemTab('system-config')">
-              {{ t("system.system_config") }}
+            <button type="button" class="btn btn-primary btn-sm" @click="checkForUpdates">
+              {{ t("system.check_update") }}
             </button>
           </div>
         </template>

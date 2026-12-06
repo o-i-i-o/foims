@@ -142,12 +142,9 @@ function unbanIp(): void {
     <template #actions>
       <div class="card-header-actions">
         <label class="form-switch" for="app-fail2ban-enabled">
-          <span>{{ t("security.enabled") }}</span>
-          <input id="app-fail2ban-enabled" v-model="enabled" type="checkbox" :disabled="readonly" :aria-label="t('security.enabled')">
+          <span>{{ enabled ? t("security.status_active") : t("security.status_inactive") }}</span>
+          <input id="app-fail2ban-enabled" v-model="enabled" type="checkbox" :disabled="readonly" :aria-label="enabled ? t('security.status_active') : t('security.status_inactive')">
         </label>
-        <span class="status-badge" :class="status.enabled ? 'status-active' : 'status-inactive'">
-          {{ status.enabled ? t("security.status_active") : t("security.status_inactive") }}
-        </span>
         <button type="button" class="btn btn-secondary btn-sm" @click="() => queryClient.invalidateQueries({ queryKey: ['fail2ban-app'] })">
           {{ t("common.refresh") }}
         </button>

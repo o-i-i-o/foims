@@ -249,22 +249,22 @@ async function testLogForwarding(): Promise<void> {
 
     <div class="section-title-row">
       <h3>{{ t("logs.forwarding_title") }}</h3>
-      <div v-if="!readonly" class="action-buttons">
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="testingForwarding" @click="testLogForwarding">
-          {{ t("logs.forwarding_test") }}
-        </button>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="savingForwarding" @click="saveLogForwarding">
-          {{ t("common.save") }}
-        </button>
-      </div>
-    </div>
-    <div class="form-row form-row-2col">
-      <div class="form-group">
+      <div class="action-buttons">
         <label class="form-switch" for="log-forwarding-enabled">
           <span>{{ t("logs.forwarding_enabled") }}</span>
           <input id="log-forwarding-enabled" v-model="forwardingEnabled" type="checkbox" :disabled="readonly" :aria-label="t('logs.forwarding_enabled')">
         </label>
+        <template v-if="!readonly">
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="testingForwarding" @click="testLogForwarding">
+            {{ t("logs.forwarding_test") }}
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="savingForwarding" @click="saveLogForwarding">
+            {{ t("common.save") }}
+          </button>
+        </template>
       </div>
+    </div>
+    <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="log-forwarding-protocol">{{ t("logs.forwarding_protocol") }}</label>
         <select id="log-forwarding-protocol" v-model="forwardingProtocol" :disabled="readonly" :aria-label="t('logs.forwarding_protocol')">

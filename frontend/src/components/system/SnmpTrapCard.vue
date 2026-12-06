@@ -432,6 +432,12 @@ async function saveSnmpTrapConfig(): Promise<void> {
       </div>
     </template>
 
+    <div class="section-title-row">
+      <h3>{{ t("snmp_trap.section_service") }}</h3>
+      <div class="form-hint">
+        {{ t("snmp_trap.effective_bind") }}: {{ trapEffectiveBind || "-" }} · {{ trapReloadText }}
+      </div>
+    </div>
     <div class="form-row">
       <div class="form-group">
         <label for="snmp-trap-bind-addr">{{ t("snmp_trap.bind_addr") }}</label>
@@ -445,9 +451,6 @@ async function saveSnmpTrapConfig(): Promise<void> {
         <label for="snmp-trap-cooldown">{{ t("snmp_trap.cooldown_secs") }}</label>
         <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" placeholder="30">
       </div>
-    </div>
-    <div class="form-hint">
-      {{ t("snmp_trap.effective_bind") }}: {{ trapEffectiveBind || "-" }} · {{ trapReloadText }}
     </div>
 
     <!-- 接收通道表：v1/v2c 团体名与 v3 USM 用户合并展示，新增入口放表头末列，编辑走弹窗 -->

@@ -212,6 +212,7 @@
 
   .action-buttons {
     display: flex;
+    align-items: center;
     gap: var(--space-sm);
     flex-wrap: wrap;
   }
