@@ -66,6 +66,17 @@ pub fn entity_scale_factor(scale: i32) -> Option<f64> {
     (-24..=24).contains(&exponent).then(|| 10f64.powi(exponent))
 }
 
+/// ENTITY-SENSOR-MIB entSensorPrecision（RFC 3433）因子：1..=9 表示定点数
+/// 小数位数，读数需除以 10^precision；0 表示整数；-8..=-1 只表示有效数字
+/// 位数（原始值已按该精度取整），不改变读数。
+pub fn entity_precision_factor(precision: i32) -> f64 {
+    if (1..=9).contains(&precision) {
+        10f64.powi(-precision)
+    } else {
+        1.0
+    }
+}
+
 /// 行过滤（skip 原语）：name/value 文本比对。
 pub fn skip_hit(rules: &[SkipRule], name: Option<&str>, raw_text: Option<&str>) -> bool {
     rules.iter().any(|rule| {

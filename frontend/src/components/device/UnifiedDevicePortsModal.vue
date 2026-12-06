@@ -282,9 +282,8 @@ function onConflictConfirm(decisions: Record<string, "skip" | "overwrite">): voi
 
 /** 覆盖同步载荷：仅运行属性与描述。DeviceInterfaceUpdate 的双层 Option 语义为
  * 缺失=不修改，故不补 device_managed/mac_address 等键（保持原请求键集） */
-type OverwritePayload = Pick<
-  DeviceInterfaceUpdate,
-  "description" | "port_type" | "vlan_id" | "status" | "speed"
+type OverwritePayload = Partial<
+  Pick<DeviceInterfaceUpdate, "description" | "port_type" | "vlan_id" | "status" | "speed">
 >;
 
 /**
@@ -318,14 +317,28 @@ async function applySnmpResults(
     device_managed: false
   });
 
-  // 覆盖：仅更新运行属性与描述，不传 device_managed（保留原托管状态）
-  const buildOverwritePayload = (p: SnmpPort): OverwritePayload => ({
-    description: p.description || null,
-    port_type: p.port_type || null,
-    vlan_id: p.vlan_id ?? null,
-    status: p.status || null,
-    speed: p.speed || null
-  });
+  // 覆盖：仅更新采集到的运行属性与描述，不传 device_managed（保留原托管状态）。
+  // 采集缺失的字段必须省略而非提交 null：双层 Option 中缺失=不修改、null=清空，
+  // 否则 SNMP 未采集到 VLAN/速率时会抹掉人工维护值
+  const buildOverwritePayload = (p: SnmpPort): OverwritePayload => {
+    const payload: OverwritePayload = {};
+    if (p.description) {
+      payload.description = p.description;
+    }
+    if (p.port_type) {
+      payload.port_type = p.port_type;
+    }
+    if (p.vlan_id !== null && p.vlan_id !== undefined) {
+      payload.vlan_id = p.vlan_id;
+    }
+    if (p.status) {
+      payload.status = p.status;
+    }
+    if (p.speed) {
+      payload.speed = p.speed;
+    }
+    return payload;
+  };
 
   // 任务表 + 递归执行器逐个提交，失败仅计数由汇总提示体现
   const tasks: Array<() => Promise<void>> = [];

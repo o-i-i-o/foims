@@ -63,6 +63,10 @@ pub struct SnmpState {
     pub if_admin: BTreeMap<String, i32>,
     /// 上一轮 sysUpTime（秒），供重启检测（回退即重启）
     pub last_boot_uptime: Option<i64>,
+    /// 上一轮 uptime 来源（"hr"=hrSystemUptime / "sys"=sysUpTime）。两者口径
+    /// 不同（主机 vs SNMP agent），来源切换时数值不可比，必须跳过重启判定。
+    #[serde(default)]
+    pub last_boot_source: Option<String>,
     /// 上一轮采集时刻（unix 秒），供重启估算停机时长与轮询间隔
     pub last_poll_ts: Option<i64>,
 }
@@ -264,6 +268,7 @@ pub async fn collect(
             if_admin: state_if_admin,
             // 重启检测所需的 sysUpTime 由调用方（snmp_poll 读 system 组）回填
             last_boot_uptime: None,
+            last_boot_source: None,
             last_poll_ts: Some(now_unix),
         },
     }

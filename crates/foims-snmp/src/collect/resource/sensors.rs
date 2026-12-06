@@ -34,16 +34,18 @@ fn sensor_name(names: &BTreeMap<u32, Value>, index: u32) -> Option<String> {
     varbind_text(value)
 }
 
-/// entPhySensorType 枚举（IANA-ENTITY-MIB）→ 传感器类型映射。
+/// entPhySensorType 枚举（RFC 3433 / IANA-ENTITY-MIB）→ 传感器类型映射：
+/// voltsAC(3)/voltsDC(4) → 电压，amperes(5) → 电流，watts(6) → 功率，
+/// hertz(7) → 频率，celsius(8) → 温度，percentRH(9) → 百分比，rpm(10) → 风扇。
 fn sensor_kind_of(type_value: i32) -> Option<SensorKind> {
     Some(match type_value {
-        3 => SensorKind::Voltage,     // volts
-        4 => SensorKind::Current,     // amperes
-        5 => SensorKind::Power,       // watts
-        6 => SensorKind::Frequency,   // hertz
-        7 => SensorKind::Temperature, // celsius
-        8 => SensorKind::Percent,     // percentRelativeHumidity
-        9 => SensorKind::Fan,         // rpm
+        3 | 4 => SensorKind::Voltage, // voltsAC / voltsDC
+        5 => SensorKind::Current,     // amperes
+        6 => SensorKind::Power,       // watts
+        7 => SensorKind::Frequency,   // hertz
+        8 => SensorKind::Temperature, // celsius
+        9 => SensorKind::Percent,     // percentRelativeHumidity
+        10 => SensorKind::Fan,        // rpm
         _ => return None,
     })
 }
@@ -62,7 +64,8 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
 }
 
 /// ENTITY-SENSOR 标准表：walk Type/Scale/Precision/Value/Status 五列，
-/// Status=ok(1) 行换算 `raw × 10^scale / 10^precision`。
+/// Status=ok(1) 行换算 `raw × 10^scale × 10^(-precision)`（仅正 precision
+/// 表示小数位数；0/负值不改变读数）。
 /// `filter` 为 Some 时只保留该类型（温度族复用）；None = 全类型。
 pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
@@ -200,7 +203,7 @@ fn sensor_reading(
             1.0
         }
     };
-    let precision = 10f64.powi(-precision.clamp(-9, 9));
+    let precision = transform::entity_precision_factor(precision);
     let value = raw * scale * precision;
     let value = if kind == SensorKind::Temperature {
         transform::to_celsius(value, None, 1, 1)?

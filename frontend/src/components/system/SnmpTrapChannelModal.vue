@@ -143,6 +143,7 @@ function handleConfirm(): void {
             v-model="name"
             type="text"
             autocomplete="off"
+            :disabled="isEdit && version === 'user'"
             :placeholder="t(version === 'community' ? 'snmp_trap.communities_placeholder' : 'snmp_trap.username')"
           >
         </div>

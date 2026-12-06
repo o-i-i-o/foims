@@ -233,11 +233,43 @@ pub async fn save_trap(pool: &PgPool, config: &SnmpTrapConfig) -> Result<SnmpTra
         restore_trap_secrets(&mut resolved.users, &current.users);
     }
 
+    // 通信凭据还原后必须完整：掩码未命中（改名/删除后新增）会留下空密码
+    // 或空团体字，落库后监听器只能跳过该条目，必须在写库前拒绝
+    ensure_trap_secrets_resolved(&resolved)?;
+
     let stored = StoredTrapConfig::from_config(&resolved).await?;
     let value = serde_json::to_string(&stored)
         .map_err(|e| AppError::Internal(msg("server.system.serialize_failed").with("error", e)))?;
     upsert_value(pool, TRAP_TYPE, TRAP_KEY, &value).await?;
     Ok(resolved)
+}
+
+/// 校验还原后的 Trap 凭据可用于构建监听器（无残留掩码/空必需值）。
+fn ensure_trap_secrets_resolved(config: &SnmpTrapConfig) -> Result<(), AppError> {
+    for community in &config.communities {
+        if community.community.is_empty() || community.community == SECRET_MASK {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.communities.community"),
+            ));
+        }
+    }
+    for user in &config.users {
+        if !user.auth_protocol.is_empty()
+            && (user.auth_password.is_empty() || user.auth_password == SECRET_MASK)
+        {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.users.auth_password"),
+            ));
+        }
+        if !user.priv_protocol.is_empty()
+            && (user.priv_password.is_empty() || user.priv_password == SECRET_MASK)
+        {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.users.priv_password"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 保存 Agent 配置（注册令牌不在本行，重新生成走 [`regenerate_enrollment_token`]）。
@@ -399,6 +431,8 @@ fn legacy_agent_section() -> Result<Option<AgentConfig>, AppError> {
 }
 
 /// 脱敏 Trap USM 密码（非空替换为掩码，空保持空），用于配置读取/备份响应。
+/// v1/v2c 团体字不脱敏：它在 UI 中同时承担通道标识，且掩码后无法在编辑/
+/// 删除/重排时可靠还原（备注可空），误还原会把 A 通道写成 B 的团体字。
 pub fn mask_trap_secrets(config: &mut Config) {
     for user in &mut config.snmp.trap.users {
         if !user.auth_password.is_empty() {
@@ -414,7 +448,7 @@ pub fn mask_trap_secrets(config: &mut Config) {
 ///
 /// 只还原 `***`：空串是「该用户未配置认证/加密密码」的合法语义（noAuth/
 /// noPriv），把空串也还原会让管理员无法清空已配置的密码。DB 中无同名用户
-/// 时置空——新增用户不应携带掩码。
+/// 时置空——新增用户不应携带掩码，由 [`ensure_trap_secrets_resolved`] 拒绝。
 pub fn restore_trap_secrets(incoming: &mut [SnmpTrapUsmUser], stored: &[SnmpTrapUsmUser]) {
     for user in incoming {
         if user.auth_password == SECRET_MASK {

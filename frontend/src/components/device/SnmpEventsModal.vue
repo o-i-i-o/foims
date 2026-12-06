@@ -112,7 +112,10 @@ const EVENT_TYPES = [
   "neighbor_added",
   "neighbor_removed",
   "neighbor_conflict",
-  "unknown_device"
+  "unknown_device",
+  "poe_port_off",
+  "cdp_neighbor_added",
+  "cdp_neighbor_removed"
 ] as const;
 
 const SEVERITIES = ["info", "warning", "critical"] as const;
@@ -147,7 +150,15 @@ function detailText(event: SnmpEvent): string {
   push(t("device.direction"), detail.direction);
   push(t("device.downtime"), detail.downtime);
   push(t("device.ip_address"), detail.ip);
-  push(t("device.mac_address"), detail.mac);
+  // 邻居冲突等事件的 MAC 列表在 macs 数组，单条事件在 mac 字段
+  if (Array.isArray(detail.macs)) {
+    push(
+      t("device.mac_address"),
+      (detail.macs as unknown[]).map((value) => String(value)).join(", ")
+    );
+  } else {
+    push(t("device.mac_address"), detail.mac);
+  }
   push("VLAN ID", detail.vlan_id);
   return parts.join(" · ");
 }

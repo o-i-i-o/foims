@@ -306,7 +306,15 @@ pub async fn record_events(
     // 通知只发抑制后的集合：站内通知按「事件 × 管理员」一次批量插入；
     // 未知设备另走邮件/Webhook 外发。任一步失败只记日志，不回滚已落库事件。
     if pending.iter().any(|e| should_notify(e.event_type)) {
-        let admin_ids = active_admin_ids(pool).await?;
+        // 收件人查询失败只影响站内通知，不能把已成功落库的事件误报为失败，
+        // 也不能阻断后续未知设备邮件/Webhook
+        let admin_ids = match active_admin_ids(pool).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                log_error!("log.snmp.notification_recipients_failed", error = e);
+                Vec::new()
+            }
+        };
         let mut batch: Vec<NotificationRow> = Vec::new();
         for ev in pending.iter().filter(|e| should_notify(e.event_type)) {
             let Some(meta) = notify_meta(ev.event_type) else {

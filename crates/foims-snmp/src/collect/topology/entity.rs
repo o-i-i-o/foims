@@ -83,22 +83,22 @@ fn take_cached_entity_names(params: &SnmpParams, device_id: Uuid) -> Option<Hash
     }
 }
 
-/// entPhysicalClass 数值 → 可读类别名（未知值回退 `class<N>`）。
+/// entPhysicalClass 数值 → 可读类别名（RFC 6933；未知值回退 `class<N>`）。
 fn ent_class_name(raw: Option<i32>) -> Option<String> {
     let value = raw?;
     let name = match value {
         1 => "other",
         2 => "unknown",
         3 => "chassis",
-        4 => "port",
-        5 => "powerSupply",
-        6 => "fan",
-        7 => "module",
-        8 => "card",
-        9 => "sensor",
-        10 => "tModule",
-        11 => "backplane",
-        12 => "container",
+        4 => "backplane",
+        5 => "container",
+        6 => "powerSupply",
+        7 => "fan",
+        8 => "sensor",
+        9 => "module",
+        10 => "port",
+        11 => "stack",
+        12 => "cpu",
         _ => return Some(format!("class{value}")),
     };
     Some(name.to_string())
@@ -280,18 +280,23 @@ async fn collect_sensors(
         .copied()
     {
         let sensor_scale = value_as_i32(scale_map.get(&key));
-        // RFC 3433：读数以 10^scale 为单位（如 milli=10^-3），落库前换算为
-        // 基准单位，避免毫摄氏度等原始值差千倍
-        let factor =
+        let sensor_precision = value_as_i32(precision_map.get(&key));
+        // RFC 3433：读数以 10^scale 为单位（如 milli=10^-3），且正 precision
+        // 表示定点小数位数，落库前统一换算为基准单位，避免毫摄氏度或
+        // 放大 10/100 倍的原始值入台账
+        let scale_factor =
             crate::collect::resource::transform::entity_scale_factor(sensor_scale.unwrap_or(9))
                 .unwrap_or(1.0);
+        let precision_factor = crate::collect::resource::transform::entity_precision_factor(
+            sensor_precision.unwrap_or(0),
+        );
         by_key.insert(
             key,
             SensorRecord {
                 ent_index: i32::try_from(key).unwrap_or(0),
                 sensor_type: value_as_i32(type_map.get(&key)),
                 sensor_scale,
-                sensor_precision: value_as_i32(precision_map.get(&key)),
+                sensor_precision,
                 sensor_value: value_map
                     .get(&key)
                     .and_then(|v| {
@@ -299,7 +304,7 @@ async fn collect_sensors(
                             .map(f64::from)
                             .or_else(|| v.as_u64().map(|u| u as f64))
                     })
-                    .map(|raw| raw * factor),
+                    .map(|raw| raw * scale_factor * precision_factor),
                 sensor_status: value_as_i32(status_map.get(&key)),
                 name: str_value(name_map, key),
             },
@@ -337,8 +342,10 @@ mod tests {
     #[test]
     fn ent_class_name_映射已知与未知类别() {
         assert_eq!(ent_class_name(Some(3)).as_deref(), Some("chassis"));
-        assert_eq!(ent_class_name(Some(4)).as_deref(), Some("port"));
-        assert_eq!(ent_class_name(Some(6)).as_deref(), Some("fan"));
+        assert_eq!(ent_class_name(Some(4)).as_deref(), Some("backplane"));
+        assert_eq!(ent_class_name(Some(6)).as_deref(), Some("powerSupply"));
+        assert_eq!(ent_class_name(Some(8)).as_deref(), Some("sensor"));
+        assert_eq!(ent_class_name(Some(10)).as_deref(), Some("port"));
         assert_eq!(ent_class_name(Some(99)).as_deref(), Some("class99"));
         assert_eq!(ent_class_name(None), None);
     }

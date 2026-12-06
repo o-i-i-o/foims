@@ -9,17 +9,22 @@
 //! - v3：按 `users` 配置 USM 用户，未配置任何用户时拒绝全部 v3 通知；
 //!   引擎 ID 每次启动随机生成（发送方经发现流程自动感知，无需持久化 boots）；
 //! - inform：接受后由库自动应答 Response-PDU，业务侧无需额外处理；
-//! - 冷却窗口：同一来源地址在 `cooldown_secs` 内的后续通知只记服务日志，
-//!   不重复写站内通知，防止 trap 风暴刷爆通知列表。
+//! - 冷却窗口：同一来源地址 + 版本 + 通知种类 + Trap OID 在 `cooldown_secs`
+//!   内的后续通知只记服务日志，不重复写站内通知，既防 trap 风暴刷爆通知
+//!   列表，又不吞掉同一设备的不同告警。
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use async_snmp::SecurityLevel;
 use async_snmp::VarBind;
 use async_snmp::Version;
-use async_snmp::notification::{Notification, NotificationReceiver, ReceivedNotification};
-use async_snmp::v3::{AuthoritativeEngine, UsmUser};
+use async_snmp::notification::{
+    Notification, NotificationAcceptance, NotificationReceiver, ReceivedNotification,
+};
+use async_snmp::v3::{AuthoritativeEngine, DesSaltState, UsmUser};
 use dashmap::DashMap;
 use foims_common::config::{SharedConfig, SnmpTrapCommunity, SnmpTrapConfig, SnmpTrapUsmUser};
 use foims_common::{log_error, log_info, log_warn};
@@ -104,7 +109,7 @@ async fn run_trap_receiver(
     status: std::sync::Arc<ServiceReloadStatus>,
     mut shutdown: ShutdownReceiver<()>,
 ) {
-    let cooldowns: DashMap<IpAddr, Instant> = DashMap::new();
+    let cooldowns: DashMap<CooldownKey, Instant> = DashMap::new();
     let mut active: Option<ActiveTrap> = None;
     let mut retry_at: Option<Instant> = None;
 
@@ -295,7 +300,47 @@ async fn build_receiver(config: &SnmpTrapConfig) -> Result<NotificationReceiver,
                 }
             }
         }
-        builder = builder.accept_all_notifications();
+        // 按用户配置的最低安全级别做接受策略：配置了认证/加密的用户必须
+        // 分别达到 AuthNoPriv / AuthPriv。库的 accept_all_notifications 会
+        // 接受同一用户名下的 noAuthNoPriv 报文，等同允许绕过认证伪造 Trap。
+        let required_levels: HashMap<Vec<u8>, SecurityLevel> = config
+            .users
+            .iter()
+            .map(|user| {
+                let level = if !user.priv_protocol.is_empty() {
+                    SecurityLevel::AuthPriv
+                } else if !user.auth_protocol.is_empty() {
+                    SecurityLevel::AuthNoPriv
+                } else {
+                    SecurityLevel::NoAuthNoPriv
+                };
+                (user.username.as_bytes().to_vec(), level)
+            })
+            .collect();
+        builder = builder.acceptance_policy(move |envelope| {
+            if envelope.version != Version::V3 {
+                return NotificationAcceptance::Accept;
+            }
+            // 未登记用户理论上已被 USM 拒绝，兜底按最严级别处理
+            let required = envelope
+                .username
+                .and_then(|name| required_levels.get(name))
+                .copied()
+                .unwrap_or(SecurityLevel::AuthPriv);
+            if envelope
+                .security_level
+                .is_some_and(|level| level >= required)
+            {
+                NotificationAcceptance::Accept
+            } else {
+                NotificationAcceptance::Reject
+            }
+        });
+        // DES/3DES 的 Inform 应答需要盐值状态；引擎启动时重新生成即可，
+        // 持久化回调保持无操作
+        let des_salt =
+            DesSaltState::install(|_| Ok::<(), Infallible>(())).map_err(|e| e.to_string())?;
+        builder = builder.des_salt_state(des_salt);
     }
 
     builder.build().await.map_err(|e| e.to_string())
@@ -346,7 +391,7 @@ async fn handle_notification(
     config: &SnmpTrapConfig,
     cooldown_secs: u64,
     received: ReceivedNotification,
-    cooldowns: &DashMap<IpAddr, Instant>,
+    cooldowns: &DashMap<CooldownKey, Instant>,
 ) {
     let notification = received.notification;
     let source_ip = received.source.ip();
@@ -356,6 +401,12 @@ async fn handle_notification(
         .trap_oid()
         .map(|oid| oid.to_string())
         .unwrap_or_else(|_| "-".to_string());
+    let cooldown_key = CooldownKey {
+        source: source_ip,
+        version: version.clone(),
+        kind,
+        trap_oid: trap_oid.clone(),
+    };
 
     log_info!(
         "system.snmp_trap_received",
@@ -377,8 +428,12 @@ async fn handle_notification(
         return;
     }
 
-    if cooldown_secs > 0 && is_in_cooldown(cooldowns, source_ip, cooldown_secs) {
-        log_warn!("system.snmp_trap_suppressed", source = source_ip);
+    if cooldown_secs > 0 && is_in_cooldown(cooldowns, &cooldown_key, cooldown_secs) {
+        log_warn!(
+            "system.snmp_trap_suppressed",
+            source = source_ip,
+            oid = trap_oid
+        );
         return;
     }
 
@@ -454,16 +509,28 @@ fn notification_kind(notification: &Notification) -> &'static str {
     }
 }
 
+/// 冷却键：来源地址 + 版本 + 通知种类 + Trap OID。
+///
+/// 仅按来源 IP 冷却会把同一设备的不同告警（如 linkDown 与电源故障）
+/// 合并抑制，这里保留 OID 维度，既防同事件风暴又不吞掉其他事件。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CooldownKey {
+    source: IpAddr,
+    version: String,
+    kind: &'static str,
+    trap_oid: String,
+}
+
 /// 判断来源是否处于冷却窗口内；不在窗口时记录本次时间并做容量清理。
 fn is_in_cooldown(
-    cooldowns: &DashMap<IpAddr, Instant>,
-    source: IpAddr,
+    cooldowns: &DashMap<CooldownKey, Instant>,
+    key: &CooldownKey,
     cooldown_secs: u64,
 ) -> bool {
     let now = Instant::now();
     let window = Duration::from_secs(cooldown_secs);
     let in_cooldown = cooldowns
-        .get(&source)
+        .get(key)
         .is_some_and(|entry| now.duration_since(*entry) < window);
     if in_cooldown {
         return true;
@@ -474,11 +541,11 @@ fn is_in_cooldown(
     if cooldowns.len() >= COOLDOWN_MAP_CAPACITY {
         cooldowns.retain(|_, last| now.duration_since(*last) < window);
         if cooldowns.len() >= COOLDOWN_MAP_CAPACITY {
-            log_warn!("log.trap.cooldown_table_full", source = source);
+            log_warn!("log.trap.cooldown_table_full", source = key.source);
             return true;
         }
     }
-    cooldowns.insert(source, now);
+    cooldowns.insert(key.clone(), now);
     false
 }
 

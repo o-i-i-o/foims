@@ -422,7 +422,10 @@
       "type_neighbor_added": "Neighbor added",
       "type_neighbor_removed": "Neighbor removed",
       "type_neighbor_conflict": "Neighbor conflict",
-      "type_unknown_device": "Unknown device"
+      "type_unknown_device": "Unknown device",
+      "type_poe_port_off": "PoE port off",
+      "type_cdp_neighbor_added": "CDP neighbor added",
+      "type_cdp_neighbor_removed": "CDP neighbor removed"
     },
     "locate": {
       "title": "Endpoint Locate",

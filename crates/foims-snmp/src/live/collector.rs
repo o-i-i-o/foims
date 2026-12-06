@@ -195,6 +195,7 @@ impl LiveCollector {
             identity.plan,
             identity.caps,
             None,
+            false,
             &self.profile.cache,
         );
         let cpu_usage_pct = reader

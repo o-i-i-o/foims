@@ -62,6 +62,8 @@ struct SnmpSysInfo {
     os: Option<String>,
     /// 主机开机时长换算秒（hrSystemUptime 优先，回落 sysUpTime）
     uptime_secs: Option<i64>,
+    /// uptime 来源（"hr"/"sys"）：来源切换时数值不可比，跳过重启判定
+    uptime_source: Option<&'static str>,
 }
 
 /// 单轮 SNMP 轮询入口：采集全部已配置设备并 upsert `monitored_hosts`（source='snmp'）行，
@@ -168,7 +170,10 @@ pub(crate) async fn load_snmp_devices(pool: &PgPool) -> Result<Vec<SnmpDeviceRow
              LEFT JOIN monitored_hosts mh
                         ON mh.machine_id = 'snmp:' || d.id::text
             WHERE (d.snmp_community IS NOT NULL OR d.snmp_username IS NOT NULL)
-              AND first_ip.ip IS NOT NULL",
+              AND first_ip.ip IS NOT NULL
+              -- 人工禁用的主机不再采集：趋势轮询与实时 worker 共用本清单，
+              -- 禁用后 worker 由 reconcile 的 retain 自动停止
+              AND (mh.status IS NULL OR mh.status <> 'disabled')",
     )
     .fetch_all(pool)
     .await
@@ -315,12 +320,14 @@ async fn poll_and_upsert(
         identity.plan,
         identity.caps,
         prev_cpu.as_ref(),
+        true,
         &cache,
     );
     let resources = snmp_metrics::read_resources(&reader, &cache).await;
     let mut snap = snmp_metrics::collect(&client, resources, prev_state.as_ref(), now).await;
     // 回填本轮 sysUpTime 到差值状态，供下一轮重启检测（uptime 回退即重启）
     snap.state.last_boot_uptime = info.uptime_secs;
+    snap.state.last_boot_source = info.uptime_source.map(str::to_string);
 
     // 轮询侧观测事件：链路翻动（比对上一轮 ifOperStatus）+ 设备重启（uptime 回退）
     let empty_state = snmp_metrics::SnmpState::default();
@@ -332,11 +339,18 @@ async fn poll_and_upsert(
         .and_then(|p| p.last_poll_ts)
         .map(|lp| now.timestamp() - lp)
         .unwrap_or(0);
-    if let Some(reboot) = snmp_metrics::detect_reboot(
-        prev_state.as_ref().and_then(|p| p.last_boot_uptime),
-        info.uptime_secs,
-        gap_secs,
-    ) {
+    // uptime 来源切换（hr ↔ sys）时数值口径不同，不能做回退比较，否则
+    // hrSystemUptime 缺失回落 sysUpTime 会被误判为主机重启
+    let same_uptime_source = prev_state
+        .as_ref()
+        .is_some_and(|p| p.last_boot_source.as_deref() == info.uptime_source);
+    if same_uptime_source
+        && let Some(reboot) = snmp_metrics::detect_reboot(
+            prev_state.as_ref().and_then(|p| p.last_boot_uptime),
+            info.uptime_secs,
+            gap_secs,
+        )
+    {
         obs_events.push(reboot);
     }
 
@@ -519,15 +533,15 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     // 时长）；SNMPv2-MIB sysUpTime 是 SNMP agent 自身初始化时长，snmpd 重启/
     // 重载会回退，直接使用会把 uptime 缩短并把 snmpd 重启误判成主机重启，
     // 仅在不支持 HOST-RESOURCES 的设备上回落。
-    let uptime_secs = read_uptime_ticks(client)
-        .await
-        .map(|ticks| i64::from(ticks) / 100);
+    let uptime = read_uptime_ticks(client).await;
+    let uptime_secs = uptime.map(|(ticks, _)| i64::from(ticks) / 100);
 
     SnmpSysInfo {
         object_id,
         hostname,
         os,
         uptime_secs,
+        uptime_source: uptime.map(|(_, source)| source),
     }
 }
 
@@ -549,15 +563,18 @@ async fn identify_device(
     identity
 }
 
-/// 读开机时长 TimeTicks：hrSystemUptime（主机）优先，失败回落 sysUpTime
-/// （SNMP agent 进程时长）；两者均无响应时 None。
-async fn read_uptime_ticks(client: &Client<UdpHandle>) -> Option<u32> {
+/// 读开机时长 TimeTicks 及其来源：hrSystemUptime（主机）优先，失败回落
+/// sysUpTime（SNMP agent 进程时长）；两者均无响应时 None。来源标识用于
+/// 避免回落切换被误判为重启。
+async fn read_uptime_ticks(client: &Client<UdpHandle>) -> Option<(u32, &'static str)> {
     // hrSystemUptime 与 sysUpTime 可能同轮有效，但 hrSystemUptime 才是主机口径，
     // 命中即用；都读不到返回 None（uptime_secs 缺失，重启检测自然跳过）
-    match read_ticks(client, &foims_snmp::core::oids::hr_system_uptime()).await {
-        Some(ticks) => Some(ticks),
-        None => read_ticks(client, &foims_snmp::core::oids::sys_uptime()).await,
+    if let Some(ticks) = read_ticks(client, &foims_snmp::core::oids::hr_system_uptime()).await {
+        return Some((ticks, "hr"));
     }
+    read_ticks(client, &foims_snmp::core::oids::sys_uptime())
+        .await
+        .map(|ticks| (ticks, "sys"))
 }
 
 /// 单 OID TimeTicks GET（读取/换算失败容忍缺失）。

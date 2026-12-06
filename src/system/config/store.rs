@@ -141,6 +141,58 @@ pub(super) fn validate_config_for_save(config: &Config) -> Result<(), AppError> 
         ));
     }
 
+    // SNMP Trap v3 用户：协议必须可解析、加密必须配套认证、明文密码满足
+    // USM 最小长度（8 字节）。非法配置在监听器重建时只会被静默跳过，表现
+    // 为「保存成功但收不到 Trap」，必须在保存时拒绝；`***` 为掩码占位，
+    // 实际密码在写库时按用户名还原
+    let mask = foims_agent_service::config_store::SECRET_MASK;
+    for user in &config.snmp.trap.users {
+        if user.username.trim().is_empty() {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.users.username"),
+            ));
+        }
+        let auth_configured = !user.auth_protocol.trim().is_empty();
+        let priv_configured = !user.priv_protocol.trim().is_empty();
+        if priv_configured && !auth_configured {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with(
+                    "param",
+                    "snmp.trap.users.priv_protocol (requires auth_protocol)",
+                ),
+            ));
+        }
+        if auth_configured && foims_snmp::core::parse_auth_protocol(&user.auth_protocol).is_err() {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.users.auth_protocol"),
+            ));
+        }
+        if priv_configured && foims_snmp::core::parse_priv_protocol(&user.priv_protocol).is_err() {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.users.priv_protocol"),
+            ));
+        }
+        if auth_configured && user.auth_password != mask && user.auth_password.len() < 8 {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param")
+                    .with("param", "snmp.trap.users.auth_password (at least 8 chars)"),
+            ));
+        }
+        if priv_configured && user.priv_password != mask && user.priv_password.len() < 8 {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param")
+                    .with("param", "snmp.trap.users.priv_password (at least 8 chars)"),
+            ));
+        }
+    }
+    for community in &config.snmp.trap.communities {
+        if community.community.trim().is_empty() && community.community != mask {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "snmp.trap.communities.community"),
+            ));
+        }
+    }
+
     Ok(())
 }
 

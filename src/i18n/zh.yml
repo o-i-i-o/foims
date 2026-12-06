@@ -361,6 +361,7 @@ log:
     lock_release_failed: "释放任务锁失败: {{error}}"
     log_cleanup_completed: "清理了 {{count}} 条{{days}}天前的日志记录"
     log_record_failed: "记录任务日志失败: {{error}}"
+    state_update_failed: "系统任务运行状态回写失败: 任务={{name}}, 错误={{error}}"
     password_expiry_sync_completed: "密码有效期同步完成：自动禁用 {{count}} 个到期账户"
     next_run_calc_failed: "计算下次运行时间失败: {{error}}"
     next_run_calc_task_failed: "计算下次运行时间任务失败: {{error}}"

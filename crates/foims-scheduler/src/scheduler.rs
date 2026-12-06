@@ -13,7 +13,7 @@ use crate::error::{SchedulerError, SchedulerResult};
 use crate::execution_result::{TaskExecutionSummary, execution_duration_ms};
 use crate::executor::TaskRegistryRef;
 use crate::task_lock::{TaskExecutionLock, try_acquire_task_execution_lock};
-use crate::task_log::{log_task_execution, sync_user_tasks_from_db};
+use crate::task_log::{log_task_execution, sync_user_tasks_from_db, update_system_task_state};
 use foims_common::config::DatabaseConfig;
 use foims_models::ScheduledTask;
 
@@ -174,6 +174,7 @@ impl SchedulerState {
                             started_at,
                         )
                         .await;
+                        update_system_task_state(&pool, &task_name, "success", started_at).await;
                     }
                     Err(e) => {
                         // 失败原因以 i18n key+params 形式写入日志与任务日志表，由前端翻译
@@ -185,6 +186,7 @@ impl SchedulerState {
                         );
                         log_task_execution(&pool, &task_name, "failed", &error_msg, started_at)
                             .await;
+                        update_system_task_state(&pool, &task_name, "failed", started_at).await;
                     }
                 }
             })

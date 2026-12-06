@@ -87,9 +87,34 @@ async fn exec_column<R: crate::core::SnmpReader>(
 async fn exec_counters<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::CpuReading> {
+    let cur = fetch_ucd_counters(args.reader).await?;
     let Some(prev) = args.prev_cpu else {
+        // 无上一轮基线（进程重启/首轮采集）：先写回本次计数器，下一轮才有
+        // 差值基准；本轮交给后续候选（如 hrProcessorLoad）产出读数，避免
+        // require_prev 门控导致计数器永远没有机会播种。
+        args.cache.set_cpu_counters(cur);
         return Err(CandidateFailure::Unsupported);
     };
+    let pct = cpu_usage_pct(*prev, cur);
+    // 无论能否算出使用率都推进基线：total 差值 0（间隔过短/计数器未变）
+    // 时保留最新快照，避免下一轮仍以陈旧值做差。
+    args.cache.set_cpu_counters(cur);
+    let Some(pct) = pct else {
+        return Err(CandidateFailure::Invalid);
+    };
+    Ok((
+        vec![super::CpuReading {
+            index: "ucd".to_string(),
+            usage_pct: pct,
+        }],
+        None,
+    ))
+}
+
+/// 读取 UCD 六列计数器并求和；全部列无有效值时返回 Unsupported。
+async fn fetch_ucd_counters<R: crate::core::SnmpReader>(
+    reader: &R,
+) -> Result<CpuCounters, CandidateFailure> {
     let base = crate::core::oids::ucd_cpu_base();
     let oids: Vec<Oid> = UCD_CPU_ARCS
         .iter()
@@ -100,8 +125,7 @@ async fn exec_counters<R: crate::core::SnmpReader>(
             Oid::new(arcs)
         })
         .collect();
-    let binds = args
-        .reader
+    let binds = reader
         .get_many(&oids)
         .await
         .map_err(CandidateFailure::Error)?;
@@ -126,18 +150,7 @@ async fn exec_counters<R: crate::core::SnmpReader>(
     // 的 None 分支兜住
     let total: u64 = values.iter().sum();
     let idle = values[UCD_CPU_IDLE_IDX] + values[UCD_CPU_WAIT_IDX];
-    let cur = CpuCounters { total, idle };
-    let Some(pct) = cpu_usage_pct(*prev, cur) else {
-        return Err(CandidateFailure::Invalid);
-    };
-    args.cache.set_cpu_counters(cur);
-    Ok((
-        vec![super::CpuReading {
-            index: "ucd".to_string(),
-            usage_pct: pct,
-        }],
-        None,
-    ))
+    Ok(CpuCounters { total, idle })
 }
 
 #[cfg(test)]

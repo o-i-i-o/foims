@@ -184,10 +184,13 @@ struct WorkerContext {
     interest: Arc<LiveInterest>,
 }
 
-/// 已启动 worker 的句柄：凭据/地址变化时用于比对与重启。
+/// 已启动 worker 的句柄：凭据/地址/主机行变化时用于比对与重启。
 struct WorkerHandle {
     params: SnmpParams,
     monitor_if: Option<String>,
+    /// 告警主体 id：删除主机行后重建会得到新 id，必须让旧 worker 重启，
+    /// 否则指标/告警会继续写入已失效的 agent_id。
+    host_id: Uuid,
     task: JoinHandle<()>,
 }
 
@@ -306,10 +309,11 @@ async fn reconcile(
             }
         };
 
-        if workers
-            .get(&device_id)
-            .is_some_and(|worker| worker.params == params && worker.monitor_if == row.monitor_if)
-        {
+        if workers.get(&device_id).is_some_and(|worker| {
+            worker.params == params
+                && worker.monitor_if == row.monitor_if
+                && worker.host_id == host_id
+        }) {
             continue;
         }
         if let Some(worker) = workers.remove(&device_id) {
@@ -336,6 +340,7 @@ async fn reconcile(
             WorkerHandle {
                 params,
                 monitor_if: row.monitor_if.clone(),
+                host_id,
                 task: tokio::spawn(run_device_worker(context)),
             },
         );
@@ -691,9 +696,11 @@ struct IpmiWorkerContext {
     initial_delay: Duration,
 }
 
-/// 已启动 IPMI worker 的句柄：凭据/地址变化时用于比对与重启。
+/// 已启动 IPMI worker 的句柄：凭据/地址/主机行变化时用于比对与重启。
 struct IpmiWorkerHandle {
     params: IpmiParams,
+    /// 告警主体 id：主机行重建后必须重启旧 worker（同 SNMP 路径）。
+    host_id: Uuid,
     task: JoinHandle<()>,
 }
 
@@ -816,6 +823,11 @@ async fn reconcile_ipmi(
         let params = match row.device.to_ipmi_params_async(&row.ip).await {
             Ok(Some(params)) => params,
             Ok(None) => {
+                // 凭据被清空：不仅清快照，必须停掉旧 worker，否则会继续用
+                // 已失效的参数采集并写入指标/告警
+                if let Some(worker) = workers.remove(&device_id) {
+                    worker.task.abort();
+                }
                 deps.registry.remove(device_id);
                 continue;
             }
@@ -830,7 +842,7 @@ async fn reconcile_ipmi(
 
         if workers
             .get(&device_id)
-            .is_some_and(|worker| worker.params == params)
+            .is_some_and(|worker| worker.params == params && worker.host_id == host_id)
         {
             continue;
         }
@@ -855,6 +867,7 @@ async fn reconcile_ipmi(
             device_id,
             IpmiWorkerHandle {
                 params,
+                host_id,
                 task: tokio::spawn(run_ipmi_worker(context)),
             },
         );

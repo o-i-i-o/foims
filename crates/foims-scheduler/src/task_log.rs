@@ -47,6 +47,29 @@ pub async fn log_task_execution(
     }
 }
 
+/// 回写系统任务运行痕迹：系统任务由固定 cron job 驱动，不参与
+/// `next_run_at` 派发，但任务管理页只读展示 `last_run_at/last_result`，
+/// 不更新会让系统任务永远显示「未运行」。
+pub async fn update_system_task_state(
+    pool: &sqlx::PgPool,
+    task_name: &str,
+    status: &str,
+    started_at: chrono::DateTime<Utc>,
+) {
+    if let Err(e) = sqlx::query(
+        "UPDATE scheduled_tasks SET last_run_at = $1, last_result = $2
+         WHERE name = $3 AND is_system",
+    )
+    .bind(started_at)
+    .bind(status)
+    .bind(task_name)
+    .execute(pool)
+    .await
+    {
+        log_warn!("log.task.state_update_failed", name = task_name, error = e);
+    }
+}
+
 /// 从数据库同步用户定时任务的 next_run_at
 ///
 /// 系统任务（is_system = true）由进程启动时按代码/配置注册为固定 cron job，

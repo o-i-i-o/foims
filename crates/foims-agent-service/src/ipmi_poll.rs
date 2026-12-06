@@ -135,7 +135,10 @@ pub(crate) async fn load_ipmi_devices(pool: &PgPool) -> Result<Vec<IpmiDeviceRow
                         ON mh.machine_id = 'ipmi:' || d.id::text
             WHERE d.ipmi_username IS NOT NULL
               AND d.ipmi_password IS NOT NULL
-              AND first_ip.ip IS NOT NULL",
+              AND first_ip.ip IS NOT NULL
+              -- 人工禁用的主机不再采集：趋势轮询与实时 worker 共用本清单，
+              -- 禁用后 worker 由 reconcile 的 retain 自动停止
+              AND (mh.status IS NULL OR mh.status <> 'disabled')",
     )
     .fetch_all(pool)
     .await

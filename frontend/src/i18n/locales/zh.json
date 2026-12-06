@@ -422,7 +422,10 @@
       "type_neighbor_added": "邻居表新增",
       "type_neighbor_removed": "邻居表移除",
       "type_neighbor_conflict": "邻居表冲突",
-      "type_unknown_device": "未知设备"
+      "type_unknown_device": "未知设备",
+      "type_poe_port_off": "PoE 端口断电",
+      "type_cdp_neighbor_added": "CDP 邻居新增",
+      "type_cdp_neighbor_removed": "CDP 邻居移除"
     },
     "locate": {
       "title": "终端定位",

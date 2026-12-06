@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.51"
+version = "0.33.52"
 dependencies = [
  "async-trait",
  "axum",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "foims-agent-service"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "foims-scheduler"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "async-snmp",
  "axum",

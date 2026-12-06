@@ -361,6 +361,7 @@ log:
     lock_release_failed: "Failed to release task lock: {{error}}"
     log_cleanup_completed: "Cleaned {{count}} log records older than {{days}} days"
     log_record_failed: "Failed to record task log: {{error}}"
+    state_update_failed: "Failed to update system task run state: task={{name}}, error={{error}}"
     next_run_calc_failed: "Failed to calculate next run time: {{error}}"
     next_run_calc_task_failed: "Next run time calculation task failed: {{error}}"
     next_run_sync_skipped: "next_run_at sync skipped: existing value not later than computed (or task changed), kept as-is: task={{name}}, next_run={{next_run}}"

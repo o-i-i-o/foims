@@ -123,10 +123,11 @@ pub(crate) async fn collect_nets(
         }
     }
     // ifXTable（base 1.3.6.1.2.1.31.1.1.1 共 10 分量；col1 ifName /
-    // col6 ifHCInOctets / col10 ifHCOutOctets）
+    // col6 ifHCInOctets / col10 ifHCOutOctets / col15 ifHighSpeed）
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut hc_in: BTreeMap<u32, u64> = BTreeMap::new();
     let mut hc_out: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut hc_speeds: BTreeMap<u32, u64> = BTreeMap::new();
     for vb in &ifx_table {
         let Some((col, idx)) = table_parts(&vb.oid, 10) else {
             continue;
@@ -135,6 +136,7 @@ pub(crate) async fn collect_nets(
             1 => str_map(&vb.value, &mut names, idx),
             6 => num_map(&vb.value, &mut hc_in, idx),
             10 => num_map(&vb.value, &mut hc_out, idx),
+            15 => num_map(&vb.value, &mut hc_speeds, idx),
             _ => {}
         }
     }
@@ -189,7 +191,19 @@ pub(crate) async fn collect_nets(
             .get(&idx)
             .copied()
             .or_else(|| out32.get(&idx).copied());
-        let speed = speeds.get(&idx).copied();
+        // 链路速率：ifHighSpeed（Mbps，ifXTable col15）优先，10G/25G/100G
+        // 接口的 ifSpeed（Gauge32）会饱和为 4294967295，不能作为速率上限；
+        // 无 ifHighSpeed 时才回落 ifSpeed，且饱和值视为未知。
+        let speed = hc_speeds
+            .get(&idx)
+            .filter(|mbps| **mbps > 0)
+            .map(|mbps| mbps.saturating_mul(1_000_000))
+            .or_else(|| {
+                speeds
+                    .get(&idx)
+                    .copied()
+                    .filter(|bps| *bps < u64::from(u32::MAX))
+            });
         let (rx_bps, tx_bps) = match prev_ifaces.get(&name) {
             Some(p) if elapsed >= MIN_RATE_ELAPSED_SECS => (
                 cur_in.and_then(|c| iface_rate_bps(p.in_octets, c, elapsed, speed)),

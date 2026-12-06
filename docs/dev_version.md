@@ -903,3 +903,13 @@ v0.115.1
 v0.115.2
 20261207003319
 机柜模态框机位表格列宽调整（z 段，仅前端）：dynamic-lists.css 为机位列表的名称/起始U/结束U列补充 flex 比例（名称 1.6、起始U 0.7、结束U 0.7，描述列保持 1），名称列由 25% 增至 40%，起始U与结束U由 25% 收窄至 17.5%，列标题行与输入行共用同一组比例保证逐列对齐；配线架列表（dyn-columns-header）不受影响。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段不联动 frontend/package.json 与 Cargo.toml。
+
+v0.116.0
+2026120701344001
+SNMP 模块全量缺陷修复（y 段，前后端混合）：
+1. 采集正确性：UCD CPU 计数器冷启动死锁——趋势路径新增 seed_cpu 播种（首轮采集并写回基线，本轮回落 hrProcessorLoad），失败/total=0 也推进基线；实时路径不播种。修正 RFC 3433 entPhySensorType 枚举（3/4 电压、5 电流、6 功率、7 频率、8 温度、9 湿度、10 转数）与 entPhysicalClass 枚举（RFC 6933 的 backplane/container/powerSupply/fan/sensor/module/port/stack/cpu）。新增 entity_precision_factor：正 precision 才除以 10^precision，负值仅表示有效位数不改读数（sensors 与实体传感器台账共用）。趋势流量优先读 ifXTable ifHighSpeed（col15），ifSpeed 饱和值 4294967295 视为未知，修复 10G/100G 端口被误判超速。
+2. 采集可靠性：CDP 任一列 walk 失败改为向上冒泡，不再拿不完整邻居表与旧行做差产生虚假 cdp_neighbor_removed；uptime 增加来源标记（hr/sys），来源切换时跳过重启判定；实时 worker 复用比对加入 host_id，主机行删除重建后旧 worker 自动重启；IPMI 凭据清空时终止旧 worker；load_snmp_devices/load_ipmi_devices 过滤 status='disabled'，禁用后停止采集但不改变人工状态语义。
+3. Trap 安全与可靠性：v3 用户按配置最低安全级别做 acceptance_policy，配置认证/加密的用户拒绝 noAuthNoPriv 伪造；安装 DES/3DES 盐值状态，修复 DES 用户构建失败；冷却键由来源 IP 扩展为「来源+版本+种类+Trap OID」，同设备不同告警不再互相抑制；配置保存增加 USM 协议/密码与团体字非空校验，还原后仍为空/掩码则拒绝落库；v3 用户名在编辑态锁定，避免改名导致密码掩码无法还原。
+4. 事件与展示：record_events 收件人查询失败不再让已落库事件被误报为失败，也不阻断邮件/Webhook；终端定位 registered 在按 MAC 查询时要求登记网口 MAC 一致；前端 SNMP 事件补 poe_port_off/cdp_neighbor_added/cdp_neighbor_removed 类型与中英文案，detail.macs 数组可展示；AgentServiceCard 保存时带回 archive_retention_days/rollup_retention_days，避免回落默认值。
+5. 调度：系统任务执行后回写 scheduled_tasks.last_run_at/last_result（任务管理页不再恒显示未运行），仍不参与 next_run_at 派发。
+验证：cargo fmt、cargo check --workspace --all-targets、workspace clippy --release --all-targets -D warnings、cargo test 受影响 crate、npm run typecheck、npm run build。版本联动：根 Cargo.toml 0.33.51→0.33.52，foims-snmp 0.1.27→0.1.28，foims-agent-service 0.1.44→0.1.45，foims-scheduler 0.1.4→0.1.5，frontend/package.json 0.2.6→0.2.7。

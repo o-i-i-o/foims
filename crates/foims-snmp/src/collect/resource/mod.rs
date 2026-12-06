@@ -219,13 +219,15 @@ impl IndexCache {
 // ───────────────────────── 解释器入口 ─────────────────────────
 
 /// 解释器入口：绑定 reader、解析后计划与运行上下文。
-/// `prev_cpu` 为上一轮 UCD 计数器（趋势路径传入；实时路径 None，
-/// require_prev 候选自动跳过）。
+/// `prev_cpu` 为上一轮 UCD 计数器（趋势路径传入）。
+/// `seed_cpu` 表示无上一轮计数器时是否允许计数器候选先采集并写回基线
+/// （趋势路径 true；实时路径无跨轮差值消费，false 以避免每轮重复 GET）。
 pub struct ResourceReader<'a, R: SnmpReader> {
     reader: &'a R,
     plan: &'a ResolvedCollectPlan,
     caps: PlatformCaps,
     prev_cpu: Option<&'a cpu::CpuCounters>,
+    seed_cpu: bool,
     cache: &'a IndexCache,
 }
 
@@ -235,6 +237,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
         plan: &'a ResolvedCollectPlan,
         caps: PlatformCaps,
         prev_cpu: Option<&'a cpu::CpuCounters>,
+        seed_cpu: bool,
         cache: &'a IndexCache,
     ) -> Self {
         Self {
@@ -242,6 +245,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             plan,
             caps,
             prev_cpu,
+            seed_cpu,
             cache,
         }
     }
@@ -416,14 +420,14 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
         None
     }
 
-    /// 门控：能力缺失（已知不可用，跳过而非空走）或需要上一轮状态而实时
-    /// 路径没有。
+    /// 门控：能力缺失（已知不可用，跳过而非空走）；需要上一轮状态而当前
+    /// 没有且不允许播种时跳过（计数器候选在趋势路径允许先播种基线）。
     fn gated(&self, candidate: &Candidate) -> bool {
         candidate
             .require_caps
             .iter()
             .any(|cap| !self.caps.has(*cap))
-            || (candidate.require_prev && self.prev_cpu.is_none())
+            || (candidate.require_prev && self.prev_cpu.is_none() && !self.seed_cpu)
     }
 
     fn cached(&self, idx: usize, family: Family) -> Option<Arc<FamilySelection>> {

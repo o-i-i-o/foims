@@ -1,8 +1,9 @@
 //! CISCO-CDP-MIB 邻居采集（cdpCacheTable 1.3.6.1.4.1.9.9.23.1.2.1.1）与
 //! 邻居增删事件比对。
 //!
-//! 非 Cisco 设备不实现 CDP：单列 walk 建立失败只记告警并返回空映射，整体
-//! 采集照常成功（与 LLDP 的 walk 硬失败口径相反）。
+//! 非 Cisco 设备不实现 CDP：walk 以 EndOfMibView 正常终止并返回空表，
+//! 采集照常成功；真正失败（超时/协议错误）向上冒泡，调用方不得拿不完整
+//! 结果与旧邻居做差，否则会误报大量 `cdp_neighbor_removed`。
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,14 +19,27 @@ use crate::events::ObsEvent;
 const CDP_CACHE_TABLE: [u32; 12] = [1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1];
 
 /// walk cdpCacheTable 单列，返回 `(本地 ifIndex, 缓存条目) → 值` 映射。
-async fn walk_cdp_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
+/// 失败向上冒泡（空表是正常结果，失败不是）。
+async fn walk_cdp_column(
+    client: &Client,
+    col: u32,
+) -> Result<HashMap<(u32, u32), Value>, SnmpError> {
     // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
     if !matches!(col, 3 | 4 | 6 | 7 | 8) {
         tracing::debug!("未知 CDP 列号 {col}，跳过");
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let base = crate::core::oids::column_oid(&CDP_CACHE_TABLE, 1, col);
-    crate::collect::walk::walk_pair_value_map(client, base, "log.device.snmp.cdp_walk_failed").await
+    let varbinds = crate::collect::walk::walk_varbinds(client, &base)
+        .await
+        .map_err(crate::collect::walk::WalkError::into_snmp_error)?;
+    let mut map = HashMap::new();
+    for vb in varbinds {
+        if let [.., a, b] = vb.oid.arcs() {
+            map.insert((*a, *b), vb.value);
+        }
+    }
+    Ok(map)
 }
 
 /// 值列取字符串：优先 as_str，回退字节按 UTF-8 lossy 转码，去内嵌 NUL 与
@@ -80,7 +94,8 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// 采集 CDP 邻居：ifDescr 与 cdpCacheTable 列 4/6/7/8（邻居地址/设备 ID/
 /// 端口/平台）逐列 walk 后按 (ifIndex, 缓存条目) 组装。
 ///
-/// 错误仅来自鉴权构造与会话建立；表缺失或列缺失只降级为空值。
+/// 错误来自鉴权构造、会话建立或任一 cdpCacheTable 列 walk 失败；设备
+/// 不支持 CDP 时 walk 正常结束为空表（Ok + 空结果）。
 pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
@@ -97,6 +112,11 @@ pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRe
         walk_cdp_column(&client, 7),
         walk_cdp_column(&client, 8),
     );
+    let address_type = address_type?;
+    let address = address?;
+    let device_id = device_id?;
+    let device_port = device_port?;
+    let platform = platform?;
 
     let mut neighbors = Vec::new();
     // C1：四列索引取并集驱动并排序，保证输出确定、不因 walk 到达顺序漏行
