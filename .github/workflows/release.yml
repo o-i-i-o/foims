@@ -101,9 +101,9 @@ jobs:
   # 依赖 prepare 的版本门禁，tag 被占用时构建提前失败不白跑。
   #
   # matrix 双架构（x86_64 / aarch64）：aarch64 用 GitHub 原生 ARM runner，
-	# 不走 zig 交叉——build-pkgs.sh 以 dpkg --print-architecture 取架构，
-	# ARM runner 上原生直接出 arm64 的 deb/rpm/zip 三格式包，脚本零改动。
-	# 检查门（fmt/clippy/test/TS 漂移）
+  # 不走 zig 交叉——build-pkgs.sh 以 dpkg --print-architecture 取架构，
+  # ARM runner 上原生直接出 arm64 的 deb/rpm/zip 三格式包，脚本零改动。
+  # 检查门（fmt/clippy/test/TS 漂移）
   # 与架构无关，只在 x86_64 leg 执行一次；aarch64 leg 仅编译打包，
   # 不重复检查门
   build:
