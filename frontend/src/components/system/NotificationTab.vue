@@ -479,14 +479,16 @@ async function saveRecipients(): Promise<void> {
   if (savingRecipients.value) {
     return;
   }
+  // 三类全不勾 = 不接收，不作为收件人保存
+  const selected = recipients.value.filter((r) => r.ip_change || r.agent_alert || r.snmp_event);
+  // 邮件服务器不做默认占位，保存前必须为每个收件人手动选择
+  if (selected.some((r) => !r.smtp_server_id)) {
+    showToast(t("notification.smtp_server_required"), "error");
+    return;
+  }
   savingRecipients.value = true;
   try {
-    // 三类全不勾 = 不接收，不作为收件人保存
-    const payload: NotificationRecipients = {
-      recipients: recipients.value.filter(
-        (r) => r.ip_change || r.agent_alert || r.snmp_event
-      )
-    };
+    const payload: NotificationRecipients = { recipients: selected };
     const result = await updateNotificationRecipients(payload);
     if (result.success) {
       showToast(t("notification.save_success"), "success");
@@ -609,7 +611,6 @@ async function saveRecipients(): Promise<void> {
                 :aria-label="`${user.username} ${t('notification.smtp_server')}`"
                 @change="setSmtpServer(user.id, ($event.target as HTMLSelectElement).value)"
               >
-                <option value="">{{ t("notification.smtp_server_default") }}</option>
                 <option v-for="server in smtpServers" :key="server.id" :value="server.id">
                   {{ server.name || `${server.host}:${server.port}` }}
                 </option>

@@ -1119,7 +1119,7 @@
   "notification": {
     "settings": "邮件通知",
     "smtp_server": "邮件服务器",
-    "smtp_server_default": "默认服务器（列表第一台）",
+    "smtp_server_required": "请为所有收件人选择邮件服务器",
     "col_user": "用户",
     "language_label": "通知语言",
     "lang_zh": "中文",

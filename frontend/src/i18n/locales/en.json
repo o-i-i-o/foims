@@ -1119,7 +1119,7 @@
   "notification": {
     "settings": "Email Notifications",
     "smtp_server": "Mail Server",
-    "smtp_server_default": "Default server (first in list)",
+    "smtp_server_required": "Select a mail server for every recipient",
     "col_user": "User",
     "language_label": "Notification Language",
     "lang_zh": "中文",
