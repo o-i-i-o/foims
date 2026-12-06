@@ -8,7 +8,7 @@
 //! 3. 不缓存到磁盘，每次启动重新解析（量级毫秒）；
 //! 4. 加载结果逐条落日志（覆盖是否生效直接看启动日志）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::sync::LazyLock;
 
@@ -216,6 +216,51 @@ fn load_site_files() -> Vec<(String, String)> {
         .collect()
 }
 
+/// 现场覆盖来源判定：内置 profile 的 source 是嵌入文件名，现场覆盖为目录路径。
+fn is_site_source(source: &str) -> bool {
+    PROFILE_DIRS.iter().any(|dir| source.starts_with(dir))
+}
+
+/// profile 自身声明的候选总数（不含三级继承）。
+fn declared_candidate_count(profile: &OsProfile) -> usize {
+    ALL_FAMILIES
+        .iter()
+        .map(|f| {
+            profile
+                .collect
+                .family(*f)
+                .map_or(0, |fp| fp.candidates.len())
+        })
+        .sum()
+}
+
+/// 完全重复的 sysobjectid 前缀 → 声明它的 profile 列表（注册表顺序）。
+///
+/// 静态数据审计的单一实现：运行期只用于 debug 与现场覆盖告警，测试
+/// （`内置profile_静态审计`）用其对内置数据做门禁。重复系上游 OEM/
+/// 同企业号多 OS 变体常态，裁决由 identify 的前缀质量 + 注册表顺序完成，
+/// 因此不拒绝加载。
+fn duplicated_prefix_owners<'a>(
+    profiles: impl IntoIterator<Item = &'a OsProfile>,
+) -> BTreeMap<String, Vec<&'a OsProfile>> {
+    let mut declared: BTreeMap<String, Vec<&OsProfile>> = BTreeMap::new();
+    for profile in profiles {
+        let Some(matcher) = &profile.matcher else {
+            continue;
+        };
+        for prefix in &matcher.sysobjectid {
+            let dotted = prefix
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            declared.entry(dotted).or_default().push(profile);
+        }
+    }
+    declared.retain(|_, owners| owners.len() > 1);
+    declared
+}
+
 /// 语义校验（§6.4）+ 三级解析（§5.5）。校验失败 panic（配置错误 = 启动失败）。
 fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedCollectPlan> {
     // generic 保留 id 校验
@@ -230,6 +275,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
         .filter(|p| p.kind == ProfileKind::Group)
         .map(|p| (p.id.as_str(), p))
         .collect();
+    let mut oversized_site = 0usize;
     for profile in profiles.iter() {
         match (&profile.group, profile.kind) {
             (Some(_), ProfileKind::Group) => {
@@ -273,49 +319,69 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
                 );
             }
         }
-        // sysobjectid 前缀：完全重复 = 告警（一次性导入的 LibreNMS 数据存在
-        // 30 组重复，属上游常态；裁决由 identify 的注册表顺序兜底，行为确定）；
-        // 包含关系 = 调试（层级匹配常态）
-        let mut prefixes: Vec<(Vec<u32>, &str)> = Vec::new();
-        for profile in profiles.iter() {
-            let Some(matcher) = &profile.matcher else {
-                continue;
-            };
-            for prefix in &matcher.sysobjectid {
-                if let Some((_, owner)) = prefixes.iter().find(|(p, _)| p == prefix) {
-                    tracing::warn!(
-                        "SNMP profile 前缀重复: {} 与 {owner} 完全重复（注册表序在前者胜出，请人工确认）",
-                        profile.id
-                    );
-                }
-                for (other, other_owner) in &prefixes {
-                    let contained = prefix.starts_with(other.as_slice())
-                        || other.starts_with(prefix.as_slice());
-                    if contained {
-                        tracing::debug!(
-                            "SNMP profile 前缀层级: {} 与 {other_owner} 存在包含关系（正常层级匹配）",
-                            profile.id
-                        );
-                    }
-                }
-                prefixes.push((prefix.clone(), profile.id.as_str()));
-            }
-        }
-        // 候选数告警（取消截断后候选数显式可审，§6.4）
-        let count: usize = ALL_FAMILIES
-            .iter()
-            .map(|f| {
-                profile
-                    .collect
-                    .family(*f)
-                    .map_or(0, |fp| fp.candidates.len())
-            })
-            .sum();
+        // 候选数审计：内置数据门禁见测试 `内置profile_静态审计`；
+        // 运行期仅现场覆盖引入的超限告警。
+        let count = declared_candidate_count(profile);
         if count > MAX_CANDIDATES_PER_PROFILE {
-            tracing::warn!(
+            tracing::debug!(
                 "SNMP profile {} 候选数 {count} 超过 {MAX_CANDIDATES_PER_PROFILE}（探测成本随候选数线性增长）",
                 profile.id
             );
+            if is_site_source(&profile.source) {
+                oversized_site += 1;
+            }
+        }
+    }
+    if oversized_site > 0 {
+        tracing::warn!(
+            "现场覆盖 SNMP profile 候选数超过 {MAX_CANDIDATES_PER_PROFILE} 的有 {oversized_site} 条（探测成本随候选数线性增长；明细见 debug 日志）"
+        );
+    }
+
+    // sysobjectid 前缀审计：完全重复属上游 OEM/同企业号多 OS 变体常态，
+    // 内置数据门禁见测试 `内置profile_静态审计`；运行期仅现场覆盖引入的
+    // 重复告警。包含关系（正常层级匹配）仅 debug 留痕。
+    let duplicated = duplicated_prefix_owners(profiles.iter());
+    let mut duplicate_site = 0usize;
+    for (prefix, owners) in &duplicated {
+        let Some((first, rest)) = owners.split_first() else {
+            continue;
+        };
+        for &profile in rest {
+            tracing::debug!(
+                "SNMP profile 前缀重复: {} 与 {} 完全重复于 {prefix}（注册表序在前者胜出）",
+                profile.id,
+                first.id
+            );
+            if is_site_source(&profile.source) || is_site_source(&first.source) {
+                duplicate_site += 1;
+            }
+        }
+    }
+    if duplicate_site > 0 {
+        tracing::warn!(
+            "现场覆盖 SNMP profile 引入 {duplicate_site} 处前缀完全重复（与内置或其他现场 profile 冲突；明细见 debug 日志）"
+        );
+    }
+
+    // 前缀包含关系（正常层级匹配）：仅 debug 留痕
+    let mut declared: Vec<(Vec<u32>, &str)> = Vec::new();
+    for profile in profiles.iter() {
+        let Some(matcher) = &profile.matcher else {
+            continue;
+        };
+        for prefix in &matcher.sysobjectid {
+            for (other, other_owner) in &declared {
+                let contained =
+                    prefix.starts_with(other.as_slice()) || other.starts_with(prefix.as_slice());
+                if contained {
+                    tracing::debug!(
+                        "SNMP profile 前缀层级: {} 与 {other_owner} 存在包含关系（正常层级匹配）",
+                        profile.id
+                    );
+                }
+            }
+            declared.push((prefix.clone(), profile.id.as_str()));
         }
     }
 
@@ -578,7 +644,7 @@ mode = "replace"
     #[test]
     fn 校验_前缀完全重复告警不拒绝() {
         // 一次性导入的 LibreNMS 数据存在重复前缀（上游常态）：不拒绝加载，
-        // 仅启动告警；裁决由 identify 注册表顺序兜底（先声明者优先）
+        // 仅 debug 留痕；裁决由 identify 注册表顺序兜底（先声明者优先）
         let dup = r#"
 [[profile]]
 id = "dupos"
@@ -596,6 +662,84 @@ sysobjectid = ["1.3.6.1.4.1.99999"]
             ])
         });
         assert!(result.is_ok());
+    }
+
+    /// 内置 profile 静态审计（运行期不再逐条告警，门禁前移到测试）。
+    ///
+    /// 完全重复前缀与候选数超限均属上游数据常态，但必须与显式清单一致：
+    /// 新增/删除重复或超限 profile 时测试失败，强制人工确认后更新清单。
+    /// 现场覆盖 profile 不参与（运行期单独告警）。
+    #[test]
+    fn 内置profile_静态审计() {
+        let builtin: Vec<&OsProfile> = registry()
+            .iter()
+            .filter(|p| !is_site_source(&p.source))
+            .collect();
+
+        // 已知共享前缀：同一企业号由多个 OEM/同厂商 OS 变体声明，靠
+        // descr_keywords + 注册表顺序裁决（LibreNMS 上游常态）。
+        const KNOWN_SHARED_PREFIXES: &[&str] = &[
+            "1.3.6.1.4.1.10002",
+            "1.3.6.1.4.1.10002.1",
+            "1.3.6.1.4.1.1230.2.7.1.1",
+            "1.3.6.1.4.1.14823",
+            "1.3.6.1.4.1.161.19",
+            "1.3.6.1.4.1.1916.2",
+            "1.3.6.1.4.1.193.81.1.1.3",
+            "1.3.6.1.4.1.2021.250.10",
+            "1.3.6.1.4.1.207",
+            "1.3.6.1.4.1.21796.4.1",
+            "1.3.6.1.4.1.21796.4.9",
+            "1.3.6.1.4.1.2272",
+            "1.3.6.1.4.1.2468.1.2.1",
+            "1.3.6.1.4.1.25506",
+            "1.3.6.1.4.1.2606.7",
+            "1.3.6.1.4.1.2636",
+            "1.3.6.1.4.1.33333",
+            "1.3.6.1.4.1.3373.1103",
+            "1.3.6.1.4.1.41112",
+            "1.3.6.1.4.1.41112.1.5",
+            "1.3.6.1.4.1.4413",
+            "1.3.6.1.4.1.50536.3",
+            "1.3.6.1.4.1.534.1",
+            "1.3.6.1.4.1.674",
+            "1.3.6.1.4.1.705.1",
+            "1.3.6.1.4.1.8886",
+            "1.3.6.1.4.1.890",
+            "1.3.6.1.4.1.890.1.15",
+            "1.3.6.1.4.1.890.1.6",
+            "1.3.6.1.4.1.935",
+        ];
+        let duplicated = duplicated_prefix_owners(builtin.iter().copied());
+        let actual: Vec<&str> = duplicated.keys().map(String::as_str).collect();
+        assert_eq!(
+            actual.as_slice(),
+            KNOWN_SHARED_PREFIXES,
+            "内置 profile 前缀重复清单变化，请人工确认"
+        );
+
+        // 已知候选数超限 profile：阈值仅提示探测成本，非错误。
+        const KNOWN_OVERSIZED: &[&str] = &[
+            "alaxala",
+            "apc",
+            "avtech",
+            "gude-epc",
+            "morningstar-mppt",
+            "moxa-etherdevice",
+            "pcoweb",
+        ];
+        let mut oversized: Vec<&str> = builtin
+            .iter()
+            .copied()
+            .filter(|p| declared_candidate_count(p) > MAX_CANDIDATES_PER_PROFILE)
+            .map(|p| p.id.as_str())
+            .collect();
+        oversized.sort_unstable();
+        assert_eq!(
+            oversized.as_slice(),
+            KNOWN_OVERSIZED,
+            "内置 profile 候选数超限清单变化，请人工确认"
+        );
     }
 
     #[test]

@@ -847,3 +847,15 @@ v0.110.1
 v0.110.2
 2026120619215901
 聚合口成员采集增加 ifStackTable 兜底（z 段）：实测 S5735-L8P4S-A1 日志为「厂商表 0、成员 0」，而设备配置存在 Eth-Trunk100（manual，成员 GE0/0/3、GE0/0/4）与 Eth-Trunk110（lacp，成员 GE0/0/9、GE0/0/10）；dot3ad 成员列与 HUAWEI-IF-EXT-MIB hwTrunkMemTable 在该机型/链路状态下均无可用数据。新增标准 IF-MIB ifStackStatus（1.3.6.1.2.1.31.1.2.1.3）成员兜底：末 2 弧为（高层 ifIndex, 低层 ifIndex），仅收录 active(1) 且“高层=已识别聚合口、低层=非聚合口并存在于 ifDescr”的关系，避免 VLAN 子接口噪声；成员合并统一走 merge_members（已有来源优先，仅补缺）。同步日志追加 ifStack 成员数，便于判断该设备是否暴露层叠关系。验证：cargo fmt、cargo test -p foims-snmp（126 项通过）、cargo clippy -p foims-snmp --all-targets -- -D warnings 通过；未改数据库/前端/生成类型；Cargo.toml 0.33.46→0.33.47、foims-snmp 0.1.25→0.1.26 联动
+
+v0.110.3
+20261206194048
+修复 SNMP profile 前缀重复告警被放大（z 段）：registry 校验中的 sysobjectid 前缀扫描块被误嵌套在外层逐 profile 循环内，导致同一套重复检测对 758 条 profile 各跑一遍——46 组完全重复被放大成约 3.5 万条 WARN，同时包含关系比对退化为 O(n³) 拖慢启动。现将该块移出外层循环只扫描一次：重复告警回落为实际 46 条（29 个重复前缀；系 LibreNMS 上游 OEM/同企业号多 OS 变体数据，靠 descr_keywords 与注册表顺序裁决，属常态而非配置错误），包含关系仍为 debug。验证：cargo fmt、cargo test -p foims-snmp（126 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
+
+v0.110.4
+2026120619560001
+收敛 SNMP 注册表启动期审计日志（z 段）：上版修复后每次启动仍有 46 条前缀重复 WARN 与 7 条候选数超限 WARN。两类均只依赖编译内置/现场 profile 数据，结果确定且属上游数据常态，逐条 WARN 无运行时价值。现改为「汇总一行 + 逐条明细 debug」：前缀完全重复输出“共 N 处（上游 OEM/同企业号多 OS 变体常态，注册表序裁决）”，候选数超限输出“共 N 条（探测成本随候选数线性增长）”，单条明细降为 debug（含具体 profile/owner）。配置错误 panic 与包含关系 debug 不变。验证：cargo fmt、cargo test -p foims-snmp（126 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
+
+v0.110.5
+2026120620200001
+SNMP 注册表静态审计下沉为测试门禁（z 段）：前缀完全重复与候选数超限只由内置/现场 profile 数据决定，运行期逐条/汇总 WARN 仍会每次启动刷出。现把内置数据审计前移到测试 `内置profile_静态审计`：提取 `duplicated_prefix_owners`（前缀→声明者，注册表序）与 `declared_candidate_count` 两个单一实现，断言内置 profile 的 30 个重复前缀集合与 7 个候选数超限 profile 集合均与显式清单一致——新增/删除重复时测试失败，强制人工确认后更新清单。运行期仅保留现场覆盖（`/etc/foims/snmp-profiles.d`、`./snmp-profiles.d`）引入的前缀重复（与内置或其他现场 profile 冲突）与候选数超限 WARN，内置数据逐条明细降为 debug；配置错误 panic 与包含关系 debug 不变。验证：cargo fmt、cargo test -p foims-snmp（127 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
