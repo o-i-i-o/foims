@@ -254,6 +254,9 @@ async function regenerateToken(): Promise<void> {
          由 agent 独立维护，不在服务端配置） -->
     <div class="section-title-row">
       <h3>{{ t("agent_service.section_service") }}</h3>
+      <div class="form-hint">
+        {{ t("agent_service.effective_bind") }}: {{ agentEffectiveBind || "-" }} · {{ agentReloadText }}
+      </div>
     </div>
     <div class="form-row form-row-2col">
       <div class="form-group">
@@ -265,22 +268,17 @@ async function regenerateToken(): Promise<void> {
         <input id="agent-service-bind-port" v-model="agentBindPort" type="number" min="1025" max="65534" placeholder="9100" :aria-label="t('agent_service.bind_port')">
       </div>
     </div>
-    <div class="form-hint">
-      {{ t("agent_service.effective_bind") }}: {{ agentEffectiveBind || "-" }} · {{ agentReloadText }}
-    </div>
 
     <!-- Agent 客户端配置：上报地址模式 / 注册令牌 / 分发下载 -->
     <div class="section-title-row">
       <h3>{{ t("agent_service.section_agent") }}</h3>
+      <label class="form-switch" for="agent-use-public-url">
+        <span>{{ t("agent_service.use_public_url") }}</span>
+        <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" :aria-label="t('agent_service.use_public_url')">
+      </label>
     </div>
-    <div class="form-row form-row-2col">
+    <div v-show="!agentUsePublicUrl" class="form-row form-row-2col">
       <div class="form-group">
-        <label class="form-switch" for="agent-use-public-url">
-          <span>{{ t("agent_service.use_public_url") }}</span>
-          <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox">
-        </label>
-      </div>
-      <div v-show="!agentUsePublicUrl" class="form-group">
         <label for="agent-report-url-override">{{ t("agent_service.report_url_override") }}</label>
         <input id="agent-report-url-override" v-model="agentReportOverride" type="text" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
       </div>

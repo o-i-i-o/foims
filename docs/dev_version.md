@@ -768,3 +768,15 @@ v0.105.0
 v0.106.0
 2026120613390301
 系统子页布尔控件统一为滑块开关（仅前端，功能优化 y 段 +1）：①将 LDAP/SSO、Agent 服务、SNMP Trap 卡片头部的勾选框改为既有 .form-switch 滑块开关，并统一以 card-header-actions 承载开关与按钮；②速率限制「启用」与登录锁定（Fail2ban）「启用」由 true/false 下拉框改为开关，且移入各自卡片头部的按钮区（只读角色显示禁用态开关）；③日志外发启用、用户状态由布尔下拉改为开关，用户状态下拉不再参与原生 required 校验；④通知收件人的三类邮件订阅、Webhook 订阅范围、密码策略四项复杂度、定时任务启用等复选框统一改为滑块开关，保留多选设备列表的复选框语义；⑤清理已无引用的 .config-switch 及其移动端规则、收件人表与 Webhook 范围的 checkbox 尺寸覆盖，表单绑定与保存载荷字段保持不变。验证：npm run typecheck、npm run build 通过；biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖。frontend/package.json 0.7.0→0.8.0、package-lock 根版本同步；Cargo.toml 不联动
+
+v0.106.1
+2026120613565901
+Agent 服务配置状态提示位置上移（仅前端，缺陷修复 z 段 +1）：将「实际监听 / 重载状态」提示从监听地址、端口表单行之后移到「服务端服务参数」标题行之后、表单行之前，使其紧跟标题展示；仅调整模板顺序，未改数据绑定、接口与样式。验证：npm run typecheck、npm run build 通过；git diff --check 通过；z 段修复不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.106.2
+2026120614004601
+Agent 客户端上报地址开关独立成标题行（仅前端，界面调整 z 段 +1）：将「使用公共URL作为上报地址」开关从表单行移入「Agent 客户端配置」下的独立二级标题行（标题居左、开关居右），关闭时下方继续显示「上报地址」输入框，开启时隐藏；输入框仍保留在内容区，数据绑定与保存逻辑不变。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段修复不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.106.3
+2026120614060301
+Agent 服务配置标题行布局回调（仅前端，界面调整 z 段 +1）：将「实际监听 / 重载状态」提示并入「服务端服务参数」二级标题行（标题左、提示右），将「使用公共URL作为上报地址」开关及其文案并入「Agent 客户端配置」二级标题行，删除上一轮新建的独立标题行；开关关闭时下方仍显示「上报地址」输入框，输入框保留在内容区，数据绑定与保存逻辑不变；补充标题行内 .form-hint 外边距归零规则。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段修复不改 frontend/package.json 版本，Cargo.toml 不联动
