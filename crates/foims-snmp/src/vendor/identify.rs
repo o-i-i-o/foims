@@ -748,6 +748,33 @@ mod tests {
     }
 
     #[test]
+    fn 识别_futurematrix_自有企业号() {
+        // FutureMatrix 使用自有企业号 56813，sysDescr 仍含华为措辞；必须由
+        // futurematrix 命中，不能落到 huawei-brand 误用 2011 的 OID。
+        let id = identify(
+            Some(&oid("1.3.6.1.4.1.56813.2.23.853")),
+            Some(
+                "S5735-L8P4S-A1\r\nFutureMatrix Versatile Routing Platform Software \r\n \
+                 VRP (R) software,Version 5.170 (S5735-L8P4S-A1 V200R024C00SPC500) \r\n \
+                 Copyright (C) 2015 by FutureMatrix Co., Ltd.",
+            ),
+            None,
+        );
+        assert_eq!(id.profile.id, "futurematrix");
+        assert_eq!(id.brand, "FutureMatrix");
+
+        // 采集计划须指向 56813 镜像实体表，而非华为 2011。
+        let cpu = id.plan.family(crate::vendor::model::Family::Cpu);
+        let crate::vendor::model::CandidateKind::Columns(column) = &cpu.candidates[0].kind else {
+            panic!("futurematrix CPU 候选应为值列");
+        };
+        assert_eq!(
+            column.oid.arcs(),
+            &[1, 3, 6, 1, 4, 1, 56813, 5, 25, 31, 1, 1, 1, 1, 5]
+        );
+    }
+
+    #[test]
     fn 识别_双通道冲突描述词胜出() {
         // 企业号 11 + comware → H3C（OEM 语义）
         let id = identify(

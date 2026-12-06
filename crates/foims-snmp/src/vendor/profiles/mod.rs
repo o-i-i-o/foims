@@ -2,12 +2,13 @@
 //!
 //! 显式列出：加品牌 = 加一行 + 一个 TOML 文件。不用 build.rs、不用目录
 //! 扫描、不用宏。顺序即描述通道（sysDescr）识别优先级：generic 是兜底层
-//! 不参与识别；cisco/huawei/h3c 品牌族在前（词表精、判定优先），
+//! 不参与识别；cisco/futurematrix/huawei/h3c 品牌族在前（词表精、判定优先），
 //! 社区长尾按文件名序跟随。
 
 pub(super) const FILES: &[(&str, &str)] = &[
     ("generic.toml", include_str!("generic.toml")),
     ("cisco.toml", include_str!("cisco.toml")),
+    ("futurematrix.toml", include_str!("futurematrix.toml")),
     ("huawei.toml", include_str!("huawei.toml")),
     ("h3c.toml", include_str!("h3c.toml")),
     ("juniper.toml", include_str!("juniper.toml")),

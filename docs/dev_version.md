@@ -859,3 +859,7 @@ v0.110.4
 v0.110.5
 2026120620200001
 SNMP 注册表静态审计下沉为测试门禁（z 段）：前缀完全重复与候选数超限只由内置/现场 profile 数据决定，运行期逐条/汇总 WARN 仍会每次启动刷出。现把内置数据审计前移到测试 `内置profile_静态审计`：提取 `duplicated_prefix_owners`（前缀→声明者，注册表序）与 `declared_candidate_count` 两个单一实现，断言内置 profile 的 30 个重复前缀集合与 7 个候选数超限 profile 集合均与显式清单一致——新增/删除重复时测试失败，强制人工确认后更新清单。运行期仅保留现场覆盖（`/etc/foims/snmp-profiles.d`、`./snmp-profiles.d`）引入的前缀重复（与内置或其他现场 profile 冲突）与候选数超限 WARN，内置数据逐条明细降为 debug；配置错误 panic 与包含关系 debug 不变。验证：cargo fmt、cargo test -p foims-snmp（127 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
+
+v0.110.6
+20261206201139
+修复 FutureMatrix（华为子品牌）SNMP 设备 CPU/内存/温度采集为空（z 段）：设备 192.168.10.10（S5735-L8P4S-A1）sysObjectID 为 1.3.6.1.4.1.56813.2.23.853（FutureMatrix 自有企业号），sysDescr 含 "Versatile Routing Platform"，原识别落到 huawei-brand，按华为 2011 企业号采集全部 No Such Object，随后 generic 的 UCD/HOST-RESOURCES 候选超时，导致实时与趋势的 CPU/内存/温度均为空（现场实测流量正常，详情采样峰值 rx≈949kbps、tx≈2.1Mbps，非故障）。实测 56813 下镜像华为实体表：CPU .5、内存使用率 .7、内存字节 .9、温度 .11 均可用。新增 futurematrix.toml 品牌文件（brand=FutureMatrix，sysobjectid 56813.2.23/56813，descr_keywords futurematrix），置于 huawei.toml 之前以保证描述通道先命中，避免跨品牌裁决回落到 huawei-brand；新增识别测试断言 profile/品牌及 CPU 计划 OID 为 56813 镜像表。验证：cargo fmt、cargo test -p foims-snmp（128 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖；z 段调整不改 Cargo.toml
