@@ -166,7 +166,11 @@ const watchedDeviceIds = computed(() =>
     .map((row) => (row.source === "agent" ? row.id : row.device_id))
     .filter((id): id is string => Boolean(id))
 );
-const { devices: liveDevices, connected: liveConnected } = useLiveAgents(
+const {
+  devices: liveDevices,
+  connected: liveConnected,
+  connecting: liveConnecting
+} = useLiveAgents(
   !auth.hiddenSections.includes("agents"),
   { scope: "agents", deviceIds: watchedDeviceIds }
 );
@@ -257,9 +261,9 @@ const debugModal = reactive({ open: false });
 <template>
   <section id="agents" class="content-section active" :aria-label="t('nav.agents')">
     <PageActions>
-      <span class="agent-live-state" :class="liveConnected ? 'is-on' : 'is-off'">
+      <span class="agent-live-state" :class="liveConnected ? 'is-on' : liveConnecting ? 'is-connecting' : 'is-off'">
         <span class="agent-live-dot" aria-hidden="true"></span>
-        {{ liveConnected ? t("agents.live_connected") : t("agents.live_disconnected") }}
+        {{ liveConnected ? t("agents.live_connected") : liveConnecting ? t("agents.live_connecting") : t("agents.live_disconnected") }}
       </span>
       <button type="button" class="btn btn-secondary btn-sm" @click="list.refetch()">{{ t("common.refresh") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="showThreshold = true">{{ t("agents.alert_threshold") }}</button>

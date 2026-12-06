@@ -879,3 +879,7 @@ v0.112.1
 v0.112.2
 20261206214141
 去除风扇 Trap 映射（z 段）：Trap 接收端不再识别 FMFanRemove/FMFanFail/FMFanInvalid/FMFanUnusable，也不按 fan+故障描述兜底，所有 Trap 统一走通用 SNMP Trap 通知；删除专用标题/正文文案键（中英文案各回落至 3020 键）及对应测试。风扇缺失判定改由 profile 的 `fans_required` 与实时采集驱动：必须配备风扇的型号在模态框中以故障态提示，设计允许不在位时保持中性提示。验证：cargo fmt、cargo test -p foims-agent-service（114 项）、cargo clippy --release --workspace --all-targets -- -D warnings、中英文案对齐、git diff --check 全部通过；未改数据库与其它 crate，z 段不联动版本文件
+
+v0.112.3
+2026120621594601
+修复刷新页面后运行日志 SSE 状态显示慢与主机监控/运行日志状态机不一致（z 段，前后端混合修改）：① 后端 GET /api/logs/live 建连立即下发注释首包（`Event::default().comment("connected")`，注释不触发前端事件），无新日志时不再长时间零字节，要求首字节才完成响应的代理/浏览器（如 vite dev proxy）不会把连接卡在建连态；生产 nginx 路径原本响应头约 5ms 到达，差异主要出现在代理环境。② 前端统一 SSE 三态语义：useLiveAgents 增加 connecting，新建或设备集合变化重建时置「连接中」，open 置已连接，error 按 readyState 区分——网络类错误浏览器会自动重连（CONNECTING）保持「连接中」，仅致命错误（CLOSED，如鉴权失败）落到「未连接」；useLiveLogs 的 error 采用同一口径，自动重连不再误显示「未连接」。③ useLiveLogs 补旧连接事件守卫：open/error/notify 均校验 source === next，close 重建后旧 EventSource 的迟到事件不再写回状态或触发刷新（与 useLiveAgents 口径一致）。④ 主机监控页状态指示改三态（绿点已连接/琥珀点连接中/灰点未连接），首次建连不再显示误导性的「重连中」；新增 agents.live_connecting 文案，agents.live_disconnected 改为「未连接」/「Disconnected」。验证：cargo fmt、cargo clippy --release --workspace --all-targets -- -D warnings、npm run typecheck、npm run build、biome check frontend、oxlint（0 警告 0 错误）、中英文案各 3021 键对齐、git diff --check 全部通过；未改数据库与生成 API 类型，z 段不联动 Cargo.toml/frontend/package.json

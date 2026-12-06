@@ -42,6 +42,8 @@ interface SummaryChannel {
   scope: LiveScope;
   devices: Ref<LiveSummaryRow[]>;
   connected: Ref<boolean>;
+  /** 建连过渡态：EventSource 已发起但尚未 open/确定性失败 */
+  connecting: Ref<boolean>;
   source: EventSource | null;
   refs: number;
   /** 已登记的设备集合签名；变化时重连以更新后端观察范围 */
@@ -85,14 +87,21 @@ function openSummarySource(
   signature: string
 ): EventSource {
   const source = new EventSource(buildSummaryUrl(scope, signature));
+  // 新建/重建一律先进入建连态，旧连接的状态在这里统一重置
+  channel.connected.value = false;
+  channel.connecting.value = true;
   source.addEventListener("open", () => {
     if (channel.source === source) {
       channel.connected.value = true;
+      channel.connecting.value = false;
     }
   });
   source.addEventListener("error", () => {
     if (channel.source === source) {
       channel.connected.value = false;
+      // 网络类错误浏览器会自动重连（readyState=CONNECTING），保持「连接中」；
+      // 仅致命错误（CLOSED，如鉴权失败）才落到「未连接」
+      channel.connecting.value = source.readyState !== EventSource.CLOSED;
     }
   });
   source.addEventListener("summary", (event: MessageEvent) => {
@@ -122,6 +131,7 @@ function acquireSummaryChannel(scope: LiveScope, signature: string): SummaryChan
     scope,
     devices: ref<LiveSummaryRow[]>([]),
     connected: ref(false),
+    connecting: ref(true),
     source: null,
     refs: 1,
     signature
@@ -146,8 +156,7 @@ function updateDeviceSignature(
     return;
   }
   channel.signature = signature;
-  channel.connected.value = false;
-  // 保留上一帧数据，重连期间列表不会闪空
+  // 保留上一帧数据，重连期间列表不会闪空；建连/连接态由 openSummarySource 重置
   channel.source?.close();
   channel.source = openSummarySource(channel, scope, signature);
 }
@@ -158,7 +167,11 @@ function updateDeviceSignature(
  */
 export function useLiveAgents(enabled = true, options: LiveAgentsOptions = {}) {
   if (!enabled) {
-    return { devices: ref<LiveSummaryRow[]>([]), connected: ref(false) };
+    return {
+      devices: ref<LiveSummaryRow[]>([]),
+      connected: ref(false),
+      connecting: ref(false)
+    };
   }
   const scope = options.scope ?? "agents";
   // 首建签名取当前值；Ref 的后续变化由下方 watch（immediate）对齐
@@ -189,7 +202,11 @@ export function useLiveAgents(enabled = true, options: LiveAgentsOptions = {}) {
       }
     }
   });
-  return { devices: channel.devices, connected: channel.connected };
+  return {
+    devices: channel.devices,
+    connected: channel.connected,
+    connecting: channel.connecting
+  };
 }
 
 /**

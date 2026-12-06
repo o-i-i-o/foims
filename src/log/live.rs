@@ -177,6 +177,11 @@ fn notify_event(item: Result<(), BroadcastStreamRecvError>) -> Option<Result<Eve
 /// 角色由 admin_guard_middleware 的 /api/logs/** 矩阵约束（admin 或
 /// auditor），提取器二次校验；连接只通知建立之后产生的新日志，日志内容
 /// 由前端拉取 /api/logs/run 获得（语言由读取接口的 lang 参数决定）。
+///
+/// 建连后立即下发一个注释首包：广播流在无新日志时可能长时间无任何字节
+/// （keep-alive 间隔 15s），要求「收到首字节才算响应完成」的代理/浏览器
+/// 会把连接卡在建连态；先写注释可立即刷出响应头并完成握手，注释本身不
+/// 触发前端任何事件。
 pub async fn get_live_logs(
     State(_state): State<Arc<AppState>>,
     _viewer: AdminOrAuditorUser,
@@ -185,7 +190,10 @@ pub async fn get_live_logs(
         return Err(AppError::Internal(msg("server.logs.live_unavailable")));
     };
 
-    let stream = BroadcastStream::new(rx).filter_map(notify_event);
+    let ready = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default().comment("connected"),
+    ));
+    let stream = ready.chain(BroadcastStream::new(rx).filter_map(notify_event));
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()

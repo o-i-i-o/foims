@@ -5,9 +5,9 @@
  * 文件尾部（程序启动日志与页面刷新前的历史因此始终可见），SSE 通知流只推
  * 「有新日志」信号，收到后防抖重新拉取并整体替换显示。连接生命周期随
  * enabled 启停：切离页签即断开，不留后台常驻连接；断线由浏览器按
- * EventSource 默认节奏自动重连，期间 connected 为 false。建连过渡期
- * （已发起尚未收到 open/error）由 connecting 标记，供界面显示「连接中」
- * 而非误导性的「未连接」——慢网络下建连可能耗时数秒。
+ * EventSource 默认节奏自动重连。connecting 覆盖两类建连过渡：首次建连，
+ * 以及网络类错误后的自动重连（readyState=CONNECTING）；仅致命错误
+ * （CLOSED，如鉴权失败）才显示「未连接」——慢网络下建连可能耗时数秒。
  *
  * 暂停只停「刷新」：暂停期间通知被忽略（画面冻结），恢复后立即补拉跳到
  * 最新；清空仅清当前显示，下次新日志通知会重新加载文件尾部。拉取失败
@@ -25,7 +25,7 @@ export function useLiveLogs(enabled: Ref<boolean>) {
 
   const logs = ref<string[]>([]);
   const connected = ref(false);
-  // 建连过渡态：EventSource 已创建但尚未收到 open/error，期间不显示误导性的「未连接」
+  // 建连过渡态：首次建连与网络类错误后的自动重连，界面显示「连接中」而非「未连接」
   const connecting = ref(false);
   const paused = ref(false);
 
@@ -51,15 +51,29 @@ export function useLiveLogs(enabled: Ref<boolean>) {
 
   function open(): void {
     const next = new EventSource(runtimeLogsUrl());
+    // 旧连接迟到的 open/error/notify 一律丢弃：close 后 source 已换成新实例或空
     next.addEventListener("open", () => {
+      if (source !== next) {
+        return;
+      }
       connecting.value = false;
       connected.value = true;
     });
     next.addEventListener("error", () => {
-      connecting.value = false;
+      if (source !== next) {
+        return;
+      }
       connected.value = false;
+      // 网络类错误浏览器会自动重连（readyState=CONNECTING），保持「连接中」；
+      // 仅致命错误（CLOSED，如鉴权失败）才落到「未连接」
+      connecting.value = next.readyState !== EventSource.CLOSED;
     });
-    next.addEventListener("notify", scheduleRefresh);
+    next.addEventListener("notify", () => {
+      if (source !== next) {
+        return;
+      }
+      scheduleRefresh();
+    });
     source = next;
     connecting.value = true;
     connected.value = false;
