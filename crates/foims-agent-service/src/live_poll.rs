@@ -1095,6 +1095,7 @@ mod tests {
                 mem_used: None,
                 mem_usage_pct: None,
                 temperature_c: None,
+                sensors: Vec::new(),
                 uptime_secs: Some(100),
                 monitor_if: None,
                 ports: Vec::new(),

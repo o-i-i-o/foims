@@ -69,7 +69,7 @@ pub struct LiveStreamQuery {
     device_ids: Option<String>,
 }
 
-/// 单个传感器读数（IPMI 风扇/电压明细，`source='ipmi'` 行专用）。
+/// 单个传感器读数（风扇/电压明细；SNMP/IPMI 来源）。
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct LiveSensorRow {
@@ -111,7 +111,7 @@ pub struct LiveSummaryRow {
     pub partial: bool,
     /// IPMI 系统电源是否开启（Get Chassis Status；SNMP 行为 None）
     pub power_on: Option<bool>,
-    /// IPMI 风扇读数列表（SNMP 行为空）
+    /// 风扇读数列表：SNMP 详情档取自传感器明细，IPMI 取自 BMC
     pub fans: Vec<LiveSensorRow>,
     /// IPMI 电压读数列表（SNMP 行为空）
     pub volts: Vec<LiveSensorRow>,
@@ -172,7 +172,16 @@ fn summary_row(device: &LiveDeviceSnapshot) -> LiveSummaryRow {
         ports_total: Some(snapshot.ports.len() as u32),
         partial: snapshot.partial,
         power_on: None,
-        fans: Vec::new(),
+        fans: snapshot
+            .sensors
+            .iter()
+            .filter(|s| s.kind == "fan")
+            .map(|s| LiveSensorRow {
+                name: s.name.clone(),
+                value: s.value,
+                unit: "rpm".to_string(),
+            })
+            .collect(),
         volts: Vec::new(),
     }
 }
@@ -479,7 +488,7 @@ mod tests {
     };
     use chrono::Utc;
     use foims_ipmi::IpmiLiveSnapshot;
-    use foims_snmp::live::{LivePortSnapshot, LiveSnapshot};
+    use foims_snmp::live::{LivePortSnapshot, LiveSensorSnapshot, LiveSnapshot};
     use std::collections::HashSet;
     use uuid::Uuid;
 
@@ -496,6 +505,7 @@ mod tests {
                 mem_used: Some(256),
                 mem_usage_pct: Some(25.0),
                 temperature_c: Some(41.0),
+                sensors: Vec::new(),
                 uptime_secs: Some(3600),
                 monitor_if: Some("Gi0/1".to_string()),
                 ports: vec![
@@ -576,6 +586,28 @@ mod tests {
         assert_eq!(row.cpu_usage_pct, Some(12.5));
         // RFC 3339 秒精度 + Z 后缀
         assert!(row.collected_at.ends_with('Z'));
+    }
+
+    #[test]
+    fn 摘要_风扇取自有扇传感器() {
+        let mut device = sample_snapshot("sw-fan");
+        device.snapshot.sensors = vec![
+            LiveSensorSnapshot {
+                name: "FAN1".to_string(),
+                kind: "fan".to_string(),
+                value: 4200.0,
+            },
+            LiveSensorSnapshot {
+                name: "V1".to_string(),
+                kind: "voltage".to_string(),
+                value: 12.0,
+            },
+        ];
+        let row = summary_row(&device);
+        assert_eq!(row.fans.len(), 1);
+        assert_eq!(row.fans[0].name, "FAN1");
+        assert_eq!(row.fans[0].unit, "rpm");
+        assert_eq!(row.fans[0].value, 4200.0);
     }
 
     #[test]

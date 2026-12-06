@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 
 use super::{
-    DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSnapshot, MAX_LIVE_PORTS,
-    MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
+    DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSensorSnapshot,
+    LiveSnapshot, MAX_LIVE_PORTS, MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
 use crate::collect::resource::ResourceReader;
 use crate::collect::topology::traffic::iface_rate_bps;
@@ -213,6 +213,22 @@ impl LiveCollector {
             .into_iter()
             .map(|t| t.celsius)
             .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m: f64| m.max(v))));
+        // 传感器明细（风扇/电压等）仅在详情档采集：首轮 walk，后续轮按缓存
+        // 行定向 GET；基线/列表/仪表盘档不产生这部分开销。
+        let sensors = if spec.sensors {
+            reader
+                .sensors()
+                .await
+                .into_iter()
+                .map(|s| LiveSensorSnapshot {
+                    name: s.name.unwrap_or(s.index),
+                    kind: s.kind.key().to_string(),
+                    value: s.value,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         LiveSnapshot {
             collected_at: now,
@@ -222,6 +238,7 @@ impl LiveCollector {
             mem_used,
             mem_usage_pct,
             temperature_c,
+            sensors,
             uptime_secs,
             monitor_if: self.target.as_ref().map(|port| port.name.clone()),
             ports,

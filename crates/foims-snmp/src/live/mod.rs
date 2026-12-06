@@ -55,6 +55,8 @@ pub struct LiveSampleSpec {
     pub ports: bool,
     /// 是否读取采集端口计数器（2 个 OID）
     pub traffic: bool,
+    /// 是否读取传感器明细（风扇/电压等；仅详情档需要，成本高于温度族）
+    pub sensors: bool,
 }
 
 impl LiveSampleSpec {
@@ -62,6 +64,7 @@ impl LiveSampleSpec {
     pub const BASELINE: Self = Self {
         ports: false,
         traffic: false,
+        sensors: false,
     };
     /// 主机列表观察：列表只展示资源组，不读端口状态与流量。
     /// 与 [`Self::BASELINE`] 当前取值相同，但语义是两种独立采集需求
@@ -69,16 +72,19 @@ impl LiveSampleSpec {
     pub const WATCH: Self = Self {
         ports: false,
         traffic: false,
+        sensors: false,
     };
     /// 仪表盘卡片：需要流量 Top，但不展示端口明细。
     pub const OVERVIEW: Self = Self {
         ports: false,
         traffic: true,
+        sensors: false,
     };
     /// 选中设备详情：资源组 + 流量 + 全端口状态。
     pub const DETAIL: Self = Self {
         ports: true,
         traffic: true,
+        sensors: true,
     };
 
     /// 本轮是否包含端口状态 OID。
@@ -100,6 +106,16 @@ pub struct LivePortSnapshot {
     pub tx_bps: Option<f64>,
 }
 
+/// 单条传感器实时读数（详情档采集；温度汇总仍走 `temperature_c`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveSensorSnapshot {
+    pub name: String,
+    /// 类型契约词：temperature/voltage/fan/power/...
+    pub kind: String,
+    /// 读数：温度 ℃、风扇 RPM、电压 V 等（单位由 kind 决定）
+    pub value: f64,
+}
+
 /// 单设备实时快照（只进内存，不落库）。
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveSnapshot {
@@ -111,6 +127,8 @@ pub struct LiveSnapshot {
     pub mem_used: Option<u64>,
     pub mem_usage_pct: Option<f64>,
     pub temperature_c: Option<f64>,
+    /// 传感器明细（仅详情档；基线/列表/仪表盘档为空）
+    pub sensors: Vec<LiveSensorSnapshot>,
     pub uptime_secs: Option<i64>,
     /// 本轮实际采集流量的端口名（配置端口未命中时回落探测结果首端口）。
     pub monitor_if: Option<String>,

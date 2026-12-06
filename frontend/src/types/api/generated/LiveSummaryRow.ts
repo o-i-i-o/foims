@@ -36,7 +36,7 @@ ports_total: number | null, partial: boolean,
  */
 power_on: boolean | null, 
 /**
- * IPMI 风扇读数列表（SNMP 行为空）
+ * 风扇读数列表：SNMP 详情档取自传感器明细，IPMI 取自 BMC
  */
 fans: Array<LiveSensorRow>, 
 /**

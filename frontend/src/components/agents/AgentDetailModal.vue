@@ -305,6 +305,24 @@ const liveMemPct = computed(() => (liveFresh.value ? (live.value?.mem_usage_pct 
 const liveMemUsed = computed(() => (liveFresh.value ? (live.value?.mem_used ?? null) : null));
 const liveMemTotal = computed(() => (liveFresh.value ? (live.value?.mem_total ?? null) : null));
 const liveTemp = computed(() => (liveFresh.value ? (live.value?.temperature_c ?? null) : null));
+/** 实时风扇：SNMP 取自详情流 summary（仅详情档采集），其它来源取共享摘要 */
+const liveFanRows = computed(() => {
+  if (!liveFresh.value) {
+    return [];
+  }
+  if (agent.value?.source === "snmp") {
+    return snmpDetail.value?.summary.fans ?? [];
+  }
+  return live.value?.fans ?? [];
+});
+const liveFanNames = computed(() => new Set(liveFanRows.value.map((fan) => fan.name)));
+/** 趋势传感器中与实时风扇同名的行不再重复展示 */
+const trendSensors = computed(() =>
+  (raw.value.sensors ?? []).filter((sensor) => {
+    const kind = String(sensor.kind || "").toLowerCase();
+    return !(kind === "fan" && liveFanNames.value.has(sensor.label || ""));
+  })
+);
 
 const displayCpu = computed(() => liveCpu.value ?? raw.value.cpu?.usage_pct ?? null);
 const displayMemPct = computed(() => liveMemPct.value ?? agent.value?.mem_usage_pct ?? null);
@@ -554,6 +572,12 @@ function sensorText(sensor: NonNullable<RawMetrics["sensors"]>[number]): {
   return { kindLabel, value };
 }
 
+/** 风扇转速文案：RPM 取整 */
+function formatFanRpm(value: number): string {
+  const rpm = Number(value);
+  return Number.isFinite(rpm) ? `${Math.round(rpm)} RPM` : "-";
+}
+
 /** 曲线 min/max 标注数值：整数去小数，其余保留一位 */
 function formatChartNum(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
@@ -777,13 +801,18 @@ function formatUnit(unit: string): (value: number) => string {
               <span class="agent-sensor-kind">{{ t("agents.live_realtime") }}</span>
               <span class="agent-sensor-value">{{ liveTemp.toFixed(1) }} ℃</span>
             </div>
+            <div v-for="(fan, index) in liveFanRows" :key="`lf-${index}`" class="agent-sensor-row">
+              <span class="agent-sensor-label">{{ fan.name || t("agents.sensor_fan") }}</span>
+              <span class="agent-sensor-kind">{{ t("agents.live_realtime") }}</span>
+              <span class="agent-sensor-value">{{ formatFanRpm(fan.value) }}</span>
+            </div>
             <p
-              v-if="!(raw.sensors ?? []).length && liveTemp == null"
+              v-if="!trendSensors.length && liveTemp == null && !liveFanRows.length"
               class="agent-detail-empty"
             >
               {{ t("common.no_data") }}
             </p>
-            <div v-for="(sensor, index) in raw.sensors" :key="index" class="agent-sensor-row">
+            <div v-for="(sensor, index) in trendSensors" :key="index" class="agent-sensor-row">
               <span class="agent-sensor-label">{{ sensor.label || "-" }}</span>
               <span class="agent-sensor-kind">{{ sensorText(sensor).kindLabel }}</span>
               <span class="agent-sensor-value">{{ sensorText(sensor).value }}</span>
