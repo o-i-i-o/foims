@@ -48,7 +48,8 @@ if (!props.embedded) {
       <slot name="footer" />
     </footer>
   </div>
-  <div v-else class="modal-overlay" @click.self="emit('close')">
+  <Teleport v-else to="body">
+  <div class="modal-overlay" @click.self="emit('close')">
     <div
       ref="dialogRef"
       class="modal modal-dialog"
@@ -71,4 +72,5 @@ if (!props.embedded) {
       </footer>
     </div>
   </div>
+  </Teleport>
 </template>

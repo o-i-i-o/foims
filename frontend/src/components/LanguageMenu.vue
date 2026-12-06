@@ -1,9 +1,8 @@
 <script setup lang="ts">
 /**
- * 侧边栏语言选择器：按钮 + body 级弹出菜单。
- * 语言列表固定为已迁移的 zh/en（native_name 直接维护于此，新增语言需
- * 补齐语言包并在此登记）。展开时右对齐按钮、页脚向上弹出，收起态
- * （窄图标栏）改为从右侧飞出；视口/滚动变化后直接关闭。
+ * 顶栏语言选择器：按钮 + body 级弹出菜单。
+ * 语言列表固定为已迁移的 zh/en；菜单右对齐按钮并优先向下展开，
+ * 下方空间不足时向上翻转；视口/滚动变化后直接关闭。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
@@ -38,14 +37,13 @@ function positionMenu() {
   const menuWidth = menu.offsetWidth;
   const menuHeight = menu.offsetHeight;
 
-  // 收起态从窄栏右侧飞出；展开态右对齐按钮
-  let left = document.body.classList.contains("sidebar-collapsed") ? rect.right + 8 : rect.right - menuWidth;
+  let left = rect.right - menuWidth;
   left = Math.max(8, Math.min(left, window.innerWidth - menuWidth - 8));
 
-  // 页脚位于底部，默认向上弹出，空间不足时向下
-  let top = rect.top - menuHeight - 8;
-  if (top < 8) {
-    top = rect.bottom + 8;
+  // 顶栏默认向下展开；下方空间不足时翻转到按钮上方
+  let top = rect.bottom + 8;
+  if (top + menuHeight > window.innerHeight - 8) {
+    top = Math.max(8, rect.top - menuHeight - 8);
   }
 
   menuStyle.value = { left: `${left}px`, top: `${top}px` };
@@ -110,14 +108,14 @@ onUnmounted(() => {
     id="language-selector"
     ref="btnRef"
     type="button"
-    class="footer-btn"
+    class="header-icon-button language-trigger"
     aria-haspopup="menu"
     :aria-expanded="open ? 'true' : 'false'"
     :aria-label="t('language.toggle')"
     :data-tooltip="t('language.title')"
     @click="toggleMenu"
   >
-    <span class="nav-icon lang-icon" aria-hidden="true"><NavIcon name="language" /></span>
+    <span class="header-icon" aria-hidden="true"><NavIcon name="language" /></span>
     <span class="lang-name">{{ currentName }}</span>
   </button>
 

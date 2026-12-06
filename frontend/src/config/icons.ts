@@ -140,6 +140,20 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "line", x1: "21", y1: "12", x2: "9", y2: "12" }
   ),
   check: icon({ tag: "polyline", points: "20 6 9 17 4 12" }),
+  database: icon(
+    { tag: "ellipse", cx: "12", cy: "5", rx: "8", ry: "3" },
+    { tag: "path", d: "M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5" },
+    { tag: "path", d: "M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" }
+  ),
+  clock: icon(
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "polyline", points: "12 7 12 12 15 14" }
+  ),
+  info: icon(
+    { tag: "circle", cx: "12", cy: "12", r: "9" },
+    { tag: "line", x1: "12", y1: "11", x2: "12", y2: "16" },
+    { tag: "line", x1: "12", y1: "8", x2: "12.01", y2: "8" }
+  ),
   // 禁用（锁，主机监控行内操作）
   lock: icon(
     { tag: "rect", x: "3", y: "11", width: "18", height: "11", rx: "2", ry: "2" },
@@ -190,6 +204,18 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "line", x1: "18", y1: "20", x2: "18", y2: "10" },
     { tag: "line", x1: "12", y1: "20", x2: "12", y2: "4" },
     { tag: "line", x1: "6", y1: "20", x2: "6", y2: "14" }
+  ),
+  // 侧栏分组展开箭头（右向，展开时由 CSS 旋转 90°）
+  chevronRight: icon({ tag: "polyline", points: "9 18 15 12 9 6" }),
+  sun: icon(
+    { tag: "circle", cx: "12", cy: "12", r: "4" },
+    { tag: "path", d: "M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.35 17.66l-1.42 1.41M19.07 4.93l-1.41 1.41" }
+  ),
+  moon: icon({ tag: "path", d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }),
+  wallpaper: icon(
+    { tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
+    { tag: "circle", cx: "8.5", cy: "8.5", r: "1.5" },
+    { tag: "polyline", points: "21 15 16 10 5 21" }
   ),
   // 刷新（使用情况弹窗刷新按钮）
   refresh: icon(

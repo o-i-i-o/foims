@@ -21,6 +21,7 @@ import ConnectionDetailModal from "../components/visualization/ConnectionDetailM
 import ContainerCoordModal from "../components/visualization/ContainerCoordModal.vue";
 import DeviceDetailPanel from "../components/visualization/DeviceDetailPanel.vue";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import PageActions from "../components/PageActions.vue";
 import WorkstationModal from "../components/workstation/WorkstationModal.vue";
 import CabinetModal from "../components/cabinet/CabinetModal.vue";
 import PositionModal from "../components/cabinet/PositionModal.vue";
@@ -46,7 +47,8 @@ import {
   workstationsByRoomPath,
 } from "../api/visualization";
 import { showToast } from "../composables/useToast";
-import { useSubTabs, type SubTabMeta } from "../composables/useSubTabs";
+import { useSubTabs } from "../composables/useSubTabs";
+import { VISUALIZATION_TABS } from "../config/subNavigation";
 import { fetchAllPages, notifyLoadFailure } from "../utils/pagedFetch";
 import {
   CABINET_BATCH_SIZE,
@@ -112,16 +114,11 @@ type LayoutLoadState = "saved" | "empty" | "stale" | "error";
 
 const { t } = useI18n();
 
-/** 页签 id 即 localStorage 偏好记忆键值；画布页签不参与 hash 深链 */
-const TABS = [
-  { id: "workstation-visualization", titleKey: "visualization.workstation" },
-  { id: "cabinet-visualization", titleKey: "visualization.cabinet" },
-  { id: "global-visualization", titleKey: "visualization.device" },
-] as const satisfies readonly [SubTabMeta, ...SubTabMeta[]];
-
-const { activeTab, switchTab } = useSubTabs({
+/** 画布页签不参与 hash 深链，侧栏通过一次性请求切换 */
+const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_visualization",
-  tabs: TABS,
+  sectionName: "visualization",
+  tabs: VISUALIZATION_TABS,
   syncQuery: false,
   // 三个画布均按页签懒加载；离开拓扑页签时关闭已打开的连线详情弹窗
   onSwitch: (tabId) => {
@@ -1326,30 +1323,15 @@ onBeforeUnmount(() => {
     class="content-section active visualization-page"
     :aria-label="t('nav.visualization')"
   >
-    <div class="tabs" role="tablist">
-      <button
-        v-for="tab in TABS"
-        :key="tab.id"
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === tab.id }"
-        role="tab"
-        :aria-selected="activeTab === tab.id"
-        :aria-controls="tab.id"
-        @click="switchTab(tab.id)"
-      >
-        {{ t(tab.titleKey) }}
-      </button>
-    </div>
-
-    <!-- 工位：拖动即自动保存（600ms 防抖） -->
-    <div
-      id="workstation-visualization"
-      class="tab-content"
-      :class="{ active: activeTab === 'workstation-visualization' }"
-      role="tabpanel"
-    >
-      <div class="toolbar">
+    <!-- 页面级动作与画布筛选/缩放统一出口到页头右侧，不再占用第二行工具栏 -->
+    <PageActions>
+      <template v-if="activeTab === 'workstation-visualization'">
+        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawWorkstationFromToolbar">
+          {{ t('visualization.auto_draw') }}
+        </button>
+        <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'workstation-layout'">
+          {{ t('visualization.delete_layout') }}
+        </button>
         <select
           class="form-control"
           :aria-label="t('organization.filter_label')"
@@ -1386,36 +1368,17 @@ onBeforeUnmount(() => {
         <Transition name="save-flash">
           <span v-if="layoutSavedFlash === 'workstation'" class="save-flash" role="status">{{ t('viz.layout_saved_flash') }}</span>
         </Transition>
-        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawWorkstationFromToolbar">
+      </template>
+      <template v-else-if="activeTab === 'cabinet-visualization'">
+        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawCabinetFromToolbar">
           {{ t('visualization.auto_draw') }}
         </button>
-        <button
-          type="button"
-          class="btn btn-danger btn-sm"
-          @click="confirmTarget = 'workstation-layout'"
-        >
+        <button type="button" class="btn btn-secondary btn-sm" @click="saveCabinetLayout()">
+          {{ t('visualization.save_layout') }}
+        </button>
+        <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'cabinet-layout'">
           {{ t('visualization.delete_layout') }}
         </button>
-      </div>
-      <!-- 画布始终挂载：背景网格与门无关，无布局时呈空白网格；door 可空由组件内部守卫 -->
-      <WorkstationCanvas
-        :nodes="workstationNodes"
-        :door="workstationDoor"
-        :fit-key="workstationFitKey"
-        @node-click="openWorkstationEditor"
-        @node-commit="onWorkstationNodeCommit"
-        @door-commit="onDoorCommit"
-      />
-    </div>
-
-    <!-- 机柜：机位由柜体 + U 区间推导，拖动柜体时机位自动跟随 -->
-    <div
-      id="cabinet-visualization"
-      class="tab-content"
-      :class="{ active: activeTab === 'cabinet-visualization' }"
-      role="tabpanel"
-    >
-      <div class="toolbar">
         <select
           class="form-control"
           :aria-label="t('organization.filter_label')"
@@ -1448,36 +1411,17 @@ onBeforeUnmount(() => {
             {{ room.name }}
           </option>
         </select>
-        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawCabinetFromToolbar">
-          {{ t('visualization.auto_draw') }}
+      </template>
+      <template v-else-if="activeTab === 'global-visualization'">
+        <button type="button" class="btn btn-primary btn-sm" @click="connectionCreateOpen = true">
+          {{ t('viz.create_connection') }}
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" @click="saveCabinetLayout()">
-          {{ t('visualization.save_layout') }}
+        <button type="button" class="btn btn-info btn-sm" @click="autoDiscoverTopologyFromToolbar">
+          {{ t('visualization.auto_discover') }}
         </button>
-        <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'cabinet-layout'">
-          {{ t('visualization.delete_layout') }}
+        <button type="button" class="btn btn-primary btn-sm" @click="autoLayoutTopology">
+          {{ t('visualization.auto_layout') }}
         </button>
-      </div>
-      <CabinetCanvas
-        :nodes="cabinetNodes"
-        :total-width="cabinetTotalWidth"
-        :canvas-height="cabinetCanvasHeight"
-        :fit-key="cabinetFitKey"
-        @resize="onCabinetResize"
-        @cabinet-click="openCabinetEditor"
-        @position-click="openCabinetPositionEditor"
-        @cabinet-commit="onCabinetCommit"
-      />
-    </div>
-
-    <!-- 拓扑：拖动落定后 500ms 防抖保存；连线经连线模式或创建弹窗录入 -->
-    <div
-      id="global-visualization"
-      class="tab-content"
-      :class="{ active: activeTab === 'global-visualization' }"
-      role="tabpanel"
-    >
-      <div class="toolbar">
         <select
           class="form-control"
           :aria-label="t('organization.filter_label')"
@@ -1497,15 +1441,6 @@ onBeforeUnmount(() => {
           @click="toggleConnectionMode"
         >
           {{ t('visualization.connection_mode') }}
-        </button>
-        <button type="button" class="btn btn-primary btn-sm" @click="connectionCreateOpen = true">
-          {{ t('viz.create_connection') }}
-        </button>
-        <button type="button" class="btn btn-info btn-sm" @click="autoDiscoverTopologyFromToolbar">
-          {{ t('visualization.auto_discover') }}
-        </button>
-        <button type="button" class="btn btn-primary btn-sm" @click="autoLayoutTopology">
-          {{ t('visualization.auto_layout') }}
         </button>
         <!-- 自动保存成功瞬时反馈（2s 消退） -->
         <Transition name="save-flash">
@@ -1543,7 +1478,52 @@ onBeforeUnmount(() => {
             +
           </button>
         </div>
-      </div>
+      </template>
+    </PageActions>
+    <!-- 工位：拖动即自动保存（600ms 防抖） -->
+    <div
+      id="workstation-visualization"
+      class="tab-content"
+      :class="{ active: activeTab === 'workstation-visualization' }"
+      role="tabpanel"
+    >
+      <!-- 画布始终挂载：背景网格与门无关，无布局时呈空白网格；door 可空由组件内部守卫 -->
+      <WorkstationCanvas
+        :nodes="workstationNodes"
+        :door="workstationDoor"
+        :fit-key="workstationFitKey"
+        @node-click="openWorkstationEditor"
+        @node-commit="onWorkstationNodeCommit"
+        @door-commit="onDoorCommit"
+      />
+    </div>
+
+    <!-- 机柜：机位由柜体 + U 区间推导，拖动柜体时机位自动跟随 -->
+    <div
+      id="cabinet-visualization"
+      class="tab-content"
+      :class="{ active: activeTab === 'cabinet-visualization' }"
+      role="tabpanel"
+    >
+      <CabinetCanvas
+        :nodes="cabinetNodes"
+        :total-width="cabinetTotalWidth"
+        :canvas-height="cabinetCanvasHeight"
+        :fit-key="cabinetFitKey"
+        @resize="onCabinetResize"
+        @cabinet-click="openCabinetEditor"
+        @position-click="openCabinetPositionEditor"
+        @cabinet-commit="onCabinetCommit"
+      />
+    </div>
+
+    <!-- 拓扑：拖动落定后 500ms 防抖保存；连线经连线模式或创建弹窗录入 -->
+    <div
+      id="global-visualization"
+      class="tab-content"
+      :class="{ active: activeTab === 'global-visualization' }"
+      role="tabpanel"
+    >
       <TopologyCanvas
         ref="topologyCanvas"
         :nodes="visibleTopologyNodes"

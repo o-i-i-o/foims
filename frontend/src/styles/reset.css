@@ -1,16 +1,45 @@
 @layer reset {
   * {
+    margin: 0;
     padding: 0;
     box-sizing: border-box;
   }
 
+  html {
+    width: 100%;
+    height: 100%;
+  }
+
   body {
-    font-family:
-      -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
-      Arial, sans-serif;
+    width: 100%;
+    min-height: 100%;
+    font-family: var(--font-family);
+    font-size: var(--default-font-size);
     line-height: 1.5;
     color: var(--color-text);
-    background-color: var(--color-bg);
+    background-color: #8ab8d4;
+    background-image: var(--wallpaper-current);
+    background-position: center;
+    background-size: cover;
+    background-repeat: no-repeat;
+    background-attachment: fixed;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  [data-theme="dark"] body {
+    background-color: #0b1824;
+  }
+
+  body.no-wallpaper {
+    background-image: linear-gradient(135deg, #dceaf3, #b8d2e3);
+  }
+
+  [data-theme="dark"] body.no-wallpaper {
+    background-image: linear-gradient(135deg, #142433, #08131e);
+  }
+
+  #app {
+    min-height: 100dvh;
   }
 
   a {
@@ -64,5 +93,38 @@
     clip-path: inset(50%);
     white-space: nowrap;
     border: 0;
+  }
+}
+
+@layer responsive {
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      /* biome-ignore lint/complexity/noImportantStyles: 无障碍降级必须覆盖各页面动画 */
+      scroll-behavior: auto !important;
+      /* biome-ignore lint/complexity/noImportantStyles: 无障碍降级必须覆盖各页面动画 */
+      animation-duration: 0.01ms !important;
+      /* biome-ignore lint/complexity/noImportantStyles: 无障碍降级必须覆盖各页面动画 */
+      animation-iteration-count: 1 !important;
+      /* biome-ignore lint/complexity/noImportantStyles: 无障碍降级必须覆盖各页面动画 */
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .app-header,
+    .main-content,
+    .sidebar,
+    .dashboard-card,
+    .stat-card,
+    .modal-dialog,
+    .lang-menu,
+    .global-tooltip,
+    .data-table,
+    .visualization-canvas {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
   }
 }

@@ -61,28 +61,30 @@ function detailText(log: TaskLog): string {
 
 <template>
   <ModalShell :title="t('scheduled_tasks.logs_title')" size="lg" @close="emit('close')">
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>{{ t("common.name") }}</th>
-          <th class="col-center">{{ t("common.status") }}</th>
-          <th class="col-center">{{ t("scheduled_tasks.execution_time") }}</th>
-          <th class="col-center">{{ t("scheduled_tasks.duration") }}</th>
-          <th>{{ t("scheduled_tasks.details") }}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-if="logs.length === 0">
-          <td colspan="5" class="no-data">{{ t("common.no_data") }}</td>
-        </tr>
-        <tr v-for="(log, index) in logs" v-else :key="index">
-          <td>{{ log.task_name }}</td>
-          <td class="col-center"><span class="status-badge" :class="statusClass(log.status)">{{ log.status }}</span></td>
-          <td class="col-center">{{ formatDateTime(log.start_time) }}</td>
-          <td class="col-center">{{ String(log.duration ?? 0) }}</td>
-          <td>{{ detailText(log) || "-" }}</td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="table-container system-modal-table">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>{{ t("common.name") }}</th>
+            <th class="col-center">{{ t("common.status") }}</th>
+            <th class="col-center">{{ t("scheduled_tasks.execution_time") }}</th>
+            <th class="col-center">{{ t("scheduled_tasks.duration") }}</th>
+            <th>{{ t("scheduled_tasks.details") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="logs.length === 0" class="empty-row">
+            <td colspan="5" class="text-center">{{ t("common.no_data") }}</td>
+          </tr>
+          <tr v-for="(log, index) in logs" v-else :key="index">
+            <td>{{ log.task_name }}</td>
+            <td class="col-center"><span class="status-badge" :class="statusClass(log.status)">{{ log.status }}</span></td>
+            <td class="col-center">{{ formatDateTime(log.start_time) }}</td>
+            <td class="col-center">{{ String(log.duration ?? 0) }}</td>
+            <td>{{ detailText(log) || "-" }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </ModalShell>
 </template>

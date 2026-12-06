@@ -8,7 +8,7 @@
  * 使用率列复用 AgentUsageBar；关键字输入为草稿态（回车/查询按钮提交），
  * 刷新与自动轮询沿用已提交筛选，不覆盖未确认的输入。
  */
-import { computed, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiPatch } from "../api/client";
@@ -19,6 +19,8 @@ import { queryKeys } from "../utils/queryKeys";
 import ConfirmModal from "../components/ConfirmModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
+import PageActions from "../components/PageActions.vue";
+import ThSearch from "../components/ThSearch.vue";
 import AgentDetailModal from "../components/agents/AgentDetailModal.vue";
 import AgentThresholdModal from "../components/agents/AgentThresholdModal.vue";
 import AgentUsageBar from "../components/agents/AgentUsageBar.vue";
@@ -103,6 +105,18 @@ function applyFilters() {
   }
   committedSignature = signature;
 }
+
+// 表头搜索：输入防抖 400ms 后按已提交关键字查询并回到第 1 页
+let searchTimer: number | undefined;
+watch(keywordDraft, () => {
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    if (keywordDraft.value.trim() !== keyword.value) {
+      applyFilters();
+    }
+  }, 400);
+});
+onBeforeUnmount(() => window.clearTimeout(searchTimer));
 
 // 状态元数据：状态点样式类 + 名称 i18n 键（active/offline 由上报自动翻转）
 const STATUS_META: Record<string, { dot: string; labelKey: string }> = {
@@ -242,38 +256,41 @@ const debugModal = reactive({ open: false });
 
 <template>
   <section id="agents" class="content-section active" :aria-label="t('nav.agents')">
-    <div class="toolbar">
-      <select v-model="status" class="form-control form-control-sm w-auto" :aria-label="t('agents.filter_status')" @change="applyFilters">
-        <option value="">{{ t("common.all") }}</option>
-        <option value="active">{{ t("agents.status_active") }}</option>
-        <option value="offline">{{ t("agents.status_offline") }}</option>
-        <option value="disabled">{{ t("agents.status_disabled") }}</option>
-      </select>
-      <input
-        v-model="keywordDraft"
-        type="text"
-        class="form-control form-control-sm w-auto"
-        :placeholder="t('agents.search_placeholder')"
-        :aria-label="t('agents.search_placeholder')"
-        @keydown.enter="applyFilters"
-      >
-      <button type="button" class="btn btn-primary btn-sm" @click="applyFilters">{{ t("agents.query") }}</button>
+    <PageActions>
+      <span class="agent-live-state" :class="liveConnected ? 'is-on' : 'is-off'">
+        <span class="agent-live-dot" aria-hidden="true"></span>
+        {{ liveConnected ? t("agents.live_connected") : t("agents.live_disconnected") }}
+      </span>
       <button type="button" class="btn btn-secondary btn-sm" @click="list.refetch()">{{ t("common.refresh") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="showThreshold = true">{{ t("agents.alert_threshold") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="eventsModal.open = true">{{ t("device.snmp_events.title") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="locateModal.open = true">{{ t("device.locate.title") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="debugModal.open = true">{{ t("debug.title") }}</button>
-      <span class="agent-live-state" :class="liveConnected ? 'is-on' : 'is-off'">
-        <span class="agent-live-dot" aria-hidden="true"></span>
-        {{ liveConnected ? t("agents.live_connected") : t("agents.live_disconnected") }}
-      </span>
-    </div>
+    </PageActions>
     <div class="table-container">
       <table id="agents-table" class="data-table" :aria-label="t('nav.agents')">
         <thead>
           <tr>
-            <th class="col-center">{{ t("common.status") }}</th>
-            <th>{{ t("agents.col_hostname") }}</th>
+            <th class="col-center">
+              <span class="th-filter-label">
+                {{ t("common.status") }}
+                <select
+                  v-model="status"
+                  class="th-filter-select"
+                  :aria-label="t('agents.filter_status')"
+                  @change="applyFilters"
+                >
+                  <option value="">{{ t("common.all") }}</option>
+                  <option value="active">{{ t("agents.status_active") }}</option>
+                  <option value="offline">{{ t("agents.status_offline") }}</option>
+                  <option value="disabled">{{ t("agents.status_disabled") }}</option>
+                </select>
+              </span>
+            </th>
+            <th class="th-searchable">
+              <span>{{ t("agents.col_hostname") }}</span>
+              <ThSearch v-model="keywordDraft" :aria-label="t('agents.search_placeholder')" />
+            </th>
             <th>{{ t("agents.col_ip") }}</th>
             <th>{{ t("agents.col_os") }}</th>
             <th class="col-center">{{ t("agents.col_arch") }}</th>

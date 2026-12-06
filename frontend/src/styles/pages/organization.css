@@ -3,27 +3,11 @@
    （OrgTreeNode/TemplateTypeNode）与详情面板组件共用，scoped 无法跨组件命中，
    按归属进 pages 层全局加载（类名 org-* 前缀无全局冲突） */
 @layer pages {
-  .org-toolbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--space-md);
-    margin-bottom: 0;
-    flex-wrap: wrap;
-  }
-
+  /* 页头搜索框：与按钮同高，固定可用宽度（窄屏随 page-actions 换行） */
   .org-search-input {
-    flex: 1;
-    max-width: 320px;
-    min-width: 200px;
-    width: 100%;
-  }
-
-  .org-actions {
-    display: flex;
-    gap: var(--space-sm);
-    flex-wrap: wrap;
-    margin-bottom: var(--space-sm);
+    width: 220px;
+    max-width: 220px;
+    min-width: 160px;
   }
 
   /* ==================== 两栏布局：左栏组织树 + 右栏详情面板（4:6） ==================== */
@@ -45,9 +29,10 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    background: var(--color-bg-white);
+    background: var(--glass-card);
+    border: 1px solid var(--glass-border);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--glass-highlight);
     min-height: 400px;
   }
 
@@ -110,9 +95,10 @@
   }
 
   .org-tree-container {
-    background: var(--color-bg-white);
+    background: var(--glass-card);
+    border: 1px solid var(--glass-border);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--glass-highlight);
     min-height: 400px;
     overflow-x: auto;
     /* 左栏 flex 列内撑满剩余高度，与右栏详情面板等高 */
@@ -343,19 +329,36 @@
     border: none;
   }
 
-  /* 子节点容器：嵌套 padding-left 逐层缩进 + 竖向引导线 */
+  /* 子节点容器：嵌套 padding-left 逐层缩进；竖向引导线画在每个子节点
+     自身（而非整段容器）上，末级子节点在行中心向右弯折收尾 */
   .org-children {
     position: relative;
     padding-left: 24px;
   }
 
-  .org-children::before {
+  .org-children > .org-node-wrapper::before {
     content: "";
     position: absolute;
-    left: 28px;
+    left: 4px;
     top: 0;
     bottom: 0;
     width: 1px;
+    background: var(--color-border-light);
+  }
+
+  .org-children > .org-node-wrapper:last-child::before {
+    bottom: auto;
+    height: 23px;
+  }
+
+  /* 同级最后一项的右弯收尾（└） */
+  .org-children > .org-node-wrapper:last-child::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 23px;
+    width: 8px;
+    height: 1px;
     background: var(--color-border-light);
   }
 
@@ -600,11 +603,12 @@
     height: 28px;
   }
 
+  /* 模板层级子容器：引导线画在每个子节点自身，末级节点在行中心
+     向右弯折收尾（└） */
   .org-template-type-children {
+    position: relative;
     margin-left: 20px;
     padding-left: 16px;
-    border-left: 2px solid
-      color-mix(in srgb, var(--color-primary) 25%, transparent);
     margin-top: 6px;
     margin-bottom: 4px;
     display: flex;
@@ -612,9 +616,37 @@
     gap: 6px;
   }
 
-  /* 子节点悬停时高亮整条引导线 */
-  .org-template-type-children:hover {
-    border-left-color: var(--color-primary);
+  .org-template-type-children > .org-template-type-node::before {
+    content: "";
+    position: absolute;
+    left: -18px;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: color-mix(in srgb, var(--color-primary) 25%, transparent);
+  }
+
+  .org-template-type-children > .org-template-type-node:last-child::before {
+    bottom: auto;
+    height: 21px;
+  }
+
+  /* 同级最后一项的右弯收尾（└），横向段接到节点左缘 */
+  .org-template-type-children > .org-template-type-node:last-child::after {
+    content: "";
+    position: absolute;
+    left: -16px;
+    top: 21px;
+    width: 16px;
+    height: 2px;
+    background: color-mix(in srgb, var(--color-primary) 25%, transparent);
+  }
+
+  /* 子节点悬停时高亮整条引导线与右弯 */
+  .org-template-type-children:hover > .org-template-type-node::before,
+  .org-template-type-children:hover
+    > .org-template-type-node:last-child::after {
+    background: var(--color-primary);
   }
 
   /* ==================== 响应式 ==================== */
@@ -622,15 +654,6 @@
   @media (width <= 768px) {
     .org-page-layout {
       grid-template-columns: 1fr;
-    }
-
-    .org-toolbar {
-      flex-direction: column;
-      align-items: stretch;
-    }
-
-    .org-actions {
-      justify-content: flex-start;
     }
 
     .org-node {

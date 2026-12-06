@@ -275,9 +275,9 @@ async function regenerateToken(): Promise<void> {
     </div>
     <div class="form-row form-row-2col">
       <div class="form-group">
-        <label class="checkbox-label" for="agent-use-public-url">
-          <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" class="form-checkbox">
+        <label class="form-switch" for="agent-use-public-url">
           <span>{{ t("agent_service.use_public_url") }}</span>
+          <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox">
         </label>
       </div>
       <div v-show="!agentUsePublicUrl" class="form-group">

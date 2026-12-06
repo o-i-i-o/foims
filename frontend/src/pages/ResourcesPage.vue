@@ -13,7 +13,8 @@ import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
 import { onThSort, onThSortKeydown, seqIndex, sortAria, sortClass, usePagedList } from "../composables/usePagedList";
-import { useSubTabs, type SubTabMeta } from "../composables/useSubTabs";
+import { useSubTabs } from "../composables/useSubTabs";
+import { RESOURCE_TABS } from "../config/subNavigation";
 import { formatDateTime, formatPowerValue, getRoomTypeName } from "../utils/formatter";
 import { getDeviceTypeName } from "../config/deviceOptions";
 import { showToast } from "../composables/useToast";
@@ -32,6 +33,7 @@ import ConfirmModal from "../components/ConfirmModal.vue";
 import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
+import PageActions from "../components/PageActions.vue";
 import ThSearch from "../components/ThSearch.vue";
 import SimpleListModal from "../components/SimpleListModal.vue";
 import NetworkModal from "../components/network/NetworkModal.vue";
@@ -76,19 +78,10 @@ const CableLinkModal = defineAsyncComponent({
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
-// 页签元数据：id 为深链/记忆键，titleKey 为标题 i18n 键
-const TABS = [
-  { id: "network-regions", titleKey: "resources.network_regions" },
-  { id: "networks", titleKey: "resources.network_segments" },
-  { id: "rooms", titleKey: "resources.rooms" },
-  { id: "cabinets", titleKey: "resources.cabinets" },
-  { id: "devices", titleKey: "resources.devices" },
-  { id: "cable-links", titleKey: "resources.cable_links" }
-] as const satisfies readonly [SubTabMeta, ...SubTabMeta[]];
-
-const { activeTab, switchTab } = useSubTabs({
+const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_resources",
-  tabs: TABS
+  sectionName: "resources",
+  tabs: RESOURCE_TABS
 });
 
 // 网络区域页签
@@ -570,22 +563,26 @@ function deviceLocationText(item: DeviceWithDetails): string {
 
 <template>
   <section id="resources" class="content-section active" :aria-label="t('nav.resources')">
-    <div class="tabs" role="tablist">
-      <button
-        v-for="tab in TABS"
-        :key="tab.id"
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === tab.id }"
-        role="tab"
-        :aria-selected="activeTab === tab.id"
-        :aria-controls="`${tab.id}-tab`"
-        :data-tab="tab.id"
-        @click="switchTab(tab.id)"
-      >
-        {{ t(tab.titleKey) }}
+    <PageActions>
+      <button v-if="activeTab === 'network-regions'" type="button" class="btn btn-primary btn-sm" @click="openRegionModal()">
+        {{ t("network.add_region") }}
       </button>
-    </div>
+      <button v-else-if="activeTab === 'networks'" type="button" class="btn btn-primary btn-sm" @click="openNetworkModal()">
+        {{ t("network.add_network") }}
+      </button>
+      <button v-else-if="activeTab === 'rooms'" type="button" class="btn btn-primary btn-sm" @click="openRoomModal()">
+        {{ t("room.add_room") }}
+      </button>
+      <button v-else-if="activeTab === 'cabinets'" type="button" class="btn btn-primary btn-sm" @click="openCabinetModal()">
+        {{ t("cabinet.add_cabinet") }}
+      </button>
+      <button v-else-if="activeTab === 'devices'" type="button" class="btn btn-primary btn-sm" @click="deviceModal.device = null; deviceModal.open = true">
+        {{ t("device.add") }}
+      </button>
+      <button v-else-if="activeTab === 'cable-links'" type="button" class="btn btn-primary btn-sm" @click="cableLinkModal.linkId = ''; cableLinkModal.open = true">
+        {{ t("cable_link.add") }}
+      </button>
+    </PageActions>
 
     <!-- 网络区域页签 -->
     <div
@@ -629,11 +626,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
               >
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
-                <button type="button" class="btn btn-primary btn-sm" @click="openRegionModal()">
-                  {{ t("network.add_region") }}
-                </button>
-              </th>
+              <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -724,11 +717,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
               <th class="sortable col-center" :class="sortClass(networks, 'created_at')" @click="onThSort($event, networks, 'created_at')" tabindex="0" :aria-sort="sortAria(networks, 'created_at')" @keydown="onThSortKeydown($event, networks, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
-                <button type="button" class="btn btn-primary btn-sm" @click="openNetworkModal()">
-                  {{ t("network.add_network") }}
-                </button>
-              </th>
+              <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -817,9 +806,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 {{ t("common.created_at") }}
               </th>
               <th class="col-center">
-                <button type="button" class="btn btn-primary btn-sm" @click="openRoomModal()">
-                  {{ t("room.add_room") }}
-                </button>
+                {{ t("common.actions") }}
               </th>
             </tr>
           </thead>
@@ -931,9 +918,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 {{ t("common.created_at") }}
               </th>
               <th class="col-center">
-                <button type="button" class="btn btn-primary btn-sm" @click="openCabinetModal()">
-                  {{ t("cabinet.add_cabinet") }}
-                </button>
+                {{ t("common.actions") }}
               </th>
             </tr>
           </thead>
@@ -1028,13 +1013,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 {{ t("device.room") }}
               </th>
               <th>{{ t("common.description") }}</th>
-              <th class="col-center">
-                <div class="device-toolbar-actions">
-                  <button type="button" class="btn btn-primary btn-sm" @click="deviceModal.device = null; deviceModal.open = true">
-                    {{ t("device.add") }}
-                  </button>
-                </div>
-              </th>
+              <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -1134,11 +1113,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
               <th class="sortable col-center" :class="sortClass(cableLinks, 'tested')" @click="onThSort($event, cableLinks, 'tested')" tabindex="0" :aria-sort="sortAria(cableLinks, 'tested')" @keydown="onThSortKeydown($event, cableLinks, 'tested')">
                 {{ t("cable_link.tested") }}
               </th>
-              <th class="col-center">
-                <button type="button" class="btn btn-primary btn-sm" @click="cableLinkModal.linkId = ''; cableLinkModal.open = true">
-                  {{ t("cable_link.add") }}
-                </button>
-              </th>
+              <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>

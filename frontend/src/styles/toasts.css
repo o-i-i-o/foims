@@ -10,7 +10,7 @@
 
   .toast-container {
     position: fixed;
-    top: 20px;
+    top: calc(var(--header-height) + 12px);
     right: 20px;
     z-index: var(--z-toast);
     display: flex;
@@ -25,9 +25,12 @@
     min-width: 250px;
     max-width: 350px;
     padding: 12px 16px;
-    background: var(--color-bg-white);
+    background: var(--glass-surface-strong);
+    color: var(--color-text);
+    border: 1px solid var(--glass-border);
     border-left: 4px solid var(--color-primary);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-md);
+    backdrop-filter: var(--glass-blur-small);
     box-shadow: var(--shadow-md);
     display: flex;
     align-items: center;

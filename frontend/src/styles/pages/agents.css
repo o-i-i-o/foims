@@ -1,9 +1,24 @@
 @layer pages {
   /* 主机监控页面与详情弹窗样式 */
 
-  /* 工具栏间距（flex/wrap/gap 等由全局 .toolbar 提供，此处只补页级垂直间距） */
-  #agents > .toolbar {
-    margin-bottom: 0.5rem;
+  /* 状态筛选集成到表头：紧凑下拉紧邻列名 */
+  #agents-table th .th-filter-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  #agents-table th .th-filter-select {
+    max-width: 88px;
+    padding: 2px 4px;
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--control-bg);
+    color: var(--color-text);
+    font-size: var(--font-size-xs);
+    font-weight: 400;
   }
 
   /* 状态点：绿=在线 红=离线 灰=待激活 橙=已禁用 深红=已吊销 */

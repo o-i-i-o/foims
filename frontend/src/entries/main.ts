@@ -8,6 +8,9 @@ import { createPinia } from "pinia";
 
 import "../styles/variables.css";
 import "../styles/reset.css";
+import { initTheme } from "../composables/useTheme";
+
+initTheme();
 // components 层：共享组件样式（tooltip/按钮/表单/表格/徽标/卡片）
 import "../styles/components/tooltip.css";
 import "../styles/components/buttons.css";
@@ -25,6 +28,7 @@ import "../styles/components/device-ports.css";
 import "../styles/components/device-modals.css";
 import "../styles/components/cable-label-print.css";
 import "../styles/toasts.css";
+import "../styles/layouts/shell.css";
 import "../styles/layouts/sidebar.css";
 import "../styles/layouts/main-content.css";
 // pages 层（visualization/agents/system/organization）不在入口装载：

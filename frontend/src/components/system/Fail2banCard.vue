@@ -245,7 +245,7 @@ function unbanIp(): void {
         <button type="button" class="btn btn-danger btn-sm" @click="banIp">
           {{ t("security.ban_ip") }}
         </button>
-        <button type="button" class="btn btn-success btn-sm" @click="unbanIp">
+        <button type="button" class="btn btn-secondary btn-sm" @click="unbanIp">
           {{ t("security.unban_ip") }}
         </button>
       </div>

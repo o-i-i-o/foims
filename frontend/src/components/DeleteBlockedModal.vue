@@ -34,6 +34,7 @@ function kindLabel(kind: string): string {
 </script>
 
 <template>
+  <Teleport to="body">
   <div class="modal-overlay" @click.self="emit('close')">
     <div ref="dialogRef" class="modal-dialog delete-blocked-dialog" role="dialog" aria-modal="true" :aria-label="t('dependency.title')">
       <header class="modal-header">
@@ -73,6 +74,7 @@ function kindLabel(kind: string): string {
       </footer>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>

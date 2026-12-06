@@ -1,17 +1,17 @@
 <script setup lang="ts">
 /**
  * 安全页签：
- * 限流设置（共享 ["system-config"] 查询键）/ 等保密码策略 / 应用层 Fail2ban。
+ * 限流设置（共享 ["system-config"] 查询键）/ 应用层 Fail2ban。
+ * 等保密码策略已迁至用户管理页头的密码策略弹窗。
  */
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
-import { getPasswordPolicy, getSystemConfig, updatePasswordPolicy, updateSystemConfig } from "../../api/system";
+import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import Fail2banCard from "./Fail2banCard.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
-import type { PasswordPolicy } from "../../types/api/generated/PasswordPolicy";
 
 /** rate_limit 段配置（GET /api/system/config 的 rate_limit 段，后端未生成 ts-rs 类型） */
 interface RateLimitSection {
@@ -102,64 +102,6 @@ async function saveRateLimitConfig(): Promise<void> {
     savingRateLimit.value = false;
   }
 }
-
-const policyQuery = useQuery({
-  queryKey: ["password-policy"],
-  queryFn: async () => {
-    const result = await getPasswordPolicy();
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data;
-  },
-  enabled: computed(() => props.active)
-});
-
-const policyMinLength = ref("8");
-const policyHistory = ref("5");
-const requireUpper = ref(true);
-const requireLower = ref(true);
-const requireDigit = ref(true);
-const requireSpecial = ref(false);
-
-watch(
-  () => policyQuery.data.value,
-  (policy) => {
-    if (!policy) {
-      return;
-    }
-    policyMinLength.value = String(policy.min_length ?? 8);
-    policyHistory.value = String(policy.history_count ?? 5);
-    requireUpper.value = Boolean(policy.require_upper);
-    requireLower.value = Boolean(policy.require_lower);
-    requireDigit.value = Boolean(policy.require_digit);
-    requireSpecial.value = Boolean(policy.require_special);
-  }
-);
-
-const savingPolicy = ref(false);
-
-async function savePasswordPolicy(): Promise<void> {
-  if (savingPolicy.value) {
-    return;
-  }
-  savingPolicy.value = true;
-  try {
-    const payload: PasswordPolicy = {
-      min_length: Number.parseInt(policyMinLength.value, 10) || 8,
-      history_count: Number.parseInt(policyHistory.value, 10) || 0,
-      require_upper: requireUpper.value,
-      require_lower: requireLower.value,
-      require_digit: requireDigit.value,
-      require_special: requireSpecial.value
-    };
-    const result = await updatePasswordPolicy(payload);
-    // 成功失败均使用后端返回的 message 提示
-    showToast(result.message, result.success ? "success" : "error");
-  } finally {
-    savingPolicy.value = false;
-  }
-}
 </script>
 
 <template>
@@ -182,6 +124,13 @@ async function savePasswordPolicy(): Promise<void> {
               <option value="false">{{ t("common.no") }}</option>
             </select>
           </div>
+        </div>
+
+        <!-- 连接：普通 API 请求的 IP / 用户维度限额与统计窗口 -->
+        <div class="section-title-row">
+          <h3>{{ t("config.rate_limit_group_connection") }}</h3>
+        </div>
+        <div class="form-row">
           <div class="form-group">
             <label for="rate-limit-ip">{{ t("config.rate_limit_ip") }}</label>
             <input id="rate-limit-ip" v-model="rateIpLimit" type="number" min="1" max="10000" :disabled="readonly" :aria-label="t('config.rate_limit_ip')">
@@ -191,15 +140,27 @@ async function savePasswordPolicy(): Promise<void> {
             <input id="rate-limit-user" v-model="rateUserLimit" type="number" min="1" max="10000" :disabled="readonly" :aria-label="t('config.rate_limit_user')">
           </div>
           <div class="form-group">
+            <label for="rate-limit-window">{{ t("config.rate_limit_window") }}</label>
+            <input id="rate-limit-window" v-model="rateWindow" type="number" min="10" max="3600" :disabled="readonly" :aria-label="t('config.rate_limit_window')">
+          </div>
+        </div>
+
+        <!-- 登录：登录/验证码/改密等爆破入口的独立限额（共用上方时间窗口） -->
+        <div class="section-title-row">
+          <h3>{{ t("config.rate_limit_group_login") }}</h3>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
             <label for="rate-limit-login">{{ t("config.rate_limit_login") }}</label>
             <input id="rate-limit-login" v-model="rateLoginLimit" type="number" min="1" max="100" :disabled="readonly" :aria-label="t('config.rate_limit_login')">
           </div>
         </div>
+
+        <!-- 邮件：发码类接口的独立限额与统计窗口 -->
+        <div class="section-title-row">
+          <h3>{{ t("config.rate_limit_group_email") }}</h3>
+        </div>
         <div class="form-row">
-          <div class="form-group">
-            <label for="rate-limit-window">{{ t("config.rate_limit_window") }}</label>
-            <input id="rate-limit-window" v-model="rateWindow" type="number" min="10" max="3600" :disabled="readonly" :aria-label="t('config.rate_limit_window')">
-          </div>
           <div class="form-group">
             <label for="rate-limit-email">{{ t("config.rate_limit_email") }}</label>
             <input id="rate-limit-email" v-model="rateEmailLimit" type="number" min="1" max="100" :disabled="readonly" :aria-label="t('config.rate_limit_email')">
@@ -207,53 +168,6 @@ async function savePasswordPolicy(): Promise<void> {
           <div class="form-group">
             <label for="rate-limit-email-window">{{ t("config.rate_limit_email_window") }}</label>
             <input id="rate-limit-email-window" v-model="rateEmailWindow" type="number" min="60" max="86400" :disabled="readonly" :aria-label="t('config.rate_limit_email_window')">
-          </div>
-        </div>
-      </SystemSectionCard>
-
-      <!-- 等保密码策略 -->
-      <SystemSectionCard icon="password" :title="t('config.password_policy')">
-        <template #actions>
-          <div v-if="!readonly" class="card-header-actions">
-            <button type="button" class="btn btn-primary btn-sm" :disabled="savingPolicy" @click="savePasswordPolicy">
-              {{ t("common.save") }}
-            </button>
-          </div>
-        </template>
-        <div class="form-row form-row-2col">
-          <div class="form-group">
-            <label for="password-policy-min-length">{{ t("config.password_min_length") }}</label>
-            <input id="password-policy-min-length" v-model="policyMinLength" type="number" min="8" max="128" :disabled="readonly" :aria-label="t('config.password_min_length')">
-          </div>
-          <div class="form-group">
-            <label for="password-policy-history">{{ t("config.password_history") }}</label>
-            <input id="password-policy-history" v-model="policyHistory" type="number" min="0" max="24" :disabled="readonly" :aria-label="t('config.password_history')">
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="checkbox-label">
-              <input v-model="requireUpper" type="checkbox" class="form-checkbox" :disabled="readonly">
-              <span>{{ t("config.password_require_upper") }}</span>
-            </label>
-          </div>
-          <div class="form-group">
-            <label class="checkbox-label">
-              <input v-model="requireLower" type="checkbox" class="form-checkbox" :disabled="readonly">
-              <span>{{ t("config.password_require_lower") }}</span>
-            </label>
-          </div>
-          <div class="form-group">
-            <label class="checkbox-label">
-              <input v-model="requireDigit" type="checkbox" class="form-checkbox" :disabled="readonly">
-              <span>{{ t("config.password_require_digit") }}</span>
-            </label>
-          </div>
-          <div class="form-group">
-            <label class="checkbox-label">
-              <input v-model="requireSpecial" type="checkbox" class="form-checkbox" :disabled="readonly">
-              <span>{{ t("config.password_require_special") }}</span>
-            </label>
           </div>
         </div>
       </SystemSectionCard>

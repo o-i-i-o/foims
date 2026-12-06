@@ -718,7 +718,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
   justify-content: space-between;
   align-items: center;
   padding: var(--space-md) var(--space-lg);
-  background: #f4fce3;
+  background: var(--glass-card);
   border-bottom: 1px solid var(--color-border-light);
 }
 
@@ -770,7 +770,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
 }
 
 .top-list li:hover {
-  background: var(--color-bg);
+  background: var(--glass-hover);
   margin: 0 calc(-1 * var(--space-lg));
   padding: var(--space-sm) var(--space-lg);
 }
@@ -853,9 +853,9 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
 }
 
 .host-metrics-tab.active {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: #fff;
+  background: var(--color-primary-element);
+  border-color: var(--color-primary-element);
+  color: var(--color-primary-element-text);
 }
 
 /* 实时快照相关：SSE 连接状态 / 仅异常开关 / 超阈值与陈旧样式 */
@@ -962,7 +962,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
   display: inline-block;
   width: 100%;
   height: 14px;
-  background: linear-gradient(90deg, #f1f3f5 25%, #e9ecef 50%, #f1f3f5 75%);
+  background: linear-gradient(90deg, var(--color-background-dark) 25%, var(--color-background-darker) 50%, var(--color-background-dark) 75%);
   background-size: 200% 100%;
   animation: skeleton-loading 1.5s infinite;
   border-radius: var(--radius-sm);

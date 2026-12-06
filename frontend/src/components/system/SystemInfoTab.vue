@@ -1,19 +1,43 @@
 <script setup lang="ts">
 /**
- * 系统信息页签：
- * 系统信息只读字段（名称/数据库状态/系统时间）+ 商业许可占位卡
- * （注册/购买入口暂未开放，不绑定任何真实连接）+ 关于卡
- * （版本/作者/联系方式/开源组件清单弹窗）。
+ * 系统信息：按原型四项面板展示——版本与运行 / 采集与接入服务 /
+ * 存储与资源 / 许可与支持。数据均来自现有接口；服务端未采集的主机
+ * 资源指标（CPU/内存/磁盘）如实显示「未采集」，不伪造数值。
  */
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import NavIcon from "../NavIcon.vue";
+import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
-import { getSystemInfo } from "../../api/system";
-import { formatDateTime } from "../../utils/formatter";
-import { useNowTick } from "../../composables/useNowTick";
-import type { SystemInfo } from "../../types/api/generated/SystemInfo";
 import OpenSourceModal from "./OpenSourceModal.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
+import { apiGet } from "../../api/client";
+import { getCertificateInventory, getSystemConfig, getSystemInfo, getSystemServices } from "../../api/system";
+import { listScheduledTasks } from "../../api/scheduledTasks";
+import { formatDate, formatDateTime, formatUptime } from "../../utils/formatter";
+import { useAuthStore } from "../../stores/auth";
+import type { DashboardStats } from "../../types/api/generated/DashboardStats";
+import type { SystemInfo } from "../../types/api/generated/SystemInfo";
+
+/** agent 段配置（GET /api/system/config） */
+interface AgentSection {
+  enabled?: boolean;
+  port?: number;
+}
+
+/** snmp.trap 段配置（GET /api/system/config） */
+interface TrapSection {
+  enabled?: boolean;
+  port?: number;
+}
+
+interface SystemInfoConfigPayload {
+  agent?: AgentSection | null;
+  snmp?: { trap?: TrapSection | null } | null;
+}
+
+interface PagedTotal {
+  total?: number;
+}
 
 const props = withDefaults(
   defineProps<{
@@ -24,14 +48,14 @@ const props = withDefaults(
 );
 
 const { t } = useI18n();
+const router = useRouter();
+const auth = useAuthStore();
 
 const infoQuery = useQuery({
   queryKey: ["system-info"],
   queryFn: async () => {
     const result = await getSystemInfo();
     if (!result.success) {
-      // apiClient 已将失败归一为 { success:false } 不抛异常，
-      // 此处显式抛出让查询进入 error 态
       throw new Error(result.message || t("common.load_failed"));
     }
     return result.data;
@@ -39,11 +63,91 @@ const infoQuery = useQuery({
   enabled: computed(() => props.active)
 });
 
-// 局部字段缺省时模板回退展示占位符
-const info = computed<Partial<SystemInfo>>(() => infoQuery.data.value ?? {});
+const certsQuery = useQuery({
+  queryKey: ["certificates"],
+  queryFn: async () => {
+    const result = await getCertificateInventory();
+    if (!result.success) {
+      throw new Error(result.message || t("common.load_failed"));
+    }
+    return result.data;
+  },
+  enabled: computed(() => props.active)
+});
 
-// 数据库状态文案：connected 绿色，disconnected* 红色（区分无权限/异常），其余原样
+const configQuery = useQuery({
+  queryKey: ["system-config"],
+  queryFn: async () => {
+    const result = await getSystemConfig<SystemInfoConfigPayload>();
+    if (!result.success) {
+      throw new Error(result.message || t("common.load_failed"));
+    }
+    return result.data;
+  },
+  enabled: computed(() => props.active)
+});
+
+const servicesQuery = useQuery({
+  queryKey: ["system-services"],
+  queryFn: async () => {
+    const result = await getSystemServices();
+    if (!result.success) {
+      throw new Error(result.message || t("services.load_failed"));
+    }
+    return result.data;
+  },
+  enabled: computed(() => props.active)
+});
+
+const statsQuery = useQuery({
+  queryKey: ["dashboard-stats"],
+  queryFn: async (): Promise<DashboardStats | null> => {
+    const result = await apiGet<DashboardStats>("/api/system/dashboard-stats");
+    if (!result.success) {
+      throw new Error(result.message || t("common.load_failed"));
+    }
+    return result.data;
+  },
+  enabled: computed(() => props.active)
+});
+
+const tasksQuery = useQuery({
+  queryKey: ["system-info-tasks"],
+  queryFn: async () => {
+    const result = await listScheduledTasks("created_at", "desc");
+    if (!result.success) {
+      throw new Error(result.message || t("common.load_failed"));
+    }
+    return result.data;
+  },
+  enabled: computed(() => props.active)
+});
+
+// 在线 Agent 统计：无主机监控权限的角色不请求该端点
+const agentsQuery = useQuery({
+  queryKey: ["system-info-agents"],
+  queryFn: async () => {
+    const [onlineRes, allRes] = await Promise.all([
+      apiGet<PagedTotal>("/api/agents?page=1&page_size=1&status=online"),
+      apiGet<PagedTotal>("/api/agents?page=1&page_size=1")
+    ]);
+    return {
+      online: onlineRes.success ? (onlineRes.data?.total ?? null) : null,
+      total: allRes.success ? (allRes.data?.total ?? null) : null
+    };
+  },
+  enabled: computed(() => props.active && !auth.hiddenSections.includes("agents"))
+});
+
+const info = computed<Partial<SystemInfo>>(() => infoQuery.data.value ?? {});
+const databaseConnected = computed(() => info.value.database_status === "connected");
 const databaseStatusText = computed<string>(() => {
+  if (infoQuery.isPending.value) {
+    return t("common.loading");
+  }
+  if (infoQuery.isError.value && !info.value.database_status) {
+    return t("common.unknown");
+  }
   const status = info.value.database_status || "-";
   if (status === "connected") {
     return t("system.connected");
@@ -54,84 +158,242 @@ const databaseStatusText = computed<string>(() => {
   return status;
 });
 
-// 系统时间前端推进：以服务端基准时刻（timestamp）加本地流逝毫秒推算服务端当前时刻，
-// 两端偏移在取数瞬间一次性折算（基准 epoch − 本地取数 epoch），逐秒推进不重复累积；
-// 后端未携带基准（取数失败/加载中）时回退本机时钟，同样逐秒推进
-const nowTick = useNowTick();
-const systemTimeText = computed(() => {
-  const baseMs = info.value.timestamp ? Date.parse(info.value.timestamp) : NaN;
-  const fetchedAt = infoQuery.dataUpdatedAt.value;
-  const nowMs = nowTick.value;
-  if (Number.isNaN(baseMs) || !fetchedAt) {
-    return formatDateTime(new Date(nowMs).toISOString());
-  }
-  return formatDateTime(new Date(baseMs + (nowMs - fetchedAt)).toISOString());
+const foimsService = computed(() => (servicesQuery.data.value ?? []).find((service) => service.name === "foims"));
+const systemRunning = computed(() => databaseConnected.value && (foimsService.value?.active ?? true));
+const uptimeText = computed(() => {
+  const seconds = foimsService.value?.uptime_seconds;
+  return seconds == null ? "-" : formatUptime(seconds);
 });
+
+const agentSection = computed(() => configQuery.data.value?.agent);
+const trapSection = computed(() => configQuery.data.value?.snmp?.trap);
+
+function listenText(section: AgentSection | TrapSection | null | undefined, defaultPort: number): string {
+  if (!section) {
+    return "-";
+  }
+  if (!section.enabled) {
+    return t("system.status_disabled");
+  }
+  return `${t("system.status_listening")} UDP ${section.port ?? defaultPort}`;
+}
+
+const ca = computed(() => certsQuery.data.value?.ca);
+const caText = computed(() => {
+  if (certsQuery.isPending.value) {
+    return t("common.loading");
+  }
+  if (!ca.value) {
+    return t("common.unknown");
+  }
+  if (!ca.value.available) {
+    return t("system.agent_ca_missing");
+  }
+  if (ca.value.not_after) {
+    return `${t("system.agent_ca_ok")} · ${t("system.valid_until", { date: formatDate(ca.value.not_after) })}`;
+  }
+  return t("system.agent_ca_ok");
+});
+
+const onlineAgentsText = computed(() => {
+  if (auth.hiddenSections.includes("agents")) {
+    return "-";
+  }
+  if (agentsQuery.isPending.value) {
+    return t("common.loading");
+  }
+  const data = agentsQuery.data.value;
+  if (!data || data.online == null || data.total == null) {
+    return "-";
+  }
+  return `${data.online} / ${data.total}`;
+});
+
+const backupTask = computed(() => {
+  const tasks = Array.isArray(tasksQuery.data.value) ? tasksQuery.data.value : [];
+  return tasks.find((task) => task.task_type === "backup") ?? null;
+});
+
+function resultText(value: string | null): string {
+  if (value === "success") {
+    return t("common.success");
+  }
+  if (value === "failed") {
+    return t("common.failed");
+  }
+  return "-";
+}
+
+const lastBackupText = computed(() => {
+  if (tasksQuery.isPending.value) {
+    return t("common.loading");
+  }
+  const task = backupTask.value;
+  if (!task?.last_run_at) {
+    return "-";
+  }
+  return `${formatDateTime(task.last_run_at)} · ${resultText(task.last_result)}`;
+});
+
+const deviceCountText = computed(() => {
+  if (statsQuery.isPending.value) {
+    return t("common.loading");
+  }
+  const total = statsQuery.data.value?.devices?.total;
+  if (total == null) {
+    return "-";
+  }
+  return `${total} / ${t("system.device_unlimited")}`;
+});
+
+const serviceAddress = computed(() => window.location.origin);
+
+function refreshAll(): void {
+  void infoQuery.refetch();
+  void certsQuery.refetch();
+  void configQuery.refetch();
+  void servicesQuery.refetch();
+  void statsQuery.refetch();
+  void tasksQuery.refetch();
+  if (!auth.hiddenSections.includes("agents")) {
+    void agentsQuery.refetch();
+  }
+}
+
+function openSystemTab(tab: string): void {
+  void router.push({ name: "system", query: { tab } });
+}
 
 const showOpenSource = ref(false);
 </script>
 
 <template>
-  <div class="tab-content" :class="{ active: props.active }">
-    <div class="system-config-section">
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="agents" /></span>
-          <span>{{ t("system.info") }}</span>
-        </div>
-      </header>
-      <!-- 只读字段 dl 化：dl/dt/dd 语义化键值对（dd 默认边距已在 CSS 重置） -->
-      <div class="form-row">
-        <dl class="config-field">
-          <dt>{{ t("system.system_name") }}</dt>
-          <dd class="field-value">{{ info.name || "FOIMS" }}</dd>
-        </dl>
-        <dl class="config-field">
-          <dt>{{ t("system.database_status") }}</dt>
-          <dd class="field-value">{{ databaseStatusText }}</dd>
-        </dl>
-        <dl class="config-field">
-          <dt>{{ t("system.system_time") }}</dt>
-          <dd class="field-value">{{ systemTimeText }}</dd>
-        </dl>
-      </div>
+  <div class="tab-content system-info-tab" :class="{ active: props.active }">
+    <div v-if="infoQuery.isError.value" class="info-error-banner" role="alert">
+      {{ infoQuery.error.value?.message || t("common.load_failed") }}
+      <button type="button" class="btn btn-secondary btn-sm" @click="refreshAll">{{ t("common.refresh") }}</button>
+    </div>
 
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="list" /></span>
-          <span>{{ t("system.license") }}</span>
-        </div>
-      </header>
-      <!-- 占位按钮：注册/购买入口暂未开放，不绑定任何真实连接 -->
-      <div class="license-actions">
-        <button type="button" class="btn btn-primary btn-sm">{{ t("system.license_register") }}</button>
-        <button type="button" class="btn btn-secondary btn-sm">{{ t("system.license_purchase") }}</button>
-      </div>
+    <!-- 原型四项：版本与运行 / 采集与接入服务 / 存储与资源 / 许可与支持 -->
+    <div class="system-info-grid">
+      <SystemSectionCard icon="system" :title="t('system.info_version_runtime')" class="info-panel">
+        <template #actions>
+          <span class="svc-badge" :class="systemRunning ? 'svc-active' : 'svc-failed'">
+            {{ systemRunning ? t("system.status_running") : t("system.status_abnormal") }}
+          </span>
+          <button type="button" class="btn btn-secondary btn-sm" @click="refreshAll">
+            {{ t("common.refresh") }}
+          </button>
+        </template>
+        <dl class="info-detail-list">
+          <div>
+            <dt>{{ t("system.current_version") }}</dt>
+            <dd>FOIMS v{{ info.version || "-" }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.build_commit") }}</dt>
+            <dd>-</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.runtime_duration") }}</dt>
+            <dd>{{ uptimeText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.service_address") }}</dt>
+            <dd>{{ serviceAddress }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.database") }}</dt>
+            <dd>PostgreSQL · {{ databaseStatusText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.redis") }}</dt>
+            <dd>{{ t("system.redis_unused") }}</dd>
+          </div>
+        </dl>
+      </SystemSectionCard>
 
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="system" /></span>
-          <span>{{ t("system.about") }}</span>
-        </div>
-      </header>
-      <div class="form-row">
-        <dl class="config-field">
-          <dt>{{ t("system.version") }}</dt>
-          <dd class="field-value">{{ info.version || "-" }}</dd>
+      <SystemSectionCard icon="refresh" :title="t('system.info_access_services')" class="info-panel">
+        <dl class="info-detail-list">
+          <div>
+            <dt>{{ t("system.agent_service") }}</dt>
+            <dd>{{ listenText(agentSection, 9100) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.snmp_trap") }}</dt>
+            <dd>{{ listenText(trapSection, 162) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.agent_ca_status") }}</dt>
+            <dd>{{ caText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.mtls") }}</dt>
+            <dd>{{ t("system.mtls_enforced") }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.online_agents") }}</dt>
+            <dd>{{ onlineAgentsText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.realtime_connections") }}</dt>
+            <dd>-</dd>
+          </div>
         </dl>
-        <dl class="config-field">
-          <dt>{{ t("system.author") }}</dt>
-          <dd class="field-value">oi-io</dd>
+      </SystemSectionCard>
+
+      <SystemSectionCard icon="database" :title="t('system.info_storage_resources')" class="info-panel">
+        <dl class="info-detail-list">
+          <div>
+            <dt>{{ t("system.storage_cpu") }}</dt>
+            <dd>{{ t("system.not_collected") }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.storage_memory") }}</dt>
+            <dd>{{ t("system.not_collected") }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.storage_disk") }}</dt>
+            <dd>{{ t("system.not_collected") }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.backup_dir") }}</dt>
+            <dd><code>/usr/share/foims/backups</code></dd>
+          </div>
+          <div>
+            <dt>{{ t("system.last_backup") }}</dt>
+            <dd>{{ lastBackupText }}</dd>
+          </div>
         </dl>
-        <dl class="config-field">
-          <dt>{{ t("system.contact") }}</dt>
-          <dd class="field-value">boss@oi-io.cc</dd>
+        <p class="info-panel-hint">{{ t("system.storage_hint") }}</p>
+      </SystemSectionCard>
+
+      <SystemSectionCard icon="info" :title="t('system.info_license_support')" class="info-panel">
+        <template #actions>
+          <div class="card-header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" @click="showOpenSource = true">
+              {{ t("system.open_source_components") }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" @click="openSystemTab('system-config')">
+              {{ t("system.system_config") }}
+            </button>
+          </div>
+        </template>
+        <dl class="info-detail-list">
+          <div>
+            <dt>{{ t("system.license_method") }}</dt>
+            <dd>{{ t("system.license_community") }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.device_count") }}</dt>
+            <dd>{{ deviceCountText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("system.tech_support") }}</dt>
+            <dd>{{ t("system.tech_support_value") }}</dd>
+          </div>
         </dl>
-      </div>
-      <!-- 原模拟链接按钮化：.about-link 已补按钮 reset，视觉不变 -->
-      <button type="button" class="about-link" @click="showOpenSource = true">
-        {{ t("system.open_source_components") }}
-      </button>
+      </SystemSectionCard>
     </div>
 
     <OpenSourceModal v-if="showOpenSource" @close="showOpenSource = false" />

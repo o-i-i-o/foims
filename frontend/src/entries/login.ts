@@ -6,5 +6,7 @@ import "../styles/login.css";
 import "../styles/toasts.css";
 import App from "../pages/LoginPage.vue";
 import { i18n } from "../i18n/index";
+import { initTheme } from "../composables/useTheme";
 
+initTheme();
 createApp(App).use(i18n).mount("#app");
