@@ -16,7 +16,8 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             vlan_id INTEGER,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-            UNIQUE(device_id, ip_address)
+            CONSTRAINT uq_snmp_neighbor_entries_ip_mac
+                UNIQUE(device_id, ip_address, mac_address)
         )",
     )
     .execute(pool)

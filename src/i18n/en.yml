@@ -342,6 +342,7 @@ log:
     unknown_device_email_failed: "Failed to send unknown device email: {{error}}"
     locate_query: "Endpoint locate query: mac={{mac}}, ip={{ip}}, hits={{hits}}"
     events_cleanup_completed: "SNMP events cleanup completed: deleted {{count}} expired records"
+    unknown_devices_cleanup_completed: "SNMP unknown device registry cleanup completed: deleted {{count}} expired records"
   task:
     dispatch_failed: "Failed to dispatch user task: {{error}}"
     overlap_skipped: "Previous task run has not finished; skipping this tick: {{{name}}}"

@@ -73,13 +73,17 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     let now = Utc::now();
     let mut upserted_count = 0usize;
     let mut failed_count = 0usize;
+    // 清理口径按 (IP, MAC) 对：同一 IP 可能同时对应多个 MAC（VIP/IP 复用窗口），
+    // 只按 IP 去重会把刚采集到的第二个 MAC 当成陈旧行删掉
     let mut seen_ips: Vec<String> = Vec::new();
+    let mut seen_macs: Vec<String> = Vec::new();
 
     let mut tx = conn.begin().await?;
 
     for entry in &entries {
         let id = Uuid::new_v4();
         seen_ips.push(entry.ip_address.clone());
+        seen_macs.push(entry.mac_address.clone());
         // interface 列宽 VARCHAR(50)：入库前按字符截断（超宽截断优于必败写入）
         let interface = entry
             .interface
@@ -91,9 +95,8 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         let query = sqlx::query(
             r"INSERT INTO snmp_neighbor_entries (id, device_id, ip_address, mac_address, interface, vlan_id, created_at, updated_at)
                VALUES ($1, $2, CAST($3 AS INET), $4, $5, $6, $7, $7)
-               ON CONFLICT (device_id, ip_address)
-               DO UPDATE SET mac_address = EXCLUDED.mac_address,
-                             interface = COALESCE(EXCLUDED.interface, snmp_neighbor_entries.interface),
+               ON CONFLICT (device_id, ip_address, mac_address)
+               DO UPDATE SET interface = COALESCE(EXCLUDED.interface, snmp_neighbor_entries.interface),
                              vlan_id = COALESCE(EXCLUDED.vlan_id, snmp_neighbor_entries.vlan_id),
                              updated_at = EXCLUDED.updated_at",
         )
@@ -124,14 +127,20 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     }
 
     // 删除本次同步中未出现的陈旧记录（A2：采集成功即以太表为准，
-    // 空表时 seen_ips 为空数组，NOT IN 恒真→全部清理；此前
-    // `!seen_ips.is_empty()` 守卫会让设备清空邻居表后旧行永不清理，
-    // 陈旧行持续触发 neighbor_removed 事件不收敛）
+    // 空表时数组为空，NOT IN 恒真→全部清理；此前 `!seen_ips.is_empty()`
+    // 守卫会让设备清空邻居表后旧行永不清理，陈旧行持续触发
+    // neighbor_removed 事件不收敛）。按 (IP, MAC) 对保留：同 IP 多 MAC
+    // （VIP/多宿主机/IP 复用）全部保留，只删本轮未观测到的组合。
     sqlx::query(
-        "DELETE FROM snmp_neighbor_entries WHERE device_id = $1 AND host(ip_address) NOT IN (SELECT unnest($2::text[]))",
+        r"DELETE FROM snmp_neighbor_entries
+           WHERE device_id = $1
+             AND (host(ip_address), mac_address) NOT IN (
+                 SELECT ip, mac FROM unnest($2::text[], $3::text[]) AS t(ip, mac)
+             )",
     )
     .bind(device_id)
     .bind(&seen_ips)
+    .bind(&seen_macs)
     .execute(&mut *tx)
     .await?;
 

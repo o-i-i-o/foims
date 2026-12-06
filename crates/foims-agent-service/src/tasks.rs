@@ -105,6 +105,9 @@ impl TaskExecutor for AgentOfflineTaskExecutor {
     }
 }
 
+/// 未知设备登记保留期（天）：超过该时长未被再次识别的证据自动清理。
+const UNKNOWN_DEVICE_RETENTION_DAYS: i32 = 180;
+
 /// Agent 历史指标分层清理任务执行器：按 granularity 分层删除超过保留期的
 /// host_metrics_history 行（5min 桶/1h 桶保留期独立可配），并同轮清理
 /// snmp_events。
@@ -214,6 +217,25 @@ impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
         log_debug!(
             "log.snmp.events_cleanup_completed",
             count = snmp_result.rows_affected()
+        );
+
+        // 未知设备登记表仅供运维补品牌 profile：过期证据自动清理，避免
+        // 长期运行后无上限增长（last_seen 由每轮识别未命中刷新）
+        let unknown_result = sqlx::query(
+            r"DELETE FROM snmp_unknown_devices
+               WHERE last_seen < NOW() - make_interval(days => $1)",
+        )
+        .bind(UNKNOWN_DEVICE_RETENTION_DAYS)
+        .execute(&ctx.pool)
+        .await
+        .map_err(|e| {
+            SchedulerError::Execution(
+                msg("server.task.agent_history_cleanup_failed").with("error", e),
+            )
+        })?;
+        log_debug!(
+            "log.snmp.unknown_devices_cleanup_completed",
+            count = unknown_result.rows_affected()
         );
 
         Ok(msg("server.task.agent_history_cleanup_completed").with("count", total))

@@ -233,6 +233,37 @@ fn sanitize_device_response<T: serde::Serialize>(
     Ok(v)
 }
 
+/// 校验设备 SNMP 协议保存值：v3 的认证/加密协议必须可解析，配置加密协议
+/// 必须同时配置认证协议。非法组合若放行，只会在采集/测试连接时才报错，
+/// 这里在保存前提前拦截（v1/v2c 不使用这些字段，忽略）。
+fn validate_snmp_protocols(
+    version: Option<&str>,
+    auth_protocol: Option<&str>,
+    priv_protocol: Option<&str>,
+) -> Result<(), AppError> {
+    let version = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("v2c");
+    if version != "v3" {
+        return Ok(());
+    }
+    let auth = auth_protocol.map(str::trim).filter(|s| !s.is_empty());
+    let priv_ = priv_protocol.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(auth) = auth {
+        foims_snmp::core::parse_auth_protocol(auth).map_err(AppError::Validation)?;
+    }
+    if let Some(priv_) = priv_ {
+        if auth.is_none() {
+            return Err(AppError::Validation(msg(
+                "server.snmp.auth.priv_without_auth",
+            )));
+        }
+        foims_snmp::core::parse_priv_protocol(priv_).map_err(AppError::Validation)?;
+    }
+    Ok(())
+}
+
 /// POST /api/resources/devices：创建设备（事务内校验位置引用与房间一致性，同房间重名返回 409，
 /// 网卡配置必须随请求提交）。
 pub async fn create_device<P: DbProvider>(
@@ -241,6 +272,11 @@ pub async fn create_device<P: DbProvider>(
     AppJson(req): AppJson<DeviceCreate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
+    validate_snmp_protocols(
+        req.snmp_version.as_deref(),
+        req.snmp_auth_protocol.as_deref(),
+        req.snmp_priv_protocol.as_deref(),
+    )?;
 
     let device_type = match &req.device_type {
         Some(dt) => {
@@ -636,7 +672,9 @@ pub async fn update_device<P: DbProvider>(
     }
 
     let current_row = sqlx::query(
-        "SELECT workstation_id, position_id, room_id, power_watts FROM devices WHERE id = $1",
+        "SELECT workstation_id, position_id, room_id, power_watts,
+                snmp_version, snmp_auth_protocol, snmp_priv_protocol
+           FROM devices WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -646,6 +684,27 @@ pub async fn update_device<P: DbProvider>(
     let current_pos_id: Option<Uuid> = current_row.get("position_id");
     let current_room_id: Uuid = current_row.get("room_id");
     let current_power_watts: Option<i32> = current_row.get("power_watts");
+    let current_snmp_version: Option<String> = current_row.get("snmp_version");
+    let current_snmp_auth: Option<String> = current_row.get("snmp_auth_protocol");
+    let current_snmp_priv: Option<String> = current_row.get("snmp_priv_protocol");
+
+    // 协议组合按「请求覆盖后的生效值」校验：update 缺省字段沿用库内现值，
+    // 只校验请求里显式出现的值会漏掉“只改加密协议”等组合
+    let effective_auth = match &req.snmp_auth_protocol {
+        None => current_snmp_auth.as_deref(),
+        Some(value) => value.as_deref(),
+    };
+    let effective_priv = match &req.snmp_priv_protocol {
+        None => current_snmp_priv.as_deref(),
+        Some(value) => value.as_deref(),
+    };
+    validate_snmp_protocols(
+        req.snmp_version
+            .as_deref()
+            .or(current_snmp_version.as_deref()),
+        effective_auth,
+        effective_priv,
+    )?;
 
     let resolved_workstation_id = match &req.workstation_id {
         None => current_ws_id,

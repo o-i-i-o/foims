@@ -365,7 +365,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             Col::Plain("interface"),
             Col::Plain("vlan_id"),
         ],
-        key: &["device_id", "ip_address"],
+        key: &["device_id", "ip_address", "mac_address"],
     },
     TableSpec {
         table: "device_lldps",

@@ -342,6 +342,7 @@ log:
     unknown_device_email_failed: "未知设备邮件发送失败: {{error}}"
     locate_query: "终端定位查询: mac={{mac}}, ip={{ip}}, 命中={{hits}} 条"
     events_cleanup_completed: "SNMP 事件清理完成: 删除 {{count}} 条过期记录"
+    unknown_devices_cleanup_completed: "SNMP 未知设备登记清理完成: 删除 {{count}} 条过期记录"
   task:
     dispatch_failed: "派发用户任务失败: {{error}}"
     overlap_skipped: "任务上一轮尚未结束，跳过本轮执行: {{{name}}}"
