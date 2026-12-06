@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.50"
+version = "0.33.51"
 dependencies = [
  "async-trait",
  "axum",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "foims-common"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "axum",
  "chrono",

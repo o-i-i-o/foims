@@ -676,11 +676,9 @@ mod tests {
         assert!(cidr_belongs_to_region("10.1.0.0/16", &region));
         assert!(cidr_belongs_to_region("10.1.2.0/24", &region));
         assert!(cidr_belongs_to_region("2001:db8:1::/48", &region));
-        // 与区域 CIDR 完全相同（前缀相等）不算子网
-        assert!(
-            !cidr_belongs_to_region("10.0.0.0/8", &region),
-            "前缀相等不满足 << 语义"
-        );
+        // 与区域 CIDR 完全相同（前缀相等）视为属于区域（`<<=` 语义）
+        assert!(cidr_belongs_to_region("10.0.0.0/8", &region));
+        assert!(cidr_belongs_to_region("2001:db8::/32", &region));
         // 区域外的网段
         assert!(!cidr_belongs_to_region("192.168.1.0/24", &region));
         assert!(!cidr_belongs_to_region("2001:db9::/32", &region));

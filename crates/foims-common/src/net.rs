@@ -60,8 +60,8 @@ pub fn get_cidr_type(cidr: &str) -> Option<&'static str> {
     }
 }
 
-/// 检查子网 CIDR 是否属于父网 CIDR（对齐 PostgreSQL `subnet << supernet`：
-/// 严格包含——子网前缀更长且网络地址落在父网内，相同前缀不构成包含）。
+/// 检查子网 CIDR 是否属于父网 CIDR（对齐 PostgreSQL `subnet <<= supernet`：
+/// 包含或相等——子网前缀不短于父网且网络地址落在父网内，相同前缀视为属于）。
 #[must_use]
 pub fn cidr_contains_subnet(subnet: &str, supernet: &str) -> bool {
     let subnet_net = ipnetwork::IpNetwork::from_str(subnet);
@@ -71,10 +71,10 @@ pub fn cidr_contains_subnet(subnet: &str, supernet: &str) -> bool {
         (Ok(subnet), Ok(supernet)) => {
             match (subnet, supernet) {
                 (ipnetwork::IpNetwork::V4(sub), ipnetwork::IpNetwork::V4(super_net)) => {
-                    sub.prefix() > super_net.prefix() && super_net.contains(sub.network())
+                    sub.prefix() >= super_net.prefix() && super_net.contains(sub.network())
                 }
                 (ipnetwork::IpNetwork::V6(sub), ipnetwork::IpNetwork::V6(super_net)) => {
-                    sub.prefix() > super_net.prefix() && super_net.contains(sub.network())
+                    sub.prefix() >= super_net.prefix() && super_net.contains(sub.network())
                 }
                 _ => false, // IPv4 和 IPv6 不能互相包含
             }
@@ -659,11 +659,13 @@ mod tests {
         assert!(cidr_contains_subnet("192.168.1.0/26", "192.168.1.0/24"));
         assert!(cidr_contains_subnet("10.1.2.0/28", "10.0.0.0/8"));
         assert!(cidr_contains_subnet("2001:db8:1::/48", "2001:db8::/32"));
+        // 与父网完全相等同样视为包含（`<<=` 语义）
+        assert!(cidr_contains_subnet("192.168.1.0/24", "192.168.1.0/24"));
+        assert!(cidr_contains_subnet("2001:db8::/32", "2001:db8::/32"));
     }
 
     #[test]
     fn test_cidr_contains_subnet_invalid() {
-        assert!(!cidr_contains_subnet("192.168.1.0/24", "192.168.1.0/24"));
         assert!(!cidr_contains_subnet("192.168.0.0/16", "192.168.1.0/24"));
         assert!(!cidr_contains_subnet("10.2.0.0/16", "192.168.0.0/16"));
         assert!(!cidr_contains_subnet("10.0.0.0/8", "::/0"));

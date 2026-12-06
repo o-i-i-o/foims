@@ -891,3 +891,7 @@ Webhook 目标配置改为即时落库（y 段，仅前端）：通知页 Webhoo
 v0.114.0
 20261206231025
 SMTP 服务器配置支持多服务器（y 段，前后端混合）：通知页 SMTP 卡片由单服务器表单改为服务器列表（名称/地址/发件人/连接类型/操作），标题行改为「新增服务器」并经 SmtpServerModal 弹窗配置，测试按钮下沉到行内按服务器测试；存储由 smtp 逐项 key-value 改为 smtp.servers JSON 数组（密码 AES-GCM 密文、留空按 id 保留），列表第一台为默认服务器，供密码重置/验证码等系统邮件使用；邮件通知表格在「用户」与「通知语言」之间新增「邮件服务器」列，每个收件人独立选择发信服务器（MailRecipient.smtp_server_id，前端不提供默认占位、保存前必须手动选择），发送时按「服务器+语言」分组，所选服务器被删除时回落默认。新增 GET/PUT /api/system/smtp/config 列表载荷、POST /api/system/smtp/test 改按 server_id；升级脚本 upgrade/1.0/smtp-servers.sql 幂等转换旧配置。验证：cargo fmt、cargo test -p foims-notify（28 项）、workspace clippy --release --all-targets -D warnings、gen-ts-types（TS_RS_LARGE_INT=number）、npm run typecheck/build、biome、oxlint、中英文案各 3212 键对齐、git diff --check 全部通过。版本联动：根 Cargo.toml 0.33.49→0.33.50，foims-notify 0.1.2→0.1.3，foims-auth 0.1.12→0.1.13，frontend 0.2.5→0.2.6。
+
+v0.115.0
+20261206233001
+网络区域与子网归属校验放宽为包含或相等（y 段）：原 `cidr_belongs_to_region` 依赖 `cidr_contains_subnet` 的严格包含语义（对齐 PostgreSQL `<<`，要求子网前缀更长），导致子网 CIDR 不能与所属区域配置的任一 CIDR 完全相同。现将判定改为 `<<=` 语义（子网前缀不短于父网且网络地址落在父网内），区域 CIDR 本身可直接作为子网 CIDR 使用；跨地址族与超网仍被拒绝。同步更新 `cidr_contains_subnet`/`cidr_belongs_to_region` 的文档注释与相关单测（新增 v4/v6 相等用例，移除“前缀相等不满足包含”的旧断言），网段创建/更新、区域 CIDR 收缩复查三条路径共用同一口径。验证：cargo fmt、cargo test -p foims-common -p foims-resource（63 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖。版本联动：根 Cargo.toml 0.33.50→0.33.51，foims-common 0.3.26→0.3.27，foims-resource 0.1.27→0.1.28。
