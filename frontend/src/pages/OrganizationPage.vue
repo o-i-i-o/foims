@@ -19,6 +19,7 @@ import type { DependencyNode } from "../types/api/generated/DependencyNode";
 import { fetchDeleteDependencies } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
 import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
+import PageActions from "../components/PageActions.vue";
 import OrgDetailPanel from "../components/org/OrgDetailPanel.vue";
 import OrgNodeModal from "../components/org/OrgNodeModal.vue";
 import OrgTreeNode from "../components/org/OrgTreeNode.vue";
@@ -269,29 +270,26 @@ function handleOrgSaved() {
 
 <template>
   <section id="organization" class="content-section active" :aria-label="t('nav.organization')">
+    <PageActions>
+      <button type="button" class="btn btn-secondary btn-sm" @click="toggleAll">
+        {{ t(allExpanded ? "organization.collapse_all" : "organization.expand_all") }}
+      </button>
+      <input
+        v-model="searchInput"
+        type="text"
+        class="form-control form-control-sm org-search-input"
+        :placeholder="t('organization.search_placeholder')"
+        :aria-label="t('organization.search_placeholder')"
+      >
+      <button type="button" class="btn btn-secondary btn-sm" @click="templateModalOpen = true">
+        {{ t("org_template.management") }}
+      </button>
+      <button type="button" class="btn btn-primary btn-sm" @click="orgModal.mode = 'add-root'; orgModal.node = null; orgModal.parentId = ''; orgModal.open = true">
+        {{ t("organization.add_node") }}
+      </button>
+    </PageActions>
     <div class="org-page-layout">
       <div class="org-tree-panel">
-        <div class="org-toolbar">
-          <div class="org-actions">
-            <button type="button" class="btn btn-secondary btn-sm" @click="toggleAll">
-              {{ t(allExpanded ? "organization.collapse_all" : "organization.expand_all") }}
-            </button>
-            <input
-              v-model="searchInput"
-              type="text"
-              class="form-control org-search-input"
-              :placeholder="t('organization.search_placeholder')"
-              :aria-label="t('organization.search_placeholder')"
-            >
-            <button type="button" class="btn btn-primary btn-sm" @click="templateModalOpen = true">
-              {{ t("org_template.management") }}
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" @click="orgModal.mode = 'add-root'; orgModal.node = null; orgModal.parentId = ''; orgModal.open = true">
-              {{ t("organization.add_node") }}
-            </button>
-          </div>
-        </div>
-
         <div class="org-tree-container" role="tree" :aria-label="t('nav.organization')">
           <div v-if="treeQuery.isError.value" class="org-empty-state">{{ treeQuery.error.value?.message }}</div>
           <div v-else-if="treeData.length === 0 && !treeQuery.isLoading.value" class="org-empty-state">

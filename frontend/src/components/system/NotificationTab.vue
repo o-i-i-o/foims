@@ -7,7 +7,6 @@
  */
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import NavIcon from "../NavIcon.vue";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   getNotificationRecipients,
@@ -22,6 +21,7 @@ import {
 import { listUsersForPicker } from "../../api/users";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
+import SystemSectionCard from "./SystemSectionCard.vue";
 import WebhookTargetModal from "./WebhookTargetModal.vue";
 import type { WebhookTargetDraft, WebhookTargetFormResult } from "./WebhookTargetModal.vue";
 import type { UpdateSmtpConfigRequest } from "../../types/api/generated/UpdateSmtpConfigRequest";
@@ -397,20 +397,17 @@ async function saveRecipients(): Promise<void> {
   <div class="tab-content" :class="{ active: props.active }">
     <div class="system-config-section">
       <!-- SMTP 服务器设置 -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="mail" /></span>
-          <span>{{ t("smtp.server_settings") }}</span>
-        </div>
-        <div v-if="!readonly" class="card-header-actions">
-          <button type="button" class="btn btn-secondary" :disabled="testingSmtp" @click="testSmtpConnection">
-            {{ t("smtp.test_connection") }}
-          </button>
-          <button type="button" class="btn btn-primary" :disabled="savingSmtp" @click="saveSmtpConfig">
-            {{ t("common.save") }}
-          </button>
-        </div>
-      </header>
+      <SystemSectionCard icon="mail" :title="t('smtp.server_settings')">
+        <template #actions>
+          <div v-if="!readonly" class="card-header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="testingSmtp" @click="testSmtpConnection">
+              {{ t("smtp.test_connection") }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="savingSmtp" @click="saveSmtpConfig">
+              {{ t("common.save") }}
+            </button>
+          </div>
+        </template>
       <div class="form-row">
         <div class="form-group">
           <label for="smtp-host">{{ t("smtp.host") }}</label>
@@ -448,17 +445,16 @@ async function saveRecipients(): Promise<void> {
           </select>
         </div>
       </div>
+      </SystemSectionCard>
 
       <!-- 邮件通知（每收件人独立订阅通知类型） -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="bell" /></span>
-          <span>{{ t("notification.settings") }}</span>
-        </div>
-        <button v-if="!readonly" type="button" class="btn btn-primary" :disabled="savingRecipients" @click="saveRecipients">
-          {{ t("common.save") }}
-        </button>
-      </header>
+      <SystemSectionCard icon="bell" :title="t('notification.settings')">
+        <template #actions>
+          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRecipients" @click="saveRecipients">
+            {{ t("common.save") }}
+          </button>
+        </template>
+      <div class="table-container recipients-table-container">
       <table class="recipients-table">
         <thead>
           <tr>
@@ -470,8 +466,8 @@ async function saveRecipients(): Promise<void> {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="notifyUsers.length === 0">
-            <td colspan="5">{{ t("common.no_data") }}</td>
+          <tr v-if="notifyUsers.length === 0" class="empty-row">
+            <td colspan="5" class="text-center">{{ t("common.no_data") }}</td>
           </tr>
           <tr v-for="user in notifyUsers" v-else :key="user.id">
             <td>
@@ -491,52 +487,58 @@ async function saveRecipients(): Promise<void> {
               </select>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).ip_change"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_ip_change')}`"
-                @change="setScope(user.id, 'ip_change', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).ip_change"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_ip_change')}`"
+                  @change="setScope(user.id, 'ip_change', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).agent_alert"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_agent_alert')}`"
-                @change="setScope(user.id, 'agent_alert', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).agent_alert"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_agent_alert')}`"
+                  @change="setScope(user.id, 'agent_alert', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
             <td>
-              <input
-                type="checkbox"
-                :checked="scopeOf(user.id).snmp_event"
-                :disabled="readonly"
-                :aria-label="`${user.username} ${t('notification.type_snmp_event')}`"
-                @change="setScope(user.id, 'snmp_event', ($event.target as HTMLInputElement).checked)"
-              >
+              <label class="form-switch">
+                <input
+                  type="checkbox"
+                  :checked="scopeOf(user.id).snmp_event"
+                  :disabled="readonly"
+                  :aria-label="`${user.username} ${t('notification.type_snmp_event')}`"
+                  @change="setScope(user.id, 'snmp_event', ($event.target as HTMLInputElement).checked)"
+                >
+              </label>
             </td>
           </tr>
         </tbody>
       </table>
+      </div>
       <div class="form-hint">{{ t("notification.recipients_hint") }}</div>
+      </SystemSectionCard>
 
       <!-- Webhook 通知设置（多目标：表格仅展示，新增/编辑走弹窗） -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="link" /></span>
-          <span>{{ t("webhook.settings") }}</span>
-        </div>
-        <div v-if="!readonly" class="card-header-actions">
-          <button type="button" class="btn btn-secondary" @click="openAddTarget">
-            {{ t("webhook.add_target") }}
-          </button>
-          <button type="button" class="btn btn-primary" :disabled="savingWebhook" @click="saveWebhookConfig">
-            {{ t("common.save") }}
-          </button>
-        </div>
-      </header>
+      <SystemSectionCard icon="link" :title="t('webhook.settings')">
+        <template #actions>
+          <div v-if="!readonly" class="card-header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" @click="openAddTarget">
+              {{ t("webhook.add_target") }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="savingWebhook" @click="saveWebhookConfig">
+              {{ t("common.save") }}
+            </button>
+          </div>
+        </template>
+      <div class="table-container webhook-table-container">
       <table class="data-table webhook-table">
         <thead>
           <tr>
@@ -548,8 +550,8 @@ async function saveRecipients(): Promise<void> {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="webhookTargets.length === 0">
-            <td colspan="5">{{ t("webhook.empty") }}</td>
+          <tr v-if="webhookTargets.length === 0" class="empty-row">
+            <td colspan="5" class="text-center">{{ t("webhook.empty") }}</td>
           </tr>
           <tr v-for="(target, index) in webhookTargets" v-else :key="target.id">
             <td>
@@ -594,6 +596,8 @@ async function saveRecipients(): Promise<void> {
           </tr>
         </tbody>
       </table>
+      </div>
+      </SystemSectionCard>
     </div>
 
     <!-- Webhook 目标新增/编辑弹窗（确认仅写回草稿，统一落库由"保存"承担） -->

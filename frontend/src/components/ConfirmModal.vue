@@ -31,6 +31,7 @@ useFocusTrap(dialogRef);
 </script>
 
 <template>
+  <Teleport to="body">
   <div class="modal-overlay" @click.self="emit('cancel')">
     <div ref="dialogRef" class="modal-dialog" role="dialog" aria-modal="true" :aria-label="title || t('common.confirm')">
       <header class="modal-header">
@@ -50,6 +51,7 @@ useFocusTrap(dialogRef);
       </footer>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>

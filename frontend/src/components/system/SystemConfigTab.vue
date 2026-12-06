@@ -7,7 +7,6 @@
  */
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import NavIcon from "../NavIcon.vue";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   getLdapConfig,
@@ -23,6 +22,7 @@ import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import CertificateCard from "./CertificateCard.vue";
 import ServicesCard from "./ServicesCard.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
 import type { UpdateLdapConfigRequest } from "../../types/api/generated/UpdateLdapConfigRequest";
 import type { UpdateSsoConfigRequest } from "../../types/api/generated/UpdateSsoConfigRequest";
 
@@ -278,15 +278,12 @@ async function testSsoConnection(): Promise<void> {
   <div class="tab-content" :class="{ active: props.active }">
     <div class="system-config-section">
       <!-- 会话设置 -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="lock" /></span>
-          <span>{{ t("config.session_settings") }}</span>
-        </div>
-        <button v-if="!readonly" type="button" class="btn btn-primary" :disabled="savingConfig" @click="saveSystemConfig">
-          {{ t("common.save") }}
-        </button>
-      </header>
+      <SystemSectionCard icon="lock" :title="t('config.session_settings')">
+        <template #actions>
+          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingConfig" @click="saveSystemConfig">
+            {{ t("common.save") }}
+          </button>
+        </template>
       <div class="form-row">
         <div class="form-group">
           <label for="page-timeout">{{ t("config.page_timeout") }}</label>
@@ -296,30 +293,28 @@ async function testSsoConnection(): Promise<void> {
           <label for="public-url">{{ t("config.public_url") }}</label>
           <input id="public-url" v-model="publicUrl" type="url" placeholder="https://example.com" :aria-label="t('config.public_url')">
         </div>
-      </div>
+        </div>
+      </SystemSectionCard>
 
       <ServicesCard :active="props.active" />
       <CertificateCard :active="props.active" />
 
       <!-- LDAP 配置 -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="users" /></span>
-          <span>{{ t("ldap.title") }}</span>
-        </div>
-        <div v-if="!readonly" class="config-switch">
-          <label for="ldap-enabled">
-            <input id="ldap-enabled" v-model="ldapEnabled" type="checkbox" :aria-label="t('ldap.enabled')">
-            <span>{{ t("ldap.enabled") }}</span>
-          </label>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="testingLdap" @click="testLdapConnection">
-            {{ t("ldap.test_connection") }}
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="savingLdap" @click="saveLdapConfig">
-            {{ t("common.save") }}
-          </button>
-        </div>
-      </header>
+      <SystemSectionCard icon="users" :title="t('ldap.title')">
+        <template #actions>
+          <div v-if="!readonly" class="card-header-actions">
+            <label class="form-switch" for="ldap-enabled">
+              <span>{{ t("ldap.enabled") }}</span>
+              <input id="ldap-enabled" v-model="ldapEnabled" type="checkbox" :aria-label="t('ldap.enabled')">
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="testingLdap" @click="testLdapConnection">
+              {{ t("ldap.test_connection") }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="savingLdap" @click="saveLdapConfig">
+              {{ t("common.save") }}
+            </button>
+          </div>
+        </template>
       <div class="form-row">
         <div class="form-group">
           <label for="ldap-url">{{ t("ldap.server_url") }}</label>
@@ -356,26 +351,24 @@ async function testSsoConnection(): Promise<void> {
           </select>
         </div>
       </div>
+      </SystemSectionCard>
 
       <!-- SSO（OIDC）配置 -->
-      <header class="config-card-header">
-        <div class="config-card-title">
-          <span class="icon"><NavIcon name="unlock" /></span>
-          <span>{{ t("sso.title") }}</span>
-        </div>
-        <div v-if="!readonly" class="config-switch">
-          <label for="sso-enabled">
-            <input id="sso-enabled" v-model="ssoEnabled" type="checkbox" :aria-label="t('sso.enabled')">
-            <span>{{ t("sso.enabled") }}</span>
-          </label>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="testingSso" @click="testSsoConnection">
-            {{ t("sso.test_connection") }}
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="savingSso" @click="saveSsoConfig">
-            {{ t("common.save") }}
-          </button>
-        </div>
-      </header>
+      <SystemSectionCard icon="unlock" :title="t('sso.title')">
+        <template #actions>
+          <div v-if="!readonly" class="card-header-actions">
+            <label class="form-switch" for="sso-enabled">
+              <span>{{ t("sso.enabled") }}</span>
+              <input id="sso-enabled" v-model="ssoEnabled" type="checkbox" :aria-label="t('sso.enabled')">
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="testingSso" @click="testSsoConnection">
+              {{ t("sso.test_connection") }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="savingSso" @click="saveSsoConfig">
+              {{ t("common.save") }}
+            </button>
+          </div>
+        </template>
       <div class="form-row">
         <div class="form-group">
           <label for="sso-issuer-url">{{ t("sso.issuer_url") }}</label>
@@ -408,6 +401,7 @@ async function testSsoConnection(): Promise<void> {
           </select>
         </div>
       </div>
+      </SystemSectionCard>
     </div>
   </div>
 </template>

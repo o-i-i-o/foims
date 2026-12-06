@@ -19,7 +19,8 @@ import {
 } from "../utils/formatter";
 import { showToast } from "../composables/useToast";
 import { onThSortKeydown, sortAria, usePagedList } from "../composables/usePagedList";
-import { useSubTabs, type SubTabMeta } from "../composables/useSubTabs";
+import { useSubTabs } from "../composables/useSubTabs";
+import { LOG_TABS } from "../config/subNavigation";
 import { useLiveLogs } from "../composables/useLiveLogs";
 import { queryKeys } from "../utils/queryKeys";
 import type { LoginLog } from "../types/api/generated/LoginLog";
@@ -29,21 +30,15 @@ import ConfirmModal from "../components/ConfirmModal.vue";
 import LogDetailsModal from "../components/LogDetailsModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
+import PageActions from "../components/PageActions.vue";
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
-// 页签元数据：id 为深链/记忆键，titleKey 为标题 i18n 键
-const TABS = [
-  { id: "operation", titleKey: "logs.operation_logs" },
-  { id: "login", titleKey: "logs.login_logs" },
-  { id: "runtime", titleKey: "logs.runtime_logs" },
-  { id: "notifications", titleKey: "logs.notifications" }
-] as const satisfies readonly [SubTabMeta, ...SubTabMeta[]];
-
-const { activeTab, switchTab } = useSubTabs({
+const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_logs",
-  tabs: TABS
+  sectionName: "logs",
+  tabs: LOG_TABS
 });
 
 const OPERATION_PAGE_SIZE = 50;
@@ -146,24 +141,6 @@ function levelKeyOf(line: ParsedLogLine): LiveLevelKey | null {
 const levelFilter = ref<"all" | LiveLevelKey>("all");
 const liveFilter = ref("");
 
-// 各级行数（级别筛选 chips 计数），all 为总行数
-const levelCounts = computed<Record<"all" | LiveLevelKey, number>>(() => {
-  const counts: Record<"all" | LiveLevelKey, number> = {
-    all: parsedLogs.value.length,
-    error: 0,
-    warn: 0,
-    info: 0,
-    debug: 0
-  };
-  for (const line of parsedLogs.value) {
-    const key = levelKeyOf(line);
-    if (key) {
-      counts[key] += 1;
-    }
-  }
-  return counts;
-});
-
 // 显示行 = 级别筛选 + 关键字子串过滤（大小写不敏感，作用于原文）
 const visibleLogs = computed(() => {
   const keyword = liveFilter.value.trim().toLowerCase();
@@ -175,11 +152,6 @@ const visibleLogs = computed(() => {
     return !keyword || line.raw.toLowerCase().includes(keyword);
   });
 });
-
-// 再次点击已选级别回到「全部」
-function toggleLevelFilter(key: LiveLevelKey): void {
-  levelFilter.value = levelFilter.value === key ? "all" : key;
-}
 
 // 跟随滚动：仅在用户本就停在底部时跟随新日志下滚，上翻查看历史不抢滚动条
 const livePane = ref<HTMLElement | null>(null);
@@ -261,34 +233,40 @@ const detailsLog = ref<OperationLog | null>(null);
 
 <template>
   <section id="logs" class="content-section active" :class="{ 'runtime-fill': activeTab === 'runtime' }" :aria-label="t('nav.logs')">
-    <div class="tabs" role="tablist">
-      <button
-        v-for="tab in TABS"
-        :key="tab.id"
-        type="button"
-        class="tab-btn"
-        :class="{ active: activeTab === tab.id }"
-        role="tab"
-        :aria-selected="activeTab === tab.id"
-        :aria-controls="`${tab.id}-tab`"
-        :data-tab="tab.id"
-        @click="switchTab(tab.id)"
+    <PageActions>
+      <input
+        v-if="activeTab === 'operation'"
+        v-model="searchInput"
+        type="text"
+        class="form-control form-control-sm page-search-input"
+        :placeholder="t('logs.search_placeholder')"
+        :aria-label="t('logs.search_placeholder')"
       >
-        {{ t(tab.titleKey) }}
-      </button>
-    </div>
-
-    <div id="operation-tab" v-show="activeTab === 'operation'" class="tab-content" :class="{ active: activeTab === 'operation' }" role="tabpanel">
-      <!-- 筛选工具栏：全局关键字搜索（服务端过滤，防抖 500ms），与全站工具栏筛选范式统一 -->
-      <div class="toolbar">
+      <template v-if="activeTab === 'runtime'">
+        <span class="live-status" :class="{ connected: liveConnected, connecting: liveConnecting }">
+          <span class="live-dot" aria-hidden="true"></span>
+          {{ liveConnected ? t("logs.live_connected") : liveConnecting ? t("logs.live_connecting") : t("logs.live_disconnected") }}
+        </span>
+        <span v-if="livePaused" class="live-paused-hint">{{ t("logs.live_paused_hint") }}</span>
         <input
-          v-model="searchInput"
+          v-model="liveFilter"
           type="text"
-          class="form-control form-control-sm w-auto"
-          :placeholder="t('logs.search_placeholder')"
-          :aria-label="t('logs.search_placeholder')"
+          class="form-control form-control-sm live-filter-input"
+          :placeholder="t('logs.live_filter_placeholder')"
+          :aria-label="t('logs.live_filter_placeholder')"
         >
-      </div>
+        <button type="button" class="btn btn-secondary btn-sm" @click="livePaused = !livePaused">
+          {{ livePaused ? t("logs.live_resume") : t("logs.live_pause") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" @click="clearLiveLogs">
+          {{ t("logs.live_clear") }}
+        </button>
+      </template>
+      <button v-if="activeTab === 'notifications'" type="button" class="btn btn-secondary btn-sm" @click="showMarkAllConfirm = true">
+        {{ t("notifications.mark_all_read") }}
+      </button>
+    </PageActions>
+    <div id="operation-tab" v-show="activeTab === 'operation'" class="tab-content" :class="{ active: activeTab === 'operation' }" role="tabpanel">
       <div class="table-container">
         <table id="operation-logs-table" class="data-table" :aria-label="t('logs.operation_logs')">
           <thead>
@@ -447,54 +425,6 @@ const detailsLog = ref<OperationLog | null>(null);
     </div>
 
     <div id="runtime-tab" v-show="activeTab === 'runtime'" class="tab-content" :class="{ active: activeTab === 'runtime' }" role="tabpanel">
-      <div class="live-toolbar">
-        <span class="live-status" :class="{ connected: liveConnected, connecting: liveConnecting }">
-          <span class="live-dot" aria-hidden="true"></span>
-          {{ liveConnected ? t("logs.live_connected") : liveConnecting ? t("logs.live_connecting") : t("logs.live_disconnected") }}
-        </span>
-        <span v-if="livePaused" class="live-paused-hint">{{ t("logs.live_paused_hint") }}</span>
-        <div class="live-levels" role="group" :aria-label="t('logs.live_levels')">
-          <button
-            type="button"
-            class="live-chip"
-            :class="{ active: levelFilter === 'all' }"
-            :aria-pressed="levelFilter === 'all'"
-            @click="levelFilter = 'all'"
-          >
-            {{ t("logs.live_level_all") }}
-            <span class="chip-count">{{ levelCounts.all }}</span>
-          </button>
-          <button
-            v-for="level in LIVE_LEVELS"
-            :key="level.key"
-            type="button"
-            class="live-chip"
-            :class="{ active: levelFilter === level.key }"
-            :title="t(level.titleKey)"
-            :aria-pressed="levelFilter === level.key"
-            @click="toggleLevelFilter(level.key)"
-          >
-            <span class="chip-dot" :class="`chip-dot-${level.key}`" aria-hidden="true"></span>
-            {{ level.label }}
-            <span class="chip-count">{{ levelCounts[level.key] }}</span>
-          </button>
-        </div>
-        <div class="live-actions">
-          <input
-            v-model="liveFilter"
-            type="text"
-            class="form-control form-control-sm live-filter-input"
-            :placeholder="t('logs.live_filter_placeholder')"
-            :aria-label="t('logs.live_filter_placeholder')"
-          >
-          <button type="button" class="btn btn-secondary btn-sm" @click="livePaused = !livePaused">
-            {{ livePaused ? t("logs.live_resume") : t("logs.live_pause") }}
-          </button>
-          <button type="button" class="btn btn-secondary btn-sm" @click="clearLiveLogs">
-            {{ t("logs.live_clear") }}
-          </button>
-        </div>
-      </div>
       <div class="live-wrap">
         <div ref="livePane" class="table-container live-scroll" @scroll="onLiveScroll">
           <!-- 有日志：表格渲染；空态（无日志或筛选无结果）：居中占位卡片替代拉伸空行
@@ -504,7 +434,15 @@ const detailsLog = ref<OperationLog | null>(null);
               <tr>
                 <th class="index-column">{{ t("common.index") }}</th>
                 <th class="col-center">{{ t("logs.live_col_time") }}</th>
-                <th class="col-center">{{ t("logs.live_col_level") }}</th>
+                <th class="col-center">
+                  <span class="th-filter-label">
+                    {{ t("logs.live_col_level") }}
+                    <select v-model="levelFilter" class="th-filter-select" :aria-label="t('logs.live_col_level')">
+                      <option value="all">{{ t("logs.live_level_all") }}</option>
+                      <option v-for="level in LIVE_LEVELS" :key="level.key" :value="level.key">{{ level.label }}</option>
+                    </select>
+                  </span>
+                </th>
                 <th>{{ t("logs.live_col_target") }}</th>
                 <th>{{ t("logs.live_col_message") }}</th>
               </tr>
@@ -559,13 +497,7 @@ const detailsLog = ref<OperationLog | null>(null);
               >
                 {{ t("notifications.status") }}
               </th>
-              <th class="col-center">
-                <div class="notifications-toolbar">
-                  <button type="button" class="btn btn-secondary btn-sm" @click="showMarkAllConfirm = true">
-                    {{ t("notifications.mark_all_read") }}
-                  </button>
-                </div>
-              </th>
+              <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -649,14 +581,30 @@ const detailsLog = ref<OperationLog | null>(null);
   flex-wrap: wrap;
 }
 
-/* 运行日志：工具栏（状态/级别筛选/过滤/操作）+ 与其他页签同款
-   data-table 表格滚动窗（结构化行渲染，级别列彩色文字） */
-.live-toolbar {
-  display: flex;
+/* 操作日志搜索框位于页头右侧 */
+.page-search-input {
+  width: 220px;
+}
+
+/* 运行日志：级别筛选收进表头级别单元格，状态与操作已上移至页头 */
+.th-filter-label {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.th-filter-select {
+  width: auto;
+  max-width: 88px;
+  padding: 2px 4px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  background: var(--control-bg);
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
 }
 
 .live-status {
@@ -708,97 +656,18 @@ const detailsLog = ref<OperationLog | null>(null);
   color: var(--color-warning-text);
 }
 
-.live-levels {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.live-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
-  border: 1px solid var(--control-border);
-  border-radius: 999px;
-  background: var(--control-bg);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-xs);
-  font-family: var(--font-mono);
-  cursor: pointer;
-  transition: var(--transition-fast);
-}
-
-.live-chip:hover {
-  border-color: var(--control-border-hover);
-  background: var(--color-bg-hover);
-}
-
-.live-chip.active {
-  border-color: var(--color-primary);
-  background: var(--color-primary-light);
-  color: var(--color-primary-hover);
-  font-weight: 600;
-}
-
-.chip-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-.chip-dot-error {
-  background: var(--color-danger);
-}
-
-.chip-dot-warn {
-  background: var(--color-warning);
-}
-
-.chip-dot-info {
-  background: var(--color-success);
-}
-
-.chip-dot-debug {
-  background: var(--color-text-muted);
-}
-
-.chip-count {
-  font-size: 10px;
-  color: var(--color-text-muted);
-}
-
-.live-chip.active .chip-count {
-  color: var(--color-primary-hover);
-}
-
-.live-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
 .live-filter-input {
   width: 160px;
+  max-width: 160px;
 }
 
-/* 运行日志页签激活：区块锁定一屏高并自带弹性列布局（与可视化页同一套路，
-   不依赖 main-content.css 的 :has 分页规则；其他页签仍保持整页滚动），
-   标签栏与工具栏占固定高度，日志窗格吃满剩余空间，
-   滚动只发生在窗格内部而不是整页。
-   高度扣 16px：body 仍带 UA 默认 8px 外边距（reset 未清除，兼作全站四周留白），
-   100dvh 整块会连同 body 下边距一起被顶出视口，出现页面级滚动条并裁掉侧栏底部 */
+/* 运行日志在共享 page-scroll 内占满页头以下的剩余高度；
+   级别筛选条固定，日志窗格独立滚动，其他页签仍随页面滚动。 */
 #logs.runtime-fill {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 16px);
-  height: calc(100dvh - 16px);
-  min-height: 0;
-}
-
-#logs.runtime-fill > .tabs {
-  flex-shrink: 0;
+  height: calc(100dvh - 168px);
+  min-height: 360px;
 }
 
 #runtime-tab.tab-content.active {
@@ -806,10 +675,6 @@ const detailsLog = ref<OperationLog | null>(null);
   flex-direction: column;
   flex: 1;
   min-height: 0;
-}
-
-#runtime-tab.tab-content.active > .live-toolbar {
-  flex-shrink: 0;
 }
 
 .live-wrap {
@@ -894,9 +759,9 @@ const detailsLog = ref<OperationLog | null>(null);
   align-items: center;
   justify-content: center;
   gap: 4px;
-  background: var(--color-bg-white);
+  background: var(--glass-table);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
   color: var(--color-text-muted);
   font-style: italic;
   text-align: center;
@@ -920,7 +785,7 @@ const detailsLog = ref<OperationLog | null>(null);
   padding: 6px 14px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
-  background: var(--color-bg-white);
+  background: var(--glass-surface-strong);
   color: var(--color-text);
   font-size: var(--font-size-xs);
   cursor: pointer;

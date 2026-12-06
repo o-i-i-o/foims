@@ -2,28 +2,128 @@
   /* 系统管理分区页样式（配置分组/数据管理 +
    通知矩阵/收件人清单/日志统计类） */
 
+  .system-page,
+  .tab-content {
+    min-width: 0;
+  }
+
   .system-config-section {
-    margin: 0 auto;
+    display: grid;
+    gap: var(--space-lg);
+    min-width: 0;
+  }
+
+  /* 用户/定时任务为单卡列表，与配置页保持相同的卡片节奏 */
+  .system-list-tab.active {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-md);
+  }
+
+  /* 分页紧贴列表卡片，避免空表时被 auto 外边距推到视口底部 */
+  .system-list-tab > .pagination-container {
+    margin-top: 0;
+  }
+
+  /* ==================== 系统信息概览 ==================== */
+
+  .system-info-tab.active {
+    display: grid;
+    gap: var(--space-md);
+  }
+
+  .info-panel {
+    min-width: 0;
     padding: var(--space-lg);
-    background: var(--color-bg-white);
-    border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-md);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-container);
+    background: var(--glass-card);
+    box-shadow: var(--glass-highlight);
+    backdrop-filter: var(--glass-blur-small);
+    -webkit-backdrop-filter: var(--glass-blur-small);
+  }
+
+  .system-info-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-md);
+  }
+
+  .info-panel > .config-card-header:first-child {
+    padding-bottom: var(--space-md);
+  }
+
+  .info-panel-hint {
+    margin: 0;
+    color: var(--color-text-muted);
+    font-size: var(--font-size-xs);
+  }
+
+  .info-detail-list {
+    margin: 0;
+  }
+
+  .info-detail-list > div {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: var(--space-md);
+    padding: var(--space-sm) 0;
+    border-bottom: 1px solid var(--color-border);
+    font-size: var(--font-size-sm);
+  }
+
+  .info-detail-list > div:last-child {
+    border-bottom: 0;
+  }
+
+  .info-detail-list dt {
+    color: var(--color-text-muted);
+  }
+
+  .info-detail-list dd {
+    min-width: 0;
+    margin: 0;
+    color: var(--color-text);
+    overflow-wrap: anywhere;
+  }
+
+  .info-error-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-md);
+    padding: var(--space-sm) var(--space-md);
+    border: 1px solid var(--color-danger-border);
+    border-radius: var(--radius-md);
+    background: var(--color-danger-bg);
+    color: var(--color-danger-text);
+    font-size: var(--font-size-sm);
+  }
+
+  .config-card {
+    min-width: 0;
+    padding: var(--space-lg);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-container);
+    background: var(--glass-card);
+    box-shadow: var(--glass-highlight);
+    backdrop-filter: var(--glass-blur-small);
+    -webkit-backdrop-filter: var(--glass-blur-small);
   }
 
   .config-card-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    padding-bottom: var(--space-sm);
-    border-bottom: 1px solid var(--color-border-light);
-  }
-
-  /* 组间距由分组头部上边距承担；各页签首个头部为面板首子节点，不加边距 */
-  .config-card-header:not(:first-child) {
-    margin-top: var(--space-lg);
+    gap: var(--space-sm);
+    padding-bottom: var(--space-md);
+    border-bottom: 1px solid var(--color-border);
   }
 
   .config-card-title {
+    min-width: 0;
+    overflow-wrap: anywhere;
     font-size: 0.95rem;
     font-weight: 600;
     color: var(--color-text);
@@ -38,9 +138,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--color-primary-light);
+    background: var(--color-primary-element-light);
     border-radius: 50%;
-    color: var(--color-primary);
+    color: var(--color-primary-element-light-text);
   }
 
   .config-card-title .icon svg {
@@ -50,33 +150,28 @@
 
   /* ==================== 统一分组卡片（SystemSectionCard） ==================== */
 
-  /* 卡片为真实根节点（section.config-card），自持组间距：
-   相邻卡片一个组距，替代旧"模板片段 + 兄弟头部上边距"的上下文耦合 */
-  .config-card + .config-card {
-    margin-top: var(--space-lg);
+  /* 卡片为真实根节点，父容器以 grid gap 统一控制组间距，避免外边距叠加 */
+  .config-card-body {
+    display: grid;
+    gap: var(--space-md);
+    min-width: 0;
+    margin-top: var(--space-md);
   }
 
-  .config-card-body {
-    margin-top: var(--space-sm);
+  .config-card-body > * {
     min-width: 0;
   }
 
-  /* 卡片内字段行与面板直落行同阶梯（forms.css 4 列阶梯仅覆盖面板直子行，
-   卡片内行需在此补齐同款断点回落） */
+  .config-card-body > .form-row,
+  .config-card-body > .section-title-row,
+  .config-card-body > .form-hint {
+    margin: 0;
+  }
+
+  /* 卡片内字段行统一两栏（与日志管理卡片一致；会话设置的
+   页超时/公共 URL 也由此并排对齐） */
   .system-config-section .config-card .form-row {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  @media (width <= 992px) {
-    .system-config-section .config-card .form-row {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (width <= 768px) {
-    .system-config-section .config-card .form-row {
-      grid-template-columns: 1fr;
-    }
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   /* ==================== 二级分组标题行（section-title-row） ==================== */
@@ -91,7 +186,7 @@
     gap: var(--space-sm);
     margin-bottom: var(--space-md);
     padding-bottom: var(--space-xs);
-    border-bottom: 1px solid var(--color-border-light);
+    border-bottom: 1px solid var(--color-border);
   }
 
   .system-config-section .section-title-row > h3 {
@@ -103,7 +198,7 @@
 
   /* 非首个二级分组与上一组内容之间补一个组内间距（与相邻块外边距折叠不叠加） */
   .config-card-body > .section-title-row:not(:first-child) {
-    margin-top: var(--space-md);
+    margin-top: var(--space-xs);
   }
 
   /* 导出模块下拉在标题行动作位：自适应宽并给可读下限 */
@@ -115,9 +210,10 @@
   /* 字段值 + 动作行：只读字段撑满、动作按钮右置（注册令牌行） */
   .field-action-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-sm);
-    margin-bottom: var(--space-sm);
+    margin-bottom: 0;
   }
 
   .field-action-row > .config-field {
@@ -223,6 +319,7 @@
   .system-config-section .form-group.form-group-block > .group-label {
     width: 100%;
     min-width: 0;
+    margin-right: 0;
     text-align: left;
     padding-top: 0;
     color: var(--color-text-secondary);
@@ -248,12 +345,10 @@
   /* 卡片头部操作按钮组（证书/SMTP 等卡片头部通用） */
   .card-header-actions {
     display: flex;
+    max-width: 100%;
+    min-width: 0;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .cert-section {
-    margin-top: 16px;
   }
 
   .cert-section-title {
@@ -264,7 +359,8 @@
   }
 
   .cert-table-container {
-    overflow: auto;
+    min-width: 0;
+    overflow-x: auto;
   }
 
   .cert-days-warning {
@@ -361,15 +457,6 @@
     color: var(--color-text-secondary);
   }
 
-  /* ==================== 商业许可卡片 ==================== */
-
-  /* 注册/购买占位按钮组 */
-  .license-actions {
-    display: flex;
-    gap: var(--space-sm);
-    margin-top: var(--space-md);
-  }
-
   /* ==================== 关于卡片：开源组件清单模态框 ==================== */
 
   /* 关于卡片内的"开源组件"入口：原 <a> 模拟链接已按钮化，
@@ -379,7 +466,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    margin-top: var(--space-sm);
+    margin-top: 0;
     padding: 0;
     background: none;
     border: none;
@@ -455,22 +542,55 @@
     text-decoration: underline;
   }
 
-  /* 认证配置卡片头部的启用开关（LDAP / SSO） */
-  .config-switch {
-    display: flex;
+  /* 滑块开关：系统配置中的布尔项统一使用（复选开关） */
+  .form-switch {
+    display: inline-flex;
     align-items: center;
-    gap: var(--space-xs);
-    font-size: 0.85rem;
+    gap: 10px;
     color: var(--color-text-secondary);
+    font-size: 0.9rem;
     cursor: pointer;
-    white-space: nowrap;
+    user-select: none;
   }
 
-  .config-switch input[type="checkbox"] {
+  .form-switch input[type="checkbox"] {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    flex: 0 0 40px;
+    margin: 0;
+    border-radius: 999px;
+    background: var(--control-border);
+    appearance: none;
+    -webkit-appearance: none;
+    cursor: pointer;
+    transition: background-color var(--transition-fast);
+  }
+
+  .form-switch input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
     width: 16px;
     height: 16px;
-    accent-color: var(--color-primary);
-    cursor: pointer;
+    border-radius: 50%;
+    background: var(--color-bg-white);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 25%);
+    transition: transform var(--transition-fast);
+  }
+
+  .form-switch input[type="checkbox"]:checked {
+    background: var(--color-primary);
+  }
+
+  .form-switch input[type="checkbox"]:checked::after {
+    transform: translateX(18px);
+  }
+
+  .form-switch input[type="checkbox"]:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   /* ==================== 定时任务 Cron 五字段输入 ==================== */
@@ -480,11 +600,13 @@
     display: inline-block;
     margin-left: 0.5rem;
     padding: 0.125rem 0.5rem;
-    border-radius: 10px;
-    font-size: 0.7rem;
+    border: 1px solid var(--color-info-border);
+    border-radius: 999px;
     background: var(--color-info-bg);
     color: var(--color-info-text);
-    border: 1px solid var(--color-info-border);
+    font-size: 0.7rem;
+    font-weight: 600;
+    white-space: nowrap;
   }
 
   /* 标准 Linux cron 五段（分 时 日 月 星期）：横排等分输入框，下挂字段名。
@@ -543,11 +665,22 @@
   }
 
   .cron-preview-hint code {
-    font-family: var(--font-mono);
-    color: var(--color-text-light);
-    background-color: var(--control-bg-muted);
     padding: 1px 6px;
+    border: 1px solid var(--glass-border);
     border-radius: var(--radius-sm);
+    background-color: var(--glass-control);
+    color: var(--color-text);
+    font-family: var(--font-mono);
+  }
+
+  .data-table code {
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    background: var(--glass-control);
+    color: var(--color-text);
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    overflow-wrap: anywhere;
   }
 
   /* ==================== 导入导出 / 数据管理 ==================== */
@@ -575,27 +708,34 @@
   }
 
   .import-result-item {
-    padding: var(--space-sm) var(--space-md);
     margin-bottom: var(--space-xs);
-    border-radius: var(--radius-sm);
-    background: var(--color-bg);
+    padding: var(--space-sm) var(--space-md);
+    border: 1px solid var(--glass-border);
     border-left: 3px solid var(--color-primary);
+    border-radius: var(--radius-sm);
+    background: var(--glass-surface-soft);
+    color: var(--color-text);
     font-size: 0.9rem;
     line-height: 1.5;
-  }
-
-  .import-result-item:nth-child(odd) {
-    background: var(--color-bg-white);
   }
 
   /* ==================== 通知设置 ==================== */
 
   /* Webhook 弹窗/卡片：字段说明文字与空列表提示 */
-  #system .form-hint {
-    font-size: 0.8rem;
+  .system-page .form-hint,
+  .modal .form-hint {
+    flex-basis: 100%;
+    min-width: 0;
+    margin: 0;
     color: var(--color-text-secondary);
-    margin-top: 0.25rem;
+    font-size: 0.8rem;
     line-height: 1.4;
+  }
+
+  /* 标题行内的状态提示与标题同行：取消 form-hint 的整行占位 */
+  .system-page .section-title-row > .form-hint {
+    flex-basis: auto;
+    margin: 0;
   }
 
   /* Webhook 目标表：五列（名称/渠道/语言/接收内容/操作），自动布局按内容
@@ -611,11 +751,19 @@
   /* 操作列按钮横排不换行 */
   .webhook-actions-cell {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
     gap: 6px;
     white-space: nowrap;
   }
 
-  /* 接收内容 checkbox 组（Webhook 目标弹窗内订阅范围） */
+  .webhook-target-name,
+  .webhook-scope-text {
+    color: var(--color-text);
+    overflow-wrap: anywhere;
+  }
+
+  /* 接收内容开关组（Webhook 目标弹窗内订阅范围） */
   .webhook-scope {
     display: flex;
     flex-wrap: wrap;
@@ -633,35 +781,43 @@
     white-space: nowrap;
   }
 
-  .webhook-scope-item input[type="checkbox"] {
-    width: 16px;
-    height: 16px;
-  }
-
-  /* 邮件收件人订阅表：每收件人独立勾选接收的通知类型 */
+  /* 邮件收件人订阅表：每收件人独立开关接收的通知类型 */
   .recipients-table {
     width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 1rem;
+    min-width: 640px;
+    border-collapse: separate;
+    border-spacing: 0;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-table);
   }
 
   .recipients-table th,
   .recipients-table td {
     padding: 0.6rem 0.75rem;
-    border-bottom: 1px solid var(--color-border-light);
+    border-bottom: 1px solid var(--color-border);
+    color: var(--color-text);
     text-align: left;
   }
 
   .recipients-table th {
-    font-size: 0.85rem;
-    font-weight: 500;
+    background: var(--color-background-dark);
     color: var(--color-text-secondary);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
   }
 
-  .recipients-table input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-    vertical-align: middle;
+  .recipients-table tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .recipients-table tbody tr:hover {
+    background: var(--glass-hover);
+  }
+
+  .recipients-table td:first-child {
+    min-width: 12rem;
   }
 
   /* 收件人通知语言下拉：限制宽度避免撑宽表格列 */
@@ -684,10 +840,10 @@
   .users-checkbox-list {
     max-height: 200px;
     overflow-y: auto;
-    border: 1px solid var(--color-border-light);
+    border: 1px solid var(--glass-border);
     border-radius: var(--radius-md);
     padding: 0.5rem;
-    background: var(--color-bg);
+    background: var(--glass-control);
   }
 
   .users-checkbox-list .user-checkbox-item {
@@ -699,7 +855,7 @@
   }
 
   .users-checkbox-list .user-checkbox-item:hover {
-    background-color: var(--color-bg-white);
+    background-color: var(--glass-hover);
   }
 
   .users-checkbox-list input[type="checkbox"] {
@@ -733,14 +889,19 @@
     min-width: 0;
   }
 
+  .config-card-body > .logs-stats-grid {
+    margin-bottom: 0;
+  }
+
   .log-stat-card {
-    background: var(--color-bg);
-    border: 1px solid var(--color-border-light);
-    border-radius: var(--radius-md);
-    padding: 1rem;
-    text-align: center;
     min-width: 0;
     overflow: hidden;
+    padding: 1rem;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-surface-soft);
+    box-shadow: var(--glass-highlight);
+    text-align: center;
   }
 
   .log-stat-title {
@@ -768,13 +929,99 @@
     white-space: nowrap;
   }
 
+  /* ==================== 响应式（结构变化统一置于文件末尾） ==================== */
+
+  @media (width <= 992px) {
+    .system-info-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (width <= 768px) {
+    .system-config-section .config-card .form-row {
+      grid-template-columns: 1fr;
+    }
+
+    /* 窄屏按内容自然排布，避免 Grid 将剩余高度拉伸为卡片/分页内的巨大空白 */
+    .content-section.active:has(> .system-list-tab.active) {
+      min-height: 0;
+    }
+
+    .system-list-tab.active {
+      flex: 0 0 auto;
+    }
+  }
+
+  @media (width <= 640px) {
+    .info-panel {
+      padding: var(--space-md);
+    }
+
+    .info-detail-list > div {
+      grid-template-columns: 92px minmax(0, 1fr);
+      gap: var(--space-sm);
+    }
+  }
+
   @media (width <= 576px) {
+    .system-config-section {
+      gap: var(--space-md);
+    }
+
+    .config-card {
+      padding: var(--space-md);
+    }
+
+    .system-config-section .form-group:not(.checkbox-label),
+    .field-action-row > .config-field {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .system-config-section
+      .form-group:not(.checkbox-label)
+      > label:not(.checkbox-label),
+    .system-config-section .form-group:not(.checkbox-label) > .group-label,
+    .field-action-row .config-field dt {
+      width: auto;
+      min-width: 0;
+      margin-right: 0;
+      padding-top: 0;
+      text-align: left;
+    }
+
+    .field-action-row .btn,
+    .system-config-section .form-group > .btn {
+      align-self: stretch;
+      max-width: 100%;
+      white-space: normal;
+    }
+
     .logs-stats-grid {
       grid-template-columns: 1fr;
     }
 
     .log-stat-value {
       font-size: 1.5rem;
+    }
+  }
+
+  @media (width <= 480px) {
+    .info-error-banner {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .card-header-actions {
+      width: 100%;
+    }
+
+    .card-header-actions > .btn {
+      flex: 1 1 auto;
+    }
+
+    .cron-field-row {
+      gap: var(--space-xs);
     }
   }
 }

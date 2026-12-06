@@ -4,10 +4,11 @@
  * 等保要求：改密成功后服务端吊销全部令牌，前端延时跳转登录页重新认证。
  * 样式为 SFC 自包含（shell 未迁移 modals.css，避免引入整包组件样式）。
  */
-import { ref } from "vue";
+import { onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { apiPost, redirectToLogin } from "../api/client";
 import { useFocusTrap } from "../composables/useFocusTrap";
+import { useModalStack } from "../composables/useModalStack";
 import { showToast } from "../composables/useToast";
 import type { ChangePasswordRequest } from "../types/api/generated/ChangePasswordRequest";
 
@@ -18,6 +19,7 @@ const { t } = useI18n();
 // 焦点陷阱容器（弹窗本体）
 const dialogRef = ref<HTMLElement | null>(null);
 useFocusTrap(dialogRef);
+onBeforeUnmount(useModalStack(() => emit("close")));
 
 const oldPassword = ref("");
 const newPassword = ref("");
@@ -56,6 +58,7 @@ async function handleSubmit() {
 </script>
 
 <template>
+  <Teleport to="body">
   <div class="modal-overlay" @click.self="emit('close')">
     <div ref="dialogRef" class="modal-dialog" role="dialog" aria-modal="true" :aria-label="t('auth.change_password')">
       <header class="modal-header">
@@ -117,6 +120,7 @@ async function handleSubmit() {
       </footer>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>

@@ -9,7 +9,6 @@
  */
 import { computed, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import NavIcon from "../NavIcon.vue";
 import { useQuery } from "@tanstack/vue-query";
 import { getSystemServices, runServiceOp, type ServiceStatusItem } from "../../api/system";
 import { formatUptime } from "../../utils/formatter";
@@ -17,6 +16,7 @@ import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import { useNowTick } from "../../composables/useNowTick";
 import ConfirmModal from "../ConfirmModal.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
 
@@ -173,18 +173,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <header class="config-card-header">
-    <div class="config-card-title">
-      <span class="icon"><NavIcon name="refresh" /></span>
-      <span>{{ t("services.title") }}</span>
-    </div>
-    <div class="card-header-actions">
+  <SystemSectionCard icon="refresh" :title="t('services.title')">
+    <template #actions>
       <button type="button" class="btn btn-secondary btn-sm" @click="servicesQuery.refetch()">
         {{ t("common.refresh") }}
       </button>
-    </div>
-  </header>
-  <div class="table-container cert-table-container">
+    </template>
+    <div class="table-container cert-table-container">
     <table class="data-table" :aria-label="t('services.title')">
       <thead>
         <tr>
@@ -239,7 +234,8 @@ onUnmounted(() => {
         </tr>
       </tbody>
     </table>
-  </div>
+    </div>
+  </SystemSectionCard>
 
   <ConfirmModal
     v-if="confirmOp"

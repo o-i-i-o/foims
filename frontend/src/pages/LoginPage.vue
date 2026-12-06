@@ -33,10 +33,13 @@ import { CA_DOWNLOAD_URL } from "../api/system";
 import { hasSession, setUser, clearSession } from "../utils/session";
 import ForgotPasswordModal from "../components/ForgotPasswordModal.vue";
 import AppToast from "../components/AppToast.vue";
+import NavIcon from "../components/NavIcon.vue";
 import { i18n, changeLanguage } from "../i18n/index";
+import { useTheme } from "../composables/useTheme";
 import type { ApiResult } from "../types/api";
 
 const { t } = useI18n();
+const { isDark, wallpaperVisible, toggleTheme, toggleWallpaper } = useTheme();
 
 const LOGIN_MODES = {
   PASSWORD: "password-login",
@@ -1105,16 +1108,39 @@ onUnmounted(() => {
       <!-- 右面板（表单） -->
       <div class="right-panel">
         <div class="form-container">
-          <div class="login-lang-switch">
-            <select
-              id="language-selector"
-              v-model="currentLanguage"
-              :aria-label="t('language.select')"
-              @change="changeLanguage(currentLanguage)"
-            >
-              <option value="zh">中文</option>
-              <option value="en">English</option>
-            </select>
+          <div class="login-toolbar">
+            <div class="login-appearance">
+              <button
+                type="button"
+                class="auth-icon-button"
+                :aria-label="t('common.toggle_theme')"
+                :title="t('common.toggle_theme')"
+                @click="toggleTheme"
+              >
+                <NavIcon :name="isDark ? 'sun' : 'moon'" />
+              </button>
+              <button
+                type="button"
+                class="auth-icon-button wallpaper-button"
+                :aria-label="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
+                :title="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
+                :aria-pressed="wallpaperVisible"
+                @click="toggleWallpaper"
+              >
+                <NavIcon name="wallpaper" />
+              </button>
+            </div>
+            <div class="login-lang-switch">
+              <select
+                id="language-selector"
+                v-model="currentLanguage"
+                :aria-label="t('language.select')"
+                @change="changeLanguage(currentLanguage)"
+              >
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+              </select>
+            </div>
           </div>
           <div class="brand-name">{{ t("login.brand_name") }}</div>
           <div class="form-header">

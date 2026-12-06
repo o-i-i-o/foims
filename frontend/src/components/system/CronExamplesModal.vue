@@ -25,19 +25,21 @@ const EXAMPLES: Array<{ expression: string; key: string }> = [
 <template>
   <ModalShell :title="t('scheduled_tasks.cron_examples.title')" size="md" @close="emit('close')">
     <p class="hint-text">{{ t("scheduled_tasks.cron_examples.format_note") }}</p>
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>{{ t("scheduled_tasks.cron_examples.expression") }}</th>
-          <th>{{ t("scheduled_tasks.cron_examples.description") }}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="example in EXAMPLES" :key="example.key">
-          <td><code>{{ example.expression }}</code></td>
-          <td>{{ t(`scheduled_tasks.cron_examples.${example.key}`) }}</td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="table-container system-modal-table">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>{{ t("scheduled_tasks.cron_examples.expression") }}</th>
+            <th>{{ t("scheduled_tasks.cron_examples.description") }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="example in EXAMPLES" :key="example.key">
+            <td><code>{{ example.expression }}</code></td>
+            <td>{{ t(`scheduled_tasks.cron_examples.${example.key}`) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </ModalShell>
 </template>

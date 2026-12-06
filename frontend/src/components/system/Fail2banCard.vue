@@ -41,7 +41,7 @@ const status = computed<Partial<AppFail2banStatus>>(() => statusQuery.data.value
 const bannedIps = computed<BannedIpInfo[]>(() => (Array.isArray(status.value.banned_ips) ? status.value.banned_ips : []));
 const trackedIps = computed<TrackedIpInfo[]>(() => (Array.isArray(status.value.tracked_ips) ? status.value.tracked_ips : []));
 
-const enabled = ref("false");
+const enabled = ref(false);
 const findtime = ref("");
 const maxRetry = ref("");
 const bantime = ref("");
@@ -52,7 +52,7 @@ watch(
     if (!data) {
       return;
     }
-    enabled.value = String(Boolean(data.enabled));
+    enabled.value = Boolean(data.enabled);
     findtime.value = String(data.findtime ?? "");
     maxRetry.value = String(data.max_retry ?? "");
     bantime.value = String(data.bantime ?? "");
@@ -68,7 +68,7 @@ async function saveConfig(): Promise<void> {
   saving.value = true;
   try {
     const payload: UpdateFail2banConfigRequest = {
-      enabled: enabled.value === "true",
+      enabled: enabled.value,
       findtime: Number.parseInt(findtime.value, 10),
       max_retry: Number.parseInt(maxRetry.value, 10),
       bantime: Number.parseInt(bantime.value, 10)
@@ -141,6 +141,10 @@ function unbanIp(): void {
   <SystemSectionCard icon="shield" :title="t('security.app_fail2ban')">
     <template #actions>
       <div class="card-header-actions">
+        <label class="form-switch" for="app-fail2ban-enabled">
+          <span>{{ t("security.enabled") }}</span>
+          <input id="app-fail2ban-enabled" v-model="enabled" type="checkbox" :disabled="readonly" :aria-label="t('security.enabled')">
+        </label>
         <span class="status-badge" :class="status.enabled ? 'status-active' : 'status-inactive'">
           {{ status.enabled ? t("security.status_active") : t("security.status_inactive") }}
         </span>
@@ -154,13 +158,6 @@ function unbanIp(): void {
     </template>
 
     <div class="form-row">
-      <div class="form-group">
-        <label for="app-fail2ban-enabled">{{ t("security.enabled") }}</label>
-        <select id="app-fail2ban-enabled" v-model="enabled" :disabled="readonly" :aria-label="t('security.enabled')">
-          <option value="true">{{ t("common.yes") }}</option>
-          <option value="false">{{ t("common.no") }}</option>
-        </select>
-      </div>
       <div class="form-group">
         <label for="app-fail2ban-findtime">{{ t("security.findtime") }}</label>
         <input id="app-fail2ban-findtime" v-model="findtime" type="number" min="60" max="86400" :disabled="readonly" :aria-label="t('security.findtime')">
@@ -245,7 +242,7 @@ function unbanIp(): void {
         <button type="button" class="btn btn-danger btn-sm" @click="banIp">
           {{ t("security.ban_ip") }}
         </button>
-        <button type="button" class="btn btn-success btn-sm" @click="unbanIp">
+        <button type="button" class="btn btn-secondary btn-sm" @click="unbanIp">
           {{ t("security.unban_ip") }}
         </button>
       </div>

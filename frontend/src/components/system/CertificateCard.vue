@@ -8,7 +8,6 @@
  */
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import NavIcon from "../NavIcon.vue";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CA_DOWNLOAD_URL, applyCertificate, deleteCertificate, getCertificateInventory } from "../../api/system";
 import { formatDate } from "../../utils/formatter";
@@ -19,6 +18,7 @@ import CaGenerateModal from "./CaGenerateModal.vue";
 import CaImportModal from "./CaImportModal.vue";
 import CertGenerateModal from "./CertGenerateModal.vue";
 import CertImportModal from "./CertImportModal.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
 import type { CaInfo } from "../../types/api/generated/CaInfo";
 import type { CertFileInfo } from "../../types/api/generated/CertFileInfo";
 
@@ -135,13 +135,7 @@ function downloadCa(): void {
 </script>
 
 <template>
-  <header class="config-card-header">
-    <div class="config-card-title">
-      <span class="icon"><NavIcon name="lock" /></span>
-      <span>{{ t("cert.manager_title") }}</span>
-    </div>
-  </header>
-
+  <SystemSectionCard icon="lock" :title="t('cert.manager_title')">
   <!-- 站点根 CA 池 -->
   <div class="cert-section">
     <div class="cert-section-header">
@@ -271,6 +265,7 @@ function downloadCa(): void {
       </table>
     </div>
   </div>
+  </SystemSectionCard>
 
   <!-- CA 生成前确认（覆盖站点根 CA） -->
   <ConfirmModal

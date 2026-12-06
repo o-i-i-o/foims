@@ -30,10 +30,9 @@
   .modal-overlay {
     position: fixed;
     z-index: var(--z-modal);
-    left: 0;
-    top: 0;
+    inset: 0;
     width: 100%;
-    height: 100%;
+    height: 100dvh;
     overflow: auto;
     background-color: rgb(0 0 0 / 60%);
     backdrop-filter: blur(4px);
@@ -42,22 +41,27 @@
     justify-content: center;
     align-items: flex-start;
     padding: 2rem 1rem;
+    overscroll-behavior: contain;
   }
 
   /* ==================== 外壳 ==================== */
   .modal-dialog {
-    background-color: var(--color-bg-white);
-    margin: 1.75rem auto;
+    background-color: var(--glass-surface-strong);
+    margin: auto;
     padding: 0;
+    border: 1px solid var(--glass-border);
     border-radius: var(--radius-xl);
 
-    /* 裁剪头部渐变/底部背景，使圆角真正可见（否则 header 直角盖住圆角） */
+    /* 裁剪头部/底部背景，使圆角真正可见 */
     overflow: hidden;
     width: 100%;
     max-width: 640px;
-    box-shadow:
-      0 20px 60px rgb(0 0 0 / 30%),
-      0 0 0 1px rgb(0 0 0 / 5%);
+    box-shadow: var(--shadow-modal);
+    max-height: calc(100dvh - 4rem);
+    min-height: 0;
+    flex: 0 1 auto;
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
     animation: modal-slide-in var(--transition-slow);
     display: flex;
     flex-direction: column;
@@ -81,17 +85,17 @@
     max-width: 90vw;
   }
 
-  /* ==================== 页头（深色标题栏） ==================== */
+  /* ==================== 页头 ==================== */
   .modal-header {
-    padding: 0.75rem;
-    background: var(--color-secondary-hover);
-    color: var(--color-bg-white);
+    padding: 0.85rem 1rem;
+    background: var(--glass-card);
+    color: var(--color-text);
     display: flex;
     justify-content: space-between;
     align-items: center;
     flex-shrink: 0;
     position: relative;
-    border-bottom: 1px solid var(--color-text);
+    border-bottom: 1px solid var(--color-border-light);
   }
 
   .modal-title {
@@ -108,7 +112,7 @@
     content: "";
     width: 4px;
     height: 18px;
-    background: rgb(255 255 255 / 80%);
+    background: var(--color-primary-element);
     border-radius: var(--radius-sm);
   }
 
@@ -122,12 +126,12 @@
     height: 36px;
     border: none;
     border-radius: 50%;
-    background: rgb(255 255 255 / 10%);
+    background: var(--color-background-dark);
     opacity: 0.8;
 
     /* 隐藏模板中的 &times; 字形，可访问名称由 aria-label 提供 */
     font-size: 0;
-    color: var(--color-bg-white);
+    color: var(--color-text);
     flex-shrink: 0;
     cursor: pointer;
     transition:
@@ -158,17 +162,18 @@
 
   .modal-close:hover {
     opacity: 1;
-    background-color: rgb(255 255 255 / 25%);
+    background-color: var(--color-background-darker);
     transform: rotate(90deg);
   }
 
   /* ==================== 内容区（body 独立滚动，页头页脚常驻） ==================== */
   .modal-body {
-    padding: 0.75rem;
-    flex: 1;
+    padding: 1rem;
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
-    max-height: calc(90vh - 140px);
-    background: var(--color-bg-white);
+    background: transparent;
+    overscroll-behavior: contain;
   }
 
   .modal-body::-webkit-scrollbar {
@@ -190,8 +195,8 @@
 
   /* ==================== 页脚（上分隔线 + 按钮排布） ==================== */
   .modal-footer {
-    padding: 0.75rem;
-    background: var(--color-bg-white);
+    padding: 0.85rem 1rem;
+    background: var(--glass-card);
     border-top: 1px solid var(--color-border-light);
     display: flex;
     justify-content: flex-end;
@@ -240,6 +245,28 @@
   }
 
   @media (width <= 768px) {
+    .modal-overlay {
+      padding: 10px;
+    }
+
+    .modal-dialog {
+      margin: 0 auto;
+      max-height: calc(100dvh - 20px);
+      border-radius: var(--radius-lg);
+    }
+
+    .modal-header {
+      padding: 0.75rem 0.85rem;
+    }
+
+    .modal-body {
+      padding: 0.85rem;
+    }
+
+    .modal-footer {
+      padding: 0.7rem 0.85rem;
+    }
+
     .modal-footer .btn-sm {
       padding: 0.4rem 0.75rem;
       font-size: 0.8rem;
@@ -254,7 +281,7 @@
      无遮罩/页头/动画。外层 body 为纵向 flex 时本块占满剩余高度，
      内容首元素独立滚动、footer 插槽钉在弹窗底部（不再随内容滚出可视区）。 */
   .modal-embedded {
-    background: var(--color-bg-white);
+    background: transparent;
     display: flex;
     flex-direction: column;
     flex: 1;

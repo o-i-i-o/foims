@@ -1,14 +1,5 @@
 @layer layouts {
-  /* 无内边距：内容直接铺满侧边栏右侧的全部剩余空间（动画时序与侧边栏宽度同步） */
-  .main-content {
-    margin-left: var(--sidebar-width);
-    min-height: 100vh;
-    background-color: var(--color-bg);
-    transition: margin-left var(--sidebar-anim-duration)
-      var(--sidebar-anim-easing);
-  }
-
-  /* 仅承担分页切换（display 切换）；非画布页统一吃全局留白，替代各页自带边距 */
+  /* 分区组件仅负责业务内容；统一页头与滚动容器由 MainShell 提供 */
   .content-section {
     display: none;
   }
@@ -17,37 +8,23 @@
     display: block;
   }
 
-  /* 可视化页为满幅画布（自管高度与滚动），不吃全局留白 */
   .content-section.active.visualization-page {
     padding: 0;
   }
 
-  /* 锁一屏页面（运行日志 runtime-fill）：主容器解除最小高度。
-   body 仍带 UA 默认 8px 外边距（reset 未清除，兼作全站留白），
-   min-height: 100vh 会把锁屏区块整体顶出视口 16px，
-   产生页面级滚动条并裁掉侧栏底部；锁屏页由区块自管视口高度 */
-  .main-content:has(> .content-section.active.runtime-fill) {
-    min-height: 0;
-  }
-
-  /* ===== 分页页脚贴底 =====
-   含分页的区块拉伸为至少满视口的弹性列：表格较短时分页仍贴住屏幕底部，
-   长表格滚动场景由 .pagination-container 的 sticky 吸附兜底。
-   分页节点由 ui.js 插在 .table-container 的同级之后，故按该结构匹配 */
+  /* 含分页的区块撑满可视内容高度，表格较短时分页仍贴底 */
   .content-section.active:has(.pagination-container) {
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    min-height: calc(100dvh - 190px);
   }
 
-  /* 激活的 tab-content 作为中间层继续向下传递弹性高度 */
   .content-section.active > .tab-content.active:has(> .pagination-container) {
     flex: 1;
     display: flex;
     flex-direction: column;
   }
 
-  /* 表格容器占据剩余空间，把分页推到区块底部 */
   .content-section.active > .table-container:has(+ .pagination-container),
   .content-section.active
     > .tab-content.active
@@ -55,8 +32,6 @@
     flex: 1;
   }
 
-  /* 表格保持自然行高：容器的剩余空间在数据尾部留白即可，
-   不能让表格（tables.css 中 .data-table 的 flex: 1）跟着拉伸把行高撑大 */
   .content-section.active
     > .table-container:has(+ .pagination-container)
     > .data-table,
@@ -69,76 +44,37 @@
 
   .tabs {
     display: flex;
-    background: var(--color-bg);
-    border-radius: var(--radius-lg);
+    background: var(--color-background-dark);
+    border: 1px solid var(--color-border-light);
+    border-radius: var(--radius-md);
     overflow: hidden;
-    box-shadow: var(--shadow-sm);
-  }
-
-  /* 二级导航分割线：伪元素绘制上下渐隐的竖线（内嵌于标签高度 25%~75%），
-   比通高边框更柔和；激活标签两侧的分割线隐藏，突出选中态 */
-  .tab-btn + .tab-btn::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 25%;
-    bottom: 25%;
-    width: 1px;
-    background: linear-gradient(
-      to bottom,
-      transparent,
-      var(--color-border) 25%,
-      var(--color-border) 75%,
-      transparent
-    );
-    opacity: 1;
-    transition: opacity var(--transition-fast) ease;
-    pointer-events: none;
-  }
-
-  /* 激活标签与相邻标签之间的分割线淡出 */
-  .tab-btn + .tab-btn.active::before,
-  .tab-btn.active + .tab-btn::before {
-    opacity: 0;
   }
 
   .tab-btn {
-    padding: var(--space-sm);
-    background: transparent;
-    border: none;
-    color: var(--color-text-muted);
-    transition:
-      background var(--transition-slow),
-      color var(--transition-slow),
-      box-shadow var(--transition-slow);
-    flex: 1;
-    text-align: center;
     position: relative;
     display: flex;
+    flex: 1;
     align-items: center;
     justify-content: center;
+    padding: var(--space-sm);
+    border: 0;
+    background: transparent;
+    color: var(--color-text-muted);
+    text-align: center;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast);
   }
 
   .tab-btn:hover {
-    background: var(--color-border-light);
-    color: var(--color-text-light);
+    background: var(--color-background-hover);
+    color: var(--color-text);
   }
 
   .tab-btn.active {
-    background: var(--color-bg-white);
-    color: var(--color-primary);
+    background: var(--glass-control);
+    color: var(--color-primary-element-light-text);
     font-weight: 600;
-    box-shadow: var(--shadow-sm);
-  }
-
-  .tab-btn.active::after {
-    content: "";
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    width: 100%;
-    height: 3px;
-    background: var(--color-primary);
   }
 
   .tab-content {
@@ -149,7 +85,6 @@
     display: block;
   }
 
-  /* flex-wrap：窄视口控件整项换行（各页自定义工具栏均已带 wrap，此处对齐全局行为） */
   .toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -157,7 +92,6 @@
     align-items: center;
   }
 
-  /* 空间不足时由容器整项换行承接，按钮文字自身不折行 */
   .toolbar .btn {
     white-space: nowrap;
   }
@@ -172,12 +106,5 @@
 
   .section-subtitle {
     margin-bottom: var(--space-md);
-  }
-  /* 移动端：主内容铺满整行（覆盖展开/收起两套 margin；app-shell 抬特异性对齐收起态） */
-  @media (width <= 768px) {
-    body .app-shell .main-content,
-    body.sidebar-collapsed .main-content {
-      margin-left: 0;
-    }
   }
 }

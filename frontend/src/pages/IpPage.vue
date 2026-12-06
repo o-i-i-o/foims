@@ -17,6 +17,7 @@ import { queryKeys } from "../utils/queryKeys";
 import type { IpDetailWithNames } from "../types/api/generated/IpDetailWithNames";
 import Pagination from "../components/Pagination.vue";
 import ThSearch from "../components/ThSearch.vue";
+import PageActions from "../components/PageActions.vue";
 import PullMacModal from "../components/ip/PullMacModal.vue";
 
 // 列表行类型：generated IpDetailWithNames（/api/resources/ip 行形状）
@@ -112,6 +113,11 @@ function onPullSaved() {
 
 <template>
   <section id="ip" class="content-section active" :aria-label="t('nav.ip_detail')">
+    <PageActions>
+      <button type="button" class="btn btn-secondary btn-sm" @click="pullMacOpen = true">
+        {{ t("ip.pull_short") }}
+      </button>
+    </PageActions>
     <div class="table-container">
       <table id="ip-table" class="data-table" :aria-label="t('ip.ip_address')">
         <thead>
@@ -136,9 +142,6 @@ function onPullSaved() {
             </th>
             <th class="sortable th-inline-action" :class="sortClass(ipList, 'mac_address')" @click="onThSort($event, ipList, 'mac_address')" tabindex="0" :aria-sort="sortAria(ipList, 'mac_address')" @keydown="onThSortKeydown($event, ipList, 'mac_address')">
               <span>{{ t("ip.mac_address") }}</span>
-              <button type="button" class="btn btn-secondary btn-sm" @click="pullMacOpen = true">
-                {{ t("ip.pull_short") }}
-              </button>
             </th>
             <th class="sortable" :class="sortClass(ipList, 'interface_name')" @click="onThSort($event, ipList, 'interface_name')" tabindex="0" :aria-sort="sortAria(ipList, 'interface_name')" @keydown="onThSortKeydown($event, ipList, 'interface_name')">
               {{ t("ip.device_port") }}

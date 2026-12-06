@@ -5,8 +5,10 @@
     left: 0;
     z-index: var(--z-tooltip);
     padding: 4px 10px;
-    background: rgb(33 37 41 / 94%);
-    color: var(--color-bg-white);
+    background: var(--glass-surface-strong);
+    color: var(--color-text);
+    border: 1px solid var(--glass-border);
+    backdrop-filter: var(--glass-blur-small);
     font-size: 0.8125rem;
     line-height: 1.4;
     border-radius: var(--radius-sm);

@@ -366,9 +366,9 @@ async function handleSubmit(): Promise<void> {
       </div>
     </form>
     <template #footer>
-      <label class="checkbox-label">
-        <input v-model="enabled" type="checkbox">
+      <label class="form-switch">
         <span>{{ t("scheduled_tasks.enabled") }}</span>
+        <input v-model="enabled" type="checkbox">
       </label>
       <button type="button" class="btn-primary" :disabled="submitInFlight" @click="handleSubmit">
         {{ t("common.save") }}

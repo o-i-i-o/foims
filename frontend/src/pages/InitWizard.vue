@@ -13,6 +13,8 @@ import { useI18n } from "vue-i18n";
 import { apiGet, apiPost } from "../api/client";
 import { changeLanguage, i18n } from "../i18n/index";
 import { showToast } from "../composables/useToast";
+import { useTheme } from "../composables/useTheme";
+import NavIcon from "../components/NavIcon.vue";
 import type { ApiResult } from "../types/api";
 import type { CreateDatabaseRequest } from "../types/api/generated/CreateDatabaseRequest";
 import type { CreateDatabaseResponse } from "../types/api/generated/CreateDatabaseResponse";
@@ -21,6 +23,7 @@ import type { InitRequest } from "../types/api/generated/InitRequest";
 import AppToast from "../components/AppToast.vue";
 
 const { t } = useI18n();
+const { isDark, wallpaperVisible, toggleTheme, toggleWallpaper } = useTheme();
 
 const currentStep = ref(1);
 const initMode = ref("create");
@@ -375,11 +378,34 @@ onMounted(() => {
 <template>
   <div class="init-container">
     <div class="init-header">
-      <div class="init-lang-switch">
-        <select id="language-selector" v-model="currentLanguage" :aria-label="t('language.select')">
-          <option value="zh">中文</option>
-          <option value="en">English</option>
-        </select>
+      <div class="init-toolbar">
+        <div class="init-appearance">
+          <button
+            type="button"
+            class="auth-icon-button"
+            :aria-label="t('common.toggle_theme')"
+            :title="t('common.toggle_theme')"
+            @click="toggleTheme"
+          >
+            <NavIcon :name="isDark ? 'sun' : 'moon'" />
+          </button>
+          <button
+            type="button"
+            class="auth-icon-button wallpaper-button"
+            :aria-label="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
+            :title="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
+            :aria-pressed="wallpaperVisible"
+            @click="toggleWallpaper"
+          >
+            <NavIcon name="wallpaper" />
+          </button>
+        </div>
+        <div class="init-lang-switch">
+          <select id="language-selector" v-model="currentLanguage" :aria-label="t('language.select')">
+            <option value="zh">中文</option>
+            <option value="en">English</option>
+          </select>
+        </div>
       </div>
       <h1>{{ t("init.title") }}</h1>
       <p>{{ t("init.subtitle") }}</p>
@@ -457,7 +483,7 @@ onMounted(() => {
             <p>{{ dbConfigStatus.detail }}</p>
             <p>{{ t("init.db_test_fail_hint") }}</p>
           </div>
-          <form id="db-config-form" class="init-form" @submit.prevent="submitDbConfig">
+          <form id="db-config-form" class="init-form db-config-form" @submit.prevent="submitDbConfig">
             <div class="init-form-group">
               <label for="db-type">{{ t("init.db_type") }}</label>
               <!-- 下拉框为未来扩展预留，当前仅支持 PostgreSQL（默认选中） -->

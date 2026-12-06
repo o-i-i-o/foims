@@ -587,8 +587,8 @@ function formatDns(dns: string[] | null | undefined): string {
 }
 
 .usage-tab-btn.active {
-  color: var(--color-blue);
-  border-bottom-color: var(--color-blue);
+  color: var(--color-primary);
+  border-bottom-color: var(--color-accent);
 }
 
 /* 固定 4 列网格容器：IPv4 统计与 IPv6 信息共用同款外观；
@@ -937,7 +937,7 @@ function formatDns(dns: string[] | null | undefined): string {
   }
 
   .usage-tab-btn.active {
-    border-bottom-color: var(--color-blue);
+    border-bottom-color: var(--color-accent);
     background-color: var(--color-bg);
   }
 

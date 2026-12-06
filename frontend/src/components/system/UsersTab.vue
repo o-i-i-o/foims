@@ -15,8 +15,11 @@ import { onThSort, seqIndex, sortClass, usePagedList } from "../../composables/u
 import { queryKeys } from "../../utils/queryKeys";
 import ConfirmModal from "../ConfirmModal.vue";
 import NavIcon from "../NavIcon.vue";
+import PageActions from "../PageActions.vue";
 import Pagination from "../Pagination.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
 import UserModal from "./UserModal.vue";
+import PasswordPolicyModal from "./PasswordPolicyModal.vue";
 import type { User } from "../../types/api/generated/User";
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
@@ -46,6 +49,7 @@ function roleLabel(role: string): string {
 
 const modalUser = ref<User | null>(null);
 const showUserModal = ref(false);
+const showPasswordPolicy = ref(false);
 
 function openCreate(): void {
   modalUser.value = null;
@@ -92,8 +96,19 @@ async function doDelete(id: string): Promise<void> {
 </script>
 
 <template>
-  <div class="tab-content" :class="{ active: props.active }">
-    <div class="table-container">
+  <div class="tab-content system-list-tab" :class="{ active: props.active }">
+    <PageActions v-if="props.active">
+      <button type="button" class="btn btn-secondary btn-sm" @click="showPasswordPolicy = true">
+        {{ t("config.password_policy") }}
+      </button>
+    </PageActions>
+    <SystemSectionCard icon="users" :title="t('user.list')">
+      <template #actions>
+        <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
+          {{ t("user.add_user") }}
+        </button>
+      </template>
+      <div class="table-container">
       <!-- id 对应 tables.css 的 #users-table fixed 列宽（迁移时丢失，补回） -->
       <table id="users-table" class="data-table" :aria-label="t('user.list')">
         <thead>
@@ -105,16 +120,12 @@ async function doDelete(id: string): Promise<void> {
             <th class="col-center" :class="sortClass(list, 'enabled')" @click="onThSort($event, list, 'enabled')">{{ t("user.status") }}</th>
             <th class="col-center" :class="sortClass(list, 'two_factor_enabled')" @click="onThSort($event, list, 'two_factor_enabled')">2FA</th>
             <th class="col-center" :class="sortClass(list, 'created_at')" @click="onThSort($event, list, 'created_at')">{{ t("common.created_at") }}</th>
-            <th class="col-center">
-              <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
-                {{ t("user.add_user") }}
-              </button>
-            </th>
+            <th class="col-center">{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="list.isError" class="empty-row">
-            <td colspan="8" class="text-center">{{ list.errorMessage }}</td>
+            <td colspan="8" class="table-error-cell">{{ list.errorMessage }}</td>
           </tr>
           <tr v-else-if="list.items.length === 0" class="empty-row">
             <td colspan="8" class="text-center">{{ t("common.no_data") }}</td>
@@ -157,8 +168,9 @@ async function doDelete(id: string): Promise<void> {
             </td>
           </tr>
         </tbody>
-      </table>
-    </div>
+        </table>
+      </div>
+    </SystemSectionCard>
     <Pagination
       :page="list.page"
       :total-pages="list.totalPages"
@@ -169,6 +181,7 @@ async function doDelete(id: string): Promise<void> {
     />
 
     <UserModal v-if="showUserModal" :user="modalUser" @close="showUserModal = false" @saved="handleModalSaved" />
+    <PasswordPolicyModal v-if="showPasswordPolicy" @close="showPasswordPolicy = false" />
     <ConfirmModal
       v-if="deleteTarget"
       :message="t('user.delete_confirm')"

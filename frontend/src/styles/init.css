@@ -19,24 +19,41 @@
    ============================================================ */
 
   .init-body {
-    font-family:
-      -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
-      Arial, sans-serif;
-    background: var(--color-bg-secondary);
     min-height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
+    padding: 32px 20px;
+    background-color: var(--color-main-background);
+    background-image: var(--wallpaper-current);
+    background-position: center;
+    background-size: cover;
+    background-repeat: no-repeat;
+    background-attachment: fixed;
+    overflow-x: clip;
+    color: var(--color-text);
+    font-family: var(--font-family);
+  }
+
+  .init-body.no-wallpaper {
+    background-image: none;
+  }
+
+  .init-body button:focus-visible,
+  .init-body select:focus-visible,
+  .init-body input:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
 
   .init-container {
-    background: var(--color-bg-white);
-    border-radius: 16px;
-    box-shadow: 0 25px 50px -12px rgb(0 0 0 / 25%);
     width: 100%;
-    max-width: 850px;
+    max-width: 860px;
+    margin: 0 auto;
     overflow: hidden;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-xl);
+    background: var(--glass-surface-strong);
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
     animation: container-fade-in 0.5s ease;
   }
 
@@ -53,42 +70,94 @@
   }
 
   .init-header {
-    background: var(--color-secondary-hover);
-    color: var(--color-bg-white);
-    padding: 40px 30px;
-    text-align: center;
     position: relative;
+    padding: 76px 30px 28px;
+    border-bottom: 1px solid var(--color-border);
+    background: var(--glass-card);
+    color: var(--color-text);
+    text-align: center;
   }
 
-  .init-lang-switch {
+  .init-toolbar {
     position: absolute;
-    top: 14px;
-    right: 16px;
+    top: 18px;
+    right: 20px;
+    display: flex;
+    flex-direction: row-reverse;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .init-appearance {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .auth-icon-button {
+    display: inline-grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    flex: 0 0 36px;
+    padding: 0;
+    border: 1px solid var(--glass-border);
+    border-radius: 50%;
+    background: var(--glass-control);
+    color: var(--color-text-secondary);
+    cursor: pointer;
+    backdrop-filter: var(--glass-blur-small);
+    -webkit-backdrop-filter: var(--glass-blur-small);
+    transition:
+      background-color var(--transition-normal),
+      color var(--transition-normal),
+      border-color var(--transition-normal);
+  }
+
+  .auth-icon-button svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .auth-icon-button:hover {
+    border-color: var(--color-primary);
+    background: var(--glass-hover);
+    color: var(--color-text);
+  }
+
+  .auth-icon-button[aria-pressed="false"] {
+    background: var(--color-primary-light);
+    color: var(--color-primary-element-light-text);
   }
 
   .init-lang-switch select {
-    padding: 4px 8px;
-    border-radius: 6px;
-    border: 1px solid rgb(255 255 255 / 50%);
-    background: rgb(255 255 255 / 15%);
-    color: var(--color-bg-white);
+    height: 36px;
+    max-width: 128px;
+    padding: 0 10px;
+    border: 1px solid var(--glass-border);
+    border-radius: 18px;
+    background: var(--glass-control);
+    color: var(--color-text-secondary);
     font-size: 13px;
+    font-family: inherit;
     cursor: pointer;
   }
 
   .init-lang-switch select option {
+    background: var(--color-bg-white);
     color: var(--color-text);
   }
 
   .init-header h1 {
+    margin-bottom: 10px;
+    color: var(--color-text);
     font-size: 28px;
     font-weight: 700;
-    margin-bottom: 10px;
   }
 
   .init-header p {
-    font-size: 16px;
-    opacity: 0.9;
+    color: var(--color-text-muted);
+    font-size: 15px;
   }
 
   .init-steps {
@@ -105,77 +174,79 @@
   .step-indicator::before {
     content: "";
     position: absolute;
-    top: 20px;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: var(--color-border-light);
+    top: 21px;
+    left: 10%;
+    right: 10%;
+    height: 2px;
+    background: var(--color-border);
     z-index: 1;
   }
 
   .step-indicator::after {
-    content: "";
-    position: absolute;
-    top: 20px;
-    left: 0;
-    height: 3px;
-    background: var(--color-primary);
-    z-index: 2;
-    transition: width 0.5s ease;
+    content: none;
   }
 
   .step {
-    flex: 1;
-    text-align: center;
     position: relative;
     z-index: 3;
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 2px;
+    text-align: center;
     cursor: pointer;
   }
 
   .step-number {
-    width: 42px;
-    height: 42px;
-    border-radius: 50%;
-    background: var(--color-border-light);
-    color: var(--color-text-placeholder);
-    font-size: 16px;
-    font-weight: 600;
     display: flex;
     align-items: center;
     justify-content: center;
+    width: 42px;
+    height: 42px;
     margin: 0 auto 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 50%;
+    background: var(--glass-control);
+    color: var(--color-text-placeholder);
+    font-size: 16px;
+    font-weight: 600;
     transition:
       background-color 0.3s ease,
+      border-color 0.3s ease,
       color 0.3s ease,
       box-shadow 0.3s ease;
   }
 
   .step.active .step-number {
-    background: var(--color-secondary-hover);
-    color: var(--color-bg-white);
+    border-color: var(--color-primary-element);
+    background: var(--color-primary-element);
+    color: var(--color-primary-element-text);
     box-shadow: 0 4px 14px
-      color-mix(in srgb, var(--color-text) 30%, transparent);
+      color-mix(in srgb, var(--color-primary-element) 24%, transparent);
   }
 
   .step.completed .step-number {
-    background: var(--color-success);
-    color: var(--color-bg-white);
+    border-color: var(--color-success-border);
+    background: var(--color-success-bg);
+    color: var(--color-success-text);
   }
 
   .step-label {
-    font-size: 13px;
+    display: block;
     color: var(--color-text-placeholder);
+    font-size: 13px;
     font-weight: 500;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
     transition: color 0.3s ease;
   }
 
   .step.active .step-label {
-    color: var(--color-text-light);
+    color: var(--color-primary-element-light-text);
     font-weight: 600;
   }
 
   .step.completed .step-label {
-    color: var(--color-success);
+    color: var(--color-success-text);
   }
 
   .step-content {
@@ -211,11 +282,11 @@
   }
 
   .status-container {
-    background: var(--color-bg);
-    border-radius: 12px;
     padding: 24px;
     margin-bottom: 24px;
-    border: 1px solid var(--color-border-light);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-card);
     text-align: center;
     transition:
       background-color 0.3s ease,
@@ -224,15 +295,15 @@
 
   /* 状态文字配色基础规则（低特异度）声明在容器状态组合类之前 */
   .status-success {
-    color: var(--color-success);
+    color: var(--color-success-text);
   }
 
   .status-error {
-    color: var(--color-danger);
+    color: var(--color-danger-text);
   }
 
   .status-warning {
-    color: var(--color-warning);
+    color: var(--color-warning-text);
   }
 
   .status-container.status-success {
@@ -266,15 +337,17 @@
   }
 
   .status-container p {
-    color: var(--color-text-muted);
     margin-bottom: 8px;
+    color: var(--color-text-muted);
+    overflow-wrap: anywhere;
   }
 
   .error-guide {
     margin-top: 20px;
     padding: 16px;
-    background: rgb(255 255 255 / 80%);
-    border-radius: 8px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--glass-control);
     text-align: left;
   }
 
@@ -327,8 +400,8 @@
 
   .loading-spinner::after {
     border: 3px solid transparent;
-    border-top-color: var(--color-text-light);
-    border-right-color: var(--color-text-light);
+    border-top-color: var(--color-primary);
+    border-right-color: var(--color-primary);
     animation: spin 0.6s linear infinite;
   }
 
@@ -357,27 +430,30 @@
   /* 标签页按钮（原为 div 模拟按钮，现为原生 button）：font: inherit 抵消按钮默认字体，其余视觉属性与原一致 */
   .init-tab {
     flex: 1;
+    min-width: 0;
     padding: 20px;
-    border: 2px solid var(--color-border-light);
-    border-radius: 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-control);
+    color: var(--color-text);
     cursor: pointer;
     text-align: center;
     transition:
       border-color 0.3s ease,
       background-color 0.3s ease,
       box-shadow 0.3s ease;
-    background: var(--color-bg-white);
     font: inherit;
   }
 
   .init-tab:hover {
-    border-color: var(--color-secondary-hover);
-    background: var(--color-bg);
+    border-color: var(--color-primary);
+    background: var(--glass-hover);
   }
 
   .init-tab.active {
-    border-color: var(--color-secondary-hover);
-    background: var(--color-bg-secondary);
+    border-color: var(--color-primary);
+    background: var(--color-primary-light);
+    box-shadow: var(--control-shadow);
   }
 
   .init-tab .tab-icon {
@@ -397,11 +473,11 @@
   }
 
   .panel-description {
-    background: var(--color-bg);
     padding: 20px;
-    border-radius: 12px;
     margin-bottom: 20px;
-    border: 1px solid var(--color-border-light);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-card);
   }
 
   .panel-description h4 {
@@ -430,10 +506,10 @@
 
   .init-form-group label {
     display: block;
+    margin-bottom: 8px;
+    color: var(--color-text-secondary);
     font-size: 14px;
     font-weight: 600;
-    color: var(--color-text-secondary);
-    margin-bottom: 8px;
   }
 
   /* 输入框与下拉框同尺寸同观感（下拉框为数据库类型预留） */
@@ -441,23 +517,40 @@
   .init-form-group input[type="password"],
   .init-form-group input[type="email"],
   .init-form-group input[type="number"],
+  .init-form-group input[type="file"],
   .init-form-group select {
     width: 100%;
-    padding: 12px 16px;
-    border: 2px solid var(--color-border-light);
-    border-radius: 10px;
-    font-size: 15px;
+    min-width: 0;
+    min-height: 46px;
+    padding: 10px 14px;
+    border: 1px solid var(--color-border-dark);
+    border-radius: var(--control-radius);
+    background: var(--glass-control);
     color: var(--color-text);
+    font-size: 15px;
+    font-family: inherit;
+    backdrop-filter: var(--glass-blur-small);
+    -webkit-backdrop-filter: var(--glass-blur-small);
     transition:
       border-color 0.2s ease,
-      box-shadow 0.2s ease;
+      box-shadow 0.2s ease,
+      background-color 0.2s ease;
+  }
+
+  .init-form-group select option {
     background: var(--color-bg-white);
+    color: var(--color-text);
+  }
+
+  .init-form-group input:hover,
+  .init-form-group select:hover {
+    border-color: var(--color-border-maxcontrast);
   }
 
   .init-form-group select:focus,
   .init-form-group input:focus {
     outline: none;
-    border-color: var(--color-text-light);
+    border-color: var(--control-border-focus);
     box-shadow: var(--control-shadow);
   }
 
@@ -465,106 +558,134 @@
     color: var(--color-text-placeholder);
   }
 
+  /* 数据库配置：类型、主机与端口按内容分配，其余字段双列排布 */
+  .db-config-form {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 18px;
+  }
+
+  .db-config-form .init-form-group:first-child {
+    grid-column: 1 / -1;
+  }
+
   /* 拖放区文件选择框：与 .init-form-group input (0,2,0) 同元素命中，
    提升至同特异度并靠源序覆盖其实线边框与白底 */
-  .init-form-group .file-input {
-    border: 2px dashed var(--color-border);
-    background: var(--color-bg);
+  .init-form-group input.file-input {
+    border: 1px dashed var(--color-border-maxcontrast);
+    background: var(--glass-control);
     cursor: pointer;
   }
 
   .init-form-group .file-input:hover {
-    border-color: var(--color-secondary-hover);
+    border-color: var(--color-primary);
   }
 
   .init-help-text {
-    font-size: 13px;
-    color: var(--color-text-placeholder);
     margin-top: 6px;
+    color: var(--color-text-muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
   }
 
   .init-warning-text {
-    color: var(--color-warning);
+    color: var(--color-warning-text);
     font-weight: 600;
   }
 
   .form-actions {
-    margin-top: 32px;
-    padding-top: 24px;
-    border-top: 1px solid var(--color-border-light);
     display: flex;
     justify-content: flex-end;
     gap: 12px;
+    margin-top: 32px;
+    padding-top: 24px;
+    border-top: 1px solid var(--color-border);
+  }
+
+  .db-config-form .init-help-text,
+  .db-config-form .form-actions {
+    grid-column: 1 / -1;
   }
 
   .init-btn {
-    padding: 12px 24px;
-    border: none;
-    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    gap: 8px;
+    padding: 10px 22px;
+    border: 1px solid transparent;
+    border-radius: var(--control-radius);
     font-size: 15px;
     font-weight: 600;
+    font-family: inherit;
     cursor: pointer;
     transition:
       background-color 0.2s ease,
+      border-color 0.2s ease,
       color 0.2s ease,
-      transform 0.2s ease,
       box-shadow 0.2s ease,
       opacity 0.2s ease;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
   }
 
   .init-btn-primary {
-    background: var(--color-secondary-hover);
-    color: var(--color-bg-white);
+    border-color: var(--color-primary-element);
+    background: var(--color-primary-element);
+    color: var(--color-primary-element-text);
   }
 
   .init-btn-primary:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px
-      color-mix(in srgb, var(--color-text) 30%, transparent);
+    border-color: var(--color-primary-element-hover);
+    background: var(--color-primary-element-hover);
+    box-shadow: 0 4px 14px
+      color-mix(in srgb, var(--color-primary-element) 22%, transparent);
   }
 
   .init-btn-success {
-    background: var(--color-success);
-    color: var(--color-bg-white);
+    border-color: var(--color-primary-element);
+    background: var(--color-primary-element);
+    color: var(--color-primary-element-text);
   }
 
   .init-btn-success:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px
-      color-mix(in srgb, var(--color-success) 40%, transparent);
+    border-color: var(--color-primary-element-hover);
+    background: var(--color-primary-element-hover);
+    box-shadow: 0 4px 14px
+      color-mix(in srgb, var(--color-primary-element) 22%, transparent);
   }
 
   .init-btn-secondary {
-    background: var(--color-bg-secondary);
-    color: var(--color-text-muted);
+    border-color: var(--color-border-dark);
+    background: var(--glass-control);
+    color: var(--color-text-secondary);
   }
 
   .init-btn-secondary:hover:not(:disabled) {
-    background: var(--color-border-light);
+    border-color: var(--color-border-maxcontrast);
+    background: var(--glass-hover);
   }
 
   .init-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
-    transform: none; /* hover 变体均带 :not(:disabled)，不会覆盖禁用态清除的位移 */
   }
 
   .init-error-message {
     position: fixed;
     top: 20px;
     right: 20px;
-    background: var(--color-danger);
-    color: var(--color-bg-white);
-    padding: 16px 24px;
-    border-radius: 12px;
-    box-shadow: 0 10px 25px
-      color-mix(in srgb, var(--color-danger) 30%, transparent);
     z-index: var(--z-toast);
+    max-width: min(400px, calc(100vw - 40px));
+    padding: 16px 24px;
+    border: 1px solid var(--color-danger-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-surface-strong);
+    box-shadow: var(--shadow-modal);
+    color: var(--color-danger-text);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    overflow-wrap: anywhere;
     animation: error-slide-in 0.3s ease;
-    max-width: 400px;
   }
 
   @keyframes error-slide-in {
@@ -581,22 +702,37 @@
 
   .init-loading {
     position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgb(255 255 255 / 95%);
+    inset: 0;
+    z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    z-index: 1000;
+    padding: 24px;
+    background: var(--glass-surface-strong);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
   }
 
-  /* 输入框与按钮的行内横排（原内联 flex 布局收编为类） */
+  /* 验证码输入与获取按钮横排，窄屏由响应式规则改为纵向 */
   .init-button-row {
     display: flex;
+    align-items: stretch;
     gap: 10px;
+  }
+
+  .init-button-row .init-form-group,
+  .init-button-row input {
+    min-width: 0;
+  }
+
+  .init-button-row input {
+    flex: 1 1 auto;
+  }
+
+  .init-button-row .init-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
   }
 
   .init-loading p {
@@ -620,16 +756,17 @@
   }
 
   .success-icon {
-    width: 100px;
-    height: 100px;
-    background: var(--color-success);
-    border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
+    width: 100px;
+    height: 100px;
     margin: 0 auto 24px;
+    border: 1px solid var(--color-success-border);
+    border-radius: 50%;
+    background: var(--color-success-bg);
+    color: var(--color-success-text);
     font-size: 48px;
-    color: var(--color-bg-white);
     animation: success-scale 0.5s ease;
   }
 
@@ -650,14 +787,15 @@
   }
 
   .init-success p {
-    color: var(--color-text-muted);
     margin-bottom: 8px;
+    color: var(--color-text-muted);
+    overflow-wrap: anywhere;
   }
 
   /* 手动重启指引的辅助说明行（弱化展示） */
   .init-success .manual-restart-hint {
     font-size: 13px;
-    color: var(--color-text-placeholder);
+    color: var(--color-text-muted);
   }
 
   /* 服务重启等待态：旋转指示器 + 文案（完成后自动跳转登录页，不提供手动入口） */
@@ -678,22 +816,56 @@
     animation: spin 0.8s linear infinite;
   }
 
+  /* ============ 响应式：与基础规则同层，置于文件末尾 ============ */
+  @media (width <= 768px) {
+    .db-config-form {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .db-config-form .init-form-group:first-child,
+    .db-config-form .init-help-text,
+    .db-config-form .form-actions {
+      grid-column: auto;
+    }
+  }
+
   @media (width <= 576px) {
+    .init-body {
+      padding: 12px;
+    }
+
     .init-container {
-      border-radius: 0;
-      margin: 0;
+      border-radius: var(--radius-lg);
     }
 
     .init-header {
-      padding: 30px 20px;
+      padding: 70px 16px 24px;
+    }
+
+    .init-toolbar {
+      top: 14px;
+      right: 14px;
+      gap: 8px;
     }
 
     .init-header h1 {
-      font-size: 24px;
+      font-size: 22px;
+    }
+
+    .init-header p {
+      font-size: 14px;
     }
 
     .init-steps {
-      padding: 20px;
+      padding: 20px 16px;
+    }
+
+    .step-indicator {
+      margin-bottom: 28px;
+    }
+
+    .step-indicator::before {
+      top: 18px;
     }
 
     .step-number {
@@ -703,13 +875,23 @@
     }
 
     .step-label {
-      font-size: 11px;
+      max-width: 58px;
+      margin-inline: auto;
+      font-size: 10px;
+      line-height: 1.35;
+    }
+
+    .status-container,
+    .error-guide,
+    .panel-description {
+      padding: 18px 14px;
     }
 
     .init-tabs {
       flex-direction: column;
     }
 
+    .init-button-row,
     .form-actions {
       flex-direction: column;
     }
@@ -717,8 +899,20 @@
     .init-btn {
       width: 100%;
       justify-content: center;
+      white-space: normal;
+    }
+
+    .init-success {
+      padding: 36px 8px;
+    }
+
+    .init-error-message {
+      top: 12px;
+      right: 12px;
+      max-width: calc(100vw - 24px);
     }
   }
+
   /* 减少动态效果偏好：初始化向导过渡降级 */
   @media (prefers-reduced-motion: reduce) {
     .step-number,

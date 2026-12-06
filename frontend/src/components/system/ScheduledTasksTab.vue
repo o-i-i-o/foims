@@ -20,8 +20,10 @@ import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
 import { onThSort, sortClass, type SortableTable } from "../../composables/usePagedList";
 import ConfirmModal from "../ConfirmModal.vue";
+import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
 import ScheduledTaskModal from "./ScheduledTaskModal.vue";
+import SystemSectionCard from "./SystemSectionCard.vue";
 import TaskLogsModal from "./TaskLogsModal.vue";
 import type { ScheduledTask } from "../../types/api/generated/ScheduledTask";
 
@@ -59,6 +61,11 @@ const tasksQuery = useQuery({
 });
 
 const tasks = computed<ScheduledTask[]>(() => (Array.isArray(tasksQuery.data.value) ? tasksQuery.data.value : []));
+
+// 内置任务独立展示：主表仅保留用户创建的任务，内置任务收进弹窗只读查看
+const userTasks = computed(() => tasks.value.filter((task) => !task.is_system));
+const builtinTasks = computed(() => tasks.value.filter((task) => task.is_system));
+const showBuiltinModal = ref(false);
 
 // task_type 为动态翻译键：键缺失时 t() 原样返回键名，此时回退原始枚举值
 function typeLabel(taskType: string): string {
@@ -198,8 +205,17 @@ function openCreate(): void {
 </script>
 
 <template>
-  <div class="tab-content" :class="{ active: props.active }">
-    <div class="table-container">
+  <div class="tab-content system-list-tab" :class="{ active: props.active }">
+    <SystemSectionCard icon="clock" :title="t('system.scheduled_tasks')">
+      <template #actions>
+        <button type="button" class="btn btn-secondary btn-sm" @click="showBuiltinModal = true">
+          {{ t("scheduled_tasks.builtin") }}
+        </button>
+        <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
+          {{ t("scheduled_tasks.create") }}
+        </button>
+      </template>
+      <div class="table-container">
       <!-- id 对应 tables.css 的 #scheduled-tasks-table fixed 列宽（迁移时丢失，补回） -->
       <table id="scheduled-tasks-table" class="data-table" :aria-label="t('system.scheduled_tasks')">
         <thead>
@@ -211,21 +227,17 @@ function openCreate(): void {
             <th class="col-center" :class="sortClass(sortList, 'enabled')" @click="onThSort($event, sortList, 'enabled')">{{ t("scheduled_tasks.status") }}</th>
             <th class="col-center" :class="sortClass(sortList, 'last_run_at')" @click="onThSort($event, sortList, 'last_run_at')">{{ t("scheduled_tasks.last_run") }}</th>
             <th class="col-center" :class="sortClass(sortList, 'last_result')" @click="onThSort($event, sortList, 'last_result')">{{ t("scheduled_tasks.last_result") }}</th>
-            <th class="col-center">
-              <button v-if="!readonly" type="button" class="btn btn-primary" @click="openCreate">
-                {{ t("scheduled_tasks.create") }}
-              </button>
-            </th>
+            <th class="col-center">{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="tasksQuery.isError.value" class="empty-row">
             <td colspan="8" class="table-error-cell">{{ tasksQuery.error.value?.message || t("scheduled_tasks.load_failed") }}</td>
           </tr>
-          <tr v-else-if="tasks.length === 0" class="empty-row">
-            <td colspan="8" class="no-data">{{ t("scheduled_tasks.no_tasks") }}</td>
+          <tr v-else-if="userTasks.length === 0" class="empty-row">
+            <td colspan="8" class="text-center">{{ t("scheduled_tasks.no_tasks") }}</td>
           </tr>
-          <tr v-for="(task, index) in tasks" v-else :key="task.id">
+          <tr v-for="(task, index) in userTasks" v-else :key="task.id">
             <td class="index-column">{{ index + 1 }}</td>
             <td>
               {{ task.name }}
@@ -300,9 +312,73 @@ function openCreate(): void {
           </tr>
         </tbody>
       </table>
-    </div>
+      </div>
+    </SystemSectionCard>
 
     <ScheduledTaskModal v-if="showTaskModal" :task="editingTask" @close="showTaskModal = false" @saved="refetch" />
+    <ModalShell
+      v-if="showBuiltinModal"
+      :title="t('scheduled_tasks.builtin_title')"
+      size="lg"
+      @close="showBuiltinModal = false"
+    >
+      <p class="form-hint">{{ t("scheduled_tasks.builtin_hint") }}</p>
+      <div class="table-container">
+        <table class="data-table" :aria-label="t('scheduled_tasks.builtin_title')">
+          <thead>
+            <tr>
+              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.name") }}</th>
+              <th class="col-center">{{ t("common.type") }}</th>
+              <th>{{ t("scheduled_tasks.cron") }}</th>
+              <th class="col-center">{{ t("scheduled_tasks.status") }}</th>
+              <th class="col-center">{{ t("scheduled_tasks.last_run") }}</th>
+              <th class="col-center">{{ t("scheduled_tasks.last_result") }}</th>
+              <th class="col-center">{{ t("common.actions") }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="builtinTasks.length === 0" class="empty-row">
+              <td colspan="8" class="text-center">{{ t("scheduled_tasks.no_tasks") }}</td>
+            </tr>
+            <tr v-for="(task, index) in builtinTasks" v-else :key="task.id">
+              <td class="index-column">{{ index + 1 }}</td>
+              <td>{{ task.name }}</td>
+              <td class="col-center">{{ typeLabel(task.task_type) }}</td>
+              <td><code>{{ task.cron_expression }}</code></td>
+              <td class="col-center">
+                <span class="status-badge" :class="task.enabled ? 'status-active' : 'status-inactive'">
+                  {{ task.enabled ? t("scheduled_tasks.enabled") : t("scheduled_tasks.disabled") }}
+                </span>
+              </td>
+              <td class="col-center">{{ formatDateTime(task.last_run_at) }}</td>
+              <td class="col-center">{{ lastResultText(task.last_result) }}</td>
+              <td class="col-center">
+                <button
+                  type="button"
+                  class="icon-btn btn-success"
+                  :disabled="readonly || runningId === task.id"
+                  :data-tooltip="t('scheduled_tasks.run_now')"
+                  :aria-label="t('scheduled_tasks.run_now')"
+                  @click="confirmAction = { type: 'run', task }"
+                >
+                  <NavIcon name="play" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn btn-secondary"
+                  :data-tooltip="t('scheduled_tasks.view_logs')"
+                  :aria-label="t('scheduled_tasks.view_logs')"
+                  @click="logsTaskName = task.name; showLogsModal = true"
+                >
+                  <NavIcon name="list" />
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </ModalShell>
     <TaskLogsModal v-if="showLogsModal" :task-name="logsTaskName" @close="showLogsModal = false" />
     <ConfirmModal
       v-if="confirmAction"
