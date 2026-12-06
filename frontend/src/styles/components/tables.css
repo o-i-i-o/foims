@@ -115,7 +115,7 @@
     background: var(--color-primary-element);
     color: var(--color-primary-element-text);
     border: none;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-md);
     cursor: pointer;
     font-size: 0.875rem;
     white-space: nowrap;
@@ -143,7 +143,7 @@
     background: transparent;
     color: var(--color-text);
     border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-md);
     cursor: pointer;
     font-size: 0.875rem;
     transition:
@@ -170,7 +170,7 @@
   }
 
   /* 分页页脚：sticky 吸附在可视区底部（长表格滚动时始终可见），自然位置仍在表格之后；
-   不透明背景避免吸附时透出底下行内容 */
+   不透明背景避免吸附时透出底下行内容；整条页脚与表格卡片同款圆角描边 */
   .pagination-container {
     position: sticky;
     bottom: 0;
@@ -178,8 +178,9 @@
     width: 100%;
     max-width: 100%;
     min-width: 0;
-    padding: var(--space-sm) 0;
-    border-top: 1px solid var(--color-border);
+    padding: var(--space-sm) var(--space-md);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
     margin-top: auto;
     background: var(--glass-surface-strong);
     backdrop-filter: var(--glass-blur-small);
@@ -224,7 +225,7 @@
     background: var(--color-bg);
     color: var(--color-text);
     border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-md);
     font-size: 0.8125rem;
   }
 

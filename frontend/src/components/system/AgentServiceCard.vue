@@ -297,14 +297,14 @@ async function regenerateToken(): Promise<void> {
     <div class="form-row">
       <div class="form-group">
         <label for="agent-dist-os">{{ t("system.agent_os") }}</label>
-        <select id="agent-dist-os" v-model="distOs" class="form-control" :aria-label="t('system.agent_os')" @change="onOsChange">
+        <select id="agent-dist-os" v-model="distOs" :aria-label="t('system.agent_os')" @change="onOsChange">
           <option value="linux">linux</option>
           <option value="windows">windows</option>
         </select>
       </div>
       <div class="form-group">
         <label for="agent-dist-format">{{ t("system.agent_format") }}</label>
-        <select id="agent-dist-format" v-model="distFormat" class="form-control" :disabled="formats.length <= 1" :aria-label="t('system.agent_format')">
+        <select id="agent-dist-format" v-model="distFormat" :disabled="formats.length <= 1" :aria-label="t('system.agent_format')">
           <option v-for="format in formats" :key="format" :value="format">{{ format.toUpperCase() }}</option>
         </select>
       </div>

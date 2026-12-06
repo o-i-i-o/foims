@@ -799,3 +799,11 @@ v0.107.1
 v0.107.2
 2026120615165101
 系统信息页三处调整（仅前端，缺陷修复与界面调整 z 段 +1）：①移除「版本与运行」标题行右侧的「运行正常 / 运行异常」状态徽章，仅保留刷新按钮，同步删除不再引用的 status_running、status_abnormal 文案键；②修复运行时长静态显示——以服务端上报的 uptime_seconds 锚定服务启动时刻，页签激活时每秒递增刷新（切走停止计时、切回立即校准），不再固定为查询瞬间的值；③「许可与支持」的原「系统配置」跳转按钮改为占位的「检查更新」，点击提示「检查更新功能暂未开放」，删除无引用的 system.system_config 键与 useRouter 跳转逻辑。验证：npm run typecheck、npm run build 通过；biome check frontend、oxlint frontend/src（359 文件 0 警告 0 错误）、git diff --check 通过；i18n zh/en 各 3020 键对齐；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.3
+2026120615283001
+前端分页组件统一圆角（仅前端，界面调整 z 段 +1）：①分页页脚 .pagination-container 由仅顶部直角描边改为整条圆角卡片（四角 var(--radius-lg)、完整 var(--glass-border) 描边、水平内边距，保留 sticky 吸底与玻璃背景）；②页码、上一页/下一页、跳页按钮、每页条数下拉与跳页输入框圆角由 var(--radius-sm) 统一为 var(--radius-md)。仅样式改动，未改分页组件结构与交互。验证：npm run build 通过；biome check frontend（含 tables.css）、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
+
+v0.107.4
+2026120615364001
+Agent 配置下拉框样式统一（仅前端，界面调整 z 段 +1）：数据管理-Agent 配置的操作系统与包格式两个下拉框移除 .form-control 工具类，改由系统配置面板的 .system-config-section .form-group select 规则接管，与安全/日志等系统子页下拉框一致（不再受 140px 最大宽度限制，占满所在表单列并沿用同一聚焦、禁用与自定义箭头样式）；数据绑定与切换逻辑不变。验证：npm run build、git diff --check 通过；未改后端、Cargo 或生成 API 类型，未新增依赖；z 段调整不改 frontend/package.json 版本，Cargo.toml 不联动
