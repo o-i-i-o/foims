@@ -136,7 +136,7 @@ loadData();
           </div>
         </div>
 
-        <table v-if="tab === 'entities'" class="lldp-table">
+        <table v-if="tab === 'entities'" class="lldp-table entity-table">
           <thead>
             <tr>
               <th class="lldp-col-index">{{ t("device.entity.col_ent_index") }}</th>

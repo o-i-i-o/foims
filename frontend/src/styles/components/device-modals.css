@@ -291,6 +291,56 @@
     margin-left: 6px;
   }
 
+  /* 硬件实体表（ENTITY-MIB）列宽：名称/描述收窄，型号/硬件版本加宽；
+     固定布局使百分比严格生效，合计 100% 避免尾部列被压成零宽 */
+  .lldp-table.entity-table {
+    table-layout: fixed;
+  }
+
+  .lldp-table.entity-table th:nth-child(1) {
+    width: 6%;
+  }
+
+  .lldp-table.entity-table th:nth-child(2) {
+    width: 9%;
+  }
+
+  .lldp-table.entity-table th:nth-child(3) {
+    width: 9%;
+  }
+
+  .lldp-table.entity-table th:nth-child(4) {
+    width: 12%;
+  }
+
+  .lldp-table.entity-table th:nth-child(5) {
+    width: 14%;
+  }
+
+  .lldp-table.entity-table th:nth-child(6) {
+    width: 11%;
+  }
+
+  .lldp-table.entity-table th:nth-child(7) {
+    width: 8%;
+  }
+
+  .lldp-table.entity-table th:nth-child(8) {
+    width: 10%;
+  }
+
+  .lldp-table.entity-table th:nth-child(9) {
+    width: 8%;
+  }
+
+  .lldp-table.entity-table th:nth-child(10) {
+    width: 8%;
+  }
+
+  .lldp-table.entity-table th:nth-child(11) {
+    width: 5%;
+  }
+
   /* MAC/LLDP 模态框内的加载/失败/同步提示文本 */
   .mac-lldp-text-error {
     color: var(--color-danger);

@@ -895,3 +895,7 @@ SMTP 服务器配置支持多服务器（y 段，前后端混合）：通知页 
 v0.115.0
 20261206233001
 网络区域与子网归属校验放宽为包含或相等（y 段）：原 `cidr_belongs_to_region` 依赖 `cidr_contains_subnet` 的严格包含语义（对齐 PostgreSQL `<<`，要求子网前缀更长），导致子网 CIDR 不能与所属区域配置的任一 CIDR 完全相同。现将判定改为 `<<=` 语义（子网前缀不短于父网且网络地址落在父网内），区域 CIDR 本身可直接作为子网 CIDR 使用；跨地址族与超网仍被拒绝。同步更新 `cidr_contains_subnet`/`cidr_belongs_to_region` 的文档注释与相关单测（新增 v4/v6 相等用例，移除“前缀相等不满足包含”的旧断言），网段创建/更新、区域 CIDR 收缩复查三条路径共用同一口径。验证：cargo fmt、cargo test -p foims-common -p foims-resource（63 项通过）、cargo clippy --release --workspace --all-targets -- -D warnings 通过；未改前端、数据库与生成 API 类型，未新增依赖。版本联动：根 Cargo.toml 0.33.50→0.33.51，foims-common 0.3.26→0.3.27，foims-resource 0.1.27→0.1.28。
+
+v0.115.1
+20261207001323
+设备 SNMP 硬件清单表格列宽调整（z 段，仅前端）：实体表 `EntityModal.vue` 增加 `entity-table` 类，device-modals.css 对 `.lldp-table.entity-table` 启用固定布局并按 11 列百分比分配列宽（索引 6%、类别 9%、名称 9%、描述 12%、型号 14%、序列号 11%、制造商 8%、硬件版本 10%、固件版本 8%、软件版本 8%、FRU 5%，合计 100%），名称/描述列收窄、型号/硬件版本列加宽，传感器页签表格不受影响。验证：npm run typecheck、npm run build、biome check frontend、git diff --check 通过；z 段不联动 frontend/package.json 与 Cargo.toml。
