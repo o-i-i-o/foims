@@ -3,9 +3,10 @@
 //!
 //! - 计数器差值速率纯函数 [`iface_rate_bps`]：32/64 位计数器分道回绕校正
 //!   + 链路速率合理性校验，实时路径（live/collector.rs）与趋势路径共用；
-//! - [`walk_all`]：统一 walk 原语的容错包装（失败返回空集并告警）；
+//! - [`walk_all`]：统一 walk 原语的增强表容错包装（失败返回空集并降级）；
 //! - [`collect_nets`]：ifTable + ifXTable 差值编排（趋势路径专用，
-//!   上一轮状态由调用方从 raw_metrics._snmp_state 注入）。
+//!   上一轮状态由调用方从 raw_metrics._snmp_state 注入；ifTable 失败时
+//!   保留上一轮基线与时间戳）。
 //!
 //! 本模块不持有跨轮状态：差值状态 [`crate::collect::metrics::SnmpState`]
 //! 留在趋势编排层，依赖方向保持 metrics → traffic 单向。
@@ -75,12 +76,15 @@ pub(crate) async fn collect_nets(
     client: &Client<UdpHandle>,
     prev_ts: Option<i64>,
     prev_ifaces: &BTreeMap<String, IfaceCounters>,
+    prev_status: &BTreeMap<String, i32>,
+    prev_admin: &BTreeMap<String, i32>,
     now_unix: i64,
 ) -> (
     Vec<NetRate>,
     BTreeMap<String, IfaceCounters>,
     BTreeMap<String, i32>,
     BTreeMap<String, i32>,
+    i64,
 ) {
     // ifTable（base 1.3.6.1.2.1.2.2.1 共 9 分量；col2 descr / col3 type /
     // col5 speed / col7 admin / col8 oper / col10 ifInOctets / col16 ifOutOctets，
@@ -99,10 +103,29 @@ pub(crate) async fn collect_nets(
     let mut in_disc: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_disc: BTreeMap<u32, u64> = BTreeMap::new();
     // ifTable / ifXTable 两次全表 walk 互不依赖：并发下发
-    let (if_table, ifx_table) = tokio::join!(
-        walk_all(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)),
+    // ifTable 是状态与 32 位计数器的必需来源，失败必须与“设备确实无接口”
+    // 区分；ifXTable 仅提供 HC/高速率增强，失败可退回 ifTable。
+    let (if_table_result, ifx_table_result) = tokio::join!(
+        walk_required(client, oid!(1, 3, 6, 1, 2, 1, 2, 2, 1)),
         walk_all(client, oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1)),
     );
+    let if_table = match if_table_result {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                error = error.log_detail(),
+                "SNMP ifTable 采集失败，保留上一轮接口状态与计数器基线"
+            );
+            return (
+                Vec::new(),
+                prev_ifaces.clone(),
+                prev_status.clone(),
+                prev_admin.clone(),
+                prev_ts.unwrap_or(now_unix),
+            );
+        }
+    };
+    let ifx_table = ifx_table_result;
     for vb in &if_table {
         let Some((col, idx)) = table_parts(&vb.oid, 9) else {
             continue;
@@ -165,6 +188,19 @@ pub(crate) async fn collect_nets(
         if let Some(ad) = admins.get(idx) {
             if_admin.insert(name, *ad as i32);
         }
+    }
+    // walk 返回了行却解析不出任何 operStatus，通常是响应截断或列结构异常，
+    // 保留旧基线；若 ifTable 本身为空（正常的空表响应），则按真实空表处理，
+    // 避免设备所有接口消失后旧状态被无限期保留。
+    if !if_table.is_empty() && if_status.is_empty() && !prev_status.is_empty() {
+        tracing::warn!("SNMP ifTable 未解析出接口状态，保留上一轮接口基线");
+        return (
+            Vec::new(),
+            prev_ifaces.clone(),
+            prev_status.clone(),
+            prev_admin.clone(),
+            prev_ts.unwrap_or(now_unix),
+        );
     }
 
     let elapsed = prev_ts.map_or(0, |ts| now_unix - ts);
@@ -260,7 +296,17 @@ pub(crate) async fn collect_nets(
             tx_bps,
         });
     }
-    (nets, state_ifaces, if_status, if_admin)
+    // admin 列缺失时沿用上一轮值，避免链路翻动被误标为非 admin-down。
+    // 计数器不能按口沿用旧值而仍推进全局时间戳，否则下一轮会把跨两轮的
+    // 增量除以一轮时长，产生约两倍的虚假速率；缺计数器的接口本轮不重建基线。
+    for name in if_status.keys() {
+        if !if_admin.contains_key(name)
+            && let Some(previous_admin) = prev_admin.get(name)
+        {
+            if_admin.insert(name.clone(), *previous_admin);
+        }
+    }
+    (nets, state_ifaces, if_status, if_admin, now_unix)
 }
 
 // 纯函数与采集原语（单测覆盖）
@@ -320,9 +366,16 @@ pub fn net_sums(nets: &[NetRate]) -> (Option<f64>, Option<f64>) {
     (rx, tx)
 }
 
-/// 统一 walk 原语的容错包装：走 [`crate::collect::walk::walk_varbinds`] 的
-/// 探针/降级/预算链，失败（含截断）返回空集并告警，由调用方按"该类缺失"
-/// 处理。禁止在此直连 bulk_walk 另立口径。
+/// 必需表 walk：失败向上返回，由调用方保留上一轮完整状态。
+async fn walk_required(
+    client: &Client<UdpHandle>,
+    base: async_snmp::Oid,
+) -> Result<Vec<async_snmp::VarBind>, crate::collect::walk::WalkError> {
+    crate::collect::walk::walk_varbinds(client, &base).await
+}
+
+/// 统一 walk 原语的容错包装：增强表失败返回空集并告警，由调用方按"该类
+/// 数据缺失"降级到基础表。禁止在此直连 bulk_walk 另立口径。
 pub(crate) async fn walk_all(
     client: &Client<UdpHandle>,
     base: async_snmp::Oid,

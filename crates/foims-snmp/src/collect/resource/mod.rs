@@ -103,6 +103,9 @@ pub struct IndexCache {
     families: Mutex<BTreeMap<Family, Arc<FamilySelection>>>,
     /// CPU 计数器差值候选的写回状态（下一轮 diff 的基准，仅趋势路径消费）。
     cpu_counters: Mutex<Option<cpu::CpuCounters>>,
+    /// 本轮是否实际执行过 UCD 计数器候选（即使失败）：用于区分“采集失败”
+    /// 与“当前 profile 没有该候选”，前者应保留上一轮基线。
+    cpu_counter_attempted: Mutex<bool>,
     /// 本轮 hrProcessorLoad 候选的有效行数，供趋势核数避免重复 walk。
     hr_processor_cores: Mutex<Option<u64>>,
     /// 本轮是否已尝试（含能力门控跳过）hrProcessorLoad 候选。
@@ -144,13 +147,27 @@ impl IndexCache {
         self.lock_families().remove(&family);
     }
 
-    /// 取出并清空 CPU 计数器写回状态（趋势路径每轮消费）。
-    pub fn take_cpu_counters(&self) -> Option<cpu::CpuCounters> {
-        let mut guard = self
+    /// 取出并清空 CPU 计数器写回状态，同时返回本轮是否尝试过计数器候选。
+    pub fn take_cpu_counter_result(&self) -> (bool, Option<cpu::CpuCounters>) {
+        let mut counters = self
             .cpu_counters
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.take()
+        let mut attempted = self
+            .cpu_counter_attempted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let result = (*attempted, counters.take());
+        *attempted = false;
+        result
+    }
+
+    pub(super) fn mark_cpu_counter_attempted(&self) {
+        let mut attempted = self
+            .cpu_counter_attempted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *attempted = true;
     }
 
     pub(super) fn set_cpu_counters(&self, counters: cpu::CpuCounters) {

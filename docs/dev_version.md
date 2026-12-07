@@ -914,3 +914,21 @@ SNMP 模块全量缺陷修复（y 段，前后端混合）：
 5. 调度：系统任务执行后回写 scheduled_tasks.last_run_at/last_result（任务管理页不再恒显示未运行），仍不参与 next_run_at 派发。
 6. 破坏性数据模型与校验：snmp_neighbor_entries 唯一键由 (device_id, ip_address) 改为 (device_id, ip_address, mac_address)，同 IP 多 MAC（VIP/多宿主/IP 复用）不再互相覆盖；落库 upsert 与陈旧清理同步改为按 (IP, MAC) 对，数据管理导出的表键随之一致；upgrade/1.0/snmp-neighbor-mac-key.sql 幂等迁移存量库。设备新增/更新在保存前校验 v3 认证/加密协议可解析且加密必须配套认证（更新按请求覆盖后的生效值校验）。Agent 历史清理任务追加 snmp_unknown_devices 超 180 天未见的证据清理。
 验证：cargo fmt、cargo check --workspace --all-targets、workspace clippy --release --all-targets -D warnings、cargo test 受影响 crate、npm run typecheck、npm run build。版本联动：根 Cargo.toml 0.33.51→0.33.52，foims-snmp 0.1.27→0.1.28，foims-agent-service 0.1.44→0.1.45，foims-scheduler 0.1.4→0.1.5，foims-resource 0.1.28→0.1.29，foims-init 0.1.27→0.1.28，foims-data-management 0.2.14→0.2.15，frontend/package.json 0.2.6→0.2.7。
+
+v0.117.0
+2026120708075501
+修复第三轮独立审计 #1-#4 的 SNMP 数据错误（y 段，后端）：
+1. UCD CPU 计数器状态由 total/idle 汇总值改为六个原始 Counter32 分量（Option 保留缺列），逐分量做 32 位回绕后再求和，避免部分分量回绕时总和回绕次数不一致导致 u64 下溢/使用率失真；idle 分量缺失或 busy 分量全缺时不计算虚假 0/100%。旧 _snmp_state.cpu 结构不兼容，按既定策略直接丢弃并重新播种。
+2. ifTable 改为必需采集：walk 失败或有原始行但解析不出任何 operStatus 时保留上一轮 ifaces/if_status/if_admin 与 ts/last_poll_ts，不再用空状态覆盖；ifXTable 失败仍降级 32 位计数器，admin 单列缺失沿用上轮值。避免失败轮后流量基线丢失、恢复轮速率按错误间隔计算及链路误判。
+3. CPU 计数器候选实际执行但失败时保留 prev.cpu；仅当前 profile 不执行该候选时才写 None，避免一次超时把基线清空导致每轮重新播种。
+4. 邻居事件 diff 改为按规范化 (IP, MAC) 对比较：同 IP 多 MAC 的新增/删除不再被 old_by_ip 单值映射和 new_ips 掩盖；IP 经 IpAddr 标准化、MAC 去分隔符大写，避免 IPv6/MAC 书写差异产生假增删。补单分量回绕、缺失 idle、多 MAC 增减、IPv6/MAC 规范化测试。
+验证：cargo fmt、cargo check --workspace --all-targets、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（132）与 foims-agent-service（114）通过。版本联动：根 Cargo.toml 0.33.52→0.33.53，foims-snmp 0.1.28→0.1.29。
+
+v0.117.0
+2026120708075501
+修复第三轮独立审计 #1-#4 的 SNMP 数据错误（y 段，后端）：
+1. UCD CPU 计数器状态由 total/idle 汇总值改为六个原始 Counter32 分量（Option 保留缺列），逐分量做 32 位回绕后再求和，避免部分分量回绕时总和回绕次数不一致导致 u64 下溢/使用率失真；idle 分量缺失或 busy 分量全缺时不计算虚假 0/100%。旧 _snmp_state.cpu 结构不兼容，按既定策略直接丢弃并重新播种。
+2. ifTable 改为必需采集：walk 失败或有原始行但解析不出任何 operStatus 时保留上一轮 ifaces/if_status/if_admin 与 ts/last_poll_ts，不再用空状态覆盖；ifXTable 失败仍降级 32 位计数器，admin 单列缺失沿用上轮值。避免失败轮后流量基线丢失、恢复轮速率按错误间隔计算及链路误判。
+3. CPU 计数器候选实际执行但失败时保留 prev.cpu；仅当前 profile 不执行该候选时才写 None，避免一次超时把基线清空导致每轮重新播种。
+4. 邻居事件 diff 改为按规范化 (IP, MAC) 对比较：同 IP 多 MAC 的新增/删除不再被 old_by_ip 单值映射和 new_ips 掩盖；IP 经 IpAddr 标准化、MAC 去分隔符大写，避免 IPv6/MAC 书写差异产生假增删。补单分量回绕、缺失 idle、多 MAC 增减、IPv6/MAC 规范化测试。
+验证：cargo fmt、cargo check --workspace --all-targets、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（132）与 foims-agent-service（114）通过。版本联动：根 Cargo.toml 0.33.52→0.33.53，foims-snmp 0.1.28→0.1.29。

@@ -267,6 +267,16 @@ pub async fn get_neighbor_table_via_snmp(
     Ok(entries)
 }
 
+/// 事件比较键：IP 统一为标准文本，MAC 去除分隔符并大写，避免同一地址的
+/// IPv6 展开/压缩或 MAC 书写差异被当成增删。
+fn neighbor_pair(ip: &str, mac: &str) -> (String, String) {
+    let ip = ip
+        .parse::<std::net::IpAddr>()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| ip.trim().to_string());
+    (ip, foims_common::net::normalize_mac(mac))
+}
+
 /// 比对上一轮与本轮邻居条目，产出新增/移除/冲突/未知设备观测事件（纯函数）。
 ///
 /// - `old`：设备现有 snmp_neighbor_entries 行（`(ip_host, mac)` 列表）；
@@ -301,28 +311,27 @@ pub fn diff_neighbor_entries(
         return events;
     }
 
-    let old_by_ip: HashMap<&str, &str> = old
+    // 存储唯一键是 (device_id, ip, mac)，事件 diff 必须按同一粒度比较。
+    // 只按 IP 建单值映射会漏掉同 IP 多 MAC 中某个 MAC 的新增/移除。
+    let old_pairs: HashSet<(String, String)> =
+        old.iter().map(|(ip, mac)| neighbor_pair(ip, mac)).collect();
+    let new_pairs: HashSet<(String, String)> = new
         .iter()
-        .map(|(ip, mac)| (ip.as_str(), mac.as_str()))
+        .map(|entry| neighbor_pair(&entry.ip_address, &entry.mac_address))
         .collect();
-    let new_ips: HashSet<&str> = new.iter().map(|e| e.ip_address.as_str()).collect();
 
     // 应管尽管：未登记设备接入才报未知，已登记 MAC 的漂移 IP 归 neighbor_added，
-    // 其 MAC 移动由拉取侧 IP 变更检测覆盖
+    // 其 MAC 移动由拉取侧 IP 变更检测覆盖。
     // 同一新增 MAC 多 IP 时仅按首个条目产出一条事件，避免风暴（冲突另有专门事件）
-    let mut handled_new_macs: HashSet<&str> = HashSet::new();
+    let mut handled_new_macs: HashSet<String> = HashSet::new();
     for entry in new {
-        // 已登记 IP 换 MAC（接管）同样需要判定：MAC 未变才视为无变化
-        let mac_changed = old_by_ip
-            .get(entry.ip_address.as_str())
-            .is_none_or(|old_mac| {
-                foims_common::net::normalize_mac(old_mac)
-                    != foims_common::net::normalize_mac(&entry.mac_address)
-            });
-        if !mac_changed || !handled_new_macs.insert(entry.mac_address.as_str()) {
+        let (ip_norm, mac_norm) = neighbor_pair(&entry.ip_address, &entry.mac_address);
+        if old_pairs.contains(&(ip_norm, mac_norm.clone()))
+            || !handled_new_macs.insert(mac_norm.clone())
+        {
             continue;
         }
-        if known_macs.contains(&foims_common::net::normalize_mac(&entry.mac_address)) {
+        if known_macs.contains(&mac_norm) {
             events.push(ObsEvent::new(
                 SNMP_EVENT_NEIGHBOR_ADDED,
                 entry.interface.clone(),
@@ -344,7 +353,8 @@ pub fn diff_neighbor_entries(
     }
 
     for (ip, mac) in old {
-        if !new_ips.contains(ip.as_str()) {
+        let pair = neighbor_pair(ip, mac);
+        if !new_pairs.contains(&pair) {
             events.push(ObsEvent::new(
                 SNMP_EVENT_NEIGHBOR_REMOVED,
                 None,
@@ -520,6 +530,61 @@ mod tests {
             .filter(|e| e.event_type == "neighbor_added")
             .collect();
         assert_eq!(added.len(), 1);
+    }
+
+    #[test]
+    fn diff_same_ip_multiple_macs_tracks_each_pair() {
+        // 旧表同 IP 两个 MAC，本轮只剩第一个：必须按对产出 removed，
+        // 不能因为 IP 仍存在就认为两行都未变化。
+        let old = vec![
+            ("10.0.0.1".to_string(), "AA:01".to_string()),
+            ("10.0.0.1".to_string(), "BB:02".to_string()),
+        ];
+        let new = vec![neighbor_entry("10.0.0.1", "AA:01")];
+        let known: HashSet<String> = ["AA:01", "BB:02"]
+            .iter()
+            .map(|mac| foims_common::net::normalize_mac(mac))
+            .collect();
+        let events = diff_neighbor_entries(&old, &new, &known, false);
+        let removed: Vec<&ObsEvent> = events
+            .iter()
+            .filter(|event| event.event_type == "neighbor_removed")
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].detail["mac"], "BB:02");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.event_type != "neighbor_added"),
+            "保留的 (IP,MAC) 对不应重复新增"
+        );
+
+        // 反过来新增第二个 MAC：旧实现的 old_by_ip 只保留一个旧 MAC，
+        // 可能把它误判为 IP 接管；按对比较应准确产出一次 added。
+        let old = vec![("10.0.0.1".to_string(), "AA:01".to_string())];
+        let new = vec![
+            neighbor_entry("10.0.0.1", "AA:01"),
+            neighbor_entry("10.0.0.1", "BB:02"),
+        ];
+        let events = diff_neighbor_entries(&old, &new, &known, false);
+        let added: Vec<&ObsEvent> = events
+            .iter()
+            .filter(|event| event.event_type == "neighbor_added")
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].detail["mac"], "BB:02");
+    }
+
+    #[test]
+    fn diff_normalizes_ipv6_and_mac_forms() {
+        let old = vec![(
+            "2001:db8:0:0:0:0:0:1".to_string(),
+            "aabb.ccdd.ee01".to_string(),
+        )];
+        let new = vec![neighbor_entry("2001:db8::1", "AA:BB:CC:DD:EE:01")];
+        let known: HashSet<String> = HashSet::new();
+        let events = diff_neighbor_entries(&old, &new, &known, false);
+        assert!(events.is_empty(), "等价 IP/MAC 书写不应产生增删事件");
     }
 
     #[test]

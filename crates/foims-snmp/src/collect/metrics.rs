@@ -39,8 +39,8 @@ const SENSOR_KIND_TEMP: &str = "temp";
 
 // 上一轮状态（raw_metrics 私有键 _snmp_state）
 
-// UCD CPU 计数器快照（total/idle）：解释器 UCD 计数器候选执行后写回缓存，
-// 趋势路径每轮 take 消费进 [`SnmpState`]。
+// UCD CPU 计数器快照（六个原始分量）：解释器 UCD 计数器候选执行后写回缓存，
+// 趋势路径每轮消费进 [`SnmpState`]；失败轮保留上一轮快照。
 use crate::collect::resource::cpu::CpuCounters;
 
 // 流量类型与聚合（契约归属 collect/topology/traffic）；仅 net_sums 供下游
@@ -123,8 +123,9 @@ pub struct TrendResources {
     pub disks: Vec<DiskRow>,
     /// 传感器行（含温度；max_temp 按 kind == "temp" 筛选）
     pub sensors: Vec<SensorRow>,
-    /// 本轮 UCD CPU 计数器（解释器计数器候选执行后写回缓存；值列候选
-    /// （Cisco 等按列直读）为 None，写回状态供下一轮差值）
+    /// 本轮 UCD CPU 计数器结果：`attempted=true` 表示实际执行过计数器候选，
+    /// `counters` 仅在成功读取时为 Some。调用方据此决定失败轮是否沿用旧基线。
+    pub cpu_counters_attempted: bool,
     pub cpu_counters: Option<CpuCounters>,
     /// generic hrProcessorLoad 候选已取得的逻辑核数，避免重复 walk。
     pub cores: Option<u64>,
@@ -200,13 +201,15 @@ pub async fn read_resources<R: SnmpReader>(
             });
         }
     }
+    let (cpu_counters_attempted, cpu_counters) = cache.take_cpu_counter_result();
     TrendResources {
         cpu_usage_pct,
         mem_total,
         mem_used,
         disks,
         sensors,
-        cpu_counters: cache.take_cpu_counters(),
+        cpu_counters_attempted,
+        cpu_counters,
         cores,
     }
 }
@@ -235,6 +238,7 @@ pub async fn collect(
     let now_unix = now.timestamp();
     // 上一轮状态切片注入流量差值编排（首轮 prev=None，差值指标为 None）
     let empty_ifaces = BTreeMap::new();
+    let empty_status = BTreeMap::new();
     let cores = resources.cores.take();
     // 三组采集互不依赖：并发下发，避免串行 RTT 叠加；核数已随 CPU 候选取得。
     let (swap, nets_state, load) = tokio::join!(
@@ -243,11 +247,27 @@ pub async fn collect(
             client,
             prev.map(|p| p.ts),
             prev.map_or(&empty_ifaces, |p| &p.ifaces),
+            prev.map_or(&empty_status, |p| &p.if_status),
+            prev.map_or(&empty_status, |p| &p.if_admin),
             now_unix,
         ),
         collect_load(client),
     );
-    let (nets, state_ifaces, state_if_status, state_if_admin) = nets_state;
+    let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
+    // 计数器读取失败时不能用 None 覆盖上一轮基线，否则下一轮又变成“首轮播种”；
+    // 未执行计数器候选（非 UCD profile）才允许保持 None。
+    let cpu_state = match resources.cpu_counters {
+        Some(current) => Some(current),
+        None if resources.cpu_counters_attempted => prev.and_then(|p| p.cpu),
+        None => None,
+    };
+    // ifTable 失败时 state_ts 停留在上一轮，轮询时间也必须保留，否则下次
+    // 重启检测的 gap 会漏掉失败轮覆盖的时间。
+    let last_poll_ts = if state_ts == now_unix {
+        Some(now_unix)
+    } else {
+        prev.and_then(|p| p.last_poll_ts).or(Some(now_unix))
+    };
 
     SnmpSnapshot {
         cpu_usage_pct: resources.cpu_usage_pct,
@@ -261,15 +281,15 @@ pub async fn collect(
         sensors: resources.sensors,
         nets,
         state: SnmpState {
-            ts: now_unix,
-            cpu: resources.cpu_counters,
+            ts: state_ts,
+            cpu: cpu_state,
             ifaces: state_ifaces,
             if_status: state_if_status,
             if_admin: state_if_admin,
             // 重启检测所需的 sysUpTime 由调用方（snmp_poll 读 system 组）回填
             last_boot_uptime: None,
             last_boot_source: None,
-            last_poll_ts: Some(now_unix),
+            last_poll_ts,
         },
     }
 }
@@ -611,10 +631,15 @@ mod tests {
 
     #[test]
     fn 状态反序列化_完整解析与缺字段丢弃() {
-        let full = r#"{"ts":1000,"cpu":{"total":10,"idle":8},"ifaces":{"eth0":{"in_octets":1,"out_octets":2}},"if_status":{},"if_admin":{},"last_boot_uptime":null,"last_poll_ts":null}"#;
+        let full = r#"{"ts":1000,"cpu":{"values":[10,null,null,8,null,null]},"ifaces":{"eth0":{"in_octets":1,"out_octets":2}},"if_status":{},"if_admin":{},"last_boot_uptime":null,"last_poll_ts":null}"#;
         let state: SnmpState = serde_json::from_str(full).unwrap_or_default();
         assert_eq!(state.ts, 1000);
-        assert_eq!(state.cpu, Some(CpuCounters { total: 10, idle: 8 }));
+        assert_eq!(
+            state.cpu,
+            Some(CpuCounters {
+                values: [Some(10), None, None, Some(8), None, None]
+            })
+        );
         assert_eq!(state.ifaces.get("eth0").map(|c| c.in_octets), Some(1));
         // 字段缺失即视为无效状态，不再按 default 降级
         assert!(serde_json::from_str::<SnmpState>(r#"{"ts":1000}"#).is_err());
@@ -651,7 +676,9 @@ mod tests {
             }],
             state: SnmpState {
                 ts: 1728,
-                cpu: Some(CpuCounters { total: 10, idle: 8 }),
+                cpu: Some(CpuCounters {
+                    values: [Some(10), None, None, Some(8), None, None],
+                }),
                 ifaces: BTreeMap::new(),
                 ..Default::default()
             },
@@ -682,7 +709,7 @@ mod tests {
         assert_eq!(report["nets"][0]["errors"]["in"], 3);
         assert_eq!(report["sensors"][0]["kind"], "temp");
         assert_eq!(report["sensors"][0]["value"], 54.0);
-        assert_eq!(report["_snmp_state"]["cpu"]["total"], 10);
+        assert_eq!(report["_snmp_state"]["cpu"]["values"][0], 10);
         assert!(report["collected_at"].is_string());
     }
 

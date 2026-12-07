@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.52"
+version = "0.33.53"
 dependencies = [
  "async-trait",
  "axum",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "async-snmp",
  "axum",
