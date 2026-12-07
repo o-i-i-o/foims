@@ -23,7 +23,7 @@ const props = withDefaults(defineProps<{ deviceId?: string; embedded?: boolean }
   embedded: false
 });
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; unknownDevices: [] }>();
 
 const { t } = useI18n();
 
@@ -217,6 +217,14 @@ onMounted(() => {
         </label>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="resetting" @click="resetFilters">
           {{ t("common.reset") }}
+        </button>
+        <button
+          v-if="!props.embedded"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          @click="emit('unknownDevices')"
+        >
+          {{ t("device.unknown_devices.title") }}
         </button>
       </div>
 

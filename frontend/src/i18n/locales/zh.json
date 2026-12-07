@@ -427,6 +427,23 @@
       "type_cdp_neighbor_added": "CDP 邻居新增",
       "type_cdp_neighbor_removed": "CDP 邻居移除"
     },
+    "unknown_devices": {
+      "title": "未识别设备证据",
+      "object_id": "sysObjectID",
+      "descr": "sysDescr",
+      "source_device": "最近来源设备",
+      "hits": "命中次数",
+      "last_seen": "最近出现",
+      "active": "待处理",
+      "ignored": "已忽略",
+      "ignore": "忽略",
+      "restore": "恢复",
+      "copy_oid": "复制 OID",
+      "copied": "OID 已复制",
+      "saved": "处置状态已更新",
+      "deleted": "证据已删除",
+      "confirm_delete": "确定删除这条未识别设备证据？删除后仍可在下次轮询时重新登记。"
+    },
     "locate": {
       "title": "终端定位",
       "by_mac": "按 MAC",
@@ -3252,6 +3269,10 @@
         "walk_failed": "SNMP Walk 失败: {{detail}}"
       },
       "events_retrieved": "获取 SNMP 观测事件成功",
+      "unknown_devices_retrieved": "获取未知设备证据成功",
+      "unknown_device_not_found": "未知设备证据不存在或已删除",
+      "unknown_device_updated": "未知设备处置状态已更新",
+      "unknown_device_deleted": "未知设备证据已删除",
       "located": "定位到 {{count}} 条记录",
       "invalid_locator": "定位参数非法（MAC/IP 至少给一个且格式正确）",
       "invalid_time": "时间范围非法（应为 ISO-8601 格式）"

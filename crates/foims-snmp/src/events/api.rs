@@ -203,13 +203,10 @@ pub async fn locate_device<P: DbProvider>(
                    SELECT 1 FROM interface_ips ii
                    JOIN device_interfaces di ON di.id = ii.device_interface_id
                    WHERE ii.ip_address = a.ip_address
-                     -- 按 MAC 查询时同时校验登记网口的 MAC，避免仅 IP 相同
-                     -- 就把另一个终端误报为「已登记」；比对前统一去分隔符并
-                     -- 转大写，兼容人工录入/CSV 导入的书写差异
-                     AND (
-                         $1::text[] IS NULL
-                         OR translate(upper(di.mac_address), ':-. ', '') = ANY($1)
-                     )
+                     -- 无论按 MAC 还是按 IP 查询，都校验邻居行自身的 IP+MAC
+                     -- 是否属于同一登记网口；只按 IP 命中不能证明该终端已登记。
+                     AND translate(upper(di.mac_address), ':-. ', '') =
+                         translate(upper(a.mac_address), ':-. ', '')
                ) AS registered,
                'neighbor' AS source,
                a.updated_at AS occurred_at,

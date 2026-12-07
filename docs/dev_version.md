@@ -932,3 +932,14 @@ v0.117.0
 3. CPU 计数器候选实际执行但失败时保留 prev.cpu；仅当前 profile 不执行该候选时才写 None，避免一次超时把基线清空导致每轮重新播种。
 4. 邻居事件 diff 改为按规范化 (IP, MAC) 对比较：同 IP 多 MAC 的新增/删除不再被 old_by_ip 单值映射和 new_ips 掩盖；IP 经 IpAddr 标准化、MAC 去分隔符大写，避免 IPv6/MAC 书写差异产生假增删。补单分量回绕、缺失 idle、多 MAC 增减、IPv6/MAC 规范化测试。
 验证：cargo fmt、cargo check --workspace --all-targets、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（132）与 foims-agent-service（114）通过。版本联动：根 Cargo.toml 0.33.52→0.33.53，foims-snmp 0.1.28→0.1.29。
+
+v0.118.0
+2026120804065401
+修复第三轮 SNMP 独立审计 #5-#12，并补齐未知设备处置闭环（功能 bug/增强，y 段 +1，前后端混合）：
+1. 厂商识别：同一 profile 声明企业根与多个型号级 sysObjectID 前缀时改取最长命中项，避免深层 OID 被企业根长度参与跨 profile 裁决；父 group 显式 disable 的采集族由未声明该族的子 profile 继承，且不再追加 generic 候选。
+2. 设备凭据：新增/编辑设备均按请求覆盖后的最终 username、认证/加密协议与密码调用采集侧 build_auth 校验，覆盖密码缺失、长度不足、协议非法和 auth/priv 半配置；编辑态沿用三态语义，仅在 v3 且请求未提供新密码、最终协议仍需要密码时解密旧值，v1/v2c、显式替换/清除密码或关闭协议均不读取历史密文。
+3. 邻居与导入：终端定位的 registered 统一要求邻居行 IP+MAC 属于同一登记网口，不再在按 IP 查询时仅凭 IP 判定；数据导入的 snmp_neighbor_entries 业务键将 IP 标准化、MAC 转为冒号分隔的规范存储形式，保证批内去重、ON CONFLICT 与已有行等值查找均与采集落库一致。
+4. Trap 冷却：冷却键加入 v3 USM 用户名或 v1/v2c community，避免同一 NAT 后不同通道互相抑制；检查阶段不再提前写入时间，只有通知至少成功落库一条后才开始冷却，收件人查询/写入失败不抑制重发；cooldown_secs=0 时完全不写冷却表，避免无界增长。
+5. 未知设备闭环：snmp_unknown_devices 新增 ignored/ignored_at/last_device_id，登记时记录最近来源设备；新增 GET /api/snmp/unknown-devices（状态筛选、关键字、分页）与 PATCH/DELETE /api/snmp/unknown-devices/{id}（admin/secadmin），主机监控页提供证据列表、复制 OID、忽略/恢复、删除确认和跳转来源设备编辑（无资源页权限的 secadmin 不显示跳转）；设备详情内嵌事件页不显示未接线的全局证据入口；自动清理跳过已忽略记录。升级脚本 upgrade/1.0/snmp-unknown-device-workflow.sql 幂等添加三列与 idx_snmp_unknown_devices_ignored_last_seen，foims-init 建表代码及 check.rs 同步。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test --workspace、npm run typecheck/build、biome check frontend、oxlint（373 文件 0 警告 0 错误）、git diff --check（不含 ts-rs 既有生成格式）通过；期间修复 foims-init 新索引只登记 check.rs 而未在建表代码创建的遗漏；npm run selfcheck:viz 因本机 Node v24.19.0 未编译 TypeScript 支持报 ERR_NO_TYPESCRIPT，本次未改可视化代码，该项未执行成功。TS 类型 SnmpUnknownDevice/SnmpUnknownDeviceQuery/UpdateUnknownDeviceBody 已生成。版本联动：根 Cargo.toml 0.33.53→0.33.54，foims-snmp 0.1.29→0.1.30，foims-resource 0.1.29→0.1.30，foims-data-management 0.2.15→0.2.16，foims-agent-service 0.1.45→0.1.46，foims-init 0.1.28→0.1.29，frontend/package.json 0.2.7→0.2.8。
+部署注意：升级已有数据库前执行上述 SQL；未执行时未知设备列表会因缺列失败。

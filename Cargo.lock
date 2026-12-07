@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.53"
+version = "0.33.54"
 dependencies = [
  "async-trait",
  "axum",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "foims-agent-service"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "foims-data-management"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "async-trait",
  "axum",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "axum",
  "chrono",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "async-snmp",
  "axum",
@@ -1822,6 +1822,7 @@ dependencies = [
  "tokio",
  "toml 1.2.1+spec-1.1.0",
  "tracing",
+ "ts-rs",
  "uuid",
 ]
 

@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use foims_auth::meta::{RequestMeta, log_op_best_effort};
 use foims_common::AppJson;
 use foims_common::DbProvider;
-use foims_common::crypto::encrypt_password_async;
+use foims_common::crypto::{decrypt_credential_async, encrypt_password_async};
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{AppError, msg};
 use foims_models::{Device, DeviceCreate, DeviceUpdate, DeviceWithDetails};
@@ -233,13 +233,15 @@ fn sanitize_device_response<T: serde::Serialize>(
     Ok(v)
 }
 
-/// 校验设备 SNMP 协议保存值：v3 的认证/加密协议必须可解析，配置加密协议
-/// 必须同时配置认证协议。非法组合若放行，只会在采集/测试连接时才报错，
-/// 这里在保存前提前拦截（v1/v2c 不使用这些字段，忽略）。
-fn validate_snmp_protocols(
+/// 校验设备最终生效的 SNMP 参数：直接复用采集侧 `build_auth`，确保协议、
+/// 密码最小长度、auth/priv 配对和半配置状态与实际建连完全一致。
+fn validate_snmp_effective(
     version: Option<&str>,
+    username: Option<&str>,
     auth_protocol: Option<&str>,
+    auth_password: Option<&str>,
     priv_protocol: Option<&str>,
+    priv_password: Option<&str>,
 ) -> Result<(), AppError> {
     let version = version
         .map(str::trim)
@@ -248,20 +250,38 @@ fn validate_snmp_protocols(
     if version != "v3" {
         return Ok(());
     }
-    let auth = auth_protocol.map(str::trim).filter(|s| !s.is_empty());
-    let priv_ = priv_protocol.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(auth) = auth {
-        foims_snmp::core::parse_auth_protocol(auth).map_err(AppError::Validation)?;
+    // build_auth 只区分 None/Some，纯空白用户名需在此按未配置拒绝；
+    // 非空白值保持原样，确保校验的就是实际建连使用的用户名。
+    let username = username.filter(|value| !value.trim().is_empty());
+    let params = foims_snmp::core::SnmpParams {
+        ip: String::new(),
+        port: 161,
+        version: version.to_string(),
+        community: None,
+        username: username.map(str::to_string),
+        auth_proto: auth_protocol.map(str::to_string),
+        auth_pass: auth_password.map(str::to_string),
+        priv_proto: priv_protocol.map(str::to_string),
+        priv_pass: priv_password.map(str::to_string),
+        timeout_secs: 1,
+        retries: 0,
+    };
+    foims_snmp::core::build_auth(&params)
+        .map(|_| ())
+        .map_err(AppError::Validation)
+}
+
+/// 双层 Option 的最终文本值：None 沿用 current，Some(None) 清空，
+/// Some(Some(v)) 使用新值；空白按未配置处理，与解密后的旧凭据口径一致。
+fn effective_secret<'a>(
+    requested: &'a Option<Option<String>>,
+    current: Option<&'a str>,
+) -> Option<&'a str> {
+    match requested {
+        None => current.filter(|value| !value.trim().is_empty()),
+        Some(Some(value)) if !value.trim().is_empty() => Some(value.as_str()),
+        _ => None,
     }
-    if let Some(priv_) = priv_ {
-        if auth.is_none() {
-            return Err(AppError::Validation(msg(
-                "server.snmp.auth.priv_without_auth",
-            )));
-        }
-        foims_snmp::core::parse_priv_protocol(priv_).map_err(AppError::Validation)?;
-    }
-    Ok(())
 }
 
 /// POST /api/resources/devices：创建设备（事务内校验位置引用与房间一致性，同房间重名返回 409，
@@ -272,10 +292,13 @@ pub async fn create_device<P: DbProvider>(
     AppJson(req): AppJson<DeviceCreate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
-    validate_snmp_protocols(
+    validate_snmp_effective(
         req.snmp_version.as_deref(),
+        req.snmp_username.as_deref(),
         req.snmp_auth_protocol.as_deref(),
+        req.snmp_auth_password.as_deref(),
         req.snmp_priv_protocol.as_deref(),
+        req.snmp_priv_password.as_deref(),
     )?;
 
     let device_type = match &req.device_type {
@@ -673,7 +696,8 @@ pub async fn update_device<P: DbProvider>(
 
     let current_row = sqlx::query(
         "SELECT workstation_id, position_id, room_id, power_watts,
-                snmp_version, snmp_auth_protocol, snmp_priv_protocol
+                snmp_version, snmp_username, snmp_auth_protocol, snmp_priv_protocol,
+                snmp_auth_password, snmp_priv_password
            FROM devices WHERE id = $1",
     )
     .bind(id)
@@ -685,11 +709,18 @@ pub async fn update_device<P: DbProvider>(
     let current_room_id: Uuid = current_row.get("room_id");
     let current_power_watts: Option<i32> = current_row.get("power_watts");
     let current_snmp_version: Option<String> = current_row.get("snmp_version");
+    let current_snmp_username: Option<String> = current_row.get("snmp_username");
     let current_snmp_auth: Option<String> = current_row.get("snmp_auth_protocol");
     let current_snmp_priv: Option<String> = current_row.get("snmp_priv_protocol");
-
-    // 协议组合按「请求覆盖后的生效值」校验：update 缺省字段沿用库内现值，
-    // 只校验请求里显式出现的值会漏掉“只改加密协议”等组合
+    let encrypted_auth_password: Option<String> = current_row.get("snmp_auth_password");
+    let encrypted_priv_password: Option<String> = current_row.get("snmp_priv_password");
+    let effective_version = req
+        .snmp_version
+        .as_deref()
+        .or(current_snmp_version.as_deref())
+        .unwrap_or("v2c");
+    // 协议、用户名和密码均按“请求覆盖后的最终值”校验：update 缺省沿用库内
+    // 现值，null/空串表示清空；不能只校验协议而漏掉密码缺失或长度不足。
     let effective_auth = match &req.snmp_auth_protocol {
         None => current_snmp_auth.as_deref(),
         Some(value) => value.as_deref(),
@@ -698,12 +729,35 @@ pub async fn update_device<P: DbProvider>(
         None => current_snmp_priv.as_deref(),
         Some(value) => value.as_deref(),
     };
-    validate_snmp_protocols(
-        req.snmp_version
-            .as_deref()
-            .or(current_snmp_version.as_deref()),
+    let effective_username = match &req.snmp_username {
+        None => current_snmp_username.as_deref(),
+        Some(value) => value.as_deref(),
+    };
+    // 仅在 v3 且请求未提供新密码、最终协议仍要求该密码时解密旧值。
+    // v1/v2c、显式替换/清除密码或关闭协议都不应被历史坏密文阻塞。
+    let need_current_auth = effective_version == "v3"
+        && req.snmp_auth_password.is_none()
+        && effective_auth.is_some_and(|value| !value.trim().is_empty());
+    let need_current_priv = effective_version == "v3"
+        && req.snmp_priv_password.is_none()
+        && effective_priv.is_some_and(|value| !value.trim().is_empty());
+    let current_auth_password = if need_current_auth {
+        decrypt_credential_async(encrypted_auth_password.as_deref()).await?
+    } else {
+        None
+    };
+    let current_priv_password = if need_current_priv {
+        decrypt_credential_async(encrypted_priv_password.as_deref()).await?
+    } else {
+        None
+    };
+    validate_snmp_effective(
+        Some(effective_version),
+        effective_username,
         effective_auth,
+        effective_secret(&req.snmp_auth_password, current_auth_password.as_deref()),
         effective_priv,
+        effective_secret(&req.snmp_priv_password, current_priv_password.as_deref()),
     )?;
 
     let resolved_workstation_id = match &req.workstation_id {
@@ -1091,8 +1145,54 @@ pub async fn delete_device<P: DbProvider>(
 
 #[cfg(test)]
 mod tests {
-    use super::effective_template_id;
+    use super::{effective_secret, effective_template_id, validate_snmp_effective};
     use uuid::Uuid;
+
+    #[test]
+    fn snmp最终校验_密码缺失或过短拒绝() {
+        let result = validate_snmp_effective(Some("v3"), Some("  "), None, None, None, None);
+        assert!(result.is_err(), "空白用户名应拒绝");
+
+        let result =
+            validate_snmp_effective(Some("v3"), Some("tester"), Some("SHA256"), None, None, None);
+        assert!(result.is_err(), "有认证协议但无密码应拒绝");
+
+        let result = validate_snmp_effective(
+            Some("v3"),
+            Some("tester"),
+            Some("SHA256"),
+            Some("short"),
+            None,
+            None,
+        );
+        assert!(result.is_err(), "少于 8 字节应拒绝");
+
+        let result = validate_snmp_effective(
+            Some("v3"),
+            Some("tester"),
+            Some("SHA256"),
+            Some("password123"),
+            Some("AES128"),
+            Some("password123"),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn effective_secret_三态语义() {
+        let unchanged = None;
+        assert_eq!(
+            effective_secret(&unchanged, Some("oldpass")),
+            Some("oldpass")
+        );
+        let cleared = Some(None);
+        assert_eq!(effective_secret(&cleared, Some("oldpass")), None);
+        let replaced = Some(Some("newpass".to_string()));
+        assert_eq!(
+            effective_secret(&replaced, Some("oldpass")),
+            Some("newpass")
+        );
+    }
 
     #[test]
     fn template_response_prefers_newly_saved_id() {

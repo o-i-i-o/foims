@@ -14,6 +14,11 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             first_seen TIMESTAMP WITH TIME ZONE NOT NULL,
             last_seen TIMESTAMP WITH TIME ZONE NOT NULL,
             hit_count BIGINT NOT NULL DEFAULT 1,
+            -- 人工忽略/已处理：自动清理跳过此类记录，只能手动删除
+            ignored BOOLEAN NOT NULL DEFAULT FALSE,
+            ignored_at TIMESTAMP WITH TIME ZONE,
+            -- 最近一次观测到该证据的已配置设备，供运维跳转补 profile/资产
+            last_device_id UUID REFERENCES devices(id) ON DELETE SET NULL,
             CONSTRAINT uq_snmp_unknown_devices_evidence UNIQUE (evidence_key)
         )",
     )
@@ -24,6 +29,15 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_snmp_unknown_devices_last_seen \
          ON snmp_unknown_devices (last_seen DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    // 列表按处置状态筛选并按最近出现时间排序，同时服务自动清理的
+    // “未忽略且长期未见”条件；与 upgrade/1.0 脚本保持同名同定义。
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_snmp_unknown_devices_ignored_last_seen \
+         ON snmp_unknown_devices (ignored, last_seen DESC)",
     )
     .execute(pool)
     .await?;

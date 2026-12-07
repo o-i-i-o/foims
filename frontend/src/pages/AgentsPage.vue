@@ -26,9 +26,12 @@ import AgentThresholdModal from "../components/agents/AgentThresholdModal.vue";
 import AgentUsageBar from "../components/agents/AgentUsageBar.vue";
 import DebugModal from "../components/agents/DebugModal.vue";
 import SnmpEventsModal from "../components/device/SnmpEventsModal.vue";
+import UnknownDevicesModal from "../components/device/UnknownDevicesModal.vue";
 import LocateModal from "../components/device/LocateModal.vue";
+import { useRouter } from "vue-router";
 import { useLiveAgents } from "../composables/useLiveAgents";
 import { useAuthStore } from "../stores/auth";
+import { getHiddenSections } from "../utils/roleCapabilities";
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
 
 // 自动刷新周期与每页条数
@@ -254,8 +257,17 @@ function handleDeleteConfirmed() {
 // SNMP 观测事件（不预填设备）、终端定位与网络调试：均不依赖具体设备行，后端
 // 接口为只读/无状态探测，与 SNMP 采集源同属本页职责，故由本页顶栏承载
 const eventsModal = reactive({ open: false });
+const unknownModal = reactive({ open: false });
+// secadmin 无资源分区权限，不能显示必然被路由守卫拦回的来源设备入口
+const canOpenSourceDevice = !getHiddenSections().includes("resources");
 const locateModal = reactive({ open: false });
 const debugModal = reactive({ open: false });
+const router = useRouter();
+
+async function openSourceDevice(deviceId: string): Promise<void> {
+  unknownModal.open = false;
+  await router.push({ name: "resources", query: { edit_device: deviceId } });
+}
 </script>
 
 <template>
@@ -268,6 +280,7 @@ const debugModal = reactive({ open: false });
       <button type="button" class="btn btn-secondary btn-sm" @click="list.refetch()">{{ t("common.refresh") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="showThreshold = true">{{ t("agents.alert_threshold") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="eventsModal.open = true">{{ t("device.snmp_events.title") }}</button>
+      <button type="button" class="btn btn-secondary btn-sm" @click="unknownModal.open = true">{{ t("device.unknown_devices.title") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="locateModal.open = true">{{ t("device.locate.title") }}</button>
       <button type="button" class="btn btn-secondary btn-sm" @click="debugModal.open = true">{{ t("debug.title") }}</button>
     </PageActions>
@@ -395,7 +408,17 @@ const debugModal = reactive({ open: false });
 
     <AgentDetailModal v-if="detailId != null" :agent-id="detailId" @close="detailId = null" />
     <AgentThresholdModal v-if="showThreshold" @close="showThreshold = false" />
-    <SnmpEventsModal v-if="eventsModal.open" @close="eventsModal.open = false" />
+    <SnmpEventsModal
+      v-if="eventsModal.open"
+      @close="eventsModal.open = false"
+      @unknown-devices="unknownModal.open = true"
+    />
+    <UnknownDevicesModal
+      v-if="unknownModal.open"
+      @close="unknownModal.open = false"
+      :can-open-source-device="canOpenSourceDevice"
+      @open-device="openSourceDevice"
+    />
     <LocateModal v-if="locateModal.open" @close="locateModal.open = false" />
     <DebugModal v-if="debugModal.open" @close="debugModal.open = false" />
     <ConfirmModal

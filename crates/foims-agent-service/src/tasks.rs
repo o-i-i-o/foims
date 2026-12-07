@@ -219,11 +219,12 @@ impl TaskExecutor for AgentHistoryCleanupTaskExecutor {
             count = snmp_result.rows_affected()
         );
 
-        // 未知设备登记表仅供运维补品牌 profile：过期证据自动清理，避免
-        // 长期运行后无上限增长（last_seen 由每轮识别未命中刷新）
+        // 未知设备证据：仅清理长期未再出现且未人工忽略的记录；已忽略/已处理
+        // 的记录保留到人工删除，避免处置结论被自动任务抹掉。
         let unknown_result = sqlx::query(
             r"DELETE FROM snmp_unknown_devices
-               WHERE last_seen < NOW() - make_interval(days => $1)",
+               WHERE last_seen < NOW() - make_interval(days => $1)
+                 AND NOT ignored",
         )
         .bind(UNKNOWN_DEVICE_RETENTION_DAYS)
         .execute(&ctx.pool)

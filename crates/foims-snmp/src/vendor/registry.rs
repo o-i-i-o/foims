@@ -432,6 +432,18 @@ fn resolve_profile(profile: &OsProfile, groups: &HashMap<&str, &OsProfile>) -> R
                 (own.mode, own.pick, candidates)
             }
             None => {
+                // 父族显式禁用是继承语义的一部分：子 profile 未声明该族时
+                // 必须继承 disable，且不得再追加 generic 公共链。
+                if let Some(parent) = parent_plan
+                    && parent.mode == CollectMode::Disable
+                {
+                    out.families[idx] = ResolvedFamily {
+                        mode: CollectMode::Disable,
+                        pick: parent.pick,
+                        candidates: Vec::new(),
+                    };
+                    continue;
+                }
                 let (pick, base) = match parent_plan {
                     Some(p) => (p.pick, p.candidates.clone()),
                     None => (generic_plan.map_or(Pick::Max, |g| g.pick), Vec::new()),
@@ -594,6 +606,25 @@ mode = "disable"
         assert!(cpu.candidates.len() > 1, "generic 公共链仍兜底");
         assert_eq!(plan.family(Family::Temp).mode, CollectMode::Disable);
         assert!(plan.family(Family::Temp).candidates.is_empty());
+    }
+
+    #[test]
+    fn 语义矩阵_父族disable向未声明子profile继承() {
+        let group = r#"
+[[profile]]
+id = "testgrp"
+kind = "group"
+brand = "T"
+[profile.collect.temp]
+mode = "disable"
+"#;
+        let reg = load_from(&[("test.toml", group), ("test.toml", OS_TEMPLATE)]);
+        let plan = reg.plan("testos").unwrap();
+        let temp = plan.family(Family::Temp);
+        assert_eq!(temp.mode, CollectMode::Disable);
+        assert!(temp.candidates.is_empty(), "不得再追加 generic 候选");
+        // 未禁用的族仍按原继承链解析
+        assert!(!plan.family(Family::Cpu).candidates.is_empty());
     }
 
     #[test]

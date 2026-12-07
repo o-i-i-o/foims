@@ -519,7 +519,14 @@ fn prefix_profile(
         let Some(matcher) = &profile.matcher else {
             continue;
         };
-        let Some(prefix) = matcher.sysobjectid.iter().find(|p| arcs.starts_with(p)) else {
+        // 同一 profile 可能声明企业根与多个型号级包含前缀，必须取最长命中项；
+        // 用 find 取首个会让深层 OID 仍按企业根长度参与跨 profile 比较。
+        let Some(prefix) = matcher
+            .sysobjectid
+            .iter()
+            .filter(|prefix| arcs.starts_with(prefix))
+            .max_by_key(|prefix| prefix.len())
+        else {
             continue;
         };
         let keyword_hits = tokens
@@ -745,6 +752,10 @@ mod tests {
         let id = identify(Some(&oid("1.3.6.1.4.1.8072.3.2.10")), None, None);
         assert_eq!(id.profile.id, "generic");
         assert_eq!(id.platform, None);
+        // 同一 profile 内企业根在前、型号前缀在后时仍取最长命中项
+        let (_, prefix) = prefix_profile(&oid("1.3.6.1.4.1.20916.1.2.3"), None)
+            .unwrap_or_else(|| panic!("avtech 前缀应命中"));
+        assert_eq!(prefix.len(), 8, "应选择 20916.1 而非企业根 20916");
     }
 
     #[test]

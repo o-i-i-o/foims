@@ -8,7 +8,8 @@
  * 服务端过滤；行内操作（使用情况/子项列表/信息点/机位/编辑/删除）
  * 与各弹窗、删除确认。
  */
-import { computed, defineAsyncComponent, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
@@ -234,6 +235,17 @@ type DeviceEditData = DeviceWithDetails & {
 
 // 设备弹窗：device 为 null = 新增，对象 = 编辑回显（GET /devices/{id} 完整数据）
 const deviceModal = reactive<{ open: boolean; device: DeviceEditData | null }>({ open: false, device: null });
+const route = useRoute();
+const router = useRouter();
+
+onMounted(async () => {
+  const editId = route.query.edit_device;
+  if (typeof editId === "string" && editId) {
+    activeTab.value = "devices";
+    await editDevice(editId);
+    await router.replace({ query: { ...route.query, edit_device: undefined } });
+  }
+});
 // 设备 SNMP 汇聚弹窗：原设备行的端口/MAC表/LLDP/硬件清单/VLAN/CDP/LAG/PoE/
 // 观测事件 9 个 SNMP 入口收敛为单按钮唤起，弹窗内以标签切换（deviceId +
 // deviceName 供标题与各子功能接口调用）

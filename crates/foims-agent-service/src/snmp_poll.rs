@@ -304,6 +304,7 @@ async fn poll_and_upsert(
     foims_snmp::unknown::record_if_unknown(
         pool,
         &identity,
+        device_id,
         info.object_id.as_ref(),
         info.os.as_deref(),
     );

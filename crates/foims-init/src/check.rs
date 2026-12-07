@@ -375,6 +375,9 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "first_seen",
             "last_seen",
             "hit_count",
+            "ignored",
+            "ignored_at",
+            "last_device_id",
         ],
     );
     columns.insert(
@@ -1230,6 +1233,11 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         (
             "idx_snmp_neighbor_entries_device_time",
             "snmp_neighbor_entries",
+            false,
+        ),
+        (
+            "idx_snmp_unknown_devices_ignored_last_seen",
+            "snmp_unknown_devices",
             false,
         ),
         // 同机重复安装判重：machine_id 仅对已回填行唯一（agents.rs 部分唯一索引）

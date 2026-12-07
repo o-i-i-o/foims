@@ -9,9 +9,9 @@
 //! - v3：按 `users` 配置 USM 用户，未配置任何用户时拒绝全部 v3 通知；
 //!   引擎 ID 每次启动随机生成（发送方经发现流程自动感知，无需持久化 boots）；
 //! - inform：接受后由库自动应答 Response-PDU，业务侧无需额外处理；
-//! - 冷却窗口：同一来源地址 + 版本 + 通知种类 + Trap OID 在 `cooldown_secs`
-//!   内的后续通知只记服务日志，不重复写站内通知，既防 trap 风暴刷爆通知
-//!   列表，又不吞掉同一设备的不同告警。
+//! - 冷却窗口：同一来源地址 + 版本 + USM 用户/community + 通知种类 + Trap OID
+//!   在 `cooldown_secs` 内的后续通知只记服务日志，不重复写站内通知；冷却从
+//!   通知成功落库后开始，写入失败不抑制重发。
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -397,6 +397,17 @@ async fn handle_notification(
     let source_ip = received.source.ip();
     let version = notification.version().to_string();
     let kind = notification_kind(&notification);
+    // 通道身份参与冷却：同一 NAT 地址后的多个 USM 用户/community 是不同
+    // 告警来源，不能共用一个冷却桶。只存字节，不写日志。
+    let channel = match received.wire_identity.v3.as_ref() {
+        Some(v3) => v3.username.to_vec(),
+        None => match &notification {
+            Notification::TrapV1 { community, .. }
+            | Notification::TrapV2c { community, .. }
+            | Notification::InformV2c { community, .. } => community.as_bytes().to_vec(),
+            Notification::TrapV3 { .. } | Notification::InformV3 { .. } => Vec::new(),
+        },
+    };
     let trap_oid = notification
         .trap_oid()
         .map(|oid| oid.to_string())
@@ -404,6 +415,7 @@ async fn handle_notification(
     let cooldown_key = CooldownKey {
         source: source_ip,
         version: version.clone(),
+        channel,
         kind,
         trap_oid: trap_oid.clone(),
     };
@@ -492,6 +504,10 @@ async fn handle_notification(
         }
     }
     if written > 0 {
+        // 冷却关闭时既不查询也不清理，同样不能写入条目，否则映射会无界增长。
+        if cooldown_secs > 0 {
+            mark_notification_written(cooldowns, cooldown_key);
+        }
         log_info!(
             "system.snmp_trap_notification_created",
             source = source_ip,
@@ -509,19 +525,20 @@ fn notification_kind(notification: &Notification) -> &'static str {
     }
 }
 
-/// 冷却键：来源地址 + 版本 + 通知种类 + Trap OID。
+/// 冷却键：来源地址 + 版本 + USM 用户名/community + 通知种类 + Trap OID。
 ///
-/// 仅按来源 IP 冷却会把同一设备的不同告警（如 linkDown 与电源故障）
-/// 合并抑制，这里保留 OID 维度，既防同事件风暴又不吞掉其他事件。
+/// 保留 OID 与通道维度：同设备的不同告警、同一 NAT 后的不同用户互不抑制。
+/// 通道字段为明文协议字节，仅存内存且不输出到日志。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CooldownKey {
     source: IpAddr,
     version: String,
+    channel: Vec<u8>,
     kind: &'static str,
     trap_oid: String,
 }
 
-/// 判断来源是否处于冷却窗口内；不在窗口时记录本次时间并做容量清理。
+/// 判断通知是否处于冷却窗口；只检查与清理过期条目，不写入冷却时间。
 fn is_in_cooldown(
     cooldowns: &DashMap<CooldownKey, Instant>,
     key: &CooldownKey,
@@ -536,8 +553,8 @@ fn is_in_cooldown(
         return true;
     }
     // 容量保护：条目达到上限时先清理过期来源；清理后仍满载说明冷却窗口内
-    // 活跃来源数超过上限（伪造来源地址风暴），拒绝记录新冷却条目并按冷却中
-    // 处理丢弃该通知，保证冷却表规模有界
+    // 活跃来源数超过上限（伪造来源地址风暴），按冷却中处理丢弃该通知，
+    // 保证冷却表规模有界。
     if cooldowns.len() >= COOLDOWN_MAP_CAPACITY {
         cooldowns.retain(|_, last| now.duration_since(*last) < window);
         if cooldowns.len() >= COOLDOWN_MAP_CAPACITY {
@@ -545,8 +562,13 @@ fn is_in_cooldown(
             return true;
         }
     }
-    cooldowns.insert(key.clone(), now);
     false
+}
+
+/// 通知成功落库后才开始冷却：收件人查询/写入失败时不能抑制发送方的重发，
+/// 尤其 Inform 在业务处理前已被协议层应答，不会有第二次自动投递。
+fn mark_notification_written(cooldowns: &DashMap<CooldownKey, Instant>, key: CooldownKey) {
+    cooldowns.insert(key, Instant::now());
 }
 
 /// 将变量绑定格式化为 `oid=值` 列表（`; ` 分隔），超长截断。
@@ -655,6 +677,31 @@ mod tests {
         let truncated = truncate_text(&long, MAX_VARBINDS_TEXT_CHARS);
         assert_eq!(truncated.chars().count(), MAX_VARBINDS_TEXT_CHARS + 1);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn 冷却_成功落库后才抑制且通道相互隔离() {
+        let cooldowns: DashMap<CooldownKey, Instant> = DashMap::new();
+        let key = CooldownKey {
+            source: "192.0.2.10".parse::<IpAddr>().expect("测试 IP 合法"),
+            version: "v2c".to_string(),
+            channel: b"public".to_vec(),
+            kind: "trap",
+            trap_oid: "1.3.6.1.6.3.1.1.5.3".to_string(),
+        };
+        let other_channel = CooldownKey {
+            channel: b"private".to_vec(),
+            ..key.clone()
+        };
+
+        assert!(!is_in_cooldown(&cooldowns, &key, 60));
+        assert!(cooldowns.is_empty(), "检查阶段不得写入冷却时间");
+        mark_notification_written(&cooldowns, key.clone());
+        assert!(is_in_cooldown(&cooldowns, &key, 60));
+        assert!(
+            !is_in_cooldown(&cooldowns, &other_channel, 60),
+            "不同 community/USM 用户不得共用冷却桶"
+        );
     }
 
     #[test]

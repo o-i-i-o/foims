@@ -1013,6 +1013,19 @@ pub type ResolvedValues = BTreeMap<String, Option<String>>;
 /// 将“设备+端口”作为整体按设备 ID 规范化，逻辑连接只排序设备对。
 /// 规范化同时用于批内去重、ON CONFLICT 仲裁和已有行匹配。
 pub fn normalize_row_key(table: &str, values: &mut ResolvedValues) {
+    if table == "snmp_neighbor_entries" {
+        // 这里的结果不仅用于比较，还会直接 INSERT 和等值查找，因此 MAC
+        // 必须与采集落库一样写成冒号分隔的规范形式；无分隔符形式只适合
+        // 事件 diff。IP 统一标准文本，避免展开/压缩写法绕过批内去重。
+        if let Some(Some(mac)) = values.get_mut("mac_address") {
+            *mac = foims_common::net::canonical_mac(mac);
+        }
+        if let Some(Some(ip)) = values.get_mut("ip_address")
+            && let Ok(parsed) = ip.trim().parse::<std::net::IpAddr>()
+        {
+            *ip = parsed.to_string();
+        }
+    }
     if table == "topology_connections"
         && values.get("connection_type").and_then(|v| v.as_deref()) == Some("physical")
     {
@@ -1438,6 +1451,23 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.map(str::to_string)))
             .collect()
+    }
+
+    #[test]
+    fn 邻居业务键规范化_mac与ipv6() {
+        let mut row = values(&[
+            ("mac_address", Some("aabb.ccdd.ee01")),
+            ("ip_address", Some("2001:0db8:0:0:0:0:0:1")),
+        ]);
+        normalize_row_key("snmp_neighbor_entries", &mut row);
+        assert_eq!(
+            row.get("mac_address").and_then(|v| v.as_deref()),
+            Some("AA:BB:CC:DD:EE:01")
+        );
+        assert_eq!(
+            row.get("ip_address").and_then(|v| v.as_deref()),
+            Some("2001:db8::1")
+        );
     }
 
     #[test]

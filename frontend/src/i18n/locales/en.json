@@ -427,6 +427,23 @@
       "type_cdp_neighbor_added": "CDP neighbor added",
       "type_cdp_neighbor_removed": "CDP neighbor removed"
     },
+    "unknown_devices": {
+      "title": "Unrecognized device evidence",
+      "object_id": "sysObjectID",
+      "descr": "sysDescr",
+      "source_device": "Latest source device",
+      "hits": "Hits",
+      "last_seen": "Last seen",
+      "active": "Open",
+      "ignored": "Ignored",
+      "ignore": "Ignore",
+      "restore": "Restore",
+      "copy_oid": "Copy OID",
+      "copied": "OID copied",
+      "saved": "Disposition updated",
+      "deleted": "Evidence deleted",
+      "confirm_delete": "Delete this unrecognized device evidence? It can be registered again by a future poll."
+    },
     "locate": {
       "title": "Endpoint Locate",
       "by_mac": "By MAC",
@@ -3252,6 +3269,10 @@
         "walk_failed": "SNMP walk failed: {{detail}}"
       },
       "events_retrieved": "SNMP observation events retrieved",
+      "unknown_devices_retrieved": "Unknown device evidence retrieved",
+      "unknown_device_not_found": "Unknown device evidence does not exist or was deleted",
+      "unknown_device_updated": "Unknown device disposition updated",
+      "unknown_device_deleted": "Unknown device evidence deleted",
       "located": "Located {{count}} record(s)",
       "invalid_locator": "Invalid locator (provide a valid MAC or IP)",
       "invalid_time": "Invalid time range (ISO-8601 expected)"

@@ -13,7 +13,7 @@ use axum::extract::{Multipart, Query, State};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 
 use crate::app_state::AppState;
 use crate::log::notification::{
@@ -796,6 +796,15 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/snmp/locate",
             get(foims_snmp::events::locate_device::<AppState>),
+        )
+        .route(
+            "/api/snmp/unknown-devices",
+            get(foims_snmp::unknown::list_unknown_devices::<AppState>),
+        )
+        .route(
+            "/api/snmp/unknown-devices/{id}",
+            patch(foims_snmp::unknown::update_unknown_device::<AppState>)
+                .delete(foims_snmp::unknown::delete_unknown_device::<AppState>),
         )
         .route(
             "/api/resources/devices/{id}/interfaces",
