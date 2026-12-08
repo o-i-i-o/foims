@@ -7,7 +7,27 @@ export type SnmpPort = {
 /**
  * 端口标识（如 xg1/0/0/1、GigabitEthernet1/0/1）
  */
-name: string, port_type: string | null, vlan_id: number | null, 
+name: string, 
+/**
+ * IF-MIB ifIndex（稳定键）
+ */
+if_index: number | null, 
+/**
+ * IF-MIB ifName（设备真实接口名）
+ */
+if_name: string | null, 
+/**
+ * IF-MIB ifAlias（接口描述）
+ */
+if_alias: string | null, 
+/**
+ * IANA ifType
+ */
+if_type: number | null, 
+/**
+ * IF-MIB ifPhysAddress（设备自身接口 MAC，已归一为 AA:BB:...）
+ */
+if_phys_address: string | null, port_type: string | null, vlan_id: number | null, 
 /**
  * 端口状态（up/down/admin-down）
  */

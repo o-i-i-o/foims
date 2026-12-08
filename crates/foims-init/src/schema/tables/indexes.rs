@@ -10,6 +10,10 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_positions_cabinet_id ON positions(cabinet_id)",
         "CREATE INDEX IF NOT EXISTS idx_workstations_room_id ON workstations(room_id)",
         "CREATE INDEX IF NOT EXISTS idx_device_interfaces_device_id ON device_interfaces(device_id)",
+        // 端口稳定键：SNMP 同步以 (device_id, if_index) 幂等；手工/历史行
+        //（if_index 为空）不参与唯一性
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_device_interfaces_if_index ON device_interfaces(device_id, if_index) WHERE if_index IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_device_interfaces_name ON device_interfaces(device_id, name)",
         // MAC 唯一：一物理网卡只允许一个网口。按归一表达式建唯一索引，
         // 消除大小写/分隔符差异（与 foims_common::net::normalize_mac 同口径），
         // 空白 MAC 不参与唯一性（未录入不等于已占用）
@@ -26,6 +30,7 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_device_lldps_device_id ON device_lldps(device_id)",
         "CREATE INDEX IF NOT EXISTS idx_interface_ips_device_interface_id ON interface_ips(device_interface_id)",
         "CREATE INDEX IF NOT EXISTS idx_interface_ips_subnet_id ON interface_ips(subnet_id)",
+        "CREATE INDEX IF NOT EXISTS idx_interface_ips_interface_source ON interface_ips(device_interface_id, source)",
         "CREATE INDEX IF NOT EXISTS idx_cable_links_a ON cable_links(a_endpoint_type, a_endpoint_id)",
         "CREATE INDEX IF NOT EXISTS idx_cable_links_b ON cable_links(b_endpoint_type, b_endpoint_id)",
         "CREATE INDEX IF NOT EXISTS idx_cable_links_link_type ON cable_links(link_type)",

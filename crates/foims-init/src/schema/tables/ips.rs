@@ -13,6 +13,9 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             ip_version SMALLINT NOT NULL DEFAULT 4,
             status VARCHAR(20) NOT NULL DEFAULT 'active'
                 CONSTRAINT chk_interface_ips_status CHECK (status IN ('active', 'inactive')),
+            -- 地址来源：manual=人工录入，snmp=IP-MIB 自动同步（仅 snmp 行随同步清理）
+            source VARCHAR(16) NOT NULL DEFAULT 'manual'
+                CONSTRAINT chk_interface_ips_source CHECK (source IN ('manual', 'snmp')),
             last_seen TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),

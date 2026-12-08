@@ -18,6 +18,14 @@ pub struct DeviceInterface {
     pub device_id: Uuid,
     pub nic_id: Option<Uuid>,
     pub name: String,
+    /// IF-MIB ifIndex（SNMP 同步的稳定键；手工/历史行为空）
+    pub if_index: Option<i32>,
+    /// IF-MIB ifName（设备真实接口名）
+    pub if_name: Option<String>,
+    /// IF-MIB ifAlias（接口描述）
+    pub if_alias: Option<String>,
+    /// IANA ifType（6=ethernetCsmacd 等）
+    pub if_type: Option<i32>,
     /// 物理介质白名单：rj45/sfp/sfp_plus/sfp28/qsfp_plus/qsfp28/wifi/virtual/other
     pub physical_type: String,
     /// 用途白名单：management/business/loopback/uplink/other
@@ -48,6 +56,10 @@ pub struct DeviceInterfaceWithDevice {
     pub device_name: String,
     pub nic_id: Option<Uuid>,
     pub name: String,
+    pub if_index: Option<i32>,
+    pub if_name: Option<String>,
+    pub if_alias: Option<String>,
+    pub if_type: Option<i32>,
     pub physical_type: String,
     pub interface_role: String,
     pub mac_address: Option<String>,

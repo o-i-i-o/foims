@@ -304,6 +304,10 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "device_id",
             "nic_id",
             "name",
+            "if_index",
+            "if_name",
+            "if_alias",
+            "if_type",
             "physical_type",
             "interface_role",
             "mac_address",
@@ -498,6 +502,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "ip_address",
             "ip_version",
             "status",
+            "source",
             "last_seen",
             "created_at",
             "updated_at",
@@ -1215,6 +1220,10 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         // PostgreSQL 自动创建同名唯一索引）：单条创建与批量导入的并发
         // 去重均依赖该唯一索引兜底
         ("uq_interface_ips_ip_address", "interface_ips", true),
+        // SNMP 端口同步以 (device_id, if_index) 幂等（indexes.rs 部分唯一索引）
+        ("uq_device_interfaces_if_index", "device_interfaces", true),
+        // 自身接口 IP 清理按 (device_interface_id, source) 过滤
+        ("idx_interface_ips_interface_source", "interface_ips", false),
         // 网口 MAC 归一后全域唯一（indexes.rs 表达式部分索引）：
         // 设备网卡同步/邻居表拉取/导入的 MAC 判重均依赖该唯一索引兜底
         ("uq_device_interfaces_mac_key", "device_interfaces", true),

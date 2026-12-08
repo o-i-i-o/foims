@@ -63,6 +63,28 @@ pub fn if_name() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1)
 }
 
+/// ifXTable ifAlias
+pub fn if_alias() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 18)
+}
+
+/// ifTable ifPhysAddress（设备自身接口 MAC）
+pub fn if_phys_address() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 6)
+}
+
+// ── IP-MIB 自身接口地址 ──
+
+/// ipAdEntIfIndex：实例尾弧为 IPv4 地址，值为 ifIndex
+pub fn ip_ad_ent_if_index() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 4, 20, 1, 2)
+}
+
+/// ipAddressIfIndex：实例为 (addrType, addrLen, addr...)，值为 ifIndex
+pub fn ip_address_if_index() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 4, 34, 1, 3)
+}
+
 pub fn if_high_speed() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15)
 }

@@ -2,6 +2,22 @@
 
 export type DeviceInterface = { id: string, device_id: string, nic_id: string | null, name: string, 
 /**
+ * IF-MIB ifIndex（SNMP 同步的稳定键；手工/历史行为空）
+ */
+if_index: number | null, 
+/**
+ * IF-MIB ifName（设备真实接口名）
+ */
+if_name: string | null, 
+/**
+ * IF-MIB ifAlias（接口描述）
+ */
+if_alias: string | null, 
+/**
+ * IANA ifType（6=ethernetCsmacd 等）
+ */
+if_type: number | null, 
+/**
  * 物理介质白名单：rj45/sfp/sfp_plus/sfp28/qsfp_plus/qsfp28/wifi/virtual/other
  */
 physical_type: string, 

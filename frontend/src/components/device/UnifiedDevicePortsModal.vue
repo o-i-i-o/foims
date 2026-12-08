@@ -5,15 +5,15 @@
  *   组内按 sort_order 与名称排序；托管与非托管网口统一展示，点击编辑；
  * - 端口方块显示名称末尾数字段，tooltip 汇总名称/MAC/IP/网段/VLAN/类型/
  *   状态（非 up）/速率；
- * - 底部：添加端口（默认不托管）/ 从 SNMP 获取端口；
- * - SNMP 同步：GET /snmp-ports 与现有网口按名称（忽略大小写）比对，
- *   冲突时弹 PortConflictModal 逐项决策，新增端口 device_managed=false，
- *   覆盖仅更新运行属性；任务按顺序逐个提交，结果汇总提示。
+ * - 底部：添加端口（默认不托管）/ 从 SNMP 同步端口；
+ * - SNMP 同步：POST /interfaces/sync-snmp 由服务端按 ifIndex 幂等写入，
+ *   自动回填 MAC/ifName/ifAlias/ifType、同步自身接口 IP，并以探测 IP
+ *   纠正人工默认管理口名；完成后失效设备查询并刷新分组视图。
  */
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
-import { apiGet, apiPost, apiPut } from "../../api/client";
+import { apiGet, apiPost } from "../../api/client";
 import { showToast } from "../../composables/useToast";
 import { useLiveDevicePorts } from "../../composables/useLiveAgents";
 import { formatBps } from "../../utils/formatter";
@@ -21,15 +21,12 @@ import { invalidateDeviceWrite, queryKeys } from "../../utils/queryKeys";
 import { useAuthStore } from "../../stores/auth";
 import { useSyncTimer } from "../../composables/useSyncTimer";
 import ModalShell from "../ModalShell.vue";
-import PortConflictModal from "./PortConflictModal.vue";
 import PortDetailModal from "./PortDetailModal.vue";
 import type { DeviceInterface } from "../../types/api/generated/DeviceInterface";
-import type { DeviceInterfaceCreate } from "../../types/api/generated/DeviceInterfaceCreate";
-import type { DeviceInterfaceUpdate } from "../../types/api/generated/DeviceInterfaceUpdate";
 import type { IpDetail } from "../../types/api/generated/IpDetail";
 import type { LivePort } from "../../types/api/generated/LivePort";
 import type { NetworkCard } from "../../types/api/generated/NetworkCard";
-import type { SnmpPort } from "../../types/api/generated/SnmpPort";
+import type { PortSyncResult } from "../../types/api/generated/PortSyncResult";
 
 /** GET /devices/{id}/nics 的网口行（含 IP 明细） */
 type NicPort = DeviceInterface & { ips?: IpDetail[] };
@@ -206,216 +203,31 @@ function onPortSaved(): void {
   invalidateDeviceWrite(queryClient, props.deviceId);
 }
 
-// SNMP 同步计时反馈：页脚按钮显示「获取中... Ns」，冲突决策后的逐端口提交阶段同样计时
+// SNMP 同步计时反馈：页脚按钮显示「获取中... Ns」
 const { syncing, run, label } = useSyncTimer();
 
-/** 冲突轮次状态：确认后整体清空 */
-interface ConflictRound {
-  conflicts: { snmpPort: SnmpPort; existingPort: NicPort }[];
-  addCount: number;
-  toAdd: SnmpPort[];
-  existingMap: Map<string, NicPort>;
-}
-
-const conflictRound = ref<ConflictRound | null>(null);
-
+/**
+ * 服务端同步端口：按 ifIndex 幂等写入，自动回填 MAC/ifName 等字段、
+ * 同步自身接口 IP，并用探测 IP 纠正人工默认管理口名。
+ */
 async function startSnmpSync(): Promise<void> {
   try {
-    const snmpResult = await apiGet<SnmpPort[]>(
-      `/api/resources/devices/${props.deviceId}/snmp-ports`
+    const result = await apiPost<PortSyncResult>(
+      `/api/resources/devices/${props.deviceId}/interfaces/sync-snmp`,
+      {}
     );
-    if (!snmpResult.success || !Array.isArray(snmpResult.data) || snmpResult.data.length === 0) {
-      showToast(t("device.snmp_no_ports"), "warning");
-      return;
+    if (!result.success) {
+      throw new Error(result.message || t("device.port_sync_failed"));
     }
-    const newPorts = snmpResult.data;
-
-    const existingResult = await apiGet<{ cards?: NicCard[] }>(
-      `/api/resources/devices/${props.deviceId}/nics`
-    );
-    const existingMap = new Map<string, NicPort>();
-    if (existingResult.success && existingResult.data) {
-      for (const card of existingResult.data.cards || []) {
-        for (const p of card.ports || []) {
-          existingMap.set(String(p.name).toLowerCase(), p);
-        }
-      }
-    }
-
-    const toAdd: SnmpPort[] = [];
-    const conflicts: { snmpPort: SnmpPort; existingPort: NicPort }[] = [];
-    for (const p of newPorts) {
-      const key = String(p.name).toLowerCase();
-      const existing = existingMap.get(key);
-      if (existing) {
-        conflicts.push({ snmpPort: p, existingPort: existing });
-      } else {
-        toAdd.push(p);
-      }
-    }
-
-    if (conflicts.length === 0) {
-      await applySnmpResults(toAdd, [], 0, null);
-      return;
-    }
-    conflictRound.value = { conflicts, addCount: toAdd.length, toAdd, existingMap };
+    showToast(result.message || t("device.sync_snmp_ports"), "success");
+    invalidateDeviceWrite(queryClient, props.deviceId);
   } catch (error) {
-    // 与原实现一致：非 Error 抛出值与空 message 均回退到通用失败文案
     const message = error instanceof Error ? error.message : "";
     showToast(message || t("device.port_sync_failed"), "error");
   }
 }
 
-/** 应用冲突决策：覆盖列表 + 跳过数由父级计算后进入同步任务表 */
-function onConflictConfirm(decisions: Record<string, "skip" | "overwrite">): void {
-  const round = conflictRound.value;
-  if (!round) {
-    return;
-  }
-  const toOverwrite = round.conflicts
-    .filter((c) => decisions[String(c.snmpPort.name)] === "overwrite")
-    .map((c) => c.snmpPort);
-  const skippedCount = round.conflicts.length - toOverwrite.length;
-  conflictRound.value = null;
-  run(() => applySnmpResults(round.toAdd, toOverwrite, skippedCount, round.existingMap));
-}
 
-/** 覆盖同步载荷：仅运行属性与描述。DeviceInterfaceUpdate 的双层 Option 语义为
- * 缺失=不修改，故不补 device_managed/mac_address 等键（保持原请求键集） */
-type OverwritePayload = Partial<
-  Pick<DeviceInterfaceUpdate, "description" | "port_type" | "vlan_id" | "status" | "speed">
->;
-
-/**
- * 执行同步任务表：先全部新增，后覆盖/退化新增；端口逐个顺序提交避免
- * 服务端限流。完成后按 新增/覆盖/跳过/失败 汇总提示并刷新分组视图。
- */
-async function applySnmpResults(
-  toAdd: SnmpPort[],
-  toOverwrite: SnmpPort[],
-  skippedCount: number,
-  existingMap: Map<string, NicPort> | null
-): Promise<void> {
-  let added = 0;
-  let overwritten = 0;
-  let failed = 0;
-
-  // 新增：网卡按端口名前缀由后端自动生成，不进设备模态框
-  const buildCreatePayload = (p: SnmpPort): DeviceInterfaceCreate => ({
-    name: p.name,
-    // nic_id/mac_address/native_vlan_id 为原代码缺省键：显式 null 与缺省在后端 serde Option 下等价
-    nic_id: null,
-    mac_address: null,
-    native_vlan_id: null,
-    physical_type: "other",
-    interface_role: "business",
-    description: p.description || null,
-    port_type: p.port_type || null,
-    vlan_id: p.vlan_id ?? null,
-    status: p.status || null,
-    speed: p.speed || null,
-    device_managed: false
-  });
-
-  // 覆盖：仅更新采集到的运行属性与描述，不传 device_managed（保留原托管状态）。
-  // 采集缺失的字段必须省略而非提交 null：双层 Option 中缺失=不修改、null=清空，
-  // 否则 SNMP 未采集到 VLAN/速率时会抹掉人工维护值
-  const buildOverwritePayload = (p: SnmpPort): OverwritePayload => {
-    const payload: OverwritePayload = {};
-    if (p.description) {
-      payload.description = p.description;
-    }
-    if (p.port_type) {
-      payload.port_type = p.port_type;
-    }
-    if (p.vlan_id !== null && p.vlan_id !== undefined) {
-      payload.vlan_id = p.vlan_id;
-    }
-    if (p.status) {
-      payload.status = p.status;
-    }
-    if (p.speed) {
-      payload.speed = p.speed;
-    }
-    return payload;
-  };
-
-  // 任务表 + 递归执行器逐个提交，失败仅计数由汇总提示体现
-  const tasks: Array<() => Promise<void>> = [];
-  for (const p of toAdd) {
-    tasks.push(async () => {
-      const r = await apiPost(
-        `/api/resources/devices/${props.deviceId}/interfaces`,
-        buildCreatePayload(p)
-      );
-      if (r.success) {
-        added++;
-      } else {
-        failed++;
-      }
-    });
-  }
-  for (const p of toOverwrite) {
-    tasks.push(async () => {
-      const existing = existingMap?.get(String(p.name).toLowerCase());
-      if (!existing) {
-        // 本轮快照中找不到原网口时退化为新增
-        const r = await apiPost(
-          `/api/resources/devices/${props.deviceId}/interfaces`,
-          buildCreatePayload(p)
-        );
-        if (r.success) {
-          added++;
-        } else {
-          failed++;
-        }
-        return;
-      }
-      const r = await apiPut(
-        `/api/resources/devices/interfaces/${existing.id}`,
-        buildOverwritePayload(p)
-      );
-      if (r.success) {
-        overwritten++;
-      } else {
-        failed++;
-      }
-    });
-  }
-
-  const runTasks = async (i = 0): Promise<void> => {
-    if (i >= tasks.length) {
-      return;
-    }
-    const task = tasks[i];
-    try {
-      if (task) {
-        await task();
-      }
-    } catch {
-      failed++;
-    }
-    await runTasks(i + 1);
-  };
-  await runTasks();
-
-  const parts: string[] = [];
-  if (added > 0) {
-    parts.push(`${t("device.sync_added")} ${added}`);
-  }
-  if (overwritten > 0) {
-    parts.push(`${t("device.sync_overwritten")} ${overwritten}`);
-  }
-  if (skippedCount > 0) {
-    parts.push(`${t("device.sync_skipped")} ${skippedCount}`);
-  }
-  if (failed > 0) {
-    parts.push(`${t("device.sync_failed")} ${failed}`);
-  }
-  showToast(`${t("device.sync_result")}: ${parts.join(", ")}`, failed > 0 ? "warning" : "success");
-
-  invalidateDeviceWrite(queryClient, props.deviceId);
-}
 </script>
 
 <template>
@@ -458,13 +270,5 @@ async function applySnmpResults(
     </template>
 
     <PortDetailModal v-if="portDetail" :port="portDetail" @close="portDetail = null" @saved="onPortSaved" />
-
-    <PortConflictModal
-      v-if="conflictRound"
-      :conflicts="conflictRound.conflicts"
-      :add-count="conflictRound.addCount"
-      @close="conflictRound = null"
-      @confirm="onConflictConfirm"
-    />
   </ModalShell>
 </template>

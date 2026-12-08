@@ -45,11 +45,34 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     // 邻居/MAC 表规模大且设备响应慢，使用独立的扫描超时
     snmp_params.timeout_secs = mac_scan_timeout_secs;
 
-    let entries = get_neighbor_table_via_snmp(&snmp_params)
+    let mut entries = get_neighbor_table_via_snmp(&snmp_params)
         .await
         .map_err(|e| {
             AppError::Snmp(msg("server.device.snmp.neighbor_fetch_failed").with("error", e))
         })?;
+
+    // 过滤本机自身条目：设备把自己的接口 MAC 学进 ARP/NDP（self entry）时，
+    // 它是"设备自身事实"而非邻居观测，不能写入 snmp_neighbor_entries。
+    let self_macs: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT mac_address FROM device_interfaces
+          WHERE device_id = $1 AND mac_address IS NOT NULL AND mac_address <> ''",
+    )
+    .bind(device_id)
+    .fetch_all(&conn)
+    .await?
+    .into_iter()
+    .map(|mac| normalize_mac(&mac))
+    .collect();
+    let before_filter = entries.len();
+    entries.retain(|entry| !self_macs.contains(&normalize_mac(&entry.mac_address)));
+    let self_filtered = before_filter.saturating_sub(entries.len());
+    if self_filtered > 0 {
+        foims_common::log_info!(
+            "log.device.mac.self_entries_filtered",
+            device_id = device_id,
+            count = self_filtered
+        );
+    }
 
     // 基线读取也在锁内，避免与后完成的批次交叉 diff 出错误事件
     let sync_guard = super::sync::lock_fresh_sync(device_id, "mac", generation).await?;

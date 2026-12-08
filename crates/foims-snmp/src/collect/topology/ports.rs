@@ -47,6 +47,21 @@ fn format_speed(mbps: u64) -> Option<String> {
     }
 }
 
+/// IF-MIB ifPhysAddress → 大写冒号分隔；仅接受 6 字节单播、非全 0/全 F。
+fn format_phys_address(value: Option<&Value>) -> Option<String> {
+    let bytes = value?.as_bytes()?;
+    if bytes.len() != 6 || bytes[0] & 1 != 0 {
+        return None;
+    }
+    if bytes.iter().all(|b| *b == 0) || bytes.iter().all(|b| *b == 0xFF) {
+        return None;
+    }
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
 /// 由 ifHighSpeed（Mbps）推导速率，0 或缺失时回退
 /// ifSpeed（bps，仅实现 MIB-2 的老设备；Gauge32 上限约 4.29G，
 /// 更高速率端口以 ifHighSpeed 为准）。
@@ -110,6 +125,10 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
     // IF-MIB 基础表：名称/管理态/运营态/高速率/速率 + BRIDGE/Q-BRIDGE
     // VLAN 判定各列，同会话并发下发（列间互不依赖）
     let if_descr_oid = crate::core::oids::if_descr();
+    let if_name_oid = crate::core::oids::if_name();
+    let if_alias_oid = crate::core::oids::if_alias();
+    let if_type_oid = crate::core::oids::if_type();
+    let if_phys_oid = crate::core::oids::if_phys_address();
     let if_admin_oid = crate::core::oids::if_admin_status();
     let if_oper_oid = crate::core::oids::if_oper_status();
     let if_high_speed_oid = crate::core::oids::if_high_speed();
@@ -117,8 +136,13 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
     let bp_if_oid = crate::core::oids::dot1d_base_port_if_index();
     let pvid_oid = crate::core::oids::dot1q_pvid();
     let vlan_egress_oid = crate::core::oids::dot1q_vlan_static_egress_ports();
-    let (if_descr, if_admin, if_oper, if_high_speed, if_speed, bp_if_raw, pvid, vlan_egress) = tokio::join!(
+    // 基础 IF-MIB 列并发 walk（名称/别名/类型/MAC/状态/速率）
+    let (if_descr, if_name, if_alias, if_type, if_phys, if_admin, if_oper, if_high_speed, if_speed) = tokio::join!(
         walk_index_value_map(&client, if_descr_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(&client, if_name_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(&client, if_alias_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(&client, if_type_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(&client, if_phys_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, if_admin_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, if_oper_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(
@@ -126,7 +150,10 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
             if_high_speed_oid,
             "log.device.snmp.ports_walk_failed"
         ),
-        walk_index_value_map(&client, if_speed_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(&client, if_speed_oid, "log.device.snmp.ports_walk_failed")
+    );
+    // VLAN 相关列单独并发（依赖桥端口映射，不参与端口基础字段组装）
+    let (bp_if_raw, pvid, vlan_egress) = tokio::join!(
         walk_index_value_map(&client, bp_if_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, pvid_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(
@@ -178,6 +205,15 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
         ports.push(SnmpPort {
             description: Some(name.clone()),
             name,
+            if_index: i32::try_from(if_index).ok(),
+            if_name: if_name
+                .get(&if_index)
+                .and_then(|v| clean_snmp_text(v.as_str())),
+            if_alias: if_alias
+                .get(&if_index)
+                .and_then(|v| clean_snmp_text(v.as_str())),
+            if_type: value_as_i32(if_type.get(&if_index)),
+            if_phys_address: format_phys_address(if_phys.get(&if_index)),
             port_type,
             vlan_id: pvid_by_if.get(&if_index).copied(),
             status,

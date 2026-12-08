@@ -943,3 +943,15 @@ v0.118.0
 5. 未知设备闭环：snmp_unknown_devices 新增 ignored/ignored_at/last_device_id，登记时记录最近来源设备；新增 GET /api/snmp/unknown-devices（状态筛选、关键字、分页）与 PATCH/DELETE /api/snmp/unknown-devices/{id}（admin/secadmin），主机监控页提供证据列表、复制 OID、忽略/恢复、删除确认和跳转来源设备编辑（无资源页权限的 secadmin 不显示跳转）；设备详情内嵌事件页不显示未接线的全局证据入口；自动清理跳过已忽略记录。升级脚本 upgrade/1.0/snmp-unknown-device-workflow.sql 幂等添加三列与 idx_snmp_unknown_devices_ignored_last_seen，foims-init 建表代码及 check.rs 同步。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test --workspace、npm run typecheck/build、biome check frontend、oxlint（373 文件 0 警告 0 错误）、git diff --check（不含 ts-rs 既有生成格式）通过；期间修复 foims-init 新索引只登记 check.rs 而未在建表代码创建的遗漏；npm run selfcheck:viz 因本机 Node v24.19.0 未编译 TypeScript 支持报 ERR_NO_TYPESCRIPT，本次未改可视化代码，该项未执行成功。TS 类型 SnmpUnknownDevice/SnmpUnknownDeviceQuery/UpdateUnknownDeviceBody 已生成。版本联动：根 Cargo.toml 0.33.53→0.33.54，foims-snmp 0.1.29→0.1.30，foims-resource 0.1.29→0.1.30，foims-data-management 0.2.15→0.2.16，foims-agent-service 0.1.45→0.1.46，foims-init 0.1.28→0.1.29，frontend/package.json 0.2.7→0.2.8。
 部署注意：升级已有数据库前执行上述 SQL；未执行时未知设备列表会因缺列失败。
+
+v0.119.0
+2026120915300001
+SNMP 端口台账补齐自身接口 MAC/IP，并以探测 IP 纠正人工默认管理口名（y 段 +1，前后端混合）：
+1. device_interfaces 新增 if_index/if_name/if_alias/if_type 与 (device_id, if_index) 部分唯一索引，端口同步改以 if_index 幂等（首轮落库仍按 name 兜底回填），并清理本轮未出现、无连线、非托管的陈旧端口；interface_ips 新增 source（manual/snmp），仅 snmp 行随同步清理。升级脚本 upgrade/1.0/snmp-port-inventory.sql 幂等，foims-init 建表与 check.rs 列/索引清单同步。
+2. 端口采集新增 ifName/ifAlias/ifType/ifPhysAddress，SnmpPort 输出 if_index/if_name/if_alias/if_type/if_phys_address；新增 IP-MIB 采集（IPv4 ipAdEntIfIndex、IPv6 ipAddressIfIndex），过滤回环/组播/广播/链路本地，产出 SnmpIpEntry。
+3. 同步逻辑用 device_probe_ip（最早配置 IP）在 IP-MIB 反查管理口 ifIndex，仅对拥有该 IP 的人工行原地改名并回填 if_index/ifName/ifAlias/ifType，role 为 business/空时置 management，历史重复 SNMP 行在无连线时合并删除；业务口名称不自动改。自身接口 IP 按 if_index 关联端口后落 interface_ips（房间网段优先、全局最长前缀兜底，无匹配只计数不建网段），IP 冲突不抢占，SNMP 自有 IP 支持同设备跨接口迁移。
+4. MAC 写入不覆盖已有值；同批同 MAC 仅保留物理以太网且 ifIndex 最小者；已被其他接口占用则跳过并留痕，避免全局唯一索引整批失败。
+5. 邻居同步新增 self 过滤：设备把自己接口 MAC 学进 ARP/NDP 的条目不再写入 snmp_neighbor_entries。
+6. 前端端口页「从 SNMP 同步端口」改为调用 POST /interfaces/sync-snmp 的服务端权威同步，删除 PortConflictModal 及前端逐端口拼装/冲突弹窗流程；同步后统一失效设备查询。gen-ts-types 再生成 DeviceInterface/DeviceInterfaceWithDevice/SnmpPort/SnmpIpEntry/PortSyncResult。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（140）、cargo test -p foims-resource device::interface（5）、npm run typecheck、npm run build、oxlint 均通过；biome 对 .vue/JSON 路径按配置忽略（0 文件处理）。版本联动：根 Cargo.toml 0.33.54→0.33.55，foims-models 0.2.24→0.2.25，foims-init 0.1.29→0.1.30，foims-snmp 0.1.30→0.1.31，foims-resource 0.1.30→0.1.31，frontend/package.json 0.2.8→0.2.9。
+部署注意：已有数据库需先执行 upgrade/1.0/snmp-port-inventory.sql，否则端口/IP 同步会因缺列与索引失败。

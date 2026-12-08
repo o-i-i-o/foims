@@ -11,6 +11,16 @@ use uuid::Uuid;
 pub struct SnmpPort {
     /// 端口标识（如 xg1/0/0/1、GigabitEthernet1/0/1）
     pub name: String,
+    /// IF-MIB ifIndex（稳定键）
+    pub if_index: Option<i32>,
+    /// IF-MIB ifName（设备真实接口名）
+    pub if_name: Option<String>,
+    /// IF-MIB ifAlias（接口描述）
+    pub if_alias: Option<String>,
+    /// IANA ifType
+    pub if_type: Option<i32>,
+    /// IF-MIB ifPhysAddress（设备自身接口 MAC，已归一为 AA:BB:...）
+    pub if_phys_address: Option<String>,
     pub port_type: Option<String>,
     pub vlan_id: Option<i32>,
     /// 端口状态（up/down/admin-down）
@@ -18,6 +28,32 @@ pub struct SnmpPort {
     /// 端口速率文本（如 1Gbps/2500Mbps）
     pub speed: Option<String>,
     pub description: Option<String>,
+}
+
+/// IP-MIB 采集到的设备自身接口地址（未落库）
+#[derive(Debug, Serialize, Deserialize, Clone, ts_rs::TS)]
+#[ts(export)]
+pub struct SnmpIpEntry {
+    pub if_index: i32,
+    pub ip_address: String,
+    /// 地址族：4 或 6
+    pub ip_version: i16,
+}
+
+/// 端口同步结果：接口台账 + 各类计数（前端可只消费 message）。
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct PortSyncResult {
+    pub interfaces: Vec<crate::DeviceInterface>,
+    pub saved: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub ips_saved: usize,
+    pub ips_conflict: usize,
+    pub ips_skipped_no_subnet: usize,
+    pub mgmt_renamed: bool,
+    pub mgmt_rename_skipped: bool,
+    pub mgmt_ip_not_found: bool,
 }
 
 /// SNMP 连通性测试：device_id 为 Some 时读取该设备已存配置、本请求字段逐项覆盖

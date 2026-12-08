@@ -7,6 +7,7 @@
 
 pub mod cdp;
 pub mod entity;
+pub mod ips;
 pub mod lag;
 pub mod lldp;
 pub mod neighbor_table;

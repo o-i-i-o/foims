@@ -2418,6 +2418,7 @@
         "vlan_fetch_failed": "Failed to fetch VLAN ledger: {{error}}",
         "info_fetch_failed": "Failed to fetch device info: {{error}}",
         "info_retrieved": "Device info retrieved successfully",
+        "ips_fetch_failed": "Failed to fetch device interface addresses: {{error}}",
         "ip_invalid": "Invalid IP address: {{ip}}",
         "ip_required": "IP address is required",
         "link_local_forbidden": "Connecting to link-local addresses is not allowed",

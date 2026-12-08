@@ -11,6 +11,12 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
             nic_id UUID REFERENCES device_nics(id) ON DELETE SET NULL,
             name VARCHAR(50) NOT NULL,
+            -- IF-MIB 稳定标识与扩展列（SNMP 同步维护）：if_index 为幂等键，
+            -- if_name/if_alias 为设备真实名称与描述，if_type 为 IANA ifType
+            if_index INTEGER,
+            if_name VARCHAR(64),
+            if_alias VARCHAR(255),
+            if_type INTEGER,
             physical_type VARCHAR(20) NOT NULL DEFAULT 'rj45' CHECK (physical_type IN (
                 'rj45', 'sfp', 'sfp_plus', 'sfp28', 'qsfp_plus', 'qsfp28', 'wifi', 'virtual', 'other'
             )),

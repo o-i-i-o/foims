@@ -12,12 +12,13 @@
 //! 显式置空。列表过滤使用 sqlx `QueryBuilder` 动态拼接，全部用户
 //! 输入经 `push_bind` 参数绑定，搜索关键字先经 `escape_like` 转义。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 use validator::Validate;
@@ -32,15 +33,17 @@ use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{AppError, msg};
 use foims_models::{
     DeviceInterface, DeviceInterfaceCreate, DeviceInterfaceUpdate, DeviceInterfaceWithDevice,
-    SnmpPort,
+    PortSyncResult, SnmpIpEntry, SnmpPort,
 };
+use foims_snmp::collect::topology::ips::get_device_ips_via_snmp;
 use foims_snmp::collect::topology::ports::get_device_ports_via_snmp;
 use foims_snmp::core::DeviceForSnmp;
 use foims_snmp::core::truncate_to_column_width;
 
 /// 接口联表查询列（含所属设备名），列表与单条查询共用。
 const INTERFACE_WITH_DEVICE_COLUMNS: &str = "di.id, di.device_id, d.name as device_name,
-                di.nic_id, di.name, di.physical_type, di.interface_role, di.mac_address, di.vlan_id,
+                di.nic_id, di.name, di.if_index, di.if_name, di.if_alias, di.if_type,
+                di.physical_type, di.interface_role, di.mac_address, di.vlan_id,
                 di.description, di.sort_order, di.port_type, di.status, di.speed, di.native_vlan_id,
                 di.device_managed, di.created_at, di.updated_at";
 
@@ -557,71 +560,200 @@ pub async fn delete_device_interface<P: DbProvider>(
 
 /// device_interfaces.name 列宽（VARCHAR(50)，与建表契约一致）
 const INTERFACE_NAME_MAX_CHARS: usize = 50;
+/// device_interfaces.if_name 列宽
+const INTERFACE_IF_NAME_MAX_CHARS: usize = 64;
+/// device_interfaces.if_alias 列宽
+const INTERFACE_IF_ALIAS_MAX_CHARS: usize = 255;
 
-/// 构造 SNMP 新端口批量 INSERT；空有效行返回 None，绝不调用 push_values。
-fn build_ports_insert(
-    device_id: Uuid,
-    port_rows: &[(DeviceInterfaceCreate, Uuid)],
-    now: DateTime<Utc>,
-) -> Option<QueryBuilder<Postgres>> {
-    if port_rows.is_empty() {
-        return None;
-    }
-    let mut builder = QueryBuilder::<Postgres>::new(
-        r"INSERT INTO device_interfaces (
-            id, device_id, nic_id, name, physical_type, interface_role,
-            mac_address, vlan_id, description, port_type, status, speed,
-            device_managed, sort_order, created_at, updated_at
-        )",
-    );
-    builder.push_values(port_rows.iter(), |mut row, (req, nic_id)| {
-        row.push_bind(Uuid::new_v4())
-            .push_bind(device_id)
-            .push_bind(*nic_id)
-            .push_bind(&req.name)
-            .push_bind(req.physical_type.as_deref().unwrap_or("other"))
-            .push_bind(req.interface_role.as_deref().unwrap_or("business"))
-            .push_bind(&req.mac_address)
-            .push_bind(req.vlan_id)
-            .push_bind(&req.description)
-            .push_bind(req.port_type.as_deref().unwrap_or("access"))
-            .push_bind(req.status.as_deref().unwrap_or("up"))
-            .push_bind(&req.speed)
-            .push_bind(false)
-            .push_bind(0)
-            .push_bind(now)
-            .push_bind(now);
-    });
-    builder.push(" ON CONFLICT (device_id, name) DO NOTHING");
-    Some(builder)
+/// SNMP 端口同步的中间行：已完成列宽截断与 MAC 归一。
+struct SyncPortRow {
+    name: String,
+    if_index: Option<i32>,
+    if_name: Option<String>,
+    if_alias: Option<String>,
+    if_type: Option<i32>,
+    mac: Option<String>,
+    vlan_id: Option<i32>,
+    port_type: Option<String>,
+    status: Option<String>,
+    speed: Option<String>,
+    description: Option<String>,
 }
 
-/// 将 SNMP 拉取的端口映射为统一接口写入参数（未指定网卡前缀）。
-fn snmp_port_to_create(port: &SnmpPort) -> DeviceInterfaceCreate {
-    let description = port
-        .description
-        .as_deref()
-        .filter(|d| !d.is_empty())
-        .map(str::to_string);
-    // name 列宽 VARCHAR(50)：ifName/ifDescr 可能超长（如含描述性文本），
-    // 整批 INSERT 会因单行超宽整批失败，入库前按字符截断（与 mac.rs
-    // 的 interface 列处理同口径）；网卡前缀分组使用截断后的名称
-    let name = truncate_to_column_width(&port.name, INTERFACE_NAME_MAX_CHARS);
-    DeviceInterfaceCreate {
-        name,
-        nic_id: None,
-        physical_type: Some("other".to_string()),
-        interface_role: Some("business".to_string()),
-        mac_address: None,
-        vlan_id: port.vlan_id,
-        description,
-        port_type: port.port_type.clone(),
-        status: port.status.clone(),
-        speed: port.speed.clone(),
-        // SNMP 同步来源不涉及 hybrid 端口的 Native VLAN 配置
-        native_vlan_id: None,
-        device_managed: Some(false),
+/// 清洗 SNMP 文本字段：trim、去控制字符、按列宽截断；空串归为 None。
+fn clean_snmp_field(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = value?.trim();
+    if text.is_empty() {
+        return None;
     }
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(truncate_to_column_width(cleaned, max_chars))
+    }
+}
+
+/// 仅保留数据库 CHECK 白名单内的枚举值，异常值按未采集处理。
+fn sanitize_enum(value: Option<&str>, allowed: &[&str]) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| allowed.contains(value))
+        .map(str::to_string)
+}
+
+fn build_sync_port(port: &SnmpPort) -> SyncPortRow {
+    let mac = port
+        .if_phys_address
+        .as_deref()
+        .filter(|m| foims_common::net::valid_mac(m))
+        .map(foims_common::net::canonical_mac);
+    SyncPortRow {
+        name: truncate_to_column_width(&port.name, INTERFACE_NAME_MAX_CHARS),
+        if_index: port.if_index,
+        if_name: clean_snmp_field(port.if_name.as_deref(), INTERFACE_IF_NAME_MAX_CHARS),
+        if_alias: clean_snmp_field(port.if_alias.as_deref(), INTERFACE_IF_ALIAS_MAX_CHARS),
+        if_type: port.if_type,
+        mac,
+        vlan_id: port.vlan_id,
+        port_type: sanitize_enum(
+            port.port_type.as_deref(),
+            &["access", "trunk", "hybrid", "uplink", "stack", "console"],
+        ),
+        status: sanitize_enum(port.status.as_deref(), &["up", "down", "admin-down"]),
+        speed: port.speed.clone(),
+        description: clean_snmp_field(port.description.as_deref(), 4096),
+    }
+}
+
+/// 管理口规范名：优先 ifName，其次 ifDescr（已截断），最后 if{ifIndex}。
+fn canonical_management_name(port: &SnmpPort) -> Option<String> {
+    if let Some(name) = clean_snmp_field(port.if_name.as_deref(), INTERFACE_NAME_MAX_CHARS) {
+        return Some(name);
+    }
+    if let Some(name) = clean_snmp_field(Some(&port.name), INTERFACE_NAME_MAX_CHARS) {
+        return Some(name);
+    }
+    port.if_index.map(|idx| format!("if{idx}"))
+}
+
+/// 选取管理口：IP-MIB 中拥有探测 IP 的端口；多命中时物理口优先、ifIndex 最小。
+fn select_management_port(
+    ports: &[SnmpPort],
+    ips: &[SnmpIpEntry],
+    probe_ip: &str,
+) -> Option<usize> {
+    let probe = probe_ip.parse::<IpAddr>().ok()?;
+    let mut best: Option<(u8, i32, usize)> = None;
+    for (idx, port) in ports.iter().enumerate() {
+        let Some(if_index) = port.if_index else {
+            continue;
+        };
+        let owns_probe = ips.iter().any(|entry| {
+            entry.if_index == if_index
+                && entry
+                    .ip_address
+                    .parse::<IpAddr>()
+                    .ok()
+                    .is_some_and(|ip| ip == probe)
+        });
+        if !owns_probe {
+            continue;
+        }
+        let priority = if matches!(port.if_type, Some(6 | 62 | 117)) {
+            0
+        } else {
+            1
+        };
+        if best.is_none_or(|(p, i, _)| (priority, if_index) < (p, i)) {
+            best = Some((priority, if_index, idx));
+        }
+    }
+    best.map(|(_, _, idx)| idx)
+}
+
+/// 同一批 ifPhysAddress 去重：物理以太网口且 ifIndex 最小者保留 MAC，
+/// 其余置空（LAG/子接口/堆叠共享 MAC 时不违反全局唯一索引）。
+fn dedupe_batch_macs(rows: &mut [SyncPortRow]) {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&idx| {
+        let physical = matches!(rows[idx].if_type, Some(6 | 62 | 117));
+        (
+            if physical { 0 } else { 1 },
+            rows[idx].if_index.unwrap_or(i32::MAX),
+            idx,
+        )
+    });
+    let mut seen = HashSet::new();
+    for idx in order {
+        if let Some(mac) = rows[idx].mac.as_deref()
+            && !seen.insert(foims_common::net::normalize_mac(mac))
+        {
+            rows[idx].mac = None;
+        }
+    }
+}
+
+/// 设备自身地址可用性过滤（与 SNMP 采集侧同口径）。
+fn usable_self_ip(raw: &str) -> Option<(String, i16)> {
+    let ip = raw.parse::<IpAddr>().ok()?;
+    let usable = match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unicast_link_local()
+        }
+    };
+    usable.then(|| (ip.to_string(), if ip.is_ipv4() { 4 } else { 6 }))
+}
+
+/// 解析 SNMP 发现地址所属网段：设备房间网段优先，全局最长前缀兜底。
+async fn resolve_interface_subnet(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    device_id: Uuid,
+    ip_address: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let room_subnet: Option<Uuid> = sqlx::query_scalar(
+        r"SELECT nc.id
+            FROM room_networks rn
+            JOIN network_cidrs nc ON rn.subnet_id = nc.id
+            JOIN devices d ON d.room_id = rn.room_id
+           WHERE d.id = $1
+             AND ((nc.ipv4_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv4_cidr::inet)
+               OR (nc.ipv6_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv6_cidr::inet))
+           ORDER BY GREATEST(
+                 COALESCE(masklen(nc.ipv4_cidr), 0),
+                 COALESCE(masklen(nc.ipv6_cidr), 0)
+             ) DESC
+           LIMIT 1",
+    )
+    .bind(device_id)
+    .bind(ip_address)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if room_subnet.is_some() {
+        return Ok(room_subnet);
+    }
+
+    sqlx::query_scalar(
+        r"SELECT id
+            FROM network_cidrs
+           WHERE (ipv4_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv4_cidr::inet)
+              OR (ipv6_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv6_cidr::inet)
+           ORDER BY GREATEST(
+                 COALESCE(masklen(ipv4_cidr), 0),
+                 COALESCE(masklen(ipv6_cidr), 0)
+             ) DESC
+           LIMIT 1",
+    )
+    .bind(ip_address)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 /// POST /api/resources/devices/{id}/interfaces/sync-snmp：从 SNMP 同步设备端口
@@ -665,97 +797,380 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     let ports = get_device_ports_via_snmp(&snmp_params).await.map_err(|e| {
         AppError::Snmp(msg("server.device.snmp.ports_fetch_failed").with("error", e))
     })?;
+    // 自身地址表失败不阻断端口同步；失败时不做 snmp IP 清理，避免误删
+    let self_ips = match get_device_ips_via_snmp(&snmp_params).await {
+        Ok(ips) => ips,
+        Err(error) => {
+            foims_common::log_warn!(
+                "log.device.snmp.ips_fetch_failed",
+                device_id = device_id,
+                error = error.message().log_string()
+            );
+            Vec::new()
+        }
+    };
+    let ips_collected = !self_ips.is_empty();
 
     let now = Utc::now();
-    let mut saved_count = 0usize;
-    let mut updated_count = 0usize;
-    let mut skipped_count = 0usize;
+    let mut result = PortSyncResult {
+        interfaces: Vec::new(),
+        saved: 0,
+        updated: 0,
+        removed: 0,
+        ips_saved: 0,
+        ips_conflict: 0,
+        ips_skipped_no_subnet: 0,
+        mgmt_renamed: false,
+        mgmt_rename_skipped: false,
+        mgmt_ip_not_found: false,
+    };
+    let mut mgmt_interface_id: Option<Uuid> = None;
+
     if !ports.is_empty() {
         let sync_guard =
             super::sync::lock_fresh_sync(device_id, super::sync::INTERFACE_SYNC_KIND, generation)
                 .await?;
         let mut tx = state.pool()?.get_conn().begin().await?;
 
-        // 按分组前缀预先创建板卡网卡，避免逐端口重复查询
-        let mut nic_cache: HashMap<String, Uuid> = HashMap::new();
-        let mut port_rows = Vec::with_capacity(ports.len());
-        for port in &ports {
-            let req = snmp_port_to_create(port);
-            // 设备侧数据不可信：vlan_id 超出 1..=4094 等非法端口跳过，
-            // 避免单条异常数据导致整批 INSERT 失败
-            if let Err(e) = req.validate() {
-                skipped_count += 1;
-                foims_common::log_warn!(
-                    "log.device.snmp_port_invalid",
-                    device_id = device_id,
-                    name = req.name,
-                    error = e
-                );
-                continue;
-            }
-            let group = port_group_prefix(&req.name).to_string();
-            let nic_id = if let Some(id) = nic_cache.get(&group) {
-                *id
-            } else {
-                let id = get_or_create_auto_nic(&mut tx, device_id, &group).await?;
-                nic_cache.insert(group, id);
-                id
-            };
-            port_rows.push((req, nic_id));
-        }
+        let mut rows: Vec<SyncPortRow> = ports.iter().map(build_sync_port).collect();
+        dedupe_batch_macs(&mut rows);
 
-        // 先以 SNMP 采集值刷新已存在端口的二层属性（None 保留原值）；
-        // 须在 INSERT 之前执行，使新插入行不会出现在本语句的更新范围
-        if !port_rows.is_empty() {
-            let mut update_builder = QueryBuilder::<Postgres>::new(
-                r"UPDATE device_interfaces di SET
-                    port_type = COALESCE(v.port_type, di.port_type),
-                    status = COALESCE(v.status, di.status),
-                    speed = COALESCE(v.speed, di.speed),
-                    vlan_id = COALESCE(v.vlan_id, di.vlan_id),
-                    updated_at = ",
-            );
-            update_builder.push_bind(now).push(" FROM (VALUES ");
-            for (idx, (req, _)) in port_rows.iter().enumerate() {
-                if idx > 0 {
-                    update_builder.push(", ");
+        // 管理 IP 锚定：用探测 IP 找回真实管理口，纠正人工默认名（如 eth0 → GE0/1）
+        match select_management_port(&ports, &self_ips, &ip_address) {
+            Some(mgmt_pos) => {
+                let port = &ports[mgmt_pos];
+                let row = &rows[mgmt_pos];
+                if let Some(if_index) = port.if_index {
+                    let manual_id: Option<Uuid> = sqlx::query_scalar(
+                        r"SELECT di.id
+                            FROM device_interfaces di
+                            JOIN interface_ips i ON i.device_interface_id = di.id
+                           WHERE di.device_id = $1 AND i.ip_address = CAST($2 AS INET)
+                           ORDER BY i.created_at, i.id
+                           LIMIT 1",
+                    )
+                    .bind(device_id)
+                    .bind(&ip_address)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match manual_id {
+                        Some(manual_id) => {
+                            let canonical = canonical_management_name(port);
+                            // 历史重复导入：先删除无连线、非托管的同 ifIndex/同名行，
+                            // 避免改名/改 if_index 时撞唯一索引
+                            if let Some(canonical) = canonical.as_deref() {
+                                sqlx::query(
+                                    r"DELETE FROM device_interfaces d
+                                       WHERE d.device_id = $1
+                                         AND d.id <> $2
+                                         AND d.device_managed = false
+                                         AND (d.if_index = $3 OR d.name = $4)
+                                         AND NOT EXISTS (
+                                               SELECT 1 FROM cable_links c
+                                                WHERE (c.a_endpoint_type = 'device_interface' AND c.a_endpoint_id = d.id)
+                                                   OR (c.b_endpoint_type = 'device_interface' AND c.b_endpoint_id = d.id)
+                                         )",
+                                )
+                                .bind(device_id)
+                                .bind(manual_id)
+                                .bind(if_index)
+                                .bind(canonical)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+
+                            let rename_conflict: bool = sqlx::query_scalar(
+                                r"SELECT EXISTS(
+                                      SELECT 1 FROM device_interfaces
+                                       WHERE device_id = $1 AND name = $2 AND id <> $3
+                                  )",
+                            )
+                            .bind(device_id)
+                            .bind(canonical.as_deref())
+                            .bind(manual_id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            let new_name = if rename_conflict {
+                                None
+                            } else {
+                                canonical.clone()
+                            };
+                            if rename_conflict && canonical.is_some() {
+                                result.mgmt_rename_skipped = true;
+                            }
+
+                            let virtual_port = matches!(port.if_type, Some(24 | 53 | 131 | 136));
+                            sqlx::query(
+                                r"UPDATE device_interfaces
+                                      SET name = COALESCE($2, name),
+                                          if_index = $3,
+                                          if_name = $4,
+                                          if_alias = $5,
+                                          if_type = $6,
+                                          interface_role = CASE
+                                              WHEN interface_role IN ('business', '') THEN 'management'
+                                              ELSE interface_role
+                                          END,
+                                          mac_address = COALESCE(mac_address, $7),
+                                          physical_type = CASE WHEN $8 THEN 'virtual' ELSE physical_type END,
+                                          updated_at = $9
+                                    WHERE id = $1",
+                            )
+                            .bind(manual_id)
+                            .bind(new_name.as_deref())
+                            .bind(if_index)
+                            .bind(row.if_name.as_deref())
+                            .bind(row.if_alias.as_deref())
+                            .bind(row.if_type)
+                            .bind(row.mac.as_deref())
+                            .bind(virtual_port)
+                            .bind(now)
+                            .execute(&mut *tx)
+                            .await?;
+                            if new_name.is_some() {
+                                result.mgmt_renamed = true;
+                            }
+                            mgmt_interface_id = Some(manual_id);
+                        }
+                        None => result.mgmt_ip_not_found = true,
+                    }
+                } else {
+                    result.mgmt_ip_not_found = true;
                 }
-                update_builder
-                    .push("(")
-                    .push_bind(device_id)
-                    .push(", ")
-                    .push_bind(&req.name)
-                    .push(", ")
-                    .push_bind(req.port_type.as_deref())
-                    .push(", ")
-                    .push_bind(req.status.as_deref())
-                    .push(", ")
-                    .push_bind(&req.speed)
-                    .push(", ")
-                    .push_bind(req.vlan_id)
-                    .push(")");
             }
-            update_builder.push(
-                ") AS v(device_id, name, port_type, status, speed, vlan_id)
-                  WHERE di.device_id = v.device_id AND di.name = v.name",
-            );
-            updated_count = update_builder
-                .build()
-                .persistent(false)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected() as usize;
+            None => result.mgmt_ip_not_found = true,
         }
 
-        // 全部采集行校验失败时返回 None，不调用 push_values。
-        if let Some(mut builder) = build_ports_insert(device_id, &port_rows, now) {
-            saved_count = builder
-                .build()
-                .persistent(false)
-                .execute(&mut *tx)
+        // 逐端口 upsert：优先 if_index，首轮兜底 name；逐行 savepoint 隔离
+        for row in &rows {
+            let existing_id = if let Some(if_index) = row.if_index {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM device_interfaces WHERE device_id = $1 AND if_index = $2",
+                )
+                .bind(device_id)
+                .bind(if_index)
+                .fetch_optional(&mut *tx)
                 .await?
-                .rows_affected() as usize;
+            } else {
+                None
+            };
+            let existing_id = match existing_id {
+                Some(id) => Some(id),
+                None => {
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT id FROM device_interfaces WHERE device_id = $1 AND name = $2",
+                    )
+                    .bind(device_id)
+                    .bind(&row.name)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+            };
+
+            // 全局 MAC 唯一：已被其他接口占用则本轮不写 MAC（不抢占）
+            let mac = match row.mac.as_deref() {
+                Some(mac) => {
+                    let owner: Option<Uuid> = sqlx::query_scalar(
+                        r"SELECT id FROM device_interfaces
+                           WHERE translate(upper(mac_address), ':-. ', '') = $1
+                             AND ($2::uuid IS NULL OR id <> $2)
+                           LIMIT 1",
+                    )
+                    .bind(foims_common::net::normalize_mac(mac))
+                    .bind(existing_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    owner.is_none().then(|| mac.to_string())
+                }
+                None => None,
+            };
+            let vlan_id = row.vlan_id.filter(|v| (1..=4094).contains(v));
+
+            let query = if let Some(id) = existing_id {
+                sqlx::query(
+                    r"UPDATE device_interfaces
+                          SET if_index = COALESCE($2, if_index),
+                              if_name = COALESCE($3, if_name),
+                              if_alias = COALESCE($4, if_alias),
+                              if_type = COALESCE($5, if_type),
+                              port_type = COALESCE($6, port_type),
+                              status = COALESCE($7, status),
+                              speed = COALESCE($8, speed),
+                              vlan_id = COALESCE($9, vlan_id),
+                              mac_address = COALESCE(mac_address, $10),
+                              updated_at = $11
+                        WHERE id = $1",
+                )
+                .bind(id)
+                .bind(row.if_index)
+                .bind(row.if_name.as_deref())
+                .bind(row.if_alias.as_deref())
+                .bind(row.if_type)
+                .bind(row.port_type.as_deref())
+                .bind(row.status.as_deref())
+                .bind(row.speed.as_deref())
+                .bind(vlan_id)
+                .bind(mac.as_deref())
+                .bind(now)
+            } else {
+                let nic_id =
+                    get_or_create_auto_nic(&mut tx, device_id, port_group_prefix(&row.name))
+                        .await?;
+                let physical_type = if matches!(row.if_type, Some(24 | 53 | 131 | 136)) {
+                    "virtual"
+                } else {
+                    "other"
+                };
+                sqlx::query(
+                    r"INSERT INTO device_interfaces
+                          (id, device_id, nic_id, name, if_index, if_name, if_alias, if_type,
+                           physical_type, interface_role, mac_address, vlan_id, description,
+                           port_type, status, speed, device_managed, sort_order, created_at, updated_at)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'business', $10, $11, $12, $13, $14, $15, false, 0, $16, $16)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(device_id)
+                .bind(nic_id)
+                .bind(&row.name)
+                .bind(row.if_index)
+                .bind(row.if_name.as_deref())
+                .bind(row.if_alias.as_deref())
+                .bind(row.if_type)
+                .bind(physical_type)
+                .bind(mac.as_deref())
+                .bind(vlan_id)
+                .bind(row.description.as_deref())
+                .bind(row.port_type.as_deref().unwrap_or("access"))
+                .bind(row.status.as_deref().unwrap_or("up"))
+                .bind(row.speed.as_deref())
+                .bind(now)
+            };
+
+            match super::sync::execute_row_isolated(&mut tx, query).await? {
+                Ok(affected) if affected > 0 => {
+                    if existing_id.is_some() {
+                        result.updated += 1;
+                    } else {
+                        result.saved += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    foims_common::log_warn!(
+                        "log.device.snmp_port_save_failed",
+                        device_id = device_id,
+                        name = row.name,
+                        error = error.to_string()
+                    );
+                }
+            }
         }
+
+        // 自身接口 IP：按 if_index 关联端口，source='snmp' 入库
+        let if_map: HashMap<i32, Uuid> = sqlx::query_as::<_, (i32, Uuid)>(
+            "SELECT if_index, id FROM device_interfaces WHERE device_id = $1 AND if_index IS NOT NULL",
+        )
+        .bind(device_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        let mut observed_ips: Vec<String> = Vec::new();
+        for entry in &self_ips {
+            let Some((ip, version)) = usable_self_ip(&entry.ip_address) else {
+                continue;
+            };
+            let Some(interface_id) = if_map.get(&entry.if_index).copied() else {
+                continue;
+            };
+            let Some(subnet_id) = resolve_interface_subnet(&mut tx, device_id, &ip).await? else {
+                result.ips_skipped_no_subnet += 1;
+                continue;
+            };
+            let query = sqlx::query(
+                r"INSERT INTO interface_ips
+                      (id, device_interface_id, subnet_id, ip_address, ip_version, status,
+                       source, last_seen, created_at, updated_at)
+                   VALUES ($1, $2, $3, CAST($4 AS INET), $5, 'active', 'snmp', $6, $6, $6)
+                   ON CONFLICT (ip_address) DO UPDATE
+                      SET device_interface_id = EXCLUDED.device_interface_id,
+                          subnet_id = EXCLUDED.subnet_id,
+                          ip_version = EXCLUDED.ip_version,
+                          last_seen = EXCLUDED.last_seen,
+                          status = 'active',
+                          updated_at = EXCLUDED.updated_at
+                    WHERE interface_ips.device_interface_id = EXCLUDED.device_interface_id
+                       OR (interface_ips.source = 'snmp'
+                           AND EXISTS (
+                                 SELECT 1
+                                   FROM device_interfaces old_di
+                                   JOIN device_interfaces new_di
+                                     ON new_di.id = EXCLUDED.device_interface_id
+                                  WHERE old_di.id = interface_ips.device_interface_id
+                                    AND old_di.device_id = new_di.device_id
+                           ))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(interface_id)
+            .bind(subnet_id)
+            .bind(&ip)
+            .bind(version)
+            .bind(now);
+            match super::sync::execute_row_isolated(&mut tx, query).await? {
+                Ok(affected) if affected > 0 => {
+                    result.ips_saved += 1;
+                    observed_ips.push(ip);
+                }
+                Ok(_) => result.ips_conflict += 1,
+                Err(error) => {
+                    foims_common::log_warn!(
+                        "log.device.snmp_ip_save_failed",
+                        device_id = device_id,
+                        ip = ip,
+                        error = error.to_string()
+                    );
+                }
+            }
+        }
+        if ips_collected && !observed_ips.is_empty() {
+            sqlx::query(
+                r"DELETE FROM interface_ips i
+                   USING device_interfaces di
+                   WHERE i.device_interface_id = di.id
+                     AND di.device_id = $1
+                     AND i.source = 'snmp'
+                     AND NOT (host(i.ip_address) = ANY($2::text[]))",
+            )
+            .bind(device_id)
+            .bind(&observed_ips)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // 陈旧端口清理：仅删除 SNMP 创建、无连线、本轮未再出现的端口
+        let observed_if_indexes: Vec<i32> = rows.iter().filter_map(|row| row.if_index).collect();
+        if !observed_if_indexes.is_empty() {
+            result.removed = sqlx::query(
+                r"DELETE FROM device_interfaces d
+                   WHERE d.device_id = $1
+                     AND d.device_managed = false
+                     AND d.if_index IS NOT NULL
+                     AND NOT (d.if_index = ANY($2))
+                     AND ($3::uuid IS NULL OR d.id <> $3)
+                     AND NOT EXISTS (
+                           SELECT 1 FROM cable_links c
+                            WHERE (c.a_endpoint_type = 'device_interface' AND c.a_endpoint_id = d.id)
+                               OR (c.b_endpoint_type = 'device_interface' AND c.b_endpoint_id = d.id)
+                     )",
+            )
+            .bind(device_id)
+            .bind(&observed_if_indexes)
+            .bind(mgmt_interface_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as usize;
+        }
+
         tx.commit().await?;
         super::sync::mark_sync_applied(device_id, super::sync::INTERFACE_SYNC_KIND, generation);
         drop(sync_guard);
@@ -770,57 +1185,118 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
 
     let message = if ports.is_empty() {
         msg("server.device.interface.snmp_no_ports")
-    } else if saved_count > 0 || updated_count > 0 {
-        if skipped_count > 0 {
-            msg("server.device.interface.sync_partial")
-                .with("saved", saved_count)
-                .with("updated", updated_count)
-                .with("skipped", skipped_count)
-        } else {
-            msg("server.device.interface.sync_saved")
-                .with("saved", saved_count)
-                .with("updated", updated_count)
-        }
+    } else if result.saved > 0 || result.updated > 0 {
+        msg("server.device.interface.sync_saved")
+            .with("saved", result.saved)
+            .with("updated", result.updated)
     } else {
-        msg("server.device.interface.sync_all_skipped").with("skipped", skipped_count)
+        msg("server.device.interface.sync_all_skipped").with("skipped", 0)
     };
 
-    Ok(foims_common::ok_json(saved_interfaces, message))
+    result.interfaces = saved_interfaces;
+    Ok(foims_common::ok_json(result, message))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn empty_port_rows_do_not_build_values_insert() {
-        let rows: Vec<(DeviceInterfaceCreate, Uuid)> = Vec::new();
-        assert!(build_ports_insert(Uuid::new_v4(), &rows, Utc::now()).is_none());
+    fn port(
+        name: &str,
+        if_index: i32,
+        if_name: Option<&str>,
+        if_type: i32,
+        mac: Option<&str>,
+    ) -> SnmpPort {
+        SnmpPort {
+            name: name.to_string(),
+            if_index: Some(if_index),
+            if_name: if_name.map(str::to_string),
+            if_alias: None,
+            if_type: Some(if_type),
+            if_phys_address: mac.map(str::to_string),
+            port_type: None,
+            vlan_id: None,
+            status: Some("up".to_string()),
+            speed: None,
+            description: Some(name.to_string()),
+        }
     }
 
     #[test]
-    fn nonempty_port_rows_build_values_insert() {
-        let request = DeviceInterfaceCreate {
-            name: "G1/0/1".to_string(),
-            nic_id: None,
-            physical_type: Some("other".to_string()),
-            interface_role: Some("business".to_string()),
-            mac_address: None,
-            vlan_id: None,
-            description: None,
-            port_type: Some("access".to_string()),
-            status: Some("up".to_string()),
-            speed: None,
-            native_vlan_id: None,
-            device_managed: Some(false),
-        };
-        let rows = vec![(request, Uuid::new_v4())];
-        let builder = build_ports_insert(Uuid::new_v4(), &rows, Utc::now());
-        let Some(builder) = builder else {
-            panic!("非空端口行应生成 INSERT");
-        };
-        let sql = builder.sql().as_str().to_string();
-        assert!(sql.contains("VALUES"));
-        assert!(sql.contains("ON CONFLICT (device_id, name)"));
+    fn canonical_name_prefers_if_name_then_descr() {
+        let with_if_name = port("eth0", 1, Some("GE0/1"), 6, None);
+        assert_eq!(
+            canonical_management_name(&with_if_name).as_deref(),
+            Some("GE0/1")
+        );
+
+        let without_if_name = port("eth0", 1, None, 6, None);
+        assert_eq!(
+            canonical_management_name(&without_if_name).as_deref(),
+            Some("eth0")
+        );
+    }
+
+    #[test]
+    fn management_port_prefers_physical_and_lowest_index() {
+        let ports = vec![
+            port("Vlanif10", 20, Some("Vlanif10"), 53, None),
+            port("GE0/2", 9, Some("GE0/2"), 6, None),
+            port("GE0/1", 8, Some("GE0/1"), 6, None),
+        ];
+        let ips = vec![
+            SnmpIpEntry {
+                if_index: 20,
+                ip_address: "10.0.0.1".to_string(),
+                ip_version: 4,
+            },
+            SnmpIpEntry {
+                if_index: 9,
+                ip_address: "10.0.0.1".to_string(),
+                ip_version: 4,
+            },
+            SnmpIpEntry {
+                if_index: 8,
+                ip_address: "10.0.0.1".to_string(),
+                ip_version: 4,
+            },
+        ];
+        let selected = select_management_port(&ports, &ips, "10.0.0.1");
+        assert_eq!(selected, Some(2));
+    }
+
+    #[test]
+    fn batch_mac_dedupe_keeps_physical_lowest_port() {
+        let mut rows = vec![
+            build_sync_port(&port("GE0/2", 9, None, 6, Some("AA:BB:CC:DD:EE:FF"))),
+            build_sync_port(&port("Vlanif10", 20, None, 53, Some("AA:BB:CC:DD:EE:FF"))),
+            build_sync_port(&port("GE0/1", 8, None, 6, Some("AA:BB:CC:DD:EE:FF"))),
+        ];
+        dedupe_batch_macs(&mut rows);
+        assert_eq!(rows[2].mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert!(rows[0].mac.is_none());
+        assert!(rows[1].mac.is_none());
+    }
+
+    #[test]
+    fn self_ip_filter_rejects_special_addresses() {
+        assert!(usable_self_ip("127.0.0.1").is_none());
+        assert!(usable_self_ip("fe80::1").is_none());
+        assert!(usable_self_ip("224.0.0.1").is_none());
+        assert_eq!(
+            usable_self_ip("10.0.0.1"),
+            Some(("10.0.0.1".to_string(), 4))
+        );
+    }
+
+    #[test]
+    fn clean_field_trims_and_rejects_empty() {
+        assert_eq!(
+            clean_snmp_field(Some("  eth0  "), 50).as_deref(),
+            Some("eth0")
+        );
+        assert!(clean_snmp_field(Some("   "), 50).is_none());
+        assert!(clean_snmp_field(None, 50).is_none());
     }
 }

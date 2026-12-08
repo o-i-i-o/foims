@@ -2418,6 +2418,7 @@
         "vlan_fetch_failed": "获取VLAN台账失败: {{error}}",
         "info_fetch_failed": "获取设备信息失败: {{error}}",
         "info_retrieved": "获取设备信息成功",
+        "ips_fetch_failed": "获取设备接口地址失败: {{error}}",
         "ip_invalid": "IP地址格式无效: {{ip}}",
         "ip_required": "IP地址不能为空",
         "link_local_forbidden": "不允许连接链路本地地址",
