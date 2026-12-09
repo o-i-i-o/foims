@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.55"
+version = "0.33.56"
 dependencies = [
  "async-trait",
  "axum",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "axum",
  "chrono",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "async-snmp",
  "axum",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "foims-x509-management"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "foims-common",

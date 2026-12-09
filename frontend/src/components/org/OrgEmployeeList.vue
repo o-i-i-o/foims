@@ -8,7 +8,7 @@ import { computed, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import NavIcon from "../NavIcon.vue";
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
@@ -127,7 +127,7 @@ const saveMutation = useMutation({
       editOpen.value = false;
       queryClient.invalidateQueries({ queryKey: ["employees", props.orgId] });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });
@@ -149,7 +149,7 @@ const deleteMutation = useMutation({
       showToast(result.message, "success");
       queryClient.invalidateQueries({ queryKey: ["employees", props.orgId] });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });

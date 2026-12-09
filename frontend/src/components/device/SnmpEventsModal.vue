@@ -147,8 +147,8 @@ function detailText(event: SnmpEvent): string {
       parts.push(`${label}: ${String(value)}`);
     }
   };
-  push(t("device.direction"), detail.direction);
-  push(t("device.downtime"), detail.downtime);
+  push(t("device.snmp_events.direction"), detail.direction);
+  push(t("device.snmp_events.downtime"), detail.downtime);
   push(t("device.ip_address"), detail.ip);
   // 邻居冲突等事件的 MAC 列表在 macs 数组，单条事件在 mac 字段
   if (Array.isArray(detail.macs)) {

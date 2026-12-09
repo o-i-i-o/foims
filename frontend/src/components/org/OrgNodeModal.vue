@@ -8,7 +8,7 @@ import { computed, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { findRootType, getLevelPaths, getOrgTypeLabel } from "../../config/orgConfig";
 import ModalShell from "../ModalShell.vue";
 import type { OrgTemplateSummary } from "../../types/api/generated/OrgTemplateSummary";
@@ -158,7 +158,7 @@ const saveMutation = useMutation({
       emit("saved");
       emit("close");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });

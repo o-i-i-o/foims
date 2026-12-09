@@ -114,8 +114,109 @@ fn aggregate_vlan_members(
     members
 }
 
-/// 采集设备端口表：ifDescr/ifAdminStatus/ifOperStatus/ifHighSpeed/ifSpeed
-/// 与 BRIDGE/Q-BRIDGE 各列并发 walk 后按 ifIndex 组装，补 VLAN 与端口类型。
+/// IF-MIB 基础列的采集结果（ifIndex → 原始 SNMP 值），供端口组装使用。
+struct IfMibColumns {
+    descr: HashMap<u32, Value>,
+    name: HashMap<u32, Value>,
+    alias: HashMap<u32, Value>,
+    if_type: HashMap<u32, Value>,
+    phys: HashMap<u32, Value>,
+    admin: HashMap<u32, Value>,
+    oper: HashMap<u32, Value>,
+    high_speed: HashMap<u32, Value>,
+    speed: HashMap<u32, Value>,
+}
+
+/// 由 IF-MIB 各列与 VLAN 采集结果组装端口列表（纯函数，便于单测）。
+///
+/// 端口以各列已观测的 ifIndex **并集**驱动：任一列 walk 失败降级为
+/// 空映射时，只损失该列字段，不应抹掉其余列已采集到的端口。
+/// 名称归一优先 ifDescr、其次 ifName，均缺失时以 `if{ifIndex}` 占位。
+fn assemble_ports(
+    columns: IfMibColumns,
+    pvid_by_if: &HashMap<u32, i32>,
+    vlan_members: &HashMap<u32, HashSet<i32>>,
+) -> Vec<SnmpPort> {
+    let IfMibColumns {
+        descr,
+        name: if_name,
+        alias: if_alias,
+        if_type,
+        phys: if_phys,
+        admin: if_admin,
+        oper: if_oper,
+        high_speed: if_high_speed,
+        speed: if_speed,
+    } = columns;
+
+    let mut all_indexes: Vec<u32> = descr
+        .keys()
+        .chain(if_name.keys())
+        .chain(if_alias.keys())
+        .chain(if_type.keys())
+        .chain(if_phys.keys())
+        .chain(if_admin.keys())
+        .chain(if_oper.keys())
+        .chain(if_high_speed.keys())
+        .chain(if_speed.keys())
+        .chain(pvid_by_if.keys())
+        .chain(vlan_members.keys())
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_indexes.sort_unstable();
+
+    let mut ports = Vec::with_capacity(all_indexes.len());
+    for if_index in all_indexes {
+        // 名称归一（B3）：trim/空串/异常字面量均回落为占位名
+        let name = descr
+            .get(&if_index)
+            .and_then(|v| clean_snmp_text(v.as_str()))
+            .or_else(|| {
+                if_name
+                    .get(&if_index)
+                    .and_then(|v| clean_snmp_text(v.as_str()))
+            })
+            .unwrap_or_else(|| format!("if{if_index}"));
+
+        let status = derive_port_status(
+            value_as_i32(if_admin.get(&if_index)),
+            value_as_i32(if_oper.get(&if_index)),
+        );
+        let speed = derive_port_speed(if_high_speed.get(&if_index), if_speed.get(&if_index));
+        // VLAN 成员数 >1 判 trunk，=1 判 access；无 VLAN 表（非交换设备）保持 None
+        let port_type = match vlan_members.get(&if_index).map(HashSet::len) {
+            Some(count) if count > 1 => Some("trunk".to_string()),
+            Some(1) => Some("access".to_string()),
+            _ => None,
+        };
+
+        ports.push(SnmpPort {
+            description: Some(name.clone()),
+            name,
+            if_index: i32::try_from(if_index).ok(),
+            if_name: if_name
+                .get(&if_index)
+                .and_then(|v| clean_snmp_text(v.as_str())),
+            if_alias: if_alias
+                .get(&if_index)
+                .and_then(|v| clean_snmp_text(v.as_str())),
+            if_type: value_as_i32(if_type.get(&if_index)),
+            if_phys_address: format_phys_address(if_phys.get(&if_index)),
+            port_type,
+            vlan_id: pvid_by_if.get(&if_index).copied(),
+            status,
+            speed,
+        });
+    }
+    ports
+}
+
+/// 采集设备端口表：ifDescr/ifName/ifAlias/ifType/ifPhysAddress/
+/// ifAdminStatus/ifOperStatus/ifHighSpeed/ifSpeed 与 BRIDGE/Q-BRIDGE
+/// 各列并发 walk 后，以各列已观测的 ifIndex 并集组装端口，
+/// 补 VLAN 与端口类型。
 ///
 /// 错误仅来自鉴权构造与会话建立；MIB 缺失的字段一律降级为 NULL
 ///（walk 失败在 [`walk_index_value_map`] 内降级为空映射，不阻断同步）。
@@ -185,41 +286,18 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
 
     let vlan_members = aggregate_vlan_members(vlan_egress, &bp_to_if);
 
-    let mut ports = Vec::new();
-    for (if_index, value) in if_descr {
-        // 名称归一（B3）：trim/空串/异常字面量均回落为 ifIndex 字符串
-        let name = clean_snmp_text(value.as_str()).unwrap_or_else(|| if_index.to_string());
-
-        let status = derive_port_status(
-            value_as_i32(if_admin.get(&if_index)),
-            value_as_i32(if_oper.get(&if_index)),
-        );
-        let speed = derive_port_speed(if_high_speed.get(&if_index), if_speed.get(&if_index));
-        // VLAN 成员数 >1 判 trunk，=1 判 access；无 VLAN 表（非交换设备）保持 None
-        let port_type = match vlan_members.get(&if_index).map(HashSet::len) {
-            Some(count) if count > 1 => Some("trunk".to_string()),
-            Some(1) => Some("access".to_string()),
-            _ => None,
-        };
-
-        ports.push(SnmpPort {
-            description: Some(name.clone()),
-            name,
-            if_index: i32::try_from(if_index).ok(),
-            if_name: if_name
-                .get(&if_index)
-                .and_then(|v| clean_snmp_text(v.as_str())),
-            if_alias: if_alias
-                .get(&if_index)
-                .and_then(|v| clean_snmp_text(v.as_str())),
-            if_type: value_as_i32(if_type.get(&if_index)),
-            if_phys_address: format_phys_address(if_phys.get(&if_index)),
-            port_type,
-            vlan_id: pvid_by_if.get(&if_index).copied(),
-            status,
-            speed,
-        });
-    }
+    let columns = IfMibColumns {
+        descr: if_descr,
+        name: if_name,
+        alias: if_alias,
+        if_type,
+        phys: if_phys,
+        admin: if_admin,
+        oper: if_oper,
+        high_speed: if_high_speed,
+        speed: if_speed,
+    };
+    let ports = assemble_ports(columns, &pvid_by_if, &vlan_members);
 
     debug!("获取接口列表完成: {} 条记录", ports.len());
     Ok(ports)
@@ -282,5 +360,41 @@ mod tests {
         assert_eq!(port_list_members(&[0x00]), Vec::<u32>::new());
         // 两字节：第1字节 bit0=port1，第2字节 bit7=port16
         assert_eq!(port_list_members(&[0x80, 0x01]), vec![1, 16]);
+    }
+
+    /// 构造 OctetString 列值
+    fn octet(s: &str) -> Value {
+        Value::OctetString(s.as_bytes().to_vec().into())
+    }
+
+    #[test]
+    fn assemble_ports_descr为空时由其余列并集驱动() {
+        // descr walk 失败（空映射）不应抹掉 ifName/状态列已采集到的端口
+        let columns = IfMibColumns {
+            descr: HashMap::new(),
+            name: HashMap::from([(1, octet("Gi1/0/1")), (2, octet("Gi1/0/2"))]),
+            alias: HashMap::new(),
+            if_type: HashMap::new(),
+            phys: HashMap::new(),
+            admin: HashMap::from([(1, Value::Integer(1)), (3, Value::Integer(1))]),
+            oper: HashMap::from([(1, Value::Integer(1)), (3, Value::Integer(2))]),
+            high_speed: HashMap::new(),
+            speed: HashMap::new(),
+        };
+        let ports = assemble_ports(columns, &HashMap::new(), &HashMap::new());
+
+        assert_eq!(ports.len(), 3);
+        // 名称回落 ifName；名称列同时填充 if_name 字段
+        assert_eq!(ports[0].name, "Gi1/0/1");
+        assert_eq!(ports[0].description.as_deref(), Some("Gi1/0/1"));
+        assert_eq!(ports[0].if_name.as_deref(), Some("Gi1/0/1"));
+        assert_eq!(ports[0].status.as_deref(), Some("up"));
+        // 有 ifName 但无状态列：端口保留、状态为 None（同步时保留原值）
+        assert_eq!(ports[1].name, "Gi1/0/2");
+        assert_eq!(ports[1].status, None);
+        // 仅 oper 存在的端口也参与组装，名称占位为 if{ifIndex}
+        assert_eq!(ports[2].name, "if3");
+        assert_eq!(ports[2].if_name, None);
+        assert_eq!(ports[2].status.as_deref(), Some("down"));
     }
 }

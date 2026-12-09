@@ -17,7 +17,7 @@ import {
   translateNotificationContent,
   translateServerKey
 } from "../utils/formatter";
-import { showToast } from "../composables/useToast";
+import { showErrorWithDetail, showToast } from "../composables/useToast";
 import { onThSortKeydown, sortAria, usePagedList } from "../composables/usePagedList";
 import { useSubTabs } from "../composables/useSubTabs";
 import { LOG_TABS } from "../config/subNavigation";
@@ -204,7 +204,7 @@ const markReadMutation = useMutation({
     if (result.success) {
       queryClient.invalidateQueries({ queryKey: queryKeys.notifications });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });
@@ -218,7 +218,7 @@ const markAllMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.notifications });
       showToast(t("notifications.marked_all_read"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });

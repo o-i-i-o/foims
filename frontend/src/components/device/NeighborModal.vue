@@ -48,7 +48,7 @@ async function loadData(): Promise<void> {
   const result = await apiGet<SnmpMac[]>(`/api/resources/devices/${props.deviceId}/macs`);
   if (!result.success) {
     phase.value = "error";
-    errorMsg.value = `${t("device.load_mac_failed")}: ${result.message || ""}`;
+    errorMsg.value = t("common.detail_join", { message: t("device.load_mac_failed"), detail: result.message || "" });
     return;
   }
   entries.value = result.data || [];
@@ -60,7 +60,7 @@ async function syncMacData(): Promise<void> {
   const result = await apiPost<unknown>(`/api/resources/devices/${props.deviceId}/macs/sync`, {});
   if (!result.success) {
     phase.value = "error";
-    errorMsg.value = `${t("device.sync_failed")}: ${result.message || ""}`;
+    errorMsg.value = t("common.detail_join", { message: t("device.sync_failed"), detail: result.message || "" });
     return;
   }
   await loadData();

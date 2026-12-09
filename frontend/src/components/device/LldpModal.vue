@@ -47,7 +47,7 @@ async function loadData(): Promise<void> {
   const result = await apiGet<DeviceLldp[]>(`/api/resources/devices/${props.deviceId}/lldp-neighbors`);
   if (!result.success) {
     phase.value = "error";
-    errorMsg.value = `${t("device.load_lldp_failed")}: ${result.message || ""}`;
+    errorMsg.value = t("common.detail_join", { message: t("device.load_lldp_failed"), detail: result.message || "" });
     return;
   }
   neighbors.value = result.data || [];
@@ -59,7 +59,7 @@ async function syncLldpData(): Promise<void> {
   const result = await apiPost<unknown>(`/api/resources/devices/${props.deviceId}/lldp/sync`, {});
   if (!result.success) {
     phase.value = "error";
-    errorMsg.value = `${t("device.sync_failed")}: ${result.message || ""}`;
+    errorMsg.value = t("common.detail_join", { message: t("device.sync_failed"), detail: result.message || "" });
     return;
   }
   await loadData();

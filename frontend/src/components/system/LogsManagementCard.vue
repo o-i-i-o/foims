@@ -16,7 +16,7 @@ import {
   testLogForwarding as sendLogForwardingTest
 } from "../../api/logs";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { formatDate } from "../../utils/formatter";
 import ConfirmModal from "../ConfirmModal.vue";
 import type { LogForwarding, LogsStats } from "../../api/logs";
@@ -124,7 +124,7 @@ async function doClearLogs(): Promise<void> {
       showToast(result.message, "success");
       queryClient.invalidateQueries({ queryKey: ["logs-stats"] });
     } else {
-      showToast(`${t("logs.clear_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("logs.clear_failed"), result.message);
     }
   } finally {
     clearing.value = false;

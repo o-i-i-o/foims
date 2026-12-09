@@ -16,7 +16,7 @@ import {
   type ImportResultRow
 } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import AgentServiceCard from "./AgentServiceCard.vue";
 import SnmpTrapCard from "./SnmpTrapCard.vue";
 import LogsManagementCard from "./LogsManagementCard.vue";
@@ -107,7 +107,7 @@ async function handleImportFile(event: Event): Promise<void> {
       }
       showToast(t("import_export.import_success"), "success");
     } else {
-      showToast(`${t("import_export.import_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("import_export.import_failed"), result.message);
     }
   } finally {
     importing.value = false;
@@ -117,7 +117,7 @@ async function handleImportFile(event: Event): Promise<void> {
 async function downloadTemplate(): Promise<void> {
   const result = await downloadImportTemplate();
   if (!result.success) {
-    showToast(`${t("import_export.download_template_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("import_export.download_template_failed"), result.message);
     return;
   }
   downloadBlobResult(result, "template.zip");
@@ -132,7 +132,7 @@ async function exportCsvData(): Promise<void> {
     // 按模块导出 CSV 数据（ZIP 打包，每张业务表一个 表名.csv）
     const result = await downloadCsvExport(exportType.value);
     if (!result.success) {
-      showToast(`${t("import_export.export_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("import_export.export_failed"), result.message);
       return;
     }
     downloadBlobResult(
@@ -147,7 +147,7 @@ async function exportCsvData(): Promise<void> {
 async function exportDatabase(): Promise<void> {
   const result = await downloadDatabaseExport();
   if (!result.success) {
-    showToast(`${t("import_export.export_db_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("import_export.export_db_failed"), result.message);
     return;
   }
   downloadBlobResult(result, `foims_backup_${new Date().toISOString().slice(0, 10)}.sql`);
@@ -169,7 +169,7 @@ async function backupConfigFile(): Promise<void> {
     // 端点以 application/json + attachment 下发，client 层已按附件归一为 Blob
     const result = await backupSystemConfig();
     if (!result.success) {
-      showToast(`${t("import_export.backup_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("import_export.backup_failed"), result.message);
       return;
     }
     downloadBlobResult(result, `foims_config_backup_${new Date().toISOString().slice(0, 10)}.json`);
@@ -226,7 +226,7 @@ async function confirmRestoreConfig(): Promise<void> {
     // 后端以整体 Config 为载荷：字段校验与脱敏值还原均由服务端完成
     const result = await restoreSystemConfig(candidate.config);
     if (!result.success) {
-      showToast(`${t("import_export.restore_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("import_export.restore_failed"), result.message);
       return;
     }
     showToast(t("import_export.restore_success"), "success");

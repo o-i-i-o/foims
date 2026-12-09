@@ -17,7 +17,7 @@ import {
 } from "../../api/scheduledTasks";
 import { formatDateTime } from "../../utils/formatter";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { onThSort, sortClass, type SortableTable } from "../../composables/usePagedList";
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
@@ -114,15 +114,21 @@ async function doRun(task: ScheduledTask): Promise<void> {
     if (result.success) {
       const runResult = result.data?.result;
       if (runResult?.ok) {
-        showToast(`${t("scheduled_tasks.run_success")}: ${translateTaskMessage(runResult.ok)}`, "success");
+        showToast(
+          t("common.detail_join", {
+            message: t("scheduled_tasks.run_success"),
+            detail: translateTaskMessage(runResult.ok)
+          }),
+          "success"
+        );
       } else if (runResult?.err) {
-        showToast(`${t("scheduled_tasks.run_failed")}: ${translateTaskMessage(runResult.err)}`, "error");
+        showErrorWithDetail(t("scheduled_tasks.run_failed"), translateTaskMessage(runResult.err));
       } else {
         showToast(t("scheduled_tasks.run_success"), "success");
       }
       refetch();
     } else {
-      showToast(`${t("scheduled_tasks.run_failed")}: ${result.message || ""}`, "error");
+      showErrorWithDetail(t("scheduled_tasks.run_failed"), result.message || "");
     }
   } finally {
     runningId.value = null;
@@ -175,7 +181,7 @@ async function doDelete(task: ScheduledTask): Promise<void> {
       showToast(t("scheduled_tasks.delete_success"), "success");
       refetch();
     } else {
-      showToast(`${t("scheduled_tasks.delete_failed")}: ${result.message || ""}`, "error");
+      showErrorWithDetail(t("scheduled_tasks.delete_failed"), result.message || "");
     }
   } finally {
     deletingId.value = null;
@@ -191,7 +197,7 @@ async function openEdit(task: ScheduledTask): Promise<void> {
   // 列表行数据不含完整 config 明细，编辑前拉取详情回填
   const result = await getScheduledTask(task.id);
   if (!result.success) {
-    showToast(`${t("common.load_failed")}: ${result.message || ""}`, "error");
+    showErrorWithDetail(t("common.load_failed"), result.message || "");
     return;
   }
   editingTask.value = result.data;

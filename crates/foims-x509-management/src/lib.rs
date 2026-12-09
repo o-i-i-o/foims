@@ -111,7 +111,7 @@ static FILE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
 pub(crate) fn file_lock(path: &Path) -> Result<Arc<AsyncMutex<()>>, CertManagerError> {
     let mut locks = FILE_LOCKS.lock().map_err(|_| {
         CertManagerError::Internal(
-            msg("server.certificate.write_failed").with("error", "文件锁状态已损坏"),
+            msg("server.certificate.write_failed").with("error", "file lock state corrupted"),
         )
     })?;
     Ok(locks

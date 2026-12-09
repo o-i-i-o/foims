@@ -955,3 +955,17 @@ SNMP 端口台账补齐自身接口 MAC/IP，并以探测 IP 纠正人工默认�
 6. 前端端口页「从 SNMP 同步端口」改为调用 POST /interfaces/sync-snmp 的服务端权威同步，删除 PortConflictModal 及前端逐端口拼装/冲突弹窗流程；同步后统一失效设备查询。gen-ts-types 再生成 DeviceInterface/DeviceInterfaceWithDevice/SnmpPort/SnmpIpEntry/PortSyncResult。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（140）、cargo test -p foims-resource device::interface（5）、npm run typecheck、npm run build、oxlint 均通过；biome 对 .vue/JSON 路径按配置忽略（0 文件处理）。版本联动：根 Cargo.toml 0.33.54→0.33.55，foims-models 0.2.24→0.2.25，foims-init 0.1.29→0.1.30，foims-snmp 0.1.30→0.1.31，foims-resource 0.1.30→0.1.31，frontend/package.json 0.2.8→0.2.9。
 部署注意：已有数据库需先执行 upgrade/1.0/snmp-port-inventory.sql，否则端口/IP 同步会因缺列与索引失败。
+
+v0.120.0
+2026120918222701
+修复全局逻辑审计确认的 SNMP 同步数据安全缺陷并清理 i18n 死键/硬拼接（功能 bug 更新，y 段 +1，前后端混合）：
+1. 端口采集改以各 IF-MIB 列已观测 ifIndex 并集组装（assemble_ports 纯函数 + 单测）：ifDescr 单列 walk 失败不再抹掉 ifName/状态列已采集到的端口；名称回落 ifDescr→ifName→if{ifIndex}。
+2. 自身接口地址采集返回 DeviceIps（entries + v4/v6_collected 各族 walk 成功标记）：SNMP 来源 IP 清理仅对 walk 成功的地址族执行（空快照视为可信），观测到的可用地址（含无网段/映射失败/冲突/落库失败）全部进入保护集合，不再把落库失败或单族失败当成功而误删；两族均失败才整体失败。
+3. 重复行 DELETE（管理口纠偏前与陈旧端口清理）增加「无 interface_ips」保护（interface_ips 外键 ON DELETE CASCADE 会级联丢失人工地址），陈旧端口清理另加 monitored=false；管理口更新改走 MAC 占用预检 + execute_row_isolated 单行隔离（if_index/MAC 冲突仅跳过本行不回滚整次同步），mgmt_renamed 仅在新旧名称实际不同才置 true。
+4. resolve_interface_subnet 排序改按探测 IP 地址族取对应 masklen（CASE WHEN family(...)=4），修复 GREATEST 对双栈行取两族最大值导致的非最长前缀优先。
+5. 同步事务提交前调用 host_monitor::sync_snmp_host_ip 刷新 SNMP 主机行 ip（管理 IP 迁移后不再滞留旧值）；同步消息删除固定 skipped=0 的 sync_all_skipped 分支，有端口写入失败时改用 sync_partial（saved/updated/failed 真实计数）。
+6. network.rs 越界 IP 查询失败改用 server.network.check_ips_outside_cidr_failed（不再误报 IPv4 查重失败），越界拒绝改专用键 server.network.ips_outside_cidr（带 count）；operations.rs/x509/helpers.rs 进入 API error/reason 的四处中文改英文技术原因。
+7. 后端日志键补齐：log.device.snmp.ips_fetch_failed/port_save_failed/ip_save_failed/mgmt_port_save_failed（原平铺键统一为 device.snmp.* 嵌套命名并补 zh/en 词条，缺失时日志输出裸 key）。
+8. 前端 useToast 新增 showErrorWithDetail 失败通知拼接助手（标点由 common.detail_join 模板随语言决定），迁移 68 处 `${t(key)}: ${msg}` 硬拼接与 UsersTab 词串拼接（新增 user.delete_success/delete_failed 语义键）；NeighborModal/LldpModal 内联错误拼接同步改模板；VisualizationPage 自动发现汇总改单模板（auto_discover_done 增 connections 参数，删 connections_unit）。
+9. 语言包清理：删除无引用的 help.* 整组、resource_tabs.load_tab_data、device.sync_added/sync_overwritten/sync_skipped/sync_result、device.conflict_* 九键、device.interface.sync_all_skipped；修正 security.app_fail2ban 英文为 "Login lockout"、port_type_invalid 枚举补 hybrid；SnmpEventsModal 失效键 device.direction/downtime 改 device.snmp_events.direction/downtime。zh/en 各 3024 键集合与占位符一致，1409 个静态 t() 引用全部存在。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（141）、cargo test -p foims-resource device::interface（5）、cargo test -p foims-init、npm run typecheck、npm run build、oxlint（374 文件 0 警告 0 错误）、npx biome check 通过。版本联动：根 Cargo.toml 0.33.55→0.33.56，foims-snmp 0.1.31→0.1.32，foims-resource 0.1.31→0.1.32，foims-init 0.1.30→0.1.31，foims-x509-management 0.3.0→0.3.1，frontend/package.json 0.2.9→0.2.10。数据库结构不变，无需升级 SQL。

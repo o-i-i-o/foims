@@ -12,7 +12,7 @@ import { useI18n } from "vue-i18n";
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
 import { deleteTopologyConnection } from "../../api/visualization";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import type { TopologyCableSegment } from "../../types/api/generated/TopologyCableSegment";
 import type { TopologyConnectionView } from "../../types/api/generated/TopologyConnectionView";
 import type { TopologyMemberPort } from "../../types/api/generated/TopologyMemberPort";
@@ -66,7 +66,7 @@ async function confirmDelete(): Promise<void> {
   const result = await deleteTopologyConnection(props.connection.id);
   deleting.value = false;
   if (!result.success) {
-    showToast(`${t("viz.link_delete_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.link_delete_failed"), result.message);
     return;
   }
   showToast(t("viz.link_delete_success"), "success");

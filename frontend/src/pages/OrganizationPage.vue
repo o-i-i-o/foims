@@ -10,7 +10,7 @@ import { computed, provide, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
-import { showToast } from "../composables/useToast";
+import { showErrorWithDetail, showToast } from "../composables/useToast";
 import { resolveOrgIcon } from "../config/orgConfig";
 import type { Paged } from "../types/api";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
@@ -244,7 +244,7 @@ const deleteOrgMutation = useMutation({
       showToast(t("organization.delete_success"), "success");
       queryClient.invalidateQueries({ queryKey: queryKeys.organizationsTree });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });

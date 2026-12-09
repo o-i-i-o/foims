@@ -46,7 +46,7 @@ import {
   saveTopologyNodes,
   workstationsByRoomPath,
 } from "../api/visualization";
-import { showToast } from "../composables/useToast";
+import { showErrorWithDetail, showToast } from "../composables/useToast";
 import { useSubTabs } from "../composables/useSubTabs";
 import { VISUALIZATION_TABS } from "../config/subNavigation";
 import { fetchAllPages, notifyLoadFailure } from "../utils/pagedFetch";
@@ -407,7 +407,7 @@ async function saveWorkstationLayout(options: { silent?: boolean } = {}): Promis
     layout,
   });
   if (!result.success) {
-    showToast(`${t("viz.layout_save_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.layout_save_failed"), result.message);
     return;
   }
   if (options.silent) {
@@ -734,7 +734,7 @@ async function saveCabinetLayout(options: { silent?: boolean } = {}): Promise<vo
   }
   const result = await requestSaveLayout({ type: "cabinet", room_id: cabinetRoomId.value, layout });
   if (!result.success) {
-    showToast(`${t("viz.layout_save_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.layout_save_failed"), result.message);
     return;
   }
   if (!options.silent) {
@@ -939,7 +939,7 @@ async function saveTopologyLayout(options: { silent?: boolean } = {}): Promise<v
   }
   const result = await saveTopologyNodes(nodes);
   if (!result.success) {
-    showToast(`${t("viz.node_save_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.node_save_failed"), result.message);
     return;
   }
   if (options.silent) {
@@ -964,14 +964,14 @@ function autoLayoutTopology(): void {
 async function autoDiscoverTopologyFromToolbar(): Promise<void> {
   const result = await autoDiscoverTopology();
   if (!result.success) {
-    showToast(`${t("viz.auto_discover_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.auto_discover_failed"), result.message);
     return;
   }
   await loadTopology();
   const added = result.data?.added_nodes ?? 0;
   const discovered = result.data?.discovered_connections ?? 0;
   showToast(
-    `${t("viz.auto_discover_done", { count: added })}，${discovered} ${t("viz.connections_unit")}`,
+    t("viz.auto_discover_done", { count: added, connections: discovered }),
     "success",
   );
 }
@@ -1011,7 +1011,7 @@ async function onConnectionComplete(
     target_port_ids: null,
   });
   if (!result.success) {
-    showToast(`${t("viz.link_create_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.link_create_failed"), result.message);
     return;
   }
   showToast(t("viz.link_create_success"), "success");
@@ -1131,7 +1131,7 @@ function requestRemoveDevice(): void {
 async function removeTopologyDevice(deviceId: string): Promise<void> {
   const result = await deleteTopologyNode(deviceId);
   if (!result.success) {
-    showToast(`${t("viz.node_delete_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.node_delete_failed"), result.message);
     return;
   }
   showToast(t("viz.device_removed"), "success");
@@ -1178,7 +1178,7 @@ async function deleteWorkstationLayoutConfirmed(): Promise<void> {
   }
   const result = await deleteWorkstationLayout(workstationRoomId.value);
   if (!result.success) {
-    showToast(`${t("viz.layout_delete_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.layout_delete_failed"), result.message);
     return;
   }
   clearWorkstationCanvas();
@@ -1192,7 +1192,7 @@ async function deleteCabinetLayoutConfirmed(): Promise<void> {
   }
   const result = await deleteCabinetLayout(cabinetRoomId.value);
   if (!result.success) {
-    showToast(`${t("viz.layout_delete_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.layout_delete_failed"), result.message);
     return;
   }
   clearCabinetCanvas();
@@ -1213,7 +1213,7 @@ async function openWorkstationEditor(id: string, position: CanvasPosition = null
   try {
     const result = await apiGet<Workstation>(`/api/resources/workstations/${encodeURIComponent(id)}`);
     if (!result.success) {
-      showToast(`${t("workstation.load_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("workstation.load_failed"), result.message);
       return;
     }
     workstationModal.workstation = result.data;
@@ -1229,7 +1229,7 @@ async function openCabinetEditor(id: string): Promise<void> {
   try {
     const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${encodeURIComponent(id)}`);
     if (!result.success || !result.data) {
-      showToast(`${t("cabinet.load_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("cabinet.load_failed"), result.message);
       return;
     }
     cabinetModal.cabinet = result.data;
@@ -1244,7 +1244,7 @@ async function openCabinetPositionEditor(id: string): Promise<void> {
   try {
     const result = await apiGet<CabinetPosition>(`/api/resources/positions/${encodeURIComponent(id)}`);
     if (!result.success) {
-      showToast(`${t("cabinet_position.load_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("cabinet_position.load_failed"), result.message);
       return;
     }
     cabinetPositionModal.position = result.data;

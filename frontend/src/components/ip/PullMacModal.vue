@@ -10,7 +10,7 @@ import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPost } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import type { Paged } from "../../types/api";
 import type { DeviceWithDetails } from "../../types/api/generated/DeviceWithDetails";
@@ -149,7 +149,7 @@ const pullMutation = useMutation({
       emit("saved");
       emit("close");
     } else {
-      showToast(`${t("ip.pull_mac_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("ip.pull_mac_failed"), result.message);
     }
   },
   onError: (error: Error) => {

@@ -38,7 +38,7 @@ fn validated_identifier(ident: &str) -> Result<&str, AppError> {
         Ok(ident)
     } else {
         Err(AppError::Internal(
-            msg("server.error.internal").with("reason", format!("非法 SQL 标识符: {ident}")),
+            msg("server.error.internal").with("reason", format!("invalid SQL identifier: {ident}")),
         ))
     }
 }

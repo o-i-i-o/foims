@@ -8,7 +8,7 @@ import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { isIpInCidr, isValidIPv4, isValidIPv6 } from "../../utils/network";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
@@ -162,7 +162,7 @@ async function submit() {
   saving.value = false;
 
   if (!result.success) {
-    showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("common.operation_failed"), result.message);
     return;
   }
   queryClient.invalidateQueries({ queryKey: queryKeys.networks });

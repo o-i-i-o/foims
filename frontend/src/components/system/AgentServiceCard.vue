@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { downloadAgentConfigPackage, getEnrollmentToken, regenerateEnrollmentToken } from "../../api/agents";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import { downloadBlobResult } from "../../utils/download";
@@ -162,7 +162,7 @@ async function saveAgentConfig(): Promise<void> {
       showToast(t("agent_service.save_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
-      showToast(`${t("agent_service.save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("agent_service.save_failed"), result.message);
     }
   } finally {
     savingAgent.value = false;
@@ -210,7 +210,7 @@ async function downloadConfigPackage(): Promise<void> {
     const format = distFormat.value;
     const result = await downloadAgentConfigPackage(format);
     if (!result.success) {
-      showToast(`${t("system.agent_config_download_failed")}: ${result.message || ""}`, "error");
+      showErrorWithDetail(t("system.agent_config_download_failed"), result.message || "");
       return;
     }
     // agent.toml 与证书由服务端现场组包，文件名优先取 Content-Disposition

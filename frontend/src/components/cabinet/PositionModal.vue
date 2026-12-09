@@ -13,7 +13,7 @@ import type { CabinetPositionCreate } from "../../types/api/generated/CabinetPos
 import type { CabinetWithNetworks } from "../../types/api/generated/CabinetWithNetworks";
 import type { Paged } from "../../types/api";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 
 const props = withDefaults(
@@ -137,7 +137,7 @@ async function submitSave() {
 
     if (!result.success) {
       const errorMsg = result.message || t("common.check_input");
-      showToast(`${t("common.operation_failed")}: ${errorMsg}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), errorMsg);
       return;
     }
 

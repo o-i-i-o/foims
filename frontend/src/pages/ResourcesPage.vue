@@ -18,7 +18,7 @@ import { useSubTabs } from "../composables/useSubTabs";
 import { RESOURCE_TABS } from "../config/subNavigation";
 import { formatDateTime, formatPowerValue, getRoomTypeName } from "../utils/formatter";
 import { getDeviceTypeName } from "../config/deviceOptions";
-import { showToast } from "../composables/useToast";
+import { showErrorWithDetail, showToast } from "../composables/useToast";
 import type { CabinetWithNetworks } from "../types/api/generated/CabinetWithNetworks";
 import type { CableLinkWithDetails } from "../types/api/generated/CableLinkWithDetails";
 import type { DeviceInterface } from "../types/api/generated/DeviceInterface";
@@ -333,7 +333,7 @@ function openCabinetModal(cabinet: CabinetWithNetworks | null = null): void {
 async function editDevice(id: string): Promise<void> {
   const result = await apiGet<DeviceEditData>(`/api/resources/devices/${id}`);
   if (!result.success || !result.data) {
-    showToast(`${t("device.load_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("device.load_failed"), result.message);
     return;
   }
   deviceModal.device = result.data;
@@ -369,7 +369,7 @@ function openCableLabelPrintModal(): void {
 async function editRoom(id: string): Promise<void> {
   const result = await apiGet<RoomBrief>(`/api/resources/rooms/${id}/brief`);
   if (!result.success || !result.data) {
-    showToast(`${t("room.fetch_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("room.fetch_failed"), result.message);
     return;
   }
   openRoomModal(result.data);
@@ -379,7 +379,7 @@ async function editRoom(id: string): Promise<void> {
 async function editCabinet(id: string): Promise<void> {
   const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${id}`);
   if (!result.success || !result.data) {
-    showToast(`${t("cabinet.load_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("cabinet.load_failed"), result.message);
     return;
   }
   openCabinetModal(result.data);
@@ -459,7 +459,7 @@ const deleteRegionMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.networkRegions });
       showToast(t("network.region_delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingRegion.value = null;
   }
@@ -472,7 +472,7 @@ const deleteNetworkMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.networks });
       showToast(t("network.delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingNetwork.value = null;
   }
@@ -485,7 +485,7 @@ const deleteRoomMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.rooms });
       showToast(t("room.delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingRoom.value = null;
   }
@@ -498,7 +498,7 @@ const deleteCabinetMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.cabinets });
       showToast(t("cabinet.delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingCabinet.value = null;
   }
@@ -512,7 +512,7 @@ const deleteDeviceMutation = useMutation({
       invalidateDeviceWrite(queryClient);
       showToast(t("device.delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingDevice.value = null;
   }
@@ -525,7 +525,7 @@ const deleteCableLinkMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: queryKeys.cableLinks });
       showToast(t("cable_link.delete_success"), "success");
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
     deletingCableLink.value = null;
   }

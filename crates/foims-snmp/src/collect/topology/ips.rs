@@ -13,14 +13,30 @@ use foims_models::SnmpIpEntry;
 use crate::collect::walk::{WalkError, walk_varbinds};
 use crate::core::{SnmpError, SnmpParams};
 
+/// 自身接口地址采集结果：地址条目 + 各地址族 walk 是否成功。
+///
+/// 单地址族表不可用（老设备不支持）时对应族条目为空且 `*_collected`
+/// 为 false；清理侧只对 walk 成功的地址族执行快照删除，避免用不完整
+/// 快照误删另一族的存量地址。
+#[derive(Debug, Default)]
+pub struct DeviceIps {
+    pub entries: Vec<SnmpIpEntry>,
+    /// IPv4 ipAdEntIfIndex 本轮 walk 是否成功
+    pub v4_collected: bool,
+    /// IPv6 ipAddressIfIndex 本轮 walk 是否成功
+    pub v6_collected: bool,
+}
+
 /// 采集设备自身接口地址：IPv4 走 ipAdEntIfIndex，IPv6 走 ipAddressIfIndex。
 ///
-/// 任一表不可用（老设备不支持）时对应地址族为空；两表都失败时整体失败。
-pub async fn get_device_ips_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpIpEntry>, SnmpError> {
+/// 任一表不可用（老设备不支持/单族 walk 失败）时对应地址族为空且未标记
+/// 采集成功（降级）；两表都失败时整体失败。
+pub async fn get_device_ips_via_snmp(params: &SnmpParams) -> Result<DeviceIps, SnmpError> {
     let client = crate::core::open_session(params).await?;
     let mut entries = Vec::new();
-    let mut failures = 0u8;
     let mut last_error = None;
+    let mut v4_collected = false;
+    let mut v6_collected = false;
 
     // IPv4：ipAdEntIfIndex 实例尾 4 弧为地址
     let v4_oid = crate::core::oids::ip_ad_ent_if_index();
@@ -53,9 +69,9 @@ pub async fn get_device_ips_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpIpEn
                     entries.push(entry);
                 }
             }
+            v4_collected = true;
         }
         Err(error) => {
-            failures += 1;
             debug!("IPv4 自身地址采集失败: {error:?}");
             last_error = Some(WalkError::into_snmp_error(error));
         }
@@ -83,15 +99,15 @@ pub async fn get_device_ips_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpIpEn
                     entries.push(entry);
                 }
             }
+            v6_collected = true;
         }
         Err(error) => {
-            failures += 1;
             debug!("IPv6 自身地址采集失败: {error:?}");
             last_error = Some(WalkError::into_snmp_error(error));
         }
     }
 
-    if failures == 2 {
+    if !v4_collected && !v6_collected {
         return Err(last_error
             .unwrap_or_else(|| SnmpError::Message(msg("server.device.snmp.ips_fetch_failed"))));
     }
@@ -100,7 +116,11 @@ pub async fn get_device_ips_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpIpEn
     let mut seen = HashSet::new();
     entries.retain(|entry| seen.insert((entry.if_index, entry.ip_address.clone())));
     debug!("获取自身接口地址完成: {} 条", entries.len());
-    Ok(entries)
+    Ok(DeviceIps {
+        entries,
+        v4_collected,
+        v6_collected,
+    })
 }
 
 /// 解析 InetAddress 实例：addrType(1 弧) + addrLen(1 弧) + 地址字节。

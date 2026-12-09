@@ -201,7 +201,7 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
 
     let sql_content = output.stdout;
     if sql_content.is_empty() {
-        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump 输出为空"));
+        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump produced no output"));
     }
 
     // create_new + 0600 写入：文件创建即仅属主可读写；
@@ -235,9 +235,8 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
             }
         }
         let Some(mut file) = handle else {
-            return Err(
-                msg("server.init.db.backup_failed").with("error", "备份文件名冲突超过重试上限")
-            );
+            return Err(msg("server.init.db.backup_failed")
+                .with("error", "backup filename conflict exceeded retry limit"));
         };
         (candidate, file.write_all(&sql_content))
     };

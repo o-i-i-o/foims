@@ -21,7 +21,7 @@ import {
 } from "../../api/system";
 import { listUsersForPicker } from "../../api/users";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import SmtpServerModal from "./SmtpServerModal.vue";
@@ -198,7 +198,7 @@ async function testSmtpServer(server: SmtpServerDraft): Promise<void> {
     if (result.success) {
       showToast(t("smtp.test_success"), "success");
     } else {
-      showToast(`${t("smtp.test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("smtp.test_failed"), result.message);
     }
   } finally {
     testingServerId.value = "";
@@ -385,7 +385,7 @@ async function testWebhookTarget(target: WebhookTargetDraft): Promise<void> {
     if (result.success) {
       showToast(t("webhook.test_success"), "success");
     } else {
-      showToast(`${t("webhook.test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("webhook.test_failed"), result.message);
     }
   } finally {
     testingTargetId.value = "";
@@ -494,7 +494,7 @@ async function saveRecipients(): Promise<void> {
       showToast(t("notification.save_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["notification-recipients"] });
     } else {
-      showToast(`${t("notification.save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("notification.save_failed"), result.message);
     }
   } finally {
     savingRecipients.value = false;

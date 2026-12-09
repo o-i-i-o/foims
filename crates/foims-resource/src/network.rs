@@ -721,9 +721,8 @@ pub async fn update_network<P: DbProvider>(
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
-            // 日志键区分于 IPv4 查重失败（复制粘贴遗留的正确键见 i18n 契约）
             log_error!("log.network.check_ips_outside_cidr_failed", error = e);
-            AppError::Database(msg("server.network.check_ipv4_duplicate_failed"))
+            AppError::Database(msg("server.network.check_ips_outside_cidr_failed"))
         })?;
         if outside_count > 0 {
             tracing::warn!(
@@ -732,7 +731,7 @@ pub async fn update_network<P: DbProvider>(
                 outside_count
             );
             return Err(AppError::Validation(
-                msg("server.common.invalid_param").with("param", "ipv4_cidr"),
+                msg("server.network.ips_outside_cidr").with("count", outside_count),
             ));
         }
     }

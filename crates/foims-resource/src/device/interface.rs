@@ -35,7 +35,7 @@ use foims_models::{
     DeviceInterface, DeviceInterfaceCreate, DeviceInterfaceUpdate, DeviceInterfaceWithDevice,
     PortSyncResult, SnmpIpEntry, SnmpPort,
 };
-use foims_snmp::collect::topology::ips::get_device_ips_via_snmp;
+use foims_snmp::collect::topology::ips::{DeviceIps, get_device_ips_via_snmp};
 use foims_snmp::collect::topology::ports::get_device_ports_via_snmp;
 use foims_snmp::core::DeviceForSnmp;
 use foims_snmp::core::truncate_to_column_width;
@@ -726,10 +726,9 @@ async fn resolve_interface_subnet(
            WHERE d.id = $1
              AND ((nc.ipv4_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv4_cidr::inet)
                OR (nc.ipv6_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv6_cidr::inet))
-           ORDER BY GREATEST(
-                 COALESCE(masklen(nc.ipv4_cidr), 0),
-                 COALESCE(masklen(nc.ipv6_cidr), 0)
-             ) DESC
+           ORDER BY CASE WHEN family(CAST($2 AS INET)) = 4
+                    THEN COALESCE(masklen(nc.ipv4_cidr), 0)
+                    ELSE COALESCE(masklen(nc.ipv6_cidr), 0) END DESC
            LIMIT 1",
     )
     .bind(device_id)
@@ -745,10 +744,9 @@ async fn resolve_interface_subnet(
             FROM network_cidrs
            WHERE (ipv4_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv4_cidr::inet)
               OR (ipv6_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv6_cidr::inet)
-           ORDER BY GREATEST(
-                 COALESCE(masklen(ipv4_cidr), 0),
-                 COALESCE(masklen(ipv6_cidr), 0)
-             ) DESC
+           ORDER BY CASE WHEN family(CAST($1 AS INET)) = 4
+                    THEN COALESCE(masklen(ipv4_cidr), 0)
+                    ELSE COALESCE(masklen(ipv6_cidr), 0) END DESC
            LIMIT 1",
     )
     .bind(ip_address)
@@ -797,7 +795,8 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     let ports = get_device_ports_via_snmp(&snmp_params).await.map_err(|e| {
         AppError::Snmp(msg("server.device.snmp.ports_fetch_failed").with("error", e))
     })?;
-    // 自身地址表失败不阻断端口同步；失败时不做 snmp IP 清理，避免误删
+    // 自身地址表失败不阻断端口同步；失败地址族不做 snmp IP 清理，避免用
+    // 不完整快照误删存量地址
     let self_ips = match get_device_ips_via_snmp(&snmp_params).await {
         Ok(ips) => ips,
         Err(error) => {
@@ -806,10 +805,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 device_id = device_id,
                 error = error.message().log_string()
             );
-            Vec::new()
+            DeviceIps::default()
         }
     };
-    let ips_collected = !self_ips.is_empty();
 
     let now = Utc::now();
     let mut result = PortSyncResult {
@@ -825,6 +823,8 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         mgmt_ip_not_found: false,
     };
     let mut mgmt_interface_id: Option<Uuid> = None;
+    // 端口写入失败数（逐行隔离后仍失败），用于结果消息展示真实计数
+    let mut port_failures = 0usize;
 
     if !ports.is_empty() {
         let sync_guard =
@@ -836,13 +836,13 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         dedupe_batch_macs(&mut rows);
 
         // 管理 IP 锚定：用探测 IP 找回真实管理口，纠正人工默认名（如 eth0 → GE0/1）
-        match select_management_port(&ports, &self_ips, &ip_address) {
+        match select_management_port(&ports, &self_ips.entries, &ip_address) {
             Some(mgmt_pos) => {
                 let port = &ports[mgmt_pos];
                 let row = &rows[mgmt_pos];
                 if let Some(if_index) = port.if_index {
-                    let manual_id: Option<Uuid> = sqlx::query_scalar(
-                        r"SELECT di.id
+                    let manual: Option<(Uuid, String)> = sqlx::query_as(
+                        r"SELECT di.id, di.name
                             FROM device_interfaces di
                             JOIN interface_ips i ON i.device_interface_id = di.id
                            WHERE di.device_id = $1 AND i.ip_address = CAST($2 AS INET)
@@ -853,11 +853,12 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                     .bind(&ip_address)
                     .fetch_optional(&mut *tx)
                     .await?;
-                    match manual_id {
-                        Some(manual_id) => {
+                    match manual {
+                        Some((manual_id, old_name)) => {
                             let canonical = canonical_management_name(port);
-                            // 历史重复导入：先删除无连线、非托管的同 ifIndex/同名行，
-                            // 避免改名/改 if_index 时撞唯一索引
+                            // 历史重复导入：先删除无连线、无 IP、非托管的同
+                            // ifIndex/同名行，避免改名/改 if_index 时撞唯一索引；
+                            // 有 IP 的重复行不删（interface_ips 外键级联会丢人工地址）
                             if let Some(canonical) = canonical.as_deref() {
                                 sqlx::query(
                                     r"DELETE FROM device_interfaces d
@@ -869,6 +870,10 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                                                SELECT 1 FROM cable_links c
                                                 WHERE (c.a_endpoint_type = 'device_interface' AND c.a_endpoint_id = d.id)
                                                    OR (c.b_endpoint_type = 'device_interface' AND c.b_endpoint_id = d.id)
+                                         )
+                                         AND NOT EXISTS (
+                                               SELECT 1 FROM interface_ips i
+                                                WHERE i.device_interface_id = d.id
                                          )",
                                 )
                                 .bind(device_id)
@@ -900,7 +905,24 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                             }
 
                             let virtual_port = matches!(port.if_type, Some(24 | 53 | 131 | 136));
-                            sqlx::query(
+                            // 全局 MAC 唯一：已被其他接口占用则本轮不写 MAC（不抢占）
+                            let mac = match row.mac.as_deref() {
+                                Some(mac) => {
+                                    let owner: Option<Uuid> = sqlx::query_scalar(
+                                        r"SELECT id FROM device_interfaces
+                                           WHERE translate(upper(mac_address), ':-. ', '') = $1
+                                             AND ($2::uuid IS NULL OR id <> $2)
+                                           LIMIT 1",
+                                    )
+                                    .bind(foims_common::net::normalize_mac(mac))
+                                    .bind(manual_id)
+                                    .fetch_optional(&mut *tx)
+                                    .await?;
+                                    owner.is_none().then(|| mac.to_string())
+                                }
+                                None => None,
+                            };
+                            let query = sqlx::query(
                                 r"UPDATE device_interfaces
                                       SET name = COALESCE($2, name),
                                           if_index = $3,
@@ -922,15 +944,27 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                             .bind(row.if_name.as_deref())
                             .bind(row.if_alias.as_deref())
                             .bind(row.if_type)
-                            .bind(row.mac.as_deref())
+                            .bind(mac.as_deref())
                             .bind(virtual_port)
-                            .bind(now)
-                            .execute(&mut *tx)
-                            .await?;
-                            if new_name.is_some() {
-                                result.mgmt_renamed = true;
+                            .bind(now);
+                            // 管理口 if_index/MAC 冲突仅跳过本行，不回滚整次同步
+                            match super::sync::execute_row_isolated(&mut tx, query).await? {
+                                Ok(_) => {
+                                    // 名字实际变化才算纠正改名（重名跳过/原名相同不算）
+                                    if new_name.as_deref().is_some_and(|n| n != old_name) {
+                                        result.mgmt_renamed = true;
+                                    }
+                                    mgmt_interface_id = Some(manual_id);
+                                }
+                                Err(error) => {
+                                    foims_common::log_warn!(
+                                        "log.device.snmp.mgmt_port_save_failed",
+                                        device_id = device_id,
+                                        name = old_name,
+                                        error = error.to_string()
+                                    );
+                                }
                             }
-                            mgmt_interface_id = Some(manual_id);
                         }
                         None => result.mgmt_ip_not_found = true,
                     }
@@ -1056,8 +1090,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 }
                 Ok(_) => {}
                 Err(error) => {
+                    port_failures += 1;
                     foims_common::log_warn!(
-                        "log.device.snmp_port_save_failed",
+                        "log.device.snmp.port_save_failed",
                         device_id = device_id,
                         name = row.name,
                         error = error.to_string()
@@ -1066,7 +1101,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             }
         }
 
-        // 自身接口 IP：按 if_index 关联端口，source='snmp' 入库
+        // 自身接口 IP：按 if_index 关联端口，source='snmp' 入库。
+        // 观测到的可用地址全部进入保护集合（无论能否落库），只有 walk
+        // 成功地址族的完整快照才执行清理
         let if_map: HashMap<i32, Uuid> = sqlx::query_as::<_, (i32, Uuid)>(
             "SELECT if_index, id FROM device_interfaces WHERE device_id = $1 AND if_index IS NOT NULL",
         )
@@ -1075,11 +1112,17 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         .await?
         .into_iter()
         .collect();
-        let mut observed_ips: Vec<String> = Vec::new();
-        for entry in &self_ips {
+        let mut observed_v4: Vec<String> = Vec::new();
+        let mut observed_v6: Vec<String> = Vec::new();
+        for entry in &self_ips.entries {
             let Some((ip, version)) = usable_self_ip(&entry.ip_address) else {
                 continue;
             };
+            if version == 4 {
+                observed_v4.push(ip.clone());
+            } else {
+                observed_v6.push(ip.clone());
+            }
             let Some(interface_id) = if_map.get(&entry.if_index).copied() else {
                 continue;
             };
@@ -1119,12 +1162,11 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             match super::sync::execute_row_isolated(&mut tx, query).await? {
                 Ok(affected) if affected > 0 => {
                     result.ips_saved += 1;
-                    observed_ips.push(ip);
                 }
                 Ok(_) => result.ips_conflict += 1,
                 Err(error) => {
                     foims_common::log_warn!(
-                        "log.device.snmp_ip_save_failed",
+                        "log.device.snmp.ip_save_failed",
                         device_id = device_id,
                         ip = ip,
                         error = error.to_string()
@@ -1132,28 +1174,41 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 }
             }
         }
-        if ips_collected && !observed_ips.is_empty() {
+        // 清理仅对本轮 walk 成功的地址族执行（空快照同样视为可信结果）；
+        // 单族失败时保留该族存量地址，避免不完整快照误删
+        for (collected, ip_version, observed) in [
+            (self_ips.v4_collected, 4i16, &observed_v4),
+            (self_ips.v6_collected, 6i16, &observed_v6),
+        ] {
+            if !collected {
+                continue;
+            }
             sqlx::query(
                 r"DELETE FROM interface_ips i
                    USING device_interfaces di
                    WHERE i.device_interface_id = di.id
                      AND di.device_id = $1
                      AND i.source = 'snmp'
-                     AND NOT (host(i.ip_address) = ANY($2::text[]))",
+                     AND i.ip_version = $2
+                     AND NOT (host(i.ip_address) = ANY($3::text[]))",
             )
             .bind(device_id)
-            .bind(&observed_ips)
+            .bind(ip_version)
+            .bind(observed)
             .execute(&mut *tx)
             .await?;
         }
 
-        // 陈旧端口清理：仅删除 SNMP 创建、无连线、本轮未再出现的端口
+        // 陈旧端口清理：仅删除 SNMP 创建、无连线、无 IP、非实时监控、
+        // 本轮未再出现的端口（有 IP 的行由本轮 IP 快照决定去留，
+        // 不经端口 DELETE 级联丢失人工地址）
         let observed_if_indexes: Vec<i32> = rows.iter().filter_map(|row| row.if_index).collect();
         if !observed_if_indexes.is_empty() {
             result.removed = sqlx::query(
                 r"DELETE FROM device_interfaces d
                    WHERE d.device_id = $1
                      AND d.device_managed = false
+                     AND d.monitored = false
                      AND d.if_index IS NOT NULL
                      AND NOT (d.if_index = ANY($2))
                      AND ($3::uuid IS NULL OR d.id <> $3)
@@ -1161,6 +1216,10 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                            SELECT 1 FROM cable_links c
                             WHERE (c.a_endpoint_type = 'device_interface' AND c.a_endpoint_id = d.id)
                                OR (c.b_endpoint_type = 'device_interface' AND c.b_endpoint_id = d.id)
+                     )
+                     AND NOT EXISTS (
+                           SELECT 1 FROM interface_ips i
+                            WHERE i.device_interface_id = d.id
                      )",
             )
             .bind(device_id)
@@ -1170,6 +1229,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             .await?
             .rows_affected() as usize;
         }
+
+        // 管理 IP 可能因本轮锚定而迁移：提交前刷新 SNMP 来源主机行 ip
+        super::host_monitor::sync_snmp_host_ip(&mut tx, device_id).await?;
 
         tx.commit().await?;
         super::sync::mark_sync_applied(device_id, super::sync::INTERFACE_SYNC_KIND, generation);
@@ -1185,12 +1247,15 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
 
     let message = if ports.is_empty() {
         msg("server.device.interface.snmp_no_ports")
-    } else if result.saved > 0 || result.updated > 0 {
+    } else if port_failures > 0 {
+        msg("server.device.interface.sync_partial")
+            .with("saved", result.saved)
+            .with("updated", result.updated)
+            .with("failed", port_failures)
+    } else {
         msg("server.device.interface.sync_saved")
             .with("saved", result.saved)
             .with("updated", result.updated)
-    } else {
-        msg("server.device.interface.sync_all_skipped").with("skipped", 0)
     };
 
     result.interfaces = saved_interfaces;

@@ -4,6 +4,8 @@
  */
 import { reactive } from "vue";
 
+import { i18n } from "../i18n";
+
 export type ToastType = "info" | "success" | "error" | "warning";
 
 export interface ToastItem {
@@ -39,4 +41,20 @@ export function dismissToast(id: number): void {
   if (index !== -1) {
     toastState.toasts.splice(index, 1);
   }
+}
+
+/**
+ * 失败类通知统一拼接：有详情才追加详情，分隔标点由语言包模板
+ *（common.detail_join）随当前语言决定，避免空详情出现 `： ` 尾巴
+ * 或硬编码标点。
+ * @param message 主文案（应先经 t() 翻译）
+ * @param detail 错误详情（后端 message 等，空值/空白不追加）
+ */
+export function showErrorWithDetail(message: string, detail?: string | null): void {
+  const trimmed = detail?.trim();
+  if (!trimmed) {
+    showToast(message, "error");
+    return;
+  }
+  showToast(i18n.global.t("common.detail_join", { message, detail: trimmed }), "error");
 }

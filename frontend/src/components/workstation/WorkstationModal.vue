@@ -9,7 +9,7 @@ import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import type { Employee } from "../../types/api/generated/Employee";
 import type { Paged } from "../../types/api";
@@ -146,7 +146,7 @@ async function submitSave(): Promise<void> {
 
     if (!result.success) {
       const errorMsg = result.message || t("common.check_input");
-      showToast(`${t("common.operation_failed")}: ${errorMsg}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), errorMsg);
       return;
     }
 

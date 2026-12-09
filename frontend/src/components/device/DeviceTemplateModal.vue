@@ -11,7 +11,7 @@ import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { DEVICE_TYPE_OPTIONS, getDeviceTypeName } from "../../config/deviceOptions";
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
@@ -86,7 +86,7 @@ const updateMutation = useMutation({
     emit("changed");
   },
   onError: (error) => {
-    showToast(`${t("common.operation_failed")}: ${error.message}`, "error");
+    showErrorWithDetail(t("common.operation_failed"), error.message);
   }
 });
 
@@ -107,7 +107,7 @@ const deleteMutation = useMutation({
     emit("changed");
   },
   onError: (error) => {
-    showToast(`${t("common.delete_failed")}: ${error.message}`, "error");
+    showErrorWithDetail(t("common.delete_failed"), error.message);
   }
 });
 </script>

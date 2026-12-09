@@ -9,7 +9,7 @@ import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch } f
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { getLevelPaths } from "../../config/orgConfig";
 import NavIcon from "../NavIcon.vue";
 import ConfirmModal from "../ConfirmModal.vue";
@@ -241,7 +241,7 @@ const saveMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: ["org-templates"] });
       queryClient.invalidateQueries({ queryKey: ["organizations-tree"] });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });
@@ -277,7 +277,7 @@ const deleteMutation = useMutation({
       queryClient.invalidateQueries({ queryKey: ["org-templates"] });
       queryClient.invalidateQueries({ queryKey: ["organizations-tree"] });
     } else {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });

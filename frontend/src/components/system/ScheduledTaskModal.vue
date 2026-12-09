@@ -9,7 +9,7 @@ import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet } from "../../api/client";
 import { createScheduledTask, updateScheduledTask } from "../../api/scheduledTasks";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import CronExamplesModal from "./CronExamplesModal.vue";
 import type { Paged } from "../../types/api";
@@ -276,7 +276,7 @@ async function handleSubmit(): Promise<void> {
       emit("saved");
       emit("close");
     } else {
-      showToast(`${t("scheduled_tasks.save_failed")}: ${result.message || ""}`, "error");
+      showErrorWithDetail(t("scheduled_tasks.save_failed"), result.message || "");
     }
   } finally {
     submitInFlight.value = false;

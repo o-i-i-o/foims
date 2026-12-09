@@ -14,7 +14,7 @@ import { onMounted, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { DEVICE_TYPE_OPTIONS } from "../../config/deviceOptions";
 import { readPowerWattsInput } from "../../utils/power";
 import { invalidateDeviceWrite } from "../../utils/queryKeys";
@@ -517,7 +517,7 @@ async function loadSnmpInfo(deviceId: string): Promise<void> {
     }
     showToast(t("device.snmp_info_success"), "success");
   } else {
-    showToast(`${t("device.snmp_info_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("device.snmp_info_failed"), result.message);
   }
 }
 
@@ -566,7 +566,7 @@ async function testSnmpConnection(): Promise<void> {
     }
     const result = await apiPost("/api/resources/devices/test-snmp", data);
     if (!result.success) {
-      showToast(`${t("device.snmp_test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("device.snmp_test_failed"), result.message);
       return;
     }
     showToast(t("device.snmp_test_success"), "success");
@@ -600,7 +600,7 @@ async function testIpmiConnection(): Promise<void> {
     if (result.success) {
       showToast(t("device.ipmi_test_success"), "success");
     } else {
-      showToast(`${t("device.ipmi_test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("device.ipmi_test_failed"), result.message);
     }
   } finally {
     testingIpmi.value = false;
@@ -681,7 +681,7 @@ const saveMutation = useMutation({
     emit("close");
   },
   onError: (error) => {
-    showToast(`${t("common.operation_failed")}: ${error.message}`, "error");
+    showErrorWithDetail(t("common.operation_failed"), error.message);
   },
   onSettled: () => {
     saving.value = false;

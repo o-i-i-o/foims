@@ -19,7 +19,7 @@ import {
   updateSystemConfig
 } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import CertificateCard from "./CertificateCard.vue";
 import ServicesCard from "./ServicesCard.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
@@ -96,7 +96,7 @@ async function saveSystemConfig(): Promise<void> {
       showToast(t("system.config_saved_restart_needed"), "warning");
       queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
-      showToast(`${t("system.config_save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("system.config_save_failed"), result.message);
     }
   } finally {
     savingConfig.value = false;
@@ -164,7 +164,7 @@ async function saveLdapConfig(): Promise<void> {
       showToast(t("ldap.save_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["ldap-config"] });
     } else {
-      showToast(`${t("ldap.save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("ldap.save_failed"), result.message);
     }
   } finally {
     savingLdap.value = false;
@@ -183,7 +183,7 @@ async function testLdapConnection(): Promise<void> {
     if (result.success) {
       showToast(t("ldap.test_success"), "success");
     } else {
-      showToast(`${t("ldap.test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("ldap.test_failed"), result.message);
     }
   } finally {
     testingLdap.value = false;
@@ -247,7 +247,7 @@ async function saveSsoConfig(): Promise<void> {
       showToast(t("sso.save_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["sso-config"] });
     } else {
-      showToast(`${t("sso.save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("sso.save_failed"), result.message);
     }
   } finally {
     savingSso.value = false;
@@ -266,7 +266,7 @@ async function testSsoConnection(): Promise<void> {
     if (result.success) {
       showToast(t("sso.test_success"), "success");
     } else {
-      showToast(`${t("sso.test_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("sso.test_failed"), result.message);
     }
   } finally {
     testingSso.value = false;

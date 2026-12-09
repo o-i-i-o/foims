@@ -16,7 +16,7 @@ import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { readPowerWattsInput } from "../../utils/power";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
@@ -430,7 +430,7 @@ const saveMutation = useMutation({
     emit("close");
   },
   onError: (error) => {
-    showToast(`${t("common.operation_failed")}: ${error.message}`, "error");
+    showErrorWithDetail(t("common.operation_failed"), error.message);
   },
   onSettled: () => {
     saving.value = false;

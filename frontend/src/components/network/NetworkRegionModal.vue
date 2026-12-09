@@ -8,7 +8,7 @@ import { reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiPost, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
 import type { NetworkRegion } from "../../types/api/generated/NetworkRegion";
@@ -78,7 +78,7 @@ const saveMutation = useMutation({
   },
   onSuccess: (result) => {
     if (!result.success) {
-      showToast(`${t("common.operation_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("common.operation_failed"), result.message);
       return;
     }
     // 区域列表与网段弹窗的区域下拉共享该缓存，前缀失效一并刷新

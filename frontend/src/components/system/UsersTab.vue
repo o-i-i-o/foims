@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/vue-query";
 import { deleteUser, usersUrl } from "../../api/users";
 import { formatDateTime } from "../../utils/formatter";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { onThSort, seqIndex, sortClass, usePagedList } from "../../composables/usePagedList";
 import { queryKeys } from "../../utils/queryKeys";
 import ConfirmModal from "../ConfirmModal.vue";
@@ -84,9 +84,9 @@ async function doDelete(id: string): Promise<void> {
   try {
     const result = await deleteUser(id);
     if (result.success) {
-      showToast(t("user.delete_user") + t("common.success"), "success");
+      showToast(t("user.delete_success"), "success");
     } else {
-      showToast(`${t("user.delete_user") + t("common.failed")}：${result.message}`, "error");
+      showErrorWithDetail(t("user.delete_failed"), result.message);
     }
   } finally {
     deleting.value = false;

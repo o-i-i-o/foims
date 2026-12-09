@@ -11,7 +11,7 @@ import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import SnmpTrapChannelModal from "./SnmpTrapChannelModal.vue";
 import {
@@ -410,7 +410,7 @@ async function saveSnmpTrapConfig(): Promise<void> {
       // 重新加载以刷新密码占位符（后端对新密码返回 ***）
       queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
-      showToast(`${t("snmp_trap.save_failed")}: ${result.message}`, "error");
+      showErrorWithDetail(t("snmp_trap.save_failed"), result.message);
     }
   } finally {
     saving.value = false;

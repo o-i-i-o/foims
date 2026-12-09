@@ -10,7 +10,7 @@ import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import type { AlertThresholds } from "../../types/api/generated/AlertThresholds";
 import { apiGet, apiPut } from "../../api/client";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 
 const emit = defineEmits<{ close: [] }>();
@@ -90,7 +90,7 @@ const saveMutation = useMutation({
       emit("close");
       return;
     }
-    showToast(`${t("agents.alert_save_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("agents.alert_save_failed"), result.message);
   }
 });
 

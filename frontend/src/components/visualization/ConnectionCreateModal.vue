@@ -15,7 +15,7 @@ import { useI18n } from "vue-i18n";
 import ModalShell from "../ModalShell.vue";
 import { apiGet } from "../../api/client";
 import { createTopologyConnection, deviceInterfacesPath } from "../../api/visualization";
-import { showToast } from "../../composables/useToast";
+import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import type { DeviceInterface } from "../../types/api/generated/DeviceInterface";
 import type { TopologyConnectionRequest } from "../../types/api/generated/TopologyConnectionRequest";
 import type { TopologyConnectionView } from "../../types/api/generated/TopologyConnectionView";
@@ -163,7 +163,7 @@ async function submit(): Promise<void> {
   const result = await createTopologyConnection(request);
   submitting.value = false;
   if (!result.success) {
-    showToast(`${t("viz.link_create_failed")}: ${result.message}`, "error");
+    showErrorWithDetail(t("viz.link_create_failed"), result.message);
     return;
   }
   showToast(t("viz.link_create_success"), "success");
