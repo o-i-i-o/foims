@@ -1,6 +1,6 @@
 # SNMP 接口信息与邻居表的数据职责及去重实施方案
 
-- 版本：v1.2（2026-12-09，补充管理 IP 锚定与人工端口名自动纠偏）
+- 版本：v1.3（2026-12-09，补充邻居 MAC 的本机学习接口归属与 FDB 整合设计）
 - 实施状态：P0（DB 扩展列、MAC/IF-MIB/IP-MIB 采集、if_index 幂等同步、自身接口 IP、
   管理口纠偏、前端端口页改为服务端同步）与 P1-1（邻居 self 过滤）已落地；
   IPv6 自身地址与定时编排留待后续。
@@ -502,3 +502,238 @@ bash da-scripts/gen-ts-types.sh   # 模型变更后
 7. 不按名称相似度猜端口：只纠正「拥有探测 IP」的管理行，业务口名称一律不自动改。
 8. 不在 IP-MIB 查不到 probe_ip 时根据 `eth0` 等默认名做推断，只留告警。
 9. 不自动修改网卡（板卡）名称与分组：SNMP 无稳定的板卡名来源，首版只纠端口名。
+
+---
+
+## 11. 邻居 MAC 的本机学习接口归属（FDB 整合）
+
+### 11.1 先回答：两类 MAC 现在已经能区分吗？
+
+**存储层能区分，业务/展示层只区分了一半。**
+
+| 维度 | 设备自身接口 MAC | 邻居 MAC（观测） |
+|---|---|---|
+| 含义 | 本设备端口/接口的物理地址 | 从本设备某个接口**学习到**的对端地址 |
+| 来源 | IF-MIB `ifPhysAddress` | ARP/NDP（IP↔MAC）、FDB（MAC→本机桥端口）、LLDP |
+| 归属表 | `device_interfaces.mac_address` | `snmp_neighbor_entries.mac_address` |
+| 唯一性 | 全局归一化唯一（一个物理网卡只允许一个网口） | 不唯一，可被多台设备、多个端口同时观测 |
+| 能否回写对方 | 禁止 | 禁止 |
+
+现有实现中：
+
+- 自身 MAC 由 `ports.rs` 采 ifPhysAddress，经端口同步写入 `device_interfaces`；
+- 邻居 MAC 由 `neighbor_table.rs` 采 ARP/NDP，写入 `snmp_neighbor_entries`；
+- 两者已经是不同表、不同语义，**不会互相覆盖**。
+
+但缺了用户指出的这层业务逻辑：
+
+1. `snmp_neighbor_entries.interface` 取的是 **ARP/NDP 实例里的 ifIndex 对应接口名**
+   （通常是 `Vlanif10`/SVI 等三层接口），不是「这个 MAC 从哪个物理口学到的」；
+2. `neighbor_table.rs::walk_vlan_map` 只把 `dot1qTpFdbPort` 用于 MAC→VLAN，
+   **桥端口值（value）被直接丢弃**（L75-120），所以 FDB 的「MAC→本机桥端口」
+   信息没有落库；
+3. 结果就是：能回答「邻居 MAC 属于哪个 VLAN」，但不能回答
+   「该 MAC 是从本机的哪个接口学习到的」。
+
+### 11.2 目标模型：自身事实、观测事实、归属关系分离
+
+```
+device_interfaces.mac_address           // 自身接口 MAC（唯一、权威）
+        ▲ if_index
+        │
+snmp_neighbor_entries                   // 邻居观测：IP↔MAC + 归属的本机接口
+  ip_address, mac_address, vlan_id,
+  local_if_index, local_interface_id,   // 本机学习接口（新）
+  local_source, local_port_count        // 依据与多端口计数（新）
+        │ mac_address
+        ▼
+snmp_fdb_entries                        // FDB 原始观测（MAC→桥端口→ifIndex）
+  mac_address, vlan_id, bridge_port, if_index, fdb_status
+```
+
+- **不合并语义**：自身 MAC 仍只存 `device_interfaces`；邻居 MAC 仍只存
+  `snmp_neighbor_entries`；FDB 是邻居 MAC 的「学习位置证据」，单独存。
+- **邻居行保留一条主归属**：同一 `(device, ip, mac)` 若在多个本机端口学到，
+  `local_port_count` 记录端口数，`local_if_index` 存主端口（物理口优先、
+  ifIndex 最小）；完整端口集合在 `snmp_fdb_entries` 里可查。
+- **明确命名**：UI 上把 `interface` 标为「三层接口（ARP/NDP）」，
+  把 `local_*` 标为「学习到该 MAC 的本机接口」，避免用户误以为 ARP 的
+  `Vlanif10` 就是物理接入端口。
+
+### 11.3 表结构（增量）
+
+```sql
+-- FDB 原始观测：MAC 从哪个桥端口学到（Q-BRIDGE / BRIDGE）
+CREATE TABLE IF NOT EXISTS snmp_fdb_entries (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    mac_address VARCHAR(20) NOT NULL,
+    -- 0 = 未知（非 Q-BRIDGE 设备）；避免 NULL 破坏唯一键
+    vlan_id INTEGER NOT NULL DEFAULT 0,
+    bridge_port INTEGER,
+    -- 0 = 桥端口未映射到 ifIndex
+    if_index INTEGER NOT NULL DEFAULT 0,
+    fdb_status VARCHAR(16) NOT NULL DEFAULT 'learned',
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(device_id, mac_address, vlan_id, if_index)
+);
+CREATE INDEX IF NOT EXISTS idx_snmp_fdb_entries_device_if
+    ON snmp_fdb_entries(device_id, if_index);
+CREATE INDEX IF NOT EXISTS idx_snmp_fdb_entries_device_mac
+    ON snmp_fdb_entries(device_id, mac_address);
+
+-- 邻居行增加本机学习接口归属
+ALTER TABLE snmp_neighbor_entries
+    ADD COLUMN IF NOT EXISTS local_if_index INTEGER,
+    ADD COLUMN IF NOT EXISTS local_interface_id UUID
+        REFERENCES device_interfaces(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS local_source VARCHAR(16) NOT NULL DEFAULT 'arp',
+    ADD COLUMN IF NOT EXISTS local_port_count INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE snmp_neighbor_entries
+    ADD CONSTRAINT chk_snmp_neighbor_local_source
+    CHECK (local_source IN ('fdb', 'lldp', 'arp', 'ndp'));
+
+CREATE INDEX IF NOT EXISTS idx_snmp_neighbor_entries_local_if
+    ON snmp_neighbor_entries(device_id, local_interface_id);
+```
+
+同步 `foims-init` 建表、`check.rs` 列/索引清单与 `upgrade/1.0/` 迁移脚本。
+
+### 11.4 采集整合：ARP/NDP + FDB 一次会话完成
+
+在 `neighbor_table.rs` 内扩展（仍由 `get_neighbor_table_via_snmp` 一个入口返回）：
+
+```
+采集：
+1. ifName 映射（已有）
+2. IPv4 ARP（已有）：ip ⇄ mac + arp_if_index
+3. IPv6 NDP（已有）：ip ⇄ mac + arp_if_index
+4. Q-BRIDGE FDB：
+   - dot1qVlanFdbId（已有）：FdbId → VLAN
+   - dot1qTpFdbPort：实例 (FdbId + MAC)，值 = bridge_port   ← 现在被丢弃
+   - dot1qTpFdbStatus：实例同上，值 learned(3)/self(4)/...
+   - dot1dBasePortIfIndex：bridge_port → ifIndex
+5. 非 Q-BRIDGE 回退：
+   - dot1dTpFdbPort / dot1dTpFdbStatus（无 VLAN，vlan_id=0）
+
+返回：
+- neighbors: Vec<NeighborEntry>（含 ip/mac/arp_if_index/vlan）
+- fdb: Vec<FdbEntry>（mac/vlan/bridge_port/if_index/status）
+```
+
+实现要点：
+
+- `walk_vlan_map` 改为 `walk_fdb_map`，返回 `mac → Vec<FdbEntry>`，
+  **不再丢 bridge port**；VLAN 富化只是其中一项。
+- bridge port → ifIndex 用 `dot1dBasePortIfIndex`；若设备只有 Q-BRIDGE
+  没有 BRIDGE 表，可尝试 `dot1qTpFdbPort` 的桥端口与 ifIndex 的
+  `dot1dBasePortIfIndex` 缺失时保留 `if_index=0`，不猜。
+- FDB 可能上万条：沿用 `mac_scan_timeout_secs`，并设单次上限
+  （如 50,000 条）防止内存与落库放大；超限时记
+  `fdb_truncated`，本轮不清理旧 FDB 快照。
+- 任一 FDB 表失败时，ARP/NDP 仍返回，归属降级到 ARP ifIndex。
+
+### 11.5 归属决策：优先 LLDP，其次 FDB，最后 ARP/NDP
+
+对每条邻居 `(ip, mac)`：
+
+```
+候选端口 = fdb[mac] 中 fdb_status == learned 的项
+if lldp 能确认该邻居（管理地址或 chassis MAC 匹配）:
+    local_if = lldp.local_if_index; source = 'lldp'
+else if 候选端口非空:
+    local_if = 物理口优先、if_index 最小者; source = 'fdb'
+    local_port_count = 去重后的 if_index 数
+else:
+    local_if = arp_if_index; source = 'arp'/'ndp'   // 三层接口，不是物理口
+```
+
+- **self 过滤**：`mac ∈ 本设备 device_interfaces.mac_address` 或
+  `fdb_status == self` 的项直接丢弃，不进入邻居表，也不进入 FDB 归属。
+- **VLAN**：FDB 项的 VLAN 优先；无 FDB 时沿用接口名解析（`Vlanif10`）或空。
+- **典型例子**：
+  - `GE0/1` 自身 MAC `AA:...:01` 在接口表；
+  - ARP：`10.0.0.9 ⇄ BB:...:09`，ARP ifIndex = `Vlanif10`；
+  - FDB：`BB:...:09 → bridge_port 7 → ifIndex 7 → GE0/7`，VLAN 10；
+  - 最终邻居行：`ip=10.0.0.9, mac=BB:...:09, vlan=10,
+    local_if_index=7, local_interface=GE0/7, local_source='fdb'`。
+  - 若设备不支持 FDB，则 `local_interface=Vlanif10, local_source='arp'`，
+    UI 明确标注这是三层接口，不是接入端口。
+
+### 11.6 落库整合（`sync_macs_from_snmp`）
+
+顺序：
+
+```
+1. 采集 neighbors + fdb（同一 SNMP 会话）
+2. 查询本设备自身 MAC 集合、if_index → device_interfaces.id/name 映射
+3. 过滤 self（MAC 命中自身接口或 FDB status=self）
+4. 归属决策（§11.5），解析 local_interface_id
+5. 事务内：
+   a. UPSERT snmp_fdb_entries（按 device/mac/vlan/if_index 唯一）
+   b. 删除本轮 FDB 未出现的旧行（仅 FDB 采集成功时）
+   c. UPSERT snmp_neighbor_entries（保留现有 (device, ip, mac) 唯一键，
+      写入 local_if_index/local_interface_id/local_source/local_port_count）
+   d. 现有邻居陈旧行清理与事件 diff 保持不变
+```
+
+- `snmp_fdb_entries` 用 `first_seen/last_seen` 做快照，避免每轮 DELETE 全表；
+  每轮按 `last_seen < 本轮开始时间` 清理未再出现的行。
+- 邻居表仍保持「采集成功才清理」语义；FDB 失败时只降级归属，不删 FDB 旧快照。
+- 事件 diff 的键仍是 `(ip, mac)`，不变；归属变化不影响新增/移除判定。
+
+### 11.7 API 与前端展示
+
+邻居列表返回新增：
+
+```
+ip_address, mac_address, vlan_id,
+interface,                 // 三层接口（ARP/NDP），保留原字段
+local_if_index,
+local_interface_id,
+local_interface_name,      // join device_interfaces.name
+local_source,              // fdb | lldp | arp | ndp
+local_port_count
+```
+
+- MAC 页签列：
+  `邻居 IP | 邻居 MAC | VLAN | 学习本机接口 | 来源 | 关联端口数`。
+- 接口页签：
+  - 自身 MAC 列继续来自 `device_interfaces.mac_address`，表头明确为
+    「本机接口 MAC」；
+  - 点击某个端口可查看「该端口学习到的邻居 MAC」（按 `local_interface_id` 查询），
+    与「本机 MAC」分开展示。
+- 文案区分：
+  - 「本机接口 MAC」= 自身；
+  - 「邻居 MAC（学习到）」= 对端；
+  - 「学习接口」= FDB/LLDP 给出的本机接口；
+  - 「三层接口」= ARP/NDP 的 ifIndex，不等于物理接入端口。
+
+### 11.8 边界与风险
+
+| 场景 | 处理 |
+|---|---|
+| MAC 学在上联/Trunk 口 | 如实记录为「学习口」，文案不写「直连」，避免误判拓扑 |
+| 同一 MAC 多端口学习（双上行/Hub） | `local_port_count>1`，主端口取物理口且 ifIndex 最小；完整集合查 FDB 表 |
+| LAG 聚合口 | bridge port→ifIndex 可能映射到聚合口；优先显示聚合口，成员关系由 LAG 台账补充 |
+| 同一 MAC 多 VLAN | FDB 按 (mac, vlan, if_index) 分行；邻居行取主端口，VLAN 用 FDB 值 |
+| 设备不支持 FDB | `local_source='arp'`，只显示三层接口，明确降级 |
+| FDB 表超大/超时 | 记 `fdb_truncated`/失败，本轮不清理旧 FDB，不影响邻居同步 |
+| MAC 漂移 | 以本轮快照为准；`last_seen` 体现最近观测，不做历史轨迹 |
+| 自身 MAC 出现在 FDB/ARP | self 过滤，双向都不写入邻居表 |
+| 路由口（无桥） | 无 FDB，ARP ifIndex 即物理口，`local_source='arp'` 可接受 |
+
+### 11.9 实施顺序
+
+| 阶段 | 内容 |
+|---|---|
+| P0 | `walk_fdb_map` 保留 bridge port + status；`dot1dBasePortIfIndex` 映射；新增 `snmp_fdb_entries` 与邻居 `local_*` 列；归属决策纯函数与单测 |
+| P0 | `sync_macs_from_snmp` 写入 local 归属与 FDB 快照；self 过滤沿用 |
+| P1 | 邻居 API/前端列与「按本机接口查看邻居」；自身 MAC 与邻居 MAC 分栏 |
+| P2 | LLDP 管理地址/机箱匹配提升归属优先级；拓扑候选消费 FDB/LLDP |
+
+> 本设计不改变「自身 MAC 只存 `device_interfaces`、邻居 MAC 只存
+> `snmp_neighbor_entries`」的边界；新增的只是「邻居 MAC 由哪个本机接口学到」
+> 这一层归属证据与其查询能力。
