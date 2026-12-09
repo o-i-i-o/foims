@@ -27,7 +27,16 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_snmp_neighbor_entries_device_time ON snmp_neighbor_entries(device_id, updated_at DESC, id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_snmp_neighbor_entries_ip_address ON snmp_neighbor_entries(ip_address)",
         "CREATE INDEX IF NOT EXISTS idx_snmp_neighbor_entries_mac_address ON snmp_neighbor_entries(mac_address)",
+        // 邻居本机学习口反查：端口抽屉按接口 ID 查该口学习到的邻居 MAC
+        "CREATE INDEX IF NOT EXISTS idx_snmp_neighbor_entries_local_interface ON snmp_neighbor_entries(device_id, local_interface_id)",
+        "CREATE INDEX IF NOT EXISTS idx_snmp_fdb_entries_device_if ON snmp_fdb_entries(device_id, if_index)",
+        "CREATE INDEX IF NOT EXISTS idx_snmp_fdb_entries_device_mac ON snmp_fdb_entries(device_id, mac_address)",
+        // MAC 认领绑定按网口反查（唯一键 uq_mac_ip_bindings_device_ip 在表约束内）
+        "CREATE INDEX IF NOT EXISTS idx_mac_ip_bindings_interface ON mac_ip_bindings(device_interface_id)",
         "CREATE INDEX IF NOT EXISTS idx_device_lldps_device_id ON device_lldps(device_id)",
+        "CREATE INDEX IF NOT EXISTS idx_device_stp_ports_device_id ON device_stp_ports(device_id)",
+        "CREATE INDEX IF NOT EXISTS idx_device_interface_quality_device_id ON device_interface_quality(device_id)",
+        "CREATE INDEX IF NOT EXISTS idx_device_snmp_poll_daily_day ON device_snmp_poll_daily(day)",
         "CREATE INDEX IF NOT EXISTS idx_interface_ips_device_interface_id ON interface_ips(device_interface_id)",
         "CREATE INDEX IF NOT EXISTS idx_interface_ips_subnet_id ON interface_ips(subnet_id)",
         "CREATE INDEX IF NOT EXISTS idx_interface_ips_interface_source ON interface_ips(device_interface_id, source)",

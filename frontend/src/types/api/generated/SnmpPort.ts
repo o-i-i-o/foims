@@ -35,4 +35,9 @@ status: string | null,
 /**
  * 端口速率文本（如 1Gbps/2500Mbps）
  */
-speed: string | null, description: string | null, };
+speed: string | null, 
+/**
+ * 最近一次链路状态变化时刻（ifLastChange + sysUpTime 换算，F6；
+ * 设备未提供或回绕期无法换算时为 None）
+ */
+last_change_at: string | null, description: string | null, };

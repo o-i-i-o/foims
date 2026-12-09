@@ -3,6 +3,8 @@
 // sqlx 宏 + 泛型 handler 的 async fn body 布局计算深度超过默认 128 层
 //（device::sync_lldp_from_snmp），提高递归上限
 #![recursion_limit = "256"]
+// 测试代码与全仓其他 crate 同口径放行 unwrap/expect（生产代码仍被 lint 拦截）
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod cabinets;
 pub mod cable_link;

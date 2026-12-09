@@ -10,13 +10,21 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::response::Response;
 
+use serde::Deserialize;
+
 use foims_auth::meta::{RequestMeta, log_op_best_effort};
-use foims_common::{AppError, AppJson, DbProvider};
+use foims_common::{AppError, AppJson, DbProvider, ok_json};
 use foims_models::LayoutSaveRequest;
 use uuid::Uuid;
 use validator::Validate;
 
 use crate::topology::{TopologyConnectionRequest, TopologyNodesRequest};
+
+/// GET link-candidates 的查询参数（status 可选）
+#[derive(Debug, Deserialize)]
+pub struct LinkCandidateListQuery {
+    pub status: Option<String>,
+}
 
 /// POST /api/resources/layouts：保存机房布局（`type` 仅 workstation/cabinet；
 /// 工位布局校验元素类型白名单与工位归属，请求即全量期望状态，未提交的
@@ -187,4 +195,40 @@ pub async fn trigger_auto_discover<P: DbProvider>(
     State(state): State<Arc<P>>,
 ) -> Result<Response, AppError> {
     crate::topology::trigger_auto_discover(&state.pool()?.get_conn()).await
+}
+
+/// GET /api/resources/topology/link-candidates：读取 LLDP/CDP 链路候选
+/// （`status` 可选：pending/accepted/rejected，非法值 400）。
+pub async fn get_link_candidates<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    axum::extract::Query(params): axum::extract::Query<LinkCandidateListQuery>,
+) -> Result<Response, AppError> {
+    crate::topology::get_link_candidates(&state.pool()?.get_conn(), params.status).await
+}
+
+/// POST /api/resources/topology/link-candidates/generate：重新生成候选
+/// （台账同步后由系统任务自动触发；此处供手动刷新）。
+pub async fn generate_link_candidates<P: DbProvider>(
+    State(state): State<Arc<P>>,
+) -> Result<Response, AppError> {
+    let result = crate::topology::refresh_link_candidates(&state.pool()?.get_conn()).await?;
+    Ok(ok_json(result, "server.visualization.candidates_generated"))
+}
+
+/// POST /api/resources/topology/link-candidates/{id}/accept：接受候选并
+/// 写入 cable_links（端点未解析 400；非 pending 400；不存在 404）。
+pub async fn accept_link_candidate<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    id: Path<Uuid>,
+) -> Result<Response, AppError> {
+    crate::topology::accept_link_candidate(&state.pool()?.get_conn(), *id).await
+}
+
+/// POST /api/resources/topology/link-candidates/{id}/reject：拒绝候选
+/// （非 pending 或不存在 404）。
+pub async fn reject_link_candidate<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    id: Path<Uuid>,
+) -> Result<Response, AppError> {
+    crate::topology::reject_link_candidate(&state.pool()?.get_conn(), *id).await
 }

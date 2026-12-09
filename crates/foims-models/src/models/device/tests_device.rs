@@ -294,6 +294,7 @@ fn test_neighbor_entry_serde_roundtrip() -> Result<(), serde_json::Error> {
         ip_address: "192.168.1.10".to_string(),
         mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
         interface: Some("G1/0/1".to_string()),
+        if_index: Some(1),
         vlan_id: Some(100),
     };
     let first = serde_json::to_value(&entry)?;
@@ -307,11 +308,13 @@ fn test_neighbor_entry_serde_roundtrip() -> Result<(), serde_json::Error> {
 fn test_lldp_neighbor_serde_roundtrip() -> Result<(), serde_json::Error> {
     let neighbor = LldpNeighbor {
         local_port: "G1/0/24".to_string(),
+        rem_index: 7,
         neighbor_chassis_id: Some("aa:bb:cc:dd:ee:ff".to_string()),
         neighbor_port_id: None,
         neighbor_port_desc: None,
         neighbor_sys_name: Some("core-sw-01".to_string()),
         neighbor_sys_desc: None,
+        neighbor_mgmt_address: Some("10.0.0.1".to_string()),
     };
     let first = serde_json::to_value(&neighbor)?;
     let back: LldpNeighbor = serde_json::from_value(first.clone())?;

@@ -25,6 +25,12 @@ pub const SNMP_EVENT_POE_OFF: &str = "poe_port_off";
 pub const SNMP_EVENT_CDP_ADDED: &str = "cdp_neighbor_added";
 /// CDP 邻居消失
 pub const SNMP_EVENT_CDP_REMOVED: &str = "cdp_neighbor_removed";
+/// MAC 优先认领绑定生效（邻居 MAC 唯一命中网口，IP 自动归位，D3）
+pub const SNMP_EVENT_MAC_IP_BOUND: &str = "mac_ip_bound";
+/// MAC 优先认领冲突（MAC 命中多网口或与 IP 登记网口不一致，不抢占）
+pub const SNMP_EVENT_MAC_IP_CONFLICT: &str = "mac_ip_conflict";
+/// SNMP Trap/Inform 接收（E15：来源已匹配台账设备时落 snmp_events 并外发）
+pub const SNMP_EVENT_TRAP_RECEIVED: &str = "trap_received";
 
 /// 事件严重级别常量（与 snmp_events.severity CHECK 值域一致）。
 pub const SNMP_SEVERITY_INFO: &str = "info";

@@ -1164,6 +1164,20 @@ pub async fn upsert_row(
         // 无法为 NULL 业务键构造 ON CONFLICT 仲裁；保留最早行匹配。
         return upsert_existing_then_update(conn, spec, meta, values).await;
     }
+    if spec.table == "snmp_events" {
+        // snmp_events 为追加式事实表、无唯一约束，业务键仅用于近似判重，
+        // 不能构造 ON CONFLICT 仲裁；按业务键匹配更新、未命中即插入
+        return upsert_existing_then_update(conn, spec, meta, values).await;
+    }
+    if spec.table == "device_cdps"
+        && values
+            .get("neighbor_device_id")
+            .is_some_and(|v| v.is_none())
+    {
+        // device_cdps.neighbor_device_id 可空且参与唯一键，NULL 行走
+        // IS NOT DISTINCT FROM 匹配路径（同 positions.cabinet_id 口径）
+        return upsert_existing_then_update(conn, spec, meta, values).await;
+    }
 
     let target = conflict_target(spec, values)?;
     let cols: Vec<&str> = values.keys().map(String::as_str).collect();
@@ -1311,7 +1325,9 @@ fn conflict_target(spec: &TableSpec, values: &ResolvedValues) -> DataResult<Stri
     Ok(format!("({})", spec.key.join(", ")))
 }
 
-/// 可空机位的旧匹配路径，仅用于数据库唯一约束无法仲裁的 NULL 键。
+/// 无唯一约束可仲裁（snmp_events）或业务键含 NULL（positions.cabinet_id/
+/// device_cdps.neighbor_device_id）的行：按业务键取最早已存在行更新，
+/// 未命中即插入。
 async fn upsert_existing_then_update(
     conn: &mut PgConnection,
     spec: &TableSpec,

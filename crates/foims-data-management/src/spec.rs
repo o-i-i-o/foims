@@ -448,6 +448,139 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         ],
         key: &["ip_address"],
     },
+    // SNMP 台账/观测数据（E19 补齐）：仅引用设备，均无 UUID 导出列；
+    // 时间戳列（created_at/updated_at）不导出，观测值列原样导出导入
+    TableSpec {
+        table: "device_entities",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("ent_index"),
+            Col::Plain("ent_class"),
+            Col::Plain("name"),
+            Col::Plain("descr"),
+            Col::Plain("model_name"),
+            Col::Plain("serial_num"),
+            Col::Plain("mfg_name"),
+            Col::Plain("hw_rev"),
+            Col::Plain("fw_rev"),
+            Col::Plain("sw_rev"),
+            Col::Plain("is_fru"),
+            Col::Plain("parent_index"),
+            Col::Plain("interface_ifindexes"),
+        ],
+        key: &["device_id", "ent_index"],
+    },
+    TableSpec {
+        table: "device_sensors",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("ent_index"),
+            Col::Plain("sensor_type"),
+            Col::Plain("sensor_scale"),
+            Col::Plain("sensor_precision"),
+            Col::Plain("sensor_value"),
+            Col::Plain("sensor_status"),
+            Col::Plain("name"),
+            Col::Plain("sensor_unit"),
+        ],
+        key: &["device_id", "ent_index"],
+    },
+    TableSpec {
+        table: "device_vlans",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("vlan_id"),
+            Col::Plain("name"),
+            Col::Plain("member_ports"),
+            Col::Plain("untagged_ports"),
+            Col::Plain("member_names"),
+            Col::Plain("current_member_ports"),
+        ],
+        key: &["device_id", "vlan_id"],
+    },
+    TableSpec {
+        table: "device_cdps",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("local_port"),
+            Col::Plain("neighbor_device_id"),
+            Col::Plain("neighbor_port"),
+            Col::Plain("neighbor_address"),
+            Col::Plain("neighbor_platform"),
+        ],
+        // 与 UNIQUE(device_id, local_port, neighbor_device_id) 一致；
+        // neighbor_device_id 可空，匹配时 IS NOT DISTINCT FROM
+        key: &["device_id", "local_port", "neighbor_device_id"],
+    },
+    TableSpec {
+        table: "device_lags",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("agg_ifindex"),
+            Col::Plain("agg_name"),
+            Col::Plain("member_ifindexes"),
+            Col::Plain("member_names"),
+            Col::Plain("lacp_state"),
+        ],
+        key: &["device_id", "agg_ifindex"],
+    },
+    TableSpec {
+        table: "device_poe_ports",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("if_index"),
+            Col::Plain("if_name"),
+            Col::Plain("admin_status"),
+            Col::Plain("detection_status"),
+            Col::Plain("power_class"),
+            Col::Plain("measured_power_w"),
+        ],
+        key: &["device_id", "if_index"],
+    },
+    TableSpec {
+        table: "snmp_events",
+        columns: &[
+            Col::Ref {
+                csv: "device",
+                db: "device_id",
+                target: Target::Device,
+            },
+            Col::Plain("event_type"),
+            Col::Plain("interface"),
+            Col::Plain("severity"),
+            Col::Plain("detail"),
+            // occurred_at 为事件事实时间（非元数据时间戳），事件数据离开本
+            // 实例时必须携带，否则时间线不可用
+            Col::Plain("occurred_at"),
+        ],
+        // snmp_events 为追加式事实表、无唯一约束，业务键取「设备+类型+端口+
+        // 发生时刻」近似判重；同刻同型事件导入按已存在行更新，不产生新行
+        key: &["device_id", "event_type", "interface", "occurred_at"],
+    },
     // 线路模块
     TableSpec {
         table: "cable_links",

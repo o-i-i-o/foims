@@ -573,6 +573,20 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/resources/topology/auto-discover",
             post(foims_visualization::http::trigger_auto_discover::<AppState>),
         )
+        // LLDP/CDP 链路候选（发现候选面板）
+        .route(
+            "/api/resources/topology/link-candidates",
+            get(foims_visualization::http::get_link_candidates::<AppState>)
+                .post(foims_visualization::http::generate_link_candidates::<AppState>),
+        )
+        .route(
+            "/api/resources/topology/link-candidates/{id}/accept",
+            post(foims_visualization::http::accept_link_candidate::<AppState>),
+        )
+        .route(
+            "/api/resources/topology/link-candidates/{id}/reject",
+            post(foims_visualization::http::reject_link_candidate::<AppState>),
+        )
         .route(
             "/api/resources/organizations",
             get(foims_organization::get_organizations::<AppState>)
@@ -780,6 +794,22 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/resources/devices/{id}/poe/sync",
             post(foims_resource::sync_poe_from_snmp::<AppState>),
+        )
+        .route(
+            "/api/resources/devices/{id}/stp",
+            get(foims_resource::get_device_stp::<AppState>),
+        )
+        .route(
+            "/api/resources/devices/{id}/stp/sync",
+            post(foims_resource::sync_device_stp::<AppState>),
+        )
+        .route(
+            "/api/resources/devices/{id}/interface-quality",
+            get(foims_resource::get_device_interface_quality::<AppState>),
+        )
+        .route(
+            "/api/resources/devices/{id}/snmp-status",
+            get(foims_resource::get_device_snmp_status::<AppState>),
         )
         .route(
             "/api/resources/devices/{id}/snmp-info",

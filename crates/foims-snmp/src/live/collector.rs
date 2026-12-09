@@ -17,7 +17,10 @@ use super::{
     LiveSnapshot, MAX_LIVE_PORTS, MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
 use crate::collect::resource::ResourceReader;
-use crate::collect::topology::traffic::iface_rate_bps;
+use crate::collect::topology::traffic::{
+    DEFAULT_SPEED_CAP_BPS, MIN_KNOWN_SPEED_BPS, iface_rate_bps,
+};
+use crate::core::counter::CounterWidth;
 
 /// 一次采集的读取项：OID 与语义标签一一对应。
 struct ReadItem {
@@ -129,18 +132,29 @@ impl LiveCollector {
         let mut ports = Vec::with_capacity(self.profile.ports.len());
         let mut rx_total = None::<f64>;
         let mut tx_total = None::<f64>;
+        // 流量只在采集端口上计算；其余端口仅保留运行状态。
+        // 位宽按画像统一选择（use_hc），差值判定与趋势路径共用同一实现
+        let cur_width = if self.profile.use_hc {
+            CounterWidth::Bits64
+        } else {
+            CounterWidth::Bits32
+        };
         for meta in &self.profile.ports {
-            // 流量只在采集端口上计算；其余端口仅保留运行状态
             let is_target = Some(meta.if_index) == target_index;
             let (rx_bps, tx_bps) = if is_target && spec.traffic {
+                // 速率预算基准：已知且不低于下限用链路速率，否则兜底上限
+                let cap_bps = match meta.speed_bps {
+                    Some(s) if s >= MIN_KNOWN_SPEED_BPS => s,
+                    _ => DEFAULT_SPEED_CAP_BPS,
+                };
                 match (
                     prev_ports.and_then(|m| m.get(&meta.if_index)),
                     port_in.get(&meta.if_index).copied(),
                     port_out.get(&meta.if_index).copied(),
                 ) {
                     (Some(p), Some(ci), Some(co)) if elapsed > 0 => (
-                        iface_rate_bps(p.in_octets, ci, elapsed, meta.speed_bps),
-                        iface_rate_bps(p.out_octets, co, elapsed, meta.speed_bps),
+                        iface_rate_bps(p.in_octets, p.in_width, ci, cur_width, elapsed, cap_bps),
+                        iface_rate_bps(p.out_octets, p.out_width, co, cur_width, elapsed, cap_bps),
                     ),
                     _ => (None, None),
                 }
@@ -159,6 +173,8 @@ impl LiveCollector {
                         PortCounters {
                             in_octets: ci,
                             out_octets: co,
+                            in_width: cur_width,
+                            out_width: cur_width,
                         },
                     );
                 }

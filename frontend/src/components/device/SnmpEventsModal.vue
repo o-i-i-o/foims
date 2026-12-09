@@ -12,6 +12,7 @@ import { useQuery } from "@tanstack/vue-query";
 import { apiGet } from "../../api/client";
 import { usePagedList, seqIndex } from "../../composables/usePagedList";
 import { queryKeys } from "../../utils/queryKeys";
+import { macClaimReasonLabel } from "../../utils/formatter";
 import ModalShell from "../ModalShell.vue";
 import Pagination from "../Pagination.vue";
 import type { SnmpEvent } from "../../types/api/generated/SnmpEvent";
@@ -115,7 +116,10 @@ const EVENT_TYPES = [
   "unknown_device",
   "poe_port_off",
   "cdp_neighbor_added",
-  "cdp_neighbor_removed"
+  "cdp_neighbor_removed",
+  "trap_received",
+  "mac_ip_bound",
+  "mac_ip_conflict"
 ] as const;
 
 const SEVERITIES = ["info", "warning", "critical"] as const;
@@ -160,6 +164,22 @@ function detailText(event: SnmpEvent): string {
     push(t("device.mac_address"), detail.mac);
   }
   push("VLAN ID", detail.vlan_id);
+  // MAC 认领事件：绑定显示来源网口，冲突显示原因与候选/登记网口
+  if (event.event_type === "mac_ip_bound" || event.event_type === "mac_ip_conflict") {
+    const reasonLabel = macClaimReasonLabel(detail.reason);
+    push(t("device.snmp_events.claim_reason"), reasonLabel);
+    const candidates = Array.isArray(detail.candidates)
+      ? detail.candidates.filter((value): value is string => typeof value === "string").join(", ")
+      : "";
+    push(
+      t("device.snmp_events.col_interface"),
+      detail.interface || detail.registered_interface || candidates
+    );
+  }
+  // E15：Trap 接收事件携带标准 Trap 名称/版本/来源与变量绑定
+  push(t("device.snmp_events.trap_name"), detail.trap_name);
+  push(t("device.snmp_events.trap_version"), detail.version);
+  push(t("device.snmp_events.trap_source"), detail.source);
   return parts.join(" · ");
 }
 

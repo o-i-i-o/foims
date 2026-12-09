@@ -45,18 +45,21 @@ pub async fn get_lldp_neighbors_via_snmp(
     let loc_id_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3);
     let loc_desc_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4);
     let rem_table_oid = oid!(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1);
-    let (if_name_vbs, loc_sub_vbs, loc_id_vbs, loc_desc_vbs, rem_vbs) = tokio::join!(
+    let man_addr_oid = crate::core::oids::lldp_rem_man_addr();
+    let (if_name_vbs, loc_sub_vbs, loc_id_vbs, loc_desc_vbs, rem_vbs, man_addr_vbs) = tokio::join!(
         collect_varbinds(&client, &if_descr_oid),
         collect_varbinds(&client, &loc_sub_oid),
         collect_varbinds(&client, &loc_id_oid),
         collect_varbinds(&client, &loc_desc_oid),
         collect_varbinds(&client, &rem_table_oid),
+        collect_varbinds(&client, &man_addr_oid),
     );
     let if_name_vbs = if_name_vbs?;
     let loc_sub_vbs = loc_sub_vbs?;
     let loc_id_vbs = loc_id_vbs?;
     let loc_desc_vbs = loc_desc_vbs?;
     let rem_vbs = rem_vbs?;
+    let man_addr_vbs = man_addr_vbs?;
 
     let mut if_name_map: HashMap<String, String> = HashMap::new();
 
@@ -125,6 +128,34 @@ pub async fn get_lldp_neighbors_via_snmp(
     let mut chassis_subtype_map: HashMap<(String, String), u8> = HashMap::new();
     let mut port_subtype_map: HashMap<(String, String), u8> = HashMap::new();
 
+    // E8：管理地址（lldpRemManAddrTable）。地址是索引的一部分：
+    // TimeMark.LocalPortNum.RemIndex.ManAddrSubtype.ManAddr，其中 ManAddr
+    // 的 OID 编码为「地址长度 + 地址字节弧」（Subtype 已单列地址族）。
+    // 因此遍历 subtype 列（col 1），从 OID 尾部解析地址，不能读 col 2
+    // （lldpRemManAddr 为 not-accessible，多数代理不返回该列）。
+    // 按 (本地端口, 邻居索引) 汇总，优先 IPv4（地址族 1），否则取首个条目。
+    let mut man_addrs: HashMap<(String, String), Option<String>> = HashMap::new();
+    for_each(&man_addr_vbs, |vb| {
+        let arcs = vb.oid.arcs();
+        // 表基 1.0.8802.1.1.2.1.4.2.1.1 共 11 弧；仅处理 subtype 列，
+        // 避免代理同时返回其他列时重复解析。
+        if arcs.len() < 12 || arcs[10] != 1 {
+            return;
+        }
+        let Some(family) = vb.value.as_u32() else {
+            return;
+        };
+        let Some((local_port, rem_index, addr)) = parse_man_addr_index(arcs, family) else {
+            return;
+        };
+        let key = (local_port.to_string(), rem_index.to_string());
+        let entry = man_addrs.entry(key).or_insert(None);
+        match entry {
+            Some(cur) if family != 1 => {}
+            _ => *entry = Some(addr),
+        }
+    });
+
     for_each(&rem_vbs, |vb| {
         let oid_parts = vb.oid.arcs();
         // 索引按 INDEX 子句顺序：timeMark? . localPortNum . remIndex。
@@ -139,7 +170,7 @@ pub async fn get_lldp_neighbors_via_snmp(
             let field_type = oid_parts[10];
             let local_port_num = oid_parts[local_pos].to_string();
             let rem_index = oid_parts[rem_pos].to_string();
-            let key = (local_port_num.clone(), rem_index);
+            let key = (local_port_num.clone(), rem_index.clone());
 
             let entry = neighbor_data.entry(key.clone()).or_insert_with(|| {
                 let local_port = get_local_port_name(
@@ -150,11 +181,15 @@ pub async fn get_lldp_neighbors_via_snmp(
                 );
                 foims_models::LldpNeighbor {
                     local_port,
+                    // lldpRemIndex 超出 i32 的实例按 0 兜底入库（同端口邻居
+                    // 数远达不到该量级，仅防溢出）
+                    rem_index: rem_index.parse().unwrap_or(0),
                     neighbor_chassis_id: None,
                     neighbor_port_id: None,
                     neighbor_port_desc: None,
                     neighbor_sys_name: None,
                     neighbor_sys_desc: None,
+                    neighbor_mgmt_address: None,
                 }
             });
 
@@ -235,7 +270,15 @@ pub async fn get_lldp_neighbors_via_snmp(
     });
 
     let neighbors: Vec<foims_models::LldpNeighbor> = neighbor_data
-        .into_values()
+        .into_iter()
+        .map(|(key, mut n)| {
+            // E8：管理地址按 (本地端口号, 邻居索引) 键回填（与 rem 表实例
+            // 键同源，man_addr 表索引同为 lldpRemLocalPortNum/lldpRemIndex）
+            if let Some(addr) = man_addrs.get(&key) {
+                n.neighbor_mgmt_address = addr.clone();
+            }
+            n
+        })
         .filter(|n| n.neighbor_sys_name.is_some() || n.neighbor_chassis_id.is_some())
         .collect();
 
@@ -318,6 +361,36 @@ fn format_fallback_id(bytes: &[u8]) -> String {
     } else {
         format_mac_address(bytes)
     }
+}
+
+/// 从 lldpRemManAddr 索引解析 `(local_port, rem_index, 地址文本)`。
+///
+/// 完整实例（含可选 TimeMark）：
+/// `base11.[timeMark].localPort.remIndex.family.addrLen.addr...`
+/// 其中 `family` 与 `lldpRemManAddrSubtype` 列值一致，`addrLen` 等于后续
+/// 地址字节弧数量。TimeMark 是否存在不影响从尾部定位。首版只接受已能
+/// 可靠渲染的 IPv4/IPv6，其他地址族不猜测展示格式。
+fn parse_man_addr_index(arcs: &[u32], family: u32) -> Option<(u32, u32, String)> {
+    let len = match family {
+        1 => 4usize,
+        2 => 16usize,
+        _ => return None,
+    };
+    let len_pos = arcs.len().checked_sub(1 + len)?;
+    // len_pos 前依次为 family/rem/local，且 local 必须位于表基之后
+    if len_pos < 14 || arcs[len_pos] != len as u32 || arcs[len_pos - 1] != family {
+        return None;
+    }
+    let local_port = arcs[len_pos - 3];
+    let rem_index = arcs[len_pos - 2];
+    let mut bytes = Vec::with_capacity(len + 1);
+    bytes.push(family as u8);
+    for &arc in &arcs[len_pos + 1..] {
+        let byte = u8::try_from(arc).ok()?;
+        bytes.push(byte);
+    }
+    let addr = format_network_address(&bytes);
+    (!addr.is_empty()).then_some((local_port, rem_index, addr))
 }
 
 /// LLDP networkAddress：首字节为 IANA AddressFamilyNumbers（1=IPv4、2=IPv6），
@@ -425,6 +498,39 @@ mod tests {
         let mut bytes = vec![2];
         bytes.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
         assert_eq!(format_network_address(&bytes), "::1");
+    }
+
+    #[test]
+    fn 管理地址_从索引长度与地址弧解析() {
+        // 华为实例形态：表基 11 弧 + TimeMark=0 + local=142 + rem=1
+        // + family=1 + len=4 + 10.128.8.66
+        let mut arcs = vec![1, 0, 8802, 1, 1, 2, 1, 4, 2, 1, 1, 0, 142, 1, 1, 4];
+        arcs.extend([10, 128, 8, 66]);
+        assert_eq!(
+            parse_man_addr_index(&arcs, 1),
+            Some((142, 1, "10.128.8.66".to_string()))
+        );
+
+        // 无 TimeMark：local/rem 紧接表基，仍可从尾部定位
+        let mut no_time = vec![1, 0, 8802, 1, 1, 2, 1, 4, 2, 1, 1, 12, 3, 1, 4];
+        no_time.extend([192, 0, 2, 10]);
+        assert_eq!(
+            parse_man_addr_index(&no_time, 1),
+            Some((12, 3, "192.0.2.10".to_string()))
+        );
+
+        // IPv6：family=2、len=16
+        let ipv6 = std::net::Ipv6Addr::LOCALHOST.octets();
+        let mut arcs6 = vec![1, 0, 8802, 1, 1, 2, 1, 4, 2, 1, 1, 0, 5, 7, 2, 16];
+        arcs6.extend(ipv6.iter().map(|b| u32::from(*b)));
+        assert_eq!(
+            parse_man_addr_index(&arcs6, 2),
+            Some((5, 7, "::1".to_string()))
+        );
+
+        // 长度/族前缀不匹配时拒绝，避免把地址字节误当索引
+        arcs[14] = 2;
+        assert_eq!(parse_man_addr_index(&arcs, 1), None);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub const MODULES: &[ModuleDef] = &[
         tables: &["cabinets", "positions", "patch_panels"],
     },
     // 设备模块：设备模板 + 设备 + 邻居表/LLDP/网卡/统一端口接口 + IP
+    // + SNMP 台账/观测表（实体/传感器/VLAN/CDP/LAG/PoE/事件，仅引用设备）
     ModuleDef {
         name: "device",
         tables: &[
@@ -49,6 +50,13 @@ pub const MODULES: &[ModuleDef] = &[
             "device_nics",
             "device_interfaces",
             "interface_ips",
+            "device_entities",
+            "device_sensors",
+            "device_vlans",
+            "device_cdps",
+            "device_lags",
+            "device_poe_ports",
+            "snmp_events",
         ],
     },
     // 线路模块：跳接线路（端点为多态引用，导入前校验端点存在）

@@ -14,6 +14,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::{DeviceEntity, DeviceSensor};
 
+use super::sync::SyncCounts;
 use foims_snmp::collect::topology::entity::{get_entities_via_snmp, get_sensors_via_snmp};
 use foims_snmp::core::{get_device_snmp_config, truncate_opt_to_column_width};
 
@@ -28,6 +29,8 @@ const ENT_FW_REV_MAX_CHARS: usize = 64;
 const ENT_SW_REV_MAX_CHARS: usize = 64;
 /// device_sensors.name 列宽（VARCHAR(255)）
 const SENSOR_NAME_MAX_CHARS: usize = 255;
+/// device_sensors.sensor_unit 列宽（VARCHAR(16)，与建表契约一致）
+const SENSOR_UNIT_MAX_CHARS: usize = 16;
 
 /// GET /api/resources/devices/{id}/entities：读库返回已落库的物理实体清单
 /// （按 ent_index 排序；设备不存在 404）。
@@ -81,16 +84,16 @@ pub async fn get_device_sensors<P: DbProvider>(
     Ok(foims_common::ok_json(rows, "server.device.sensors.fetched"))
 }
 
-/// POST /api/resources/devices/{id}/entities/sync：SNMP 采集并覆盖式落库物理实体
-/// 与传感器（两表同事务、逐行 SAVEPOINT 容错单行失败，清理本次未见的陈旧
-/// ent_index）；设备未配 IP 或 SNMP 凭据、采集失败均 400；响应回读实体清单，
-/// 部分失败时消息附 synced/failed 计数。
-pub async fn sync_entities_from_snmp<P: DbProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+/// 实体/传感器台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync`
+/// 共用）：SNMP 采集并覆盖式落库物理实体与传感器（两表同事务、逐行
+/// SAVEPOINT 容错单行失败，清理本次未见的陈旧 ent_index），返回同步计数；
+/// 设备未配 IP 或 SNMP 凭据、采集失败均返回错误。
+pub async fn sync_entities_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+) -> Result<SyncCounts, AppError> {
     let generation = super::sync::next_generation();
-    let conn = state.pool()?.get_conn();
+    let conn = pool.clone();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
     let ip_address =
@@ -115,8 +118,7 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
 
     let sync_guard = super::sync::lock_fresh_sync(device_id, "entity", generation).await?;
     let now = chrono::Utc::now();
-    let mut synced = 0usize;
-    let mut failed = 0usize;
+    let mut counts = SyncCounts::default();
 
     let mut tx = conn.begin().await?;
 
@@ -124,14 +126,16 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     let mut seen_ent: Vec<i32> = Vec::with_capacity(entities.len());
     for r in &entities {
         seen_ent.push(r.ent_index);
+        let interface_ifindexes = super::u32_array_json(&r.interface_ifindexes);
         let query = sqlx::query(
-            r"INSERT INTO device_entities (id, device_id, ent_index, ent_class, name, descr, model_name, serial_num, mfg_name, hw_rev, fw_rev, sw_rev, is_fru, parent_index, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
+            r"INSERT INTO device_entities (id, device_id, ent_index, ent_class, name, descr, model_name, serial_num, mfg_name, hw_rev, fw_rev, sw_rev, is_fru, parent_index, interface_ifindexes, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16)
                ON CONFLICT (device_id, ent_index) DO UPDATE SET
                     ent_class=EXCLUDED.ent_class, name=EXCLUDED.name, descr=EXCLUDED.descr,
                     model_name=EXCLUDED.model_name, serial_num=EXCLUDED.serial_num,
                     mfg_name=EXCLUDED.mfg_name, hw_rev=EXCLUDED.hw_rev, fw_rev=EXCLUDED.fw_rev,
                     sw_rev=EXCLUDED.sw_rev, is_fru=EXCLUDED.is_fru, parent_index=EXCLUDED.parent_index,
+                    interface_ifindexes=EXCLUDED.interface_ifindexes,
                     updated_at=EXCLUDED.updated_at",
         )
         .bind(Uuid::new_v4())
@@ -173,11 +177,12 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
         ))
         .bind(r.is_fru)
         .bind(r.parent_index)
+        .bind(&interface_ifindexes)
         .bind(now);
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.entity.record_write_failed",
                     ent_index = r.ent_index,
@@ -199,13 +204,16 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     let mut seen_sensor_ent: Vec<i32> = Vec::with_capacity(sensors.len());
     for r in &sensors {
         seen_sensor_ent.push(r.ent_index);
+        let sensor_unit =
+            truncate_opt_to_column_width(r.sensor_unit.as_deref(), SENSOR_UNIT_MAX_CHARS);
         let query = sqlx::query(
-            r"INSERT INTO device_sensors (id, device_id, ent_index, sensor_type, sensor_scale, sensor_precision, sensor_value, sensor_status, name, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+            r"INSERT INTO device_sensors (id, device_id, ent_index, sensor_type, sensor_scale, sensor_precision, sensor_value, sensor_status, name, sensor_unit, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
                ON CONFLICT (device_id, ent_index) DO UPDATE SET
                     sensor_type=EXCLUDED.sensor_type, sensor_scale=EXCLUDED.sensor_scale,
                     sensor_precision=EXCLUDED.sensor_precision, sensor_value=EXCLUDED.sensor_value,
                     sensor_status=EXCLUDED.sensor_status, name=EXCLUDED.name,
+                    sensor_unit=EXCLUDED.sensor_unit,
                     updated_at=EXCLUDED.updated_at",
         )
         .bind(Uuid::new_v4())
@@ -220,11 +228,12 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
             r.name.as_deref(),
             SENSOR_NAME_MAX_CHARS,
         ))
+        .bind(&sensor_unit)
         .bind(now);
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.entity.sensor_write_failed",
                     ent_index = r.ent_index,
@@ -247,19 +256,32 @@ pub async fn sync_entities_from_snmp<P: DbProvider>(
     super::sync::mark_sync_applied(device_id, "entity", generation);
     drop(sync_guard);
 
+    Ok(counts)
+}
+
+/// POST /api/resources/devices/{id}/entities/sync：SNMP 采集并覆盖式落库物理实体
+/// 与传感器（两表同事务、逐行 SAVEPOINT 容错单行失败，清理本次未见的陈旧
+/// ent_index）；设备未配 IP 或 SNMP 凭据、采集失败均 400；响应回读实体清单，
+/// 部分失败时消息附 synced/failed 计数。
+pub async fn sync_entities_from_snmp<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let counts = sync_entities_from_snmp_inner(&state.pool()?.get_conn(), device_id).await?;
+
     let saved: Vec<DeviceEntity> = sqlx::query_as::<_, DeviceEntity>(
         "SELECT * FROM device_entities WHERE device_id = $1 ORDER BY ent_index",
     )
     .bind(device_id)
-    .fetch_all(&conn)
+    .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if failed > 0 {
+    let message = if counts.failed > 0 {
         msg("server.device.entity.sync_partial")
-            .with("synced", synced)
-            .with("failed", failed)
-    } else if synced > 0 {
-        msg("server.device.entity.sync_changed").with("synced", synced)
+            .with("synced", counts.synced)
+            .with("failed", counts.failed)
+    } else if counts.synced > 0 {
+        msg("server.device.entity.sync_changed").with("synced", counts.synced)
     } else {
         msg("server.device.entity.sync_unchanged")
     };

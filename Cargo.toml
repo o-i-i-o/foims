@@ -1,6 +1,6 @@
 [package]
 name = "foims"
-version = "0.33.56"
+version = "0.33.66"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS - Organization Infrastructure Management System based on Rust Axum and PostgreSQL"
@@ -196,6 +196,7 @@ ts-rs = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 # 主程序特有依赖
+rand = { workspace = true }
 
 tracing-subscriber = { workspace = true, features = ["time", "local-time"] }
 uuid = { workspace = true }

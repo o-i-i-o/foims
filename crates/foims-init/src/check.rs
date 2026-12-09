@@ -35,7 +35,14 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "device_nics",
         "device_interfaces",
         "snmp_neighbor_entries",
+        "snmp_fdb_entries",
+        "mac_ip_bindings",
         "device_lldps",
+        "device_stp_bridge",
+        "device_stp_ports",
+        "device_interface_quality",
+        "device_snmp_status",
+        "device_snmp_poll_daily",
         "snmp_events",
         "snmp_unknown_devices",
         "device_entities",
@@ -44,6 +51,7 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "device_cdps",
         "device_lags",
         "device_poe_ports",
+        "device_poe_budget",
         "net_outlets",
         "patch_panels",
         // 链路与 IP
@@ -53,6 +61,7 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "topology_nodes",
         "topology_connections",
         "topology_connection_members",
+        "topology_link_candidates",
         // 日志/令牌/通知/任务/布局
         "operation_logs",
         "task_logs",
@@ -320,6 +329,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "native_vlan_id",
             "device_managed",
             "monitored",
+            "last_change_at",
             "created_at",
             "updated_at",
         ],
@@ -333,6 +343,38 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "mac_address",
             "interface",
             "vlan_id",
+            "local_if_index",
+            "local_interface_id",
+            "local_source",
+            "local_port_count",
+            "created_at",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "snmp_fdb_entries",
+        vec![
+            "id",
+            "device_id",
+            "mac_address",
+            "vlan_id",
+            "bridge_port",
+            "if_index",
+            "fdb_status",
+            "first_seen",
+            "last_seen",
+        ],
+    );
+    columns.insert(
+        "mac_ip_bindings",
+        vec![
+            "id",
+            "device_id",
+            "device_interface_id",
+            "ip_address",
+            "mac_address",
+            "state",
+            "evidence",
             "created_at",
             "updated_at",
         ],
@@ -343,14 +385,91 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "id",
             "device_id",
             "local_port",
+            "rem_index",
             "neighbor_chassis_id",
             "neighbor_port_id",
             "neighbor_port_desc",
             "neighbor_sys_name",
             "neighbor_sys_desc",
+            "neighbor_mgmt_address",
             "created_at",
             "updated_at",
         ],
+    );
+    columns.insert(
+        "device_stp_bridge",
+        vec![
+            "device_id",
+            "bridge_priority",
+            "designated_root",
+            "root_cost",
+            "root_port",
+            "top_changes",
+            "time_since_top_change_secs",
+            "collected_at",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "device_stp_ports",
+        vec![
+            "id",
+            "device_id",
+            "if_index",
+            "bridge_port",
+            "state",
+            "enable",
+            "path_cost",
+            "designated_root",
+            "designated_bridge",
+            "designated_port",
+            "forward_transitions",
+            "collected_at",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "device_interface_quality",
+        vec![
+            "id",
+            "device_id",
+            "if_index",
+            "duplex_status",
+            "alignment_errors",
+            "fcs_errors",
+            "single_collisions",
+            "multiple_collisions",
+            "late_collisions",
+            "excessive_collisions",
+            "carrier_sense_errors",
+            "frame_too_longs",
+            "internal_mac_rx_errors",
+            "symbol_errors",
+            "errors_delta",
+            "collisions_delta",
+            "prev_collected_at",
+            "collected_at",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "device_snmp_status",
+        vec![
+            "device_id",
+            "last_poll_at",
+            "last_success_at",
+            "last_error",
+            "consecutive_failures",
+            "rtt_ms",
+            "time_offset_secs",
+            "poll_enabled",
+            "collect_flags",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "device_snmp_poll_daily",
+        vec!["device_id", "day", "planned", "success", "updated_at"],
     );
     // event_type 为 VARCHAR 存值，值域由代码常量约束（与既有枚举列口径一致）；
     // severity 另由建表 SQL 的 CHECK（info|warning|critical）兜底
@@ -401,6 +520,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "sw_rev",
             "is_fru",
             "parent_index",
+            "interface_ifindexes",
             "created_at",
             "updated_at",
         ],
@@ -417,6 +537,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "sensor_value",
             "sensor_status",
             "name",
+            "sensor_unit",
             "created_at",
             "updated_at",
         ],
@@ -430,6 +551,8 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "name",
             "member_ports",
             "untagged_ports",
+            "member_names",
+            "current_member_ports",
             "created_at",
             "updated_at",
         ],
@@ -444,6 +567,7 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "neighbor_port",
             "neighbor_address",
             "neighbor_platform",
+            "native_vlan",
             "created_at",
             "updated_at",
         ],
@@ -473,7 +597,18 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "detection_status",
             "power_class",
             "measured_power_w",
+            "power_priority",
+            "power_pairs",
             "created_at",
+            "updated_at",
+        ],
+    );
+    columns.insert(
+        "device_poe_budget",
+        vec![
+            "device_id",
+            "capacity_watts",
+            "consumed_watts",
             "updated_at",
         ],
     );
@@ -545,6 +680,24 @@ pub fn get_table_columns() -> HashMap<&'static str, Vec<&'static str>> {
             "device_port_id",
             "side",
             "created_at",
+        ],
+    );
+    columns.insert(
+        "topology_link_candidates",
+        vec![
+            "id",
+            "discovery_source",
+            "device_id",
+            "local_port",
+            "local_interface_id",
+            "peer_device_id",
+            "peer_chassis_id",
+            "peer_port_id",
+            "confidence",
+            "status",
+            "evidence",
+            "created_at",
+            "updated_at",
         ],
     );
     columns.insert(
@@ -1206,6 +1359,13 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         ),
         // 同一对端点之间只允许一条跳接线路（cable_links.rs 建表后补建）
         ("uq_cable_links_endpoint_pair", "cable_links", true),
+        // LLDP/CDP 链路候选幂等键：接口未解析/对端端口为空以哨兵值参与
+        // 表达式唯一索引（topology.rs 建表）
+        (
+            "uq_topology_link_candidates_key",
+            "topology_link_candidates",
+            true,
+        ),
         // 同一网段地址（v4/v6）全域唯一（network.rs 部分唯一索引）
         ("uq_network_cidrs_ipv4", "network_cidrs", true),
         ("uq_network_cidrs_ipv6", "network_cidrs", true),
@@ -1244,6 +1404,18 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
             "snmp_neighbor_entries",
             false,
         ),
+        // 邻居本机学习口反查与 FDB 观测查询（indexes.rs 普通复合索引）
+        (
+            "idx_snmp_neighbor_entries_local_interface",
+            "snmp_neighbor_entries",
+            false,
+        ),
+        ("idx_snmp_fdb_entries_device_if", "snmp_fdb_entries", false),
+        ("idx_snmp_fdb_entries_device_mac", "snmp_fdb_entries", false),
+        // MAC 优先认领绑定幂等键（device_snmp.rs CONSTRAINT ... UNIQUE）
+        ("uq_mac_ip_bindings_device_ip", "mac_ip_bindings", true),
+        // 绑定按网口反查（接口删除级联清绑定）
+        ("idx_mac_ip_bindings_interface", "mac_ip_bindings", false),
         (
             "idx_snmp_unknown_devices_ignored_last_seen",
             "snmp_unknown_devices",
@@ -1267,6 +1439,17 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         (
             "idx_host_metrics_history_granularity_time",
             "host_metrics_history",
+            false,
+        ),
+        ("idx_device_stp_ports_device_id", "device_stp_ports", false),
+        (
+            "idx_device_interface_quality_device_id",
+            "device_interface_quality",
+            false,
+        ),
+        (
+            "idx_device_snmp_poll_daily_day",
+            "device_snmp_poll_daily",
             false,
         ),
     ]

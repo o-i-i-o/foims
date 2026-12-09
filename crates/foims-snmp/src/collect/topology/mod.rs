@@ -7,11 +7,13 @@
 
 pub mod cdp;
 pub mod entity;
+pub mod etherlike;
 pub mod ips;
 pub mod lag;
 pub mod lldp;
 pub mod neighbor_table;
 pub mod poe;
 pub mod ports;
+pub mod stp;
 pub mod traffic;
 pub mod vlan;

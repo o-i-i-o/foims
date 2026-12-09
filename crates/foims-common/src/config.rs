@@ -344,6 +344,9 @@ pub struct SnmpConfig {
     /// 零配置即可获得实时展示）。
     #[serde(default)]
     pub live: Option<SnmpLiveConfig>,
+    /// 台账自动同步配置（缺省关闭；系统设置页 SNMP 卡片可开关）
+    #[serde(default)]
+    pub inventory: SnmpInventoryConfig,
 }
 
 /// SNMP 实时采集配置。
@@ -451,6 +454,84 @@ const fn default_snmp_live_inventory_refresh() -> u64 {
     21600
 }
 
+/// 台账自动同步段（与 foims-resource 手动同步路由的 section 一致）；
+/// `ports` 段同时覆盖端口与设备自身 IP 台账。
+pub const INVENTORY_SECTIONS: [&str; 8] = [
+    "ports", "vlans", "lag", "poe", "cdp", "lldp", "entities", "stp",
+];
+
+/// SNMP 台账自动同步配置（`[snmp.inventory]`）。
+///
+/// 与手动「同步」路由共用同一落库实现（foims-resource 的 `*_inner`
+/// 服务函数），由系统任务 `snmp_inventory_sync` 按 cron 周期驱动：
+/// 端口/自身 IP → VLAN/LAG/PoE/CDP/LLDP/实体。默认关闭（默认部署
+/// 零行为）；单设备单 section 失败互不影响，结果写入任务 last_result。
+#[derive(Debug, Deserialize, Clone, Serialize)]
+pub struct SnmpInventoryConfig {
+    /// 总开关（缺省关闭：关闭时任务 no-op，手动同步路由不受影响）
+    #[serde(default)]
+    pub enabled: bool,
+    /// 同步周期（秒）：60 的倍数，区间 [300, 3600]（5 分钟到每小时），
+    /// 由 [`Self::cron_expression`] 推导系统任务 cron
+    #[serde(default = "default_inventory_interval")]
+    pub interval_secs: u64,
+    /// 每轮启动抖动上限（秒）：执行器在 [0, jitter_secs) 内随机延迟后
+    /// 开始，避免整点并发采集风暴；不得超过 `interval_secs`
+    #[serde(default = "default_inventory_jitter")]
+    pub jitter_secs: u64,
+    /// 单轮最大并发设备数（1-64）
+    #[serde(default = "default_inventory_concurrency")]
+    pub max_concurrency: usize,
+    /// 启用的同步段；空列表表示全部关闭（显式配置为空即显式关闭）
+    #[serde(default = "default_inventory_sections")]
+    pub sections: Vec<String>,
+}
+
+const fn default_inventory_interval() -> u64 {
+    3600
+}
+
+const fn default_inventory_jitter() -> u64 {
+    90
+}
+
+const fn default_inventory_concurrency() -> usize {
+    2
+}
+
+fn default_inventory_sections() -> Vec<String> {
+    INVENTORY_SECTIONS
+        .iter()
+        .map(|section| (*section).to_string())
+        .collect()
+}
+
+impl Default for SnmpInventoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_inventory_interval(),
+            jitter_secs: default_inventory_jitter(),
+            max_concurrency: default_inventory_concurrency(),
+            sections: default_inventory_sections(),
+        }
+    }
+}
+
+impl SnmpInventoryConfig {
+    /// 由同步间隔推导 6 段 cron：分钟步进覆盖 5-59 分钟；达到或超过
+    /// 3600 秒统一每小时整点执行（cron 分钟域不支持 */60）。
+    #[must_use]
+    pub fn cron_expression(&self) -> String {
+        if self.interval_secs >= 3600 {
+            "0 0 * * * *".to_string()
+        } else {
+            let minutes = (self.interval_secs / 60).clamp(5, 59);
+            format!("0 */{minutes} * * * *")
+        }
+    }
+}
+
 const fn default_snmp_timeout() -> u64 {
     5
 }
@@ -476,6 +557,7 @@ impl Default for SnmpConfig {
             mac_scan_timeout_secs: default_mac_scan_timeout(),
             trap: SnmpTrapConfig::default(),
             live: None,
+            inventory: SnmpInventoryConfig::default(),
         }
     }
 }
@@ -818,6 +900,40 @@ impl Config {
                 UNPRIVILEGED_PORT_MIN, UNPRIVILEGED_PORT_MAX, self.agent.port
             )));
         }
+        // 台账自动同步：间隔必须是 60 的倍数（cron 分钟步进推导），且落在
+        // 5 分钟～每小时；抖动不得超过间隔（否则延迟会吞掉后续轮次）；
+        // 并发与段名做白名单校验，落盘前拦住必然失败的配置
+        let inventory = &self.snmp.inventory;
+        if inventory.interval_secs < 300
+            || inventory.interval_secs > 3600
+            || !inventory.interval_secs.is_multiple_of(60)
+        {
+            return Err(config::ConfigError::Message(format!(
+                "SNMP inventory interval_secs must be a multiple of 60 in 300..=3600, got {}",
+                inventory.interval_secs
+            )));
+        }
+        if inventory.jitter_secs > inventory.interval_secs {
+            return Err(config::ConfigError::Message(format!(
+                "SNMP inventory jitter_secs ({}) must not exceed interval_secs ({})",
+                inventory.jitter_secs, inventory.interval_secs
+            )));
+        }
+        if inventory.max_concurrency == 0 || inventory.max_concurrency > 64 {
+            return Err(config::ConfigError::Message(format!(
+                "SNMP inventory max_concurrency must be in 1..=64, got {}",
+                inventory.max_concurrency
+            )));
+        }
+        if let Some(section) = inventory
+            .sections
+            .iter()
+            .find(|section| !INVENTORY_SECTIONS.contains(&section.as_str()))
+        {
+            return Err(config::ConfigError::Message(format!(
+                "SNMP inventory section '{section}' is unknown, expected one of {INVENTORY_SECTIONS:?}"
+            )));
+        }
         Ok(())
     }
 }
@@ -854,8 +970,53 @@ pub fn parse_duration(duration_str: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        UNPRIVILEGED_PORT_MAX, UNPRIVILEGED_PORT_MIN, is_valid_agent_port, is_valid_trap_port,
+        INVENTORY_SECTIONS, SnmpInventoryConfig, UNPRIVILEGED_PORT_MAX, UNPRIVILEGED_PORT_MIN,
+        is_valid_agent_port, is_valid_trap_port,
     };
+
+    #[test]
+    fn 台账cron_按间隔推导() {
+        // 300s → 每 5 分钟；1800s → 每 30 分钟；3600s 及以上 → 每小时整点
+        let cron = |interval: u64| -> String {
+            SnmpInventoryConfig {
+                interval_secs: interval,
+                ..Default::default()
+            }
+            .cron_expression()
+        };
+        assert_eq!(cron(300), "0 */5 * * * *");
+        assert_eq!(cron(1800), "0 */30 * * * *");
+        assert_eq!(cron(3600), "0 0 * * * *");
+        assert_eq!(cron(7200), "0 0 * * * *");
+    }
+
+    #[test]
+    fn 台账配置_默认值合法且默认全段关闭() {
+        let config = SnmpInventoryConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.sections.len(), INVENTORY_SECTIONS.len());
+        assert!(config.max_concurrency > 0);
+    }
+
+    #[test]
+    fn 台账cron_分钟步进不超出合法域() {
+        for interval in [300u64, 600, 900, 1500, 3540] {
+            let cron = SnmpInventoryConfig {
+                interval_secs: interval,
+                ..Default::default()
+            }
+            .cron_expression();
+            // 分钟步进域必须落在 1-59 内，避免生成 */60 之类非法表达式
+            let step: u64 = cron
+                .split(' ')
+                .nth(1)
+                .unwrap_or_default()
+                .trim_start_matches("*/")
+                .parse()
+                .unwrap_or(0);
+            assert!((1..=59).contains(&step), "interval={interval} cron={cron}");
+        }
+    }
 
     #[test]
     fn 监听端口合法域_特权段仅放行trap标准端口() {

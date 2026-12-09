@@ -126,6 +126,61 @@ export function autoDiscoverTopology(): Promise<ApiResult<TopologyAutoDiscoverRe
   );
 }
 
+/** LLDP/CDP 链路候选（来自后端 TopologyLinkCandidate） */
+export interface TopologyLinkCandidate {
+  id: string;
+  discovery_source: "lldp" | "cdp";
+  device_id: string;
+  device_name: string | null;
+  local_port: string;
+  local_interface_id: string | null;
+  peer_device_id: string | null;
+  peer_device_name: string | null;
+  peer_chassis_id: string;
+  peer_port_id: string | null;
+  confidence: "high" | "medium" | "low";
+  status: "pending" | "accepted" | "rejected";
+  evidence: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 候选生成结果 */
+export interface LinkCandidateGenerateResult {
+  generated: number;
+  removed: number;
+}
+
+/** 链路候选列表（status 可选过滤） */
+export function getLinkCandidates(status?: string): Promise<ApiResult<TopologyLinkCandidate[]>> {
+  const suffix = status ? `?status=${encodeURIComponent(status)}` : "";
+  return apiGet<TopologyLinkCandidate[]>(`/api/resources/topology/link-candidates${suffix}`);
+}
+
+/** 手动重新生成链路候选 */
+export function generateLinkCandidates(): Promise<ApiResult<LinkCandidateGenerateResult>> {
+  return apiPost<LinkCandidateGenerateResult, Record<string, never>>(
+    "/api/resources/topology/link-candidates/generate",
+    {},
+  );
+}
+
+/** 接受候选：写入线路台账（cable_links） */
+export function acceptLinkCandidate(id: string): Promise<ApiResult<{ id: string; status: string }>> {
+  return apiPost<{ id: string; status: string }, Record<string, never>>(
+    `/api/resources/topology/link-candidates/${encodeURIComponent(id)}/accept`,
+    {},
+  );
+}
+
+/** 拒绝候选 */
+export function rejectLinkCandidate(id: string): Promise<ApiResult<{ id: string; status: string }>> {
+  return apiPost<{ id: string; status: string }, Record<string, never>>(
+    `/api/resources/topology/link-candidates/${encodeURIComponent(id)}/reject`,
+    {},
+  );
+}
+
 /** 设备端口列表路径（供 `fetchAllPages` 逐页拼接分页参数） */
 export function deviceInterfacesPath(deviceId: string): string {
   return `/api/resources/devices/${encodeURIComponent(deviceId)}/interfaces`;

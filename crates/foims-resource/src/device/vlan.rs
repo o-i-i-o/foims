@@ -12,6 +12,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceVlan;
 
+use super::sync::SyncCounts;
 use foims_snmp::collect::topology::vlan::get_vlans_via_snmp;
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 
@@ -44,14 +45,15 @@ pub async fn get_device_vlans<P: DbProvider>(
     Ok(foims_common::ok_json(rows, "server.device.vlan.fetched"))
 }
 
-/// POST /api/resources/devices/{id}/vlans/sync：采集并落库设备 VLAN 台账；
-/// 设备未配 IP 或 SNMP 凭据、采集失败均 400。
-pub async fn sync_vlans_from_snmp<P: DbProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+/// VLAN 台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync` 共用）：
+/// 采集并落库设备 VLAN 台账，返回同步计数；设备未配 IP 或 SNMP 凭据、
+/// 采集失败均返回错误。
+pub async fn sync_vlans_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+) -> Result<SyncCounts, AppError> {
     let generation = super::sync::next_generation();
-    let conn = state.pool()?.get_conn();
+    let conn = pool.clone();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
     let ip_address =
@@ -69,8 +71,7 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
 
     let sync_guard = super::sync::lock_fresh_sync(device_id, "vlan", generation).await?;
     let now = chrono::Utc::now();
-    let mut synced = 0usize;
-    let mut failed = 0usize;
+    let mut counts = SyncCounts::default();
     let mut seen: Vec<i32> = Vec::with_capacity(records.len());
 
     let mut tx = conn.begin().await?;
@@ -83,12 +84,20 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
             .map(|n| truncate_to_column_width(n, VLAN_NAME_MAX_CHARS));
         let member_ports = super::u32_array_json(&r.member_ports);
         let untagged_ports = super::u32_array_json(&r.untagged_ports);
+        let member_names = serde_json::json!(r.member_names);
+        let current_member_ports = r
+            .current_member_ports
+            .as_ref()
+            .map(|ports| super::u32_array_json(ports));
         let query = sqlx::query(
-            r"INSERT INTO device_vlans (id, device_id, vlan_id, name, member_ports, untagged_ports, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
+            r"INSERT INTO device_vlans (id, device_id, vlan_id, name, member_ports, untagged_ports, member_names, current_member_ports, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
                ON CONFLICT (device_id, vlan_id) DO UPDATE SET
                     name=EXCLUDED.name, member_ports=EXCLUDED.member_ports,
-                    untagged_ports=EXCLUDED.untagged_ports, updated_at=EXCLUDED.updated_at",
+                    untagged_ports=EXCLUDED.untagged_ports,
+                    member_names=EXCLUDED.member_names,
+                    current_member_ports=EXCLUDED.current_member_ports,
+                    updated_at=EXCLUDED.updated_at",
         )
         .bind(Uuid::new_v4())
         .bind(device_id)
@@ -96,11 +105,13 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
         .bind(name)
         .bind(&member_ports)
         .bind(&untagged_ports)
+        .bind(&member_names)
+        .bind(&current_member_ports)
         .bind(now);
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.vlan.record_write_failed",
                     vlan_id = r.vlan_id,
@@ -120,19 +131,30 @@ pub async fn sync_vlans_from_snmp<P: DbProvider>(
     super::sync::mark_sync_applied(device_id, "vlan", generation);
     drop(sync_guard);
 
+    Ok(counts)
+}
+
+/// POST /api/resources/devices/{id}/vlans/sync：采集并落库设备 VLAN 台账；
+/// 设备未配 IP 或 SNMP 凭据、采集失败均 400。
+pub async fn sync_vlans_from_snmp<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let counts = sync_vlans_from_snmp_inner(&state.pool()?.get_conn(), device_id).await?;
+
     let saved: Vec<DeviceVlan> = sqlx::query_as::<_, DeviceVlan>(
         "SELECT * FROM device_vlans WHERE device_id = $1 ORDER BY vlan_id",
     )
     .bind(device_id)
-    .fetch_all(&conn)
+    .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if failed > 0 {
+    let message = if counts.failed > 0 {
         msg("server.device.vlan.sync_partial")
-            .with("synced", synced)
-            .with("failed", failed)
-    } else if synced > 0 {
-        msg("server.device.vlan.sync_changed").with("synced", synced)
+            .with("synced", counts.synced)
+            .with("failed", counts.failed)
+    } else if counts.synced > 0 {
+        msg("server.device.vlan.sync_changed").with("synced", counts.synced)
     } else {
         msg("server.device.vlan.sync_unchanged")
     };

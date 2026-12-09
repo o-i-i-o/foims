@@ -261,11 +261,11 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     fields: EntityFields,
 ) -> ExecOutput<super::MemReading> {
-    // 定向采样：usage 列 + 缓存 total
+    // 定向采样：usage 列 + 缓存 total（标量列直取原始 OID，表列拼子实例）
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            std::slice::from_ref(&fields.usage.oid),
+            &[(fields.usage.oid.clone(), fields.usage.indexed)],
             selection.rows.keys().copied(),
         )
         .await?;
@@ -342,38 +342,49 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     Ok((vec![summed(total, used)], Some(cached)))
 }
 
-/// 百分比候选：percent（0-100）+ 可选 total（缓存），多行求和。
+/// 百分比候选：percent（0-100）+ 可选 total（缓存），多行求和；total 缺失
+/// 时退化为仅百分比口径（修复方案 C2，31 个 profile 的内存链不再整链失效）：
+/// 读数只有 usage_percent（多行取算术平均），used/free/total 为 None，
+/// 消费侧在 total 缺失时只展示百分比、不推算字节。
 async fn exec_percent<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     fields: PercentFields,
 ) -> ExecOutput<super::MemReading> {
-    // 定向采样
+    // 定向采样：Total 行元数据按 pct×total 合成，Plain 行（仅百分比口径）
+    // 按算术平均合成
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            std::slice::from_ref(&fields.percent.oid),
+            &[(fields.percent.oid.clone(), fields.percent.indexed)],
             selection.rows.keys().copied(),
         )
         .await?;
         let mut total = 0u64;
         let mut used = 0u64;
+        let mut pcts = Vec::new();
         for ((_, index), value) in values {
-            let Some(RowMeta::Total(bytes)) = selection.rows.get(&index) else {
-                continue;
-            };
             let Some(pct) = value.as_u64().map(|v| v as f64) else {
                 continue;
             };
             if !(0.0..=100.0).contains(&pct) {
                 continue;
             }
-            total += bytes;
-            used += (pct / 100.0 * *bytes as f64) as u64;
+            match selection.rows.get(&index) {
+                Some(RowMeta::Total(bytes)) => {
+                    total += bytes;
+                    used += (pct / 100.0 * *bytes as f64) as u64;
+                }
+                Some(RowMeta::Plain) => pcts.push(pct),
+                _ => {}
+            }
         }
-        return finish_sum(total, used);
+        if total > 0 {
+            return finish_sum(total, used);
+        }
+        return finish_percent_only(&pcts);
     }
 
-    // 全量发现：walk percent 列 + total 列（表列 walk、标量 GET 共用索引 0）
+    // 全量发现：walk percent 列 + 可选 total 列（表列 walk、标量 GET 共用索引 0）
     let percent_rows = if fields.percent.indexed {
         walk_single_arc_checked(args.reader, &fields.percent.oid).await?
     } else {
@@ -386,19 +397,20 @@ async fn exec_percent<R: crate::core::SnmpReader>(
     if percent_rows.is_empty() {
         return Err(CandidateFailure::Empty);
     }
-    let Some(total_col) = fields.total.as_ref() else {
-        return Err(CandidateFailure::Unsupported);
-    };
-    let totals = if total_col.indexed {
-        walk_single_arc(args.reader, &total_col.oid).await
-    } else {
-        let mut map = BTreeMap::new();
-        if let Some(value) = get_one(args.reader, &total_col.oid).await {
-            map.insert(0u32, value);
+    let totals = match fields.total.as_ref() {
+        Some(total_col) if total_col.indexed => walk_single_arc(args.reader, &total_col.oid).await,
+        Some(total_col) => {
+            let mut map = BTreeMap::new();
+            if let Some(value) = get_one(args.reader, &total_col.oid).await {
+                map.insert(0u32, value);
+            }
+            map
         }
-        map
+        // 仅百分比口径：无 total 列，不采
+        None => BTreeMap::new(),
     };
     let mut cached = SelectionRows::new();
+    let mut pcts = Vec::new();
     let mut sum_total = 0u64;
     let mut sum_used = 0u64;
     for (index, value) in percent_rows {
@@ -408,21 +420,53 @@ async fn exec_percent<R: crate::core::SnmpReader>(
         if !(0.0..=100.0).contains(&pct) {
             continue;
         }
-        let Some(raw) = totals.get(&index).and_then(numeric_u64) else {
-            continue;
-        };
-        let bytes = transform::to_bytes(raw, total_col.unit, total_col.precision);
-        if bytes == 0 {
-            continue;
+        match fields.total.as_ref() {
+            Some(total_col) => {
+                let Some(raw) = totals.get(&index).and_then(numeric_u64) else {
+                    continue;
+                };
+                let bytes = transform::to_bytes(raw, total_col.unit, total_col.precision);
+                if bytes == 0 {
+                    continue;
+                }
+                cached.insert(index, RowMeta::Total(bytes));
+                sum_total += bytes;
+                sum_used += (pct / 100.0 * bytes as f64) as u64;
+            }
+            None => {
+                cached.insert(index, RowMeta::Plain);
+                pcts.push(pct);
+            }
         }
-        cached.insert(index, RowMeta::Total(bytes));
-        sum_total += bytes;
-        sum_used += (pct / 100.0 * bytes as f64) as u64;
     }
-    if sum_total == 0 {
+    if sum_total > 0 {
+        return Ok((vec![summed(sum_total, sum_used)], Some(cached)));
+    }
+    if pcts.is_empty() {
         return Err(CandidateFailure::Invalid);
     }
-    Ok((vec![summed(sum_total, sum_used)], Some(cached)))
+    Ok((vec![percent_only_reading(&pcts)], Some(cached)))
+}
+
+/// 仅百分比读数（无 total 口径）：usage_percent 取算术平均。
+fn percent_only_reading(pcts: &[f64]) -> super::MemReading {
+    let avg = pcts.iter().sum::<f64>() / pcts.len() as f64;
+    super::MemReading {
+        index: String::new(),
+        name: None,
+        used: None,
+        free: None,
+        total: None,
+        usage_percent: Some(avg.clamp(0.0, 100.0)),
+    }
+}
+
+/// 定向采样仅百分比分支的收口：无有效行即 Invalid。
+fn finish_percent_only(pcts: &[f64]) -> ExecOutput<super::MemReading> {
+    if pcts.is_empty() {
+        return Err(CandidateFailure::Invalid);
+    }
+    Ok((vec![percent_only_reading(pcts)], None))
 }
 
 fn summed(total: u64, used: u64) -> super::MemReading {
@@ -568,5 +612,24 @@ mod tests {
         ];
         let values = vec![None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
         assert!(compute_pool(&roles, &values).is_none());
+    }
+
+    /// 仅百分比口径（C2）：多行取算术平均、钳制 0-100，字节口径为 None。
+    #[test]
+    fn 仅百分比读数_平均与钳制() {
+        let reading = percent_only_reading(&[30.0, 90.0]);
+        assert_eq!(reading.usage_percent, Some(60.0));
+        assert_eq!(
+            (reading.used, reading.free, reading.total),
+            (None, None, None),
+            "仅百分比口径不得推算字节"
+        );
+        // 均值超界兜底钳制（入参本应已在 0-100 内过滤）
+        let reading = percent_only_reading(&[200.0, 40.0]);
+        assert_eq!(reading.usage_percent, Some(100.0));
+        assert_eq!(
+            finish_percent_only(&[]).unwrap_err(),
+            CandidateFailure::Invalid
+        );
     }
 }

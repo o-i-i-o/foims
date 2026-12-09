@@ -86,6 +86,23 @@ retries = 3
 lldp_timeout_secs = 30
 mac_scan_timeout_secs = 10
 
+# SNMP 台账自动同步（系统任务 snmp_inventory_sync）：按周期把端口/自身 IP/
+# VLAN/LAG/PoE/CDP/LLDP/实体台账自动写入，与设备页手动「同步」共用同一落库
+# 实现。整段缺省即按下列默认值启动（默认关闭，需显式开启 enabled）
+[snmp.inventory]
+# 总开关（关闭时任务 no-op，手动同步路由不受影响）
+enabled = false
+# 同步周期（秒）：60 的倍数，区间 300-3600（5 分钟到每小时）
+interval_secs = 3600
+# 每轮启动抖动上限（秒）：执行器在 [0, jitter_secs) 内随机延迟后开始，
+# 避免整点并发采集风暴；不得超过 interval_secs
+jitter_secs = 90
+# 单轮最大并发设备数（1-64）
+max_concurrency = 2
+# 启用的同步段；空列表表示全部关闭。可选值：
+# ports（端口+自身 IP）/ vlans / lag / poe / cdp / lldp / entities / stp
+sections = ["ports", "vlans", "lag", "poe", "cdp", "lldp", "entities", "stp"]
+
 # SNMP Trap/Inform 接收与主机采集 Agent 接收配置已迁移至数据库（系统设置页
 # 配置，保存后热重载生效）：本文件仅在全新部署首次启动时做一次性导入，
 # 此后数据库为唯一事实源，此处不再保留示例段，修改文件段不会生效

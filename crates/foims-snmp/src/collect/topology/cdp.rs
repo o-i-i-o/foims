@@ -12,6 +12,7 @@ use tracing::debug;
 
 use foims_models::{CdpRecord, DeviceCdp, SNMP_EVENT_CDP_ADDED, SNMP_EVENT_CDP_REMOVED};
 
+use super::ports::value_as_i32;
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text, is_exception_literal};
 use crate::events::ObsEvent;
 
@@ -25,7 +26,7 @@ async fn walk_cdp_column(
     col: u32,
 ) -> Result<HashMap<(u32, u32), Value>, SnmpError> {
     // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
-    if !matches!(col, 3 | 4 | 6 | 7 | 8) {
+    if !matches!(col, 3 | 4 | 6 | 7 | 8 | 11) {
         tracing::debug!("未知 CDP 列号 {col}，跳过");
         return Ok(HashMap::new());
     }
@@ -92,7 +93,8 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// 采集 CDP 邻居：ifDescr 与 cdpCacheTable 列 4/6/7/8（邻居地址/设备 ID/
-/// 端口/平台）逐列 walk 后按 (ifIndex, 缓存条目) 组装。
+/// 端口/平台）与列 11（Native VLAN，E9）逐列 walk 后按 (ifIndex, 缓存条目)
+/// 组装。
 ///
 /// 错误来自鉴权构造、会话建立或任一 cdpCacheTable 列 walk 失败；设备
 /// 不支持 CDP 时 walk 正常结束为空表（Ok + 空结果）。
@@ -100,7 +102,7 @@ pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRe
     let client = crate::core::open_session(params).await?;
 
     // 本地端口名 + 五列互不依赖：并发下发
-    let (if_descr, address_type, address, device_id, device_port, platform) = tokio::join!(
+    let (if_descr, address_type, address, device_id, device_port, platform, native_vlan) = tokio::join!(
         crate::collect::walk::walk_index_value_map(
             &client,
             crate::core::oids::if_descr(),
@@ -111,12 +113,14 @@ pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRe
         walk_cdp_column(&client, 6),
         walk_cdp_column(&client, 7),
         walk_cdp_column(&client, 8),
+        walk_cdp_column(&client, 11),
     );
     let address_type = address_type?;
     let address = address?;
     let device_id = device_id?;
     let device_port = device_port?;
     let platform = platform?;
+    let native_vlan = native_vlan?;
 
     let mut neighbors = Vec::new();
     // C1：四列索引取并集驱动并排序，保证输出确定、不因 walk 到达顺序漏行
@@ -144,6 +148,7 @@ pub async fn get_cdp_neighbors_via_snmp(params: &SnmpParams) -> Result<Vec<CdpRe
             neighbor_port: column_str(&device_port, key),
             neighbor_address: cdp_address(&address, &address_type, key),
             neighbor_platform: column_str(&platform, key),
+            native_vlan: native_vlan.get(key).and_then(|v| value_as_i32(Some(v))),
         });
     }
 
@@ -217,6 +222,7 @@ mod tests {
             neighbor_port: None,
             neighbor_address: Some("10.0.0.1".to_string()),
             neighbor_platform: None,
+            native_vlan: None,
         }
     }
 
@@ -229,6 +235,7 @@ mod tests {
             neighbor_port: None,
             neighbor_address: None,
             neighbor_platform: None,
+            native_vlan: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

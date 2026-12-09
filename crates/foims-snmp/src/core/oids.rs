@@ -29,6 +29,11 @@ pub fn hr_system_uptime() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 25, 1, 1, 0)
 }
 
+/// HOST-RESOURCES-MIB hrSystemDate（设备本地时间，8/11 字节八位串）
+pub fn hr_system_date() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 25, 1, 2, 0)
+}
+
 // ── IF-MIB ifTable / ifXTable 列（表列，实例尾弧为 ifIndex）──
 
 pub fn if_descr() -> Oid {
@@ -49,6 +54,11 @@ pub fn if_admin_status() -> Oid {
 
 pub fn if_oper_status() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 8)
+}
+
+/// ifTable ifLastChange（TimeTicks：进入当前运行态时的 sysUpTime 值）
+pub fn if_last_change() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 9)
 }
 
 pub fn if_in_octets() -> Oid {
@@ -118,6 +128,53 @@ pub fn dot1q_vlan_static_untagged_ports() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 3, 1, 4)
 }
 
+/// dot1qVlanCurrentEgressPorts（运行态 VLAN 成员位图，RFC 2674）
+pub fn dot1q_vlan_current_egress_ports() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 1, 1, 2)
+}
+
+/// lldpRemManAddrTable lldpRemManAddr（LLDP-MIB 管理地址，八位串首字节为
+/// IANA 地址族）
+pub fn lldp_rem_man_addr() -> Oid {
+    oid!(1, 0, 8802, 1, 1, 2, 1, 4, 2, 1, 2)
+}
+
+/// IEEE8023-LAG-MIB dot3adAggPortActorOperState（成员 LACP 运行态位图）
+pub fn dot3ad_agg_port_actor_oper_state() -> Oid {
+    oid!(1, 2, 840, 10006, 300, 43, 1, 2, 1, 1, 21)
+}
+
+/// pethMainPseTable pethMainPsePower（供电总容量，瓦）
+pub fn peth_main_pse_power() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 105, 1, 3, 1, 1, 2)
+}
+
+/// pethMainPseTable pethMainPseConsumptionPower（实测总功耗，瓦）
+pub fn peth_main_pse_consumption_power() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 105, 1, 3, 1, 1, 4)
+}
+
+/// entAliasMappingTable entAliasMappingIdentifier（实体 ↔ 接口映射，
+/// RFC 6933：值为 entPhysicalIndex，实例索引 = 逻辑实体号.ifIndex）
+pub fn ent_alias_mapping_identifier() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 47, 1, 3, 2, 1, 2)
+}
+
+/// UCD-DISKIO-MIB diskIOTable diskIODevice（磁盘名）
+pub fn ucd_disk_io_device() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 13, 15, 1, 1, 2)
+}
+
+/// UCD-DISKIO-MIB diskIOTable diskIOReads（读请求数，Counter 语义）
+pub fn ucd_disk_io_reads() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 13, 15, 1, 1, 5)
+}
+
+/// UCD-DISKIO-MIB diskIOTable diskIOWrites（写请求数，Counter 语义）
+pub fn ucd_disk_io_writes() -> Oid {
+    oid!(1, 3, 6, 1, 4, 1, 2021, 13, 15, 1, 1, 6)
+}
+
 /// dot1qPvid
 pub fn dot1q_pvid() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 5, 1, 1)
@@ -131,6 +188,68 @@ pub fn dot1q_vlan_fdb_id() -> Oid {
 /// dot1qTpFdbPort（首索引为 FdbId）
 pub fn dot1q_tp_fdb_port() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2)
+}
+
+/// dot1qTpFdbStatus（实例索引同 dot1qTpFdbPort）
+pub fn dot1q_tp_fdb_status() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 3)
+}
+
+/// dot1dTpFdbPort（实例索引为 6 弧 MAC，无 VLAN 维度）
+pub fn dot1d_tp_fdb_port() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2)
+}
+
+/// dot1dTpFdbStatus（实例索引同 dot1dTpFdbPort）
+pub fn dot1d_tp_fdb_status() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3)
+}
+
+// ── BRIDGE-MIB STP（运行态，F1）──
+
+/// dot1dStpPortTable（entry 1，实例尾弧为桥端口号）
+pub fn dot1d_stp_port_table() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 15, 1)
+}
+
+/// dot1dStpPriority
+pub fn dot1d_stp_priority() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 2, 0)
+}
+
+/// dot1dStpTimeSinceTopologyChange（TimeTicks）
+pub fn dot1d_stp_time_since_top_change() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 3, 0)
+}
+
+/// dot1dStpTopChanges
+pub fn dot1d_stp_top_changes() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 4, 0)
+}
+
+/// dot1dStpDesignatedRoot（8 字节桥 ID：优先级 2 字节 + MAC 6 字节）
+pub fn dot1d_stp_designated_root() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 5, 0)
+}
+
+/// dot1dStpRootCost
+pub fn dot1d_stp_root_cost() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 6, 0)
+}
+
+/// dot1dStpRootPort
+pub fn dot1d_stp_root_port() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 17, 2, 7, 0)
+}
+
+// ── EtherLike-MIB dot3StatsTable（链路质量，F2；entry 1，实例尾弧为 ifIndex）──
+
+/// dot3StatsTable 列基：AlignmentErrors(2)/FCSErrors(3)/SingleCollisionFrames(4)/
+/// MultipleCollisionFrames(5)/LateCollisions(8)/ExcessiveCollisions(9)/
+/// CarrierSenseErrors(11)/FrameTooLongs(13)/InternalMacReceiveErrors(16)/
+/// SymbolErrors(18)/DuplexStatus(19)
+pub fn dot3_stats_table() -> Oid {
+    oid!(1, 3, 6, 1, 2, 1, 10, 7, 2, 1)
 }
 
 // ── ENTITY-MIB ──

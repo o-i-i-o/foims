@@ -19,7 +19,7 @@ language: NotifyLang,
 /**
  * 该收件人使用的 SMTP 服务器 ID（空 = 默认服务器，即列表第一台）
  */
-smtp_server_id: string,
+smtp_server_id: string, 
 /**
  * IP 地址变更通知（含工位 IP 上设备更换）开关。
  * 存量键名 mac_change → ip_change 的重命名迁移由 upgrade SQL 负责（见 upgrade/0.32），

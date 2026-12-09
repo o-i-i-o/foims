@@ -1,6 +1,8 @@
-//! 邻居表纯采集（IPv4 ARP arpEntries + IPv6 NDP ipNetToPhysical 双表 + VLAN 映射）。
+//! 邻居表纯采集（IPv4 ARP arpEntries + IPv6 NDP ipNetToPhysical 双表
+//! + FDB 转发表 Q-BRIDGE/BRIDGE 双路）。
 //!
-//! 采集返回结构化条目，snmp_neighbor_entries 落库 SQL 与 handler 留在资源域调用方。
+//! 采集返回结构化条目（邻居条目 + FDB 原始观测），snmp_neighbor_entries/
+//! snmp_fdb_entries 落库 SQL 与本机学习口归属决策留在资源域调用方。
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,11 +10,69 @@ use async_snmp::{Client, oid};
 use tracing::debug;
 
 use foims_common::log_warn;
-use foims_models::NeighborEntry;
+use foims_models::{FdbObservation, NeighborCollectResult, NeighborEntry};
 
 use crate::collect::walk::{WalkError, walk_index_value_map, walk_varbinds};
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
 use crate::events::ObsEvent;
+
+/// FDB 单轮采集条数上限：交换机核心 FDB 可达数万条，超限说明本轮结果
+/// 不完整（walk 中途预算截断或表异常膨胀），调用方不得据此清理旧快照。
+pub(crate) const FDB_MAX_ENTRIES: usize = 50_000;
+
+/// dot1qTpFdbStatus/dot1dTpFdbStatus 枚举值 → 状态文本（两表枚举一致）。
+fn parse_fdb_status(code: u32) -> &'static str {
+    match code {
+        1 => "unknown",
+        2 => "invalid",
+        3 => "learned",
+        4 => "self",
+        5 => "mgmt",
+        _ => "unknown",
+    }
+}
+
+/// 接口名是否为三层虚拟接口（Vlanif/SVI/BVI 等）。
+///
+/// FDB 学习口是二层桥端口，归属决策中候选端口若映射到三层虚拟接口
+/// 说明映射不可信，应排除。
+pub fn is_l3_virtual_interface(iface: &str) -> bool {
+    parse_vlan_from_interface(iface).is_some()
+}
+
+/// 解析 Q-BRIDGE dot1qTpFdbPort/Status 行 OID 实例：返回 (FdbId, MAC)。
+///
+/// RFC 4363 的标准实例索引为 `(dot1qFdbId, dot1qTpFdbAddress)`，即
+/// 13 个表前缀弧 + 1 个 FdbId 弧 + 6 个 MAC 弧（共 20 弧）。
+/// 早期审计注释提到部分实现会在 FdbId 后多带一个 VLAN 弧，这里额外
+/// 兼容该 21 弧形态；两种形态的 MAC 都取末 6 弧，FdbId 位置不变。
+fn parse_qbridge_fdb_instance(oid_parts: &[u32]) -> Option<(u32, String)> {
+    const BASE_LEN: usize = 13;
+    let n = oid_parts.len();
+    if n != BASE_LEN + 7 && n != BASE_LEN + 8 {
+        return None;
+    }
+    Some((oid_parts[BASE_LEN], mac_from_arcs(&oid_parts[n - 6..])))
+}
+
+/// 解析 BRIDGE dot1dTpFdbPort/Status 行 OID 实例：返回 MAC。
+///
+/// 实例索引为 MAC 的 6 个子弧，无 VLAN/FdbId 维度。
+fn parse_bridge_fdb_instance(oid_parts: &[u32]) -> Option<String> {
+    if oid_parts.len() < 6 {
+        return None;
+    }
+    let n = oid_parts.len();
+    Some(mac_from_arcs(&oid_parts[n - 6..]))
+}
+
+/// 末 6 弧格式化为冒号分隔大写 MAC。
+fn mac_from_arcs(arcs: &[u32]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        arcs[0], arcs[1], arcs[2], arcs[3], arcs[4], arcs[5]
+    )
+}
 
 fn parse_vlan_from_interface(iface: &str) -> Option<i32> {
     let iface_lower = iface.to_lowercase();
@@ -72,51 +132,202 @@ async fn walk_vlan_fdb_map(client: &Client) -> HashMap<u32, i32> {
     .collect()
 }
 
-async fn walk_vlan_map(client: &Client) -> HashMap<String, Option<i32>> {
-    let dot1q_tp_fdb_port_oid = crate::core::oids::dot1q_tp_fdb_port();
-    let fdb_to_vlan = walk_vlan_fdb_map(client).await;
-    let mut map = HashMap::new();
+/// FDB walk 产出：MAC → 原始观测列表 + 完整性标记。
+pub(crate) struct FdbWalkOutcome {
+    pub map: HashMap<String, Vec<FdbObservation>>,
+    /// 超过 [`FDB_MAX_ENTRIES`]：本轮结果不完整，不得清理旧快照
+    pub truncated: bool,
+    /// FDB 端口表 walk 失败：本轮无可用观测，归属降级 ARP/NDP
+    pub failed: bool,
+}
 
-    let varbinds = match walk_varbinds(client, &dot1q_tp_fdb_port_oid).await {
-        Ok(varbinds) => varbinds,
-        Err(e) => {
-            // 留痕底层错误详情：区分"设备无 VLAN 表"与"采集失败"
-            log_warn!("log.device.snmp.vlan_walk_failed", error = e.log_detail());
-            return map;
-        }
-    };
+/// 采集 FDB 转发表：Q-BRIDGE 优先（dot1qTpFdbPort + Status + VlanFdbId
+/// 加 dot1dBasePortIfIndex），缺失或失败时回退 BRIDGE（dot1dTpFdbPort 加
+/// Status，vlan_id=0）。
+///
+/// 容错口径：Q-BRIDGE 与 BRIDGE 端口表均失败才置 `failed`；Status/桥端口
+/// 映射表失败降级为 `learned`/`if_index=0`，不阻断邻居采集。超
+/// [`FDB_MAX_ENTRIES`] 停止收集并置 `truncated`。
+/// FDB 采集收集器：去重 + 单轮上限截断。
+struct FdbCollector {
+    /// 去重键：(mac, vlan, bridge_port, if_index, status)
+    seen: HashSet<(String, i32, i32, i32, String)>,
+    observations: Vec<FdbObservation>,
+    /// 达到 [`FDB_MAX_ENTRIES`] 后为 true，本轮结果不完整
+    truncated: bool,
+}
 
-    for vb in varbinds {
-        let oid_parts = vb.oid.arcs();
-        // 前缀 1.3.6.1.2.1.17.7.1.2.2.1.2 共 13 弧（下标 0..=12），
-        // 实例索引从下标 13 开始：Q-BRIDGE-MIB 为 VLAN 编码（多数实现
-        // 为单弧）+ 6 字节 MAC。MAC 取末 6 弧以兼容变长 VLAN 编码
-        let n = oid_parts.len();
-        // 最小合法实例：13 前缀弧 + 1 VLAN 弧 + 6 MAC 弧 = 20
-        if n >= 20 {
-            let fdb_id = oid_parts[13];
-            // FdbId 与 VLAN id 只有映射表能证实；映射缺失时保留 None，
-            // 不得把内部 FDB 编号猜成 VLAN。
-            let vlan_id = fdb_to_vlan.get(&fdb_id).copied();
-            let mac_parts = &oid_parts[n - 6..];
-            let mac = format!(
-                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                mac_parts[0], mac_parts[1], mac_parts[2], mac_parts[3], mac_parts[4], mac_parts[5]
-            );
-            // 同 MAC 多 VLAN 时保留首个已证实归属，避免后写覆盖造成漂移。
-            map.entry(mac.clone())
-                .and_modify(|existing| {
-                    // 同 MAC 可能出现在多个 FDB：任一已证实映射优先于未知。
-                    if existing.is_none() {
-                        *existing = vlan_id;
-                    }
-                })
-                .or_insert(vlan_id);
+impl FdbCollector {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            observations: Vec::new(),
+            truncated: false,
         }
     }
 
-    debug!("获取VLAN映射: {} 条", map.len());
-    map
+    fn push(
+        &mut self,
+        mac: String,
+        vlan_id: i32,
+        bridge_port: Option<i32>,
+        if_index: i32,
+        status: String,
+    ) {
+        let key = (
+            mac.clone(),
+            vlan_id,
+            bridge_port.unwrap_or(0),
+            if_index,
+            status.clone(),
+        );
+        if !self.seen.insert(key) {
+            return;
+        }
+        if self.observations.len() >= FDB_MAX_ENTRIES {
+            self.truncated = true;
+            return;
+        }
+        self.observations.push(FdbObservation {
+            mac_address: mac,
+            vlan_id,
+            bridge_port,
+            if_index,
+            fdb_status: status,
+        });
+    }
+
+    /// 按 MAC 聚合为归属决策用的映射。
+    fn into_map(self) -> HashMap<String, Vec<FdbObservation>> {
+        let mut map: HashMap<String, Vec<FdbObservation>> = HashMap::new();
+        for row in self.observations {
+            map.entry(row.mac_address.clone()).or_default().push(row);
+        }
+        map
+    }
+}
+
+pub(crate) async fn walk_fdb_map(client: &Client) -> FdbWalkOutcome {
+    let fdb_to_vlan = walk_vlan_fdb_map(client).await;
+    let base_port_if_index = walk_index_value_map(
+        client,
+        crate::core::oids::dot1d_base_port_if_index(),
+        "log.device.snmp.fdb_port_map_walk_failed",
+    )
+    .await;
+
+    let mut collector = FdbCollector::new();
+
+    // 桥端口 → ifIndex（dot1dBasePortIfIndex，BRIDGE/Q-BRIDGE 端口编号共用）；
+    // 失败降级为 if_index=0（未映射），归属决策自动排除该条
+    let map_if_index = |bridge_port: Option<i32>| -> i32 {
+        bridge_port
+            .and_then(|p| u32::try_from(p).ok())
+            .and_then(|p| base_port_if_index.get(&p).cloned())
+            .and_then(|v| v.as_u32())
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0)
+    };
+
+    // Q-BRIDGE 优先；端口表 walk 失败时回退 BRIDGE
+    let qbridge = match walk_varbinds(client, &crate::core::oids::dot1q_tp_fdb_port()).await {
+        Ok(varbinds) => Some(varbinds),
+        Err(e) => {
+            log_warn!("log.device.snmp.fdb_walk_failed", error = e.log_detail());
+            None
+        }
+    };
+
+    if let Some(varbinds) = qbridge {
+        // Status 列与 Port 列同实例索引：失败降级为 learned（设备缺失该列
+        // 时 learned 是主流状态），不阻断本轮 FDB
+        let status_map: HashMap<(u32, String), u32> =
+            match walk_varbinds(client, &crate::core::oids::dot1q_tp_fdb_status()).await {
+                Ok(varbinds) => varbinds
+                    .into_iter()
+                    .filter_map(|vb| {
+                        let value = vb.value.as_u32()?;
+                        parse_qbridge_fdb_instance(vb.oid.arcs()).map(|key| (key, value))
+                    })
+                    .collect(),
+                Err(_) => HashMap::new(),
+            };
+
+        for vb in varbinds {
+            let Some((fdb_id, mac)) = parse_qbridge_fdb_instance(vb.oid.arcs()) else {
+                continue;
+            };
+            let bridge_port = vb.value.as_u32().map(|p| p as i32);
+            let status = status_map
+                .get(&(fdb_id, mac.clone()))
+                .map(|&code| parse_fdb_status(code))
+                .unwrap_or("learned")
+                .to_string();
+            // FdbId 与 VLAN id 只有映射表能证实；映射缺失时 vlan_id=0，
+            // 不得把内部 FDB 编号猜成 VLAN
+            let vlan_id = fdb_to_vlan.get(&fdb_id).copied().unwrap_or(0);
+            let if_index = map_if_index(bridge_port);
+            collector.push(mac, vlan_id, bridge_port, if_index, status);
+        }
+        debug!("获取Q-BRIDGE FDB: {} 条", collector.observations.len());
+    } else {
+        // BRIDGE 回退：dot1dTpFdbPort 实例索引为 MAC，无 VLAN 维度（vlan_id=0）
+        let varbinds = match walk_varbinds(client, &crate::core::oids::dot1d_tp_fdb_port()).await {
+            Ok(varbinds) => varbinds,
+            Err(e) => {
+                log_warn!("log.device.snmp.fdb_walk_failed", error = e.log_detail());
+                return FdbWalkOutcome {
+                    map: HashMap::new(),
+                    truncated: false,
+                    failed: true,
+                };
+            }
+        };
+
+        let status_map: HashMap<String, u32> =
+            match walk_varbinds(client, &crate::core::oids::dot1d_tp_fdb_status()).await {
+                Ok(varbinds) => varbinds
+                    .into_iter()
+                    .filter_map(|vb| {
+                        let value = vb.value.as_u32()?;
+                        parse_bridge_fdb_instance(vb.oid.arcs()).map(|mac| (mac, value))
+                    })
+                    .collect(),
+                Err(_) => HashMap::new(),
+            };
+
+        for vb in varbinds {
+            let Some(mac) = parse_bridge_fdb_instance(vb.oid.arcs()) else {
+                continue;
+            };
+            let bridge_port = vb.value.as_u32().map(|p| p as i32);
+            let status = status_map
+                .get(&mac)
+                .map(|&code| parse_fdb_status(code))
+                .unwrap_or("learned")
+                .to_string();
+            let if_index = map_if_index(bridge_port);
+            collector.push(mac, 0, bridge_port, if_index, status);
+        }
+        debug!("获取BRIDGE FDB: {} 条", collector.observations.len());
+    }
+
+    FdbWalkOutcome {
+        truncated: collector.truncated,
+        map: collector.into_map(),
+        failed: false,
+    }
+}
+
+/// FDB 观测推导邻居 VLAN：优先 learned 项中已证实的非零 VLAN。
+pub(crate) fn fdb_vlan_for_mac(
+    map: &HashMap<String, Vec<FdbObservation>>,
+    mac: &str,
+) -> Option<i32> {
+    let rows = map.get(mac)?;
+    rows.iter()
+        .find(|row| row.vlan_id > 0)
+        .map(|row| row.vlan_id)
 }
 
 /// 解析 ipNetToPhysicalPhysAddress（1.3.6.1.2.1.4.35.1.4）行 OID 的索引部分。
@@ -162,17 +373,19 @@ fn parse_ipnet_to_physical_index(oid_parts: &[u32]) -> Option<(u32, String)> {
 }
 
 /// 采集邻居表：IPv4 经 ARP（arpEntries）+ IPv6 经 NDP（ipNetToPhysical）
-/// 双表 walk 后按 (ip, mac) 去重合并；接口名取 ifName，VLAN 由 Q-BRIDGE 表按 MAC 归属。
+/// 双表 walk 后按 (ip, mac) 去重合并；接口名取 ifName，VLAN 优先取接口名
+/// 中的 VLAN 信息（Vlanif10 等），否则由 FDB 观测推导。
 ///
-/// 任一 walk 迭代出错即整体失败（区别于 [`walk_if_name_map`] 等辅助表的
-/// 缺失降级），避免半张邻居表被当成完整快照参与差异比对。
+/// 邻居任一 walk 迭代出错即整体失败（区别于 [`walk_if_name_map`] 等辅助表
+/// 的缺失降级），避免半张邻居表被当成完整快照参与差异比对；FDB walk 失败
+/// 不影响邻居条目返回（`fdb_failed=true`，归属降级 ARP/NDP）。
 pub async fn get_neighbor_table_via_snmp(
     params: &SnmpParams,
-) -> Result<Vec<NeighborEntry>, SnmpError> {
+) -> Result<NeighborCollectResult, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
     let if_name_map = walk_if_name_map(&client).await;
-    let vlan_map = walk_vlan_map(&client).await;
+    let fdb = walk_fdb_map(&client).await;
 
     let mut entries = Vec::new();
     // 去重键为 (ip, mac)：IPv4 arpEntries 与 ipNetToPhysical 双表存在重叠，
@@ -216,11 +429,12 @@ pub async fn get_neighbor_table_via_snmp(
                     let vlan_id = interface
                         .as_ref()
                         .and_then(|i| parse_vlan_from_interface(i))
-                        .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
+                        .or_else(|| fdb_vlan_for_mac(&fdb.map, &mac_addr));
                     entries.push(NeighborEntry {
                         ip_address: ip_addr,
                         mac_address: mac_addr,
                         interface,
+                        if_index: i32::try_from(if_index).ok(),
                         vlan_id,
                     });
                 }
@@ -252,11 +466,12 @@ pub async fn get_neighbor_table_via_snmp(
                 let vlan_id = interface
                     .as_ref()
                     .and_then(|i| parse_vlan_from_interface(i))
-                    .or_else(|| vlan_map.get(&mac_addr).copied().flatten());
+                    .or_else(|| fdb_vlan_for_mac(&fdb.map, &mac_addr));
                 entries.push(NeighborEntry {
                     ip_address: ip_addr,
                     mac_address: mac_addr,
                     interface,
+                    if_index: i32::try_from(if_index).ok(),
                     vlan_id,
                 });
             }
@@ -264,7 +479,12 @@ pub async fn get_neighbor_table_via_snmp(
     }
 
     debug!("获取MAC表完成: {} 条记录 (IPv4 + IPv6)", entries.len());
-    Ok(entries)
+    Ok(NeighborCollectResult {
+        fdb_truncated: fdb.truncated,
+        entries,
+        fdb_entries: fdb.map.into_values().flatten().collect(),
+        fdb_failed: fdb.failed,
+    })
 }
 
 /// 事件比较键：IP 统一为标准文本，MAC 去除分隔符并大写，避免同一地址的
@@ -392,6 +612,99 @@ pub fn diff_neighbor_entries(
 mod tests {
     use super::*;
 
+    /// 构造 Q-BRIDGE dot1qTpFdbPort 行 OID：13 基弧 + FdbId + 6 MAC 弧。
+    /// `extra_vlan` 为 true 时在 FdbId 后额外插入一个 VLAN 弧，用于验证
+    /// 少数厂商的非标准实例形态兼容。
+    fn qbridge_fdb_oid(fdb_id: u32, vlan: Option<u32>, mac: &[u8; 6]) -> Vec<u32> {
+        let mut oid: Vec<u32> = vec![1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2];
+        oid.push(fdb_id);
+        if let Some(vlan) = vlan {
+            oid.push(vlan);
+        }
+        oid.extend(mac.iter().map(|&b| b as u32));
+        oid
+    }
+
+    #[test]
+    fn test_parse_qbridge_fdb_instance() {
+        // RFC 4363 标准形态：FdbId + MAC（20 弧），此前误要求额外 VLAN 弧
+        let oid = qbridge_fdb_oid(9, None, &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert_eq!(oid.len(), 20);
+        let (fdb_id, mac) = parse_qbridge_fdb_instance(&oid)
+            .unwrap_or_else(|| panic!("标准 Q-BRIDGE FDB OID 应解析成功"));
+        assert_eq!(fdb_id, 9);
+        assert_eq!(mac, "AA:BB:CC:DD:EE:01");
+
+        // 兼容带额外 VLAN 弧的 21 弧形态
+        let extended = qbridge_fdb_oid(9, Some(10), &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let (fdb_id, mac) = parse_qbridge_fdb_instance(&extended)
+            .unwrap_or_else(|| panic!("扩展 Q-BRIDGE FDB OID 应解析成功"));
+        assert_eq!(fdb_id, 9);
+        assert_eq!(mac, "AA:BB:CC:DD:EE:01");
+
+        // 实例被截断（无 MAC 弧）不解析
+        let mut truncated = oid.clone();
+        truncated.pop();
+        assert!(parse_qbridge_fdb_instance(&truncated).is_none());
+        // 非本表 OID 不解析
+        assert!(parse_qbridge_fdb_instance(&[1, 3, 6]).is_none());
+    }
+
+    #[test]
+    fn test_parse_bridge_fdb_instance() {
+        // BRIDGE dot1dTpFdbPort：实例索引为 MAC 6 弧
+        let oid: Vec<u32> = vec![1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2, 10, 11, 12, 13, 14, 15];
+        let mac =
+            parse_bridge_fdb_instance(&oid).unwrap_or_else(|| panic!("BRIDGE FDB OID 应解析成功"));
+        assert_eq!(mac, "0A:0B:0C:0D:0E:0F");
+        assert!(parse_bridge_fdb_instance(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn test_parse_fdb_status_codes() {
+        assert_eq!(parse_fdb_status(1), "unknown");
+        assert_eq!(parse_fdb_status(2), "invalid");
+        assert_eq!(parse_fdb_status(3), "learned");
+        assert_eq!(parse_fdb_status(4), "self");
+        assert_eq!(parse_fdb_status(5), "mgmt");
+        assert_eq!(parse_fdb_status(99), "unknown");
+    }
+
+    #[test]
+    fn test_is_l3_virtual_interface() {
+        assert!(is_l3_virtual_interface("Vlanif10"));
+        assert!(is_l3_virtual_interface("vlan100"));
+        assert!(is_l3_virtual_interface("bvi10"));
+        assert!(!is_l3_virtual_interface("irb.0"));
+        assert!(!is_l3_virtual_interface("GigabitEthernet1/0/1"));
+    }
+
+    #[test]
+    fn test_fdb_vlan_for_mac_prefers_nonzero() {
+        let mut map = HashMap::new();
+        map.insert(
+            "AA:01".to_string(),
+            vec![
+                FdbObservation {
+                    mac_address: "AA:01".to_string(),
+                    vlan_id: 0,
+                    bridge_port: Some(3),
+                    if_index: 0,
+                    fdb_status: "learned".to_string(),
+                },
+                FdbObservation {
+                    mac_address: "AA:01".to_string(),
+                    vlan_id: 20,
+                    bridge_port: Some(3),
+                    if_index: 3,
+                    fdb_status: "learned".to_string(),
+                },
+            ],
+        );
+        assert_eq!(fdb_vlan_for_mac(&map, "AA:01"), Some(20));
+        assert_eq!(fdb_vlan_for_mac(&map, "BB:02"), None);
+    }
+
     fn neighbor_oid(if_index: u32, addr_type: u32, addr: &[u8]) -> Vec<u32> {
         let mut oid: Vec<u32> = vec![1, 3, 6, 1, 2, 1, 4, 35, 1, 4];
         oid.push(if_index);
@@ -464,6 +777,7 @@ mod tests {
             ip_address: ip.to_string(),
             mac_address: mac.to_string(),
             interface: Some("ge0/0/1".to_string()),
+            if_index: Some(1),
             vlan_id: Some(10),
         }
     }

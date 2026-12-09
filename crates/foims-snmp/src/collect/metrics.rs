@@ -69,16 +69,24 @@ pub struct SnmpState {
     pub last_boot_source: Option<String>,
     /// 上一轮采集时刻（unix 秒），供重启估算停机时长与轮询间隔
     pub last_poll_ts: Option<i64>,
+    /// 上一轮磁盘 IO 计数（E14，UCD-DISKIO-MIB diskIOReads/diskIOWrites，
+    /// 键为 diskIODevice 名）
+    #[serde(default)]
+    pub disk_io: BTreeMap<String, (u64, u64)>,
 }
 
 // 采集结果
 
-/// 单磁盘/文件系统条目（字节；SNMP 无 IOPS/繁忙度）
+/// 单磁盘/文件系统条目（字节；IOPS 由 UCD-DISKIO-MIB 差值补齐，缺失为 None）
 pub struct DiskRow {
     /// 磁盘/挂载点显示名（SNMP 侧无独立 mount 概念，二者同源）
     pub name: String,
     pub total: u64,
     pub used: u64,
+    /// 读请求速率（E14，次/秒）
+    pub read_iops: Option<f64>,
+    /// 写请求速率（E14，次/秒）
+    pub write_iops: Option<f64>,
 }
 
 /// 单传感器读数（报告 JSON sensors 键）
@@ -96,9 +104,12 @@ pub struct SnmpSnapshot {
     /// 逻辑核数（hrProcessorLoad 行数；设备不支持 HOST-RESOURCES 时为 None）
     pub cores: Option<u64>,
     pub load: (Option<f64>, Option<f64>, Option<f64>),
-    /// 内存（字节，used = total − available）
+    /// 内存（字节，used = total − available；仅百分比口径时为 None）
     pub mem_total: Option<u64>,
     pub mem_used: Option<u64>,
+    /// 内存使用率（%）：total/used 可得时由消费方按字节聚合，仅百分比
+    /// 口径（percent 无 total 候选）直接取读数使用率
+    pub mem_usage_pct: Option<f64>,
     /// 交换分区（字节；设备未配置/不支持时为 None）
     pub swap_total: Option<u64>,
     pub swap_used: Option<u64>,
@@ -116,9 +127,11 @@ pub struct SnmpSnapshot {
 pub struct TrendResources {
     /// CPU 使用率（%，多行读数已按族 pick 聚合）
     pub cpu_usage_pct: Option<f64>,
-    /// 内存（字节；used 缺失时由 free 推算）
+    /// 内存（字节；used 缺失时由 free 推算；仅百分比口径时为 None）
     pub mem_total: Option<u64>,
     pub mem_used: Option<u64>,
+    /// 内存使用率（%，仅百分比口径直接取读数；字节口径由消费方聚合）
+    pub mem_usage_pct: Option<f64>,
     /// 磁盘行
     pub disks: Vec<DiskRow>,
     /// 传感器行（含温度；max_temp 按 kind == "temp" 筛选）
@@ -151,16 +164,23 @@ pub async fn read_resources<R: SnmpReader>(
     // UCD 计数器成功时 CPU 族提前返回，核数仍需按原口径补采一次；若 CPU
     // 族已走过 hrProcessor 候选，这里直接复用其结果，不会重复 walk。
     let cores = reader.ensure_hr_processor_cores().await.filter(|n| *n > 0);
-    let (mem_total, mem_used) = match reader.mem().await {
+    let (mem_total, mem_used, mem_usage_pct) = match reader.mem().await {
         Some(m) => {
             let used = m.used.or_else(|| {
                 m.total
                     .zip(m.free)
                     .map(|(total, free)| total.saturating_sub(free))
             });
-            (m.total, used)
+            // 仅百分比口径（total 缺失）时读数只有 usage_percent，字节口径
+            // 的使用率由消费方按 total/used 聚合
+            let pct = if m.total.is_none() {
+                m.usage_percent
+            } else {
+                None
+            };
+            (m.total, used, pct)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let disks = reader
         .storage()
@@ -171,7 +191,13 @@ pub async fn read_resources<R: SnmpReader>(
             // used 缺失时整行丢弃：按 0 计会让面板显示虚假的 0% 使用率
             let total = d.total?;
             let used = d.used?;
-            (total > 0).then_some(DiskRow { name, total, used })
+            (total > 0).then_some(DiskRow {
+                name,
+                total,
+                used,
+                read_iops: None,
+                write_iops: None,
+            })
         })
         .collect();
     let mut sensors: Vec<SensorRow> = reader
@@ -206,6 +232,7 @@ pub async fn read_resources<R: SnmpReader>(
         cpu_usage_pct,
         mem_total,
         mem_used,
+        mem_usage_pct,
         disks,
         sensors,
         cpu_counters_attempted,
@@ -241,7 +268,7 @@ pub async fn collect(
     let empty_status = BTreeMap::new();
     let cores = resources.cores.take();
     // 三组采集互不依赖：并发下发，避免串行 RTT 叠加；核数已随 CPU 候选取得。
-    let (swap, nets_state, load) = tokio::join!(
+    let (swap, nets_state, load, disk_io) = tokio::join!(
         ucd_swap(client),
         traffic::collect_nets(
             client,
@@ -252,8 +279,22 @@ pub async fn collect(
             now_unix,
         ),
         collect_load(client),
+        collect_disk_io(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
+    // E14：磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
+    // 状态始终写本轮全量计数，下一轮差值不依赖本轮匹配结果
+    let prev_disk_io = prev.map(|p| p.disk_io.clone()).unwrap_or_default();
+    let elapsed_disk = prev.map(|p| now_unix - p.ts).unwrap_or(0);
+    let mut disks = resources.disks;
+    for disk in &mut disks {
+        if let Some((key, cur)) = match_disk_io(&disk.name, &disk_io) {
+            let (read_iops, write_iops) =
+                disk_io_iops(prev_disk_io.get(key).copied(), cur, elapsed_disk);
+            disk.read_iops = read_iops;
+            disk.write_iops = write_iops;
+        }
+    }
     // 计数器读取失败时不能用 None 覆盖上一轮基线，否则下一轮又变成“首轮播种”；
     // 未执行计数器候选（非 UCD profile）才允许保持 None。
     let cpu_state = match resources.cpu_counters {
@@ -275,9 +316,10 @@ pub async fn collect(
         load,
         mem_total: resources.mem_total,
         mem_used: resources.mem_used,
+        mem_usage_pct: resources.mem_usage_pct,
         swap_total: swap.0,
         swap_used: swap.1,
-        disks: resources.disks,
+        disks,
         sensors: resources.sensors,
         nets,
         state: SnmpState {
@@ -290,11 +332,79 @@ pub async fn collect(
             last_boot_uptime: None,
             last_boot_source: None,
             last_poll_ts,
+            disk_io,
         },
     }
 }
 
 // 纯函数（差值/归一/聚合，单测覆盖）
+
+/// UCD-DISKIO-MIB diskIOTable 采集（E14）：设备名 + 读/写请求计数三列并发
+/// walk，按设备名归并；表缺失（无 UCD-DISKIO）时返回空映射。
+async fn collect_disk_io(client: &Client<UdpHandle>) -> BTreeMap<String, (u64, u64)> {
+    let (devices, reads, writes) = tokio::join!(
+        crate::collect::walk::walk_index_value_map(
+            client,
+            crate::core::oids::ucd_disk_io_device(),
+            "log.device.snmp.resource_walk_failed",
+        ),
+        crate::collect::walk::walk_index_value_map(
+            client,
+            crate::core::oids::ucd_disk_io_reads(),
+            "log.device.snmp.resource_walk_failed",
+        ),
+        crate::collect::walk::walk_index_value_map(
+            client,
+            crate::core::oids::ucd_disk_io_writes(),
+            "log.device.snmp.resource_walk_failed",
+        ),
+    );
+    devices
+        .into_iter()
+        .filter_map(|(idx, value)| {
+            let name = value.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let reads = reads.get(&idx).and_then(|v| v.as_u64())?;
+            let writes = writes.get(&idx).and_then(|v| v.as_u64())?;
+            Some((name, (reads, writes)))
+        })
+        .collect()
+}
+
+/// 把 diskIODevice 名匹配到磁盘行显示名（E14，纯函数）：diskIO 设备名
+/// （如 `sda`/`nvme0n1`）按 basename 对齐磁盘行（hrStorage 名多为
+/// `/dev/sda`/挂载路径），命中返回 (设备名, 计数)。
+fn match_disk_io<'a>(
+    disk_name: &str,
+    io: &'a BTreeMap<String, (u64, u64)>,
+) -> Option<(&'a String, (u64, u64))> {
+    let basename = disk_name.rsplit('/').next();
+    io.iter()
+        .find(|(key, _)| basename == Some(key.as_str()))
+        .or_else(|| io.iter().find(|(key, _)| disk_name.contains(key.as_str())))
+        .map(|(key, counters)| (key, *counters))
+}
+
+/// 磁盘 IOPS 差值（E14，纯函数）：上一轮计数缺失/回绕/间隔非正 → None。
+fn disk_io_iops(
+    prev: Option<(u64, u64)>,
+    cur: (u64, u64),
+    elapsed_secs: i64,
+) -> (Option<f64>, Option<f64>) {
+    let Some((prev_reads, prev_writes)) = prev else {
+        return (None, None);
+    };
+    if elapsed_secs <= 0 || cur.0 < prev_reads || cur.1 < prev_writes {
+        return (None, None);
+    }
+    let secs = elapsed_secs as f64;
+    (
+        Some((cur.0 - prev_reads) as f64 / secs),
+        Some((cur.1 - prev_writes) as f64 / secs),
+    )
+}
 
 /// 内存使用率（%）：total 缺失/为 0 → None，结果钳制 [0, 100]。
 pub fn mem_usage_pct(mem: Option<(u64, u64)>) -> Option<f64> {
@@ -442,6 +552,45 @@ pub fn parse_linux_sysdescr(descr: &str) -> Option<(String, String)> {
     None
 }
 
+/// hrSystemDate（HOST-RESOURCES-MIB，DateAndTime 八位串）解析并计算
+/// 与服务器时间的偏差秒数（F5，纯函数）。
+///
+/// DateAndTime 编码：年(2B, 网络序) 月 日 时 分 秒 分秒 [方向 时 分]，
+/// 后三字节（时区）可选：8 字节视为 UTC，11 字节按携带的时区偏移解析。
+/// 解析失败（长度非法/字段越界）返回 None。设备时钟可解析是偏差判断的
+/// 前提；NTP 状态 OID 需真机核对，首版不做（报告 §5.5）。
+pub fn hr_system_date_offset_secs(bytes: &[u8], server_now: DateTime<Utc>) -> Option<i32> {
+    if bytes.len() != 8 && bytes.len() != 11 {
+        return None;
+    }
+    let year = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let month = i32::from(bytes[2]);
+    let day = i32::from(bytes[3]);
+    let hour = i32::from(bytes[4]);
+    let minute = i32::from(bytes[5]);
+    let second = i32::from(bytes[6]);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // 时区偏移（秒）：11 字节时方向 '+'/'-'，偏移 = 时×3600 + 分×60；
+    // 8 字节（无时区）视为设备报 UTC
+    let tz_offset: i32 = if bytes.len() == 11 {
+        let sign = match bytes[7] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        sign * (i32::from(bytes[8]) * 3600 + i32::from(bytes[9]) * 60)
+    } else {
+        0
+    };
+    let local = chrono::NaiveDate::from_ymd_opt(i32::from(year), month as u32, day as u32)?
+        .and_hms_opt(hour as u32, minute as u32, second as u32)?;
+    // 设备本地时间 − 时区偏移 = 设备 UTC；偏差 = 设备 UTC − 服务器 UTC
+    let device_utc = local.and_utc().timestamp() - i64::from(tz_offset);
+    i32::try_from(device_utc - server_now.timestamp()).ok()
+}
+
 /// UCD 交换分区：memTotalSwap(4.3)/memAvailSwap(4.4)，KB → 字节；
 /// 未配置（total=0）或不支持 → (None, None)。
 async fn ucd_swap(client: &Client<UdpHandle>) -> (Option<u64>, Option<u64>) {
@@ -551,8 +700,8 @@ pub fn build_report_json(
             "mount": d.name,
             "total": d.total,
             "used": d.used,
-            "read_iops": Value::Null,
-            "write_iops": Value::Null,
+            "read_iops": d.read_iops,
+            "write_iops": d.write_iops,
             "util_pct": Value::Null,
         })).collect::<Vec<Value>>(),
         "nets": snap.nets.iter().map(|n| json!({
@@ -568,6 +717,13 @@ pub fn build_report_json(
                 "in_discards": n.disc_in_delta,
                 "out_discards": n.disc_out_delta,
             },
+            // E9：包级速率与队列长度（缺失为 null，消费方按需展示）
+            "packets": {
+                "in_pps": n.pkts_in_pps,
+                "out_pps": n.pkts_out_pps,
+                "unknown_protos": n.unknown_protos_delta,
+            },
+            "out_qlen": n.out_qlen,
         })).collect::<Vec<Value>>(),
         "sensors": snap.sensors.iter().map(|s| json!({
             "label": s.label,
@@ -583,6 +739,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hr_system_date_偏差解析() {
+        use chrono::TimeZone;
+        // 2026-12-10 12:00:00 +08:00（11 字节带时区），服务器同时刻 UTC → 偏差 0
+        let server = chrono::Utc.with_ymd_and_hms(2026, 12, 10, 4, 0, 0).unwrap();
+        let bytes: [u8; 11] = [0x07, 0xEA, 12, 10, 12, 0, 0, b'+', 8, 0, 0];
+        assert_eq!(hr_system_date_offset_secs(&bytes, server), Some(0));
+        // 设备慢 5 分钟 → 偏差 -300s
+        let slow: [u8; 11] = [0x07, 0xEA, 12, 10, 11, 55, 0, b'+', 8, 0, 0];
+        assert_eq!(hr_system_date_offset_secs(&slow, server), Some(-300));
+        // 8 字节无时区视为 UTC
+        let no_tz: [u8; 8] = [0x07, 0xEA, 12, 10, 4, 0, 0, 0];
+        assert_eq!(hr_system_date_offset_secs(&no_tz, server), Some(0));
+        // 非法输入：长度越界 / 月份 0 / 时区方向未知
+        assert_eq!(hr_system_date_offset_secs(&bytes[..7], server), None);
+        let bad_month: [u8; 8] = [0x07, 0xEA, 0, 10, 4, 0, 0, 0];
+        assert_eq!(hr_system_date_offset_secs(&bad_month, server), None);
+        let bad_tz: [u8; 11] = [0x07, 0xEA, 12, 10, 12, 0, 0, b'x', 8, 0, 0];
+        assert_eq!(hr_system_date_offset_secs(&bad_tz, server), None);
+    }
+
+    #[test]
     fn 使用率聚合_内存磁盘温度() {
         assert_eq!(mem_usage_pct(None), None);
         assert_eq!(mem_usage_pct(Some((0, 100))), None, "total=0 应为 None");
@@ -593,16 +770,22 @@ mod tests {
                 name: "a".into(),
                 total: 1000,
                 used: 100,
+                read_iops: None,
+                write_iops: None,
             },
             DiskRow {
                 name: "b".into(),
                 total: 2000,
                 used: 1000,
+                read_iops: None,
+                write_iops: None,
             },
             DiskRow {
                 name: "c".into(),
                 total: 0,
                 used: 500,
+                read_iops: None,
+                write_iops: None,
             },
         ];
         assert_eq!(disk_usage_pct(&disks), Some(50.0));
@@ -654,12 +837,15 @@ mod tests {
             load: (Some(0.5), Some(0.4), Some(0.3)),
             mem_total: Some(1000),
             mem_used: Some(250),
+            mem_usage_pct: None,
             swap_total: None,
             swap_used: None,
             disks: vec![DiskRow {
                 name: "/".into(),
                 total: 1000,
                 used: 100,
+                read_iops: None,
+                write_iops: None,
             }],
             sensors: vec![SensorRow {
                 label: "coretemp".into(),

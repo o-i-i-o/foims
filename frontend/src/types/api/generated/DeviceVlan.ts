@@ -3,4 +3,12 @@
 /**
  * `device_vlans` 表行模型：设备 VLAN 台账（成员端口以 JSONB 数组落库）。
  */
-export type DeviceVlan = { id: string, device_id: string, vlan_id: number, name: string | null, member_ports: unknown, untagged_ports: unknown, created_at: string, updated_at: string, };
+export type DeviceVlan = { id: string, device_id: string, vlan_id: number, name: string | null, member_ports: unknown, untagged_ports: unknown, 
+/**
+ * 成员端口名数组（E5，与 member_ports 按 ifIndex 对齐）
+ */
+member_names: unknown, 
+/**
+ * 运行态成员端口 ifIndex 数组（E7，未采集为 null）
+ */
+current_member_ports: unknown, created_at: string, updated_at: string, };

@@ -1,10 +1,9 @@
 <script setup lang="ts">
 /**
- * SNMP Trap 接收配置卡片：启用开关 / 监听地址与端口 / 冷却窗口 /
- * 接收通道表（v1/v2c 团体名与 v3 USM 用户合并展示，版本列区分；
- * v1/v2c 行的用户名为备注名，随团体字一并落盘，不参与接收鉴权）。
+ * SNMP 服务配置卡片：Trap 接收（启用开关 / 监听地址与端口 / 冷却窗口 /
+ * 接收通道表）与台账自动同步（周期/抖动/并发/同步段）。
  * 新增按钮统一放表头末列，版本在弹窗内下拉选择，统一落库由"保存"承担。
- * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
+ * PUT /api/system/config 会整体替换 snmp 段，基础参数与台账同步段原样带回避免丢配置。
  */
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
@@ -40,13 +39,23 @@ interface TrapSection {
   reload_status?: string | null;
 }
 
-/** snmp 段配置（本卡片仅消费基础参数 + trap 段） */
+/** 台账自动同步段配置（GET /api/system/config 的 snmp.inventory 段） */
+interface InventorySection {
+  enabled?: boolean;
+  interval_secs?: number;
+  jitter_secs?: number;
+  max_concurrency?: number;
+  sections?: string[] | null;
+}
+
+/** snmp 段配置（本卡片消费基础参数 + trap 段 + 台账同步段） */
 interface SnmpConfigSection {
   timeout_secs?: number;
   retries?: number;
   lldp_timeout_secs?: number;
   mac_scan_timeout_secs?: number;
   trap?: TrapSection | null;
+  inventory?: InventorySection | null;
 }
 
 /** GET/PUT /api/system/config 局部载荷（本卡片仅带 snmp 段） */
@@ -109,6 +118,31 @@ const trapUsers = ref<TrapUserRow[]>([]);
 const trapEffectiveBind = ref("");
 const trapReloadStatus = ref("");
 
+// 台账自动同步段：enabled/周期/抖动/并发 + 启用的段集合
+const INVENTORY_SECTION_OPTIONS: { key: string; labelKey: string }[] = [
+  { key: "ports", labelKey: "snmp_trap.section_ports" },
+  { key: "vlans", labelKey: "snmp_trap.section_vlans" },
+  { key: "lag", labelKey: "snmp_trap.section_lag" },
+  { key: "poe", labelKey: "snmp_trap.section_poe" },
+  { key: "cdp", labelKey: "snmp_trap.section_cdp" },
+  { key: "lldp", labelKey: "snmp_trap.section_lldp" },
+  { key: "entities", labelKey: "snmp_trap.section_entities" }
+];
+const inventoryEnabled = ref(false);
+const inventoryInterval = ref("3600");
+const inventoryJitter = ref("90");
+const inventoryConcurrency = ref("2");
+const inventorySections = ref<string[]>(INVENTORY_SECTION_OPTIONS.map((option) => option.key));
+
+function toggleInventorySection(key: string): void {
+  const index = inventorySections.value.indexOf(key);
+  if (index >= 0) {
+    inventorySections.value.splice(index, 1);
+  } else {
+    inventorySections.value.push(key);
+  }
+}
+
 // 只读生效状态：后端监督任务写入，保存后经查询刷新展示
 const trapReloadText = computed(() => {
   switch (trapReloadStatus.value) {
@@ -159,6 +193,14 @@ watch(
     cooldown.value = String(trap.cooldown_secs ?? 30);
     trapEffectiveBind.value = trap.effective_bind || "";
     trapReloadStatus.value = trap.reload_status || "";
+    const inventory = snmp.inventory || {};
+    inventoryEnabled.value = Boolean(inventory.enabled);
+    inventoryInterval.value = String(inventory.interval_secs ?? 3600);
+    inventoryJitter.value = String(inventory.jitter_secs ?? 90);
+    inventoryConcurrency.value = String(inventory.max_concurrency ?? 2);
+    inventorySections.value = (inventory.sections || []).filter((section) =>
+      INVENTORY_SECTION_OPTIONS.some((option) => option.key === section)
+    );
     communityRows.value = (trap.communities || []).map((row) => ({
       community: row.community,
       username: row.username ?? ""
@@ -382,6 +424,19 @@ async function saveSnmpTrapConfig(): Promise<void> {
   }
 
   const cooldownSecs = Math.min(Math.max(Number.parseInt(cooldown.value, 10) || 0, 0), 86400);
+  // 台账自动同步段校验（与后端 validate_runtime 同口径）：周期为 60 的倍数
+  // 且 300-3600，抖动钳制在 [0, 周期]，并发 1-64
+  const intervalSecs = Number.parseInt(inventoryInterval.value, 10) || 0;
+  if (intervalSecs < 300 || intervalSecs > 3600 || intervalSecs % 60 !== 0) {
+    showToast(t("snmp_trap.invalid_interval"), "warning");
+    return;
+  }
+  const jitterSecs = Math.min(Math.max(Number.parseInt(inventoryJitter.value, 10) || 0, 0), intervalSecs);
+  const concurrency = Number.parseInt(inventoryConcurrency.value, 10) || 0;
+  if (concurrency < 1 || concurrency > 64) {
+    showToast(t("snmp_trap.invalid_concurrency"), "warning");
+    return;
+  }
   const users = collectUsers();
   if (users === null) {
     return;
@@ -401,6 +456,13 @@ async function saveSnmpTrapConfig(): Promise<void> {
             .filter((row) => row.community !== ""),
           users,
           cooldown_secs: cooldownSecs
+        },
+        inventory: {
+          enabled: inventoryEnabled.value,
+          interval_secs: intervalSecs,
+          jitter_secs: jitterSecs,
+          max_concurrency: concurrency,
+          sections: [...inventorySections.value]
         }
       }
     };
@@ -496,6 +558,40 @@ async function saveSnmpTrapConfig(): Promise<void> {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- 台账自动同步：与设备页手动「同步」共用落库实现，由系统任务按周期驱动 -->
+    <div class="section-title-row">
+      <h3>{{ t("snmp_trap.inventory_title") }}</h3>
+      <label class="form-switch" for="snmp-inventory-enabled">
+        <span>{{ t("snmp_trap.inventory_enabled") }}</span>
+        <input id="snmp-inventory-enabled" v-model="inventoryEnabled" type="checkbox" :aria-label="t('snmp_trap.inventory_enabled')">
+      </label>
+    </div>
+    <div class="form-hint">{{ t("snmp_trap.inventory_hint") }}</div>
+    <div class="form-row">
+      <div class="form-group">
+        <label for="snmp-inventory-interval">{{ t("snmp_trap.inventory_interval") }}</label>
+        <input id="snmp-inventory-interval" v-model="inventoryInterval" type="number" min="300" max="3600" step="60" placeholder="3600">
+      </div>
+      <div class="form-group">
+        <label for="snmp-inventory-jitter">{{ t("snmp_trap.inventory_jitter") }}</label>
+        <input id="snmp-inventory-jitter" v-model="inventoryJitter" type="number" min="0" placeholder="90">
+      </div>
+      <div class="form-group">
+        <label for="snmp-inventory-concurrency">{{ t("snmp_trap.inventory_concurrency") }}</label>
+        <input id="snmp-inventory-concurrency" v-model="inventoryConcurrency" type="number" min="1" max="64" placeholder="2">
+      </div>
+    </div>
+    <div class="users-checkbox-list snmp-inventory-sections">
+      <label v-for="option in INVENTORY_SECTION_OPTIONS" :key="option.key" class="user-checkbox-item">
+        <input
+          type="checkbox"
+          :checked="inventorySections.includes(option.key)"
+          @change="toggleInventorySection(option.key)"
+        >
+        <span class="user-name">{{ t(option.labelKey) }}</span>
+      </label>
     </div>
   </SystemSectionCard>
 

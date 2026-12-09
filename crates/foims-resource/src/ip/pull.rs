@@ -102,6 +102,8 @@ pub async fn pull_ip_details<P: DbProvider>(
         skipped_count: 0,
         deactivated_count: 0,
         ip_change_count: 0,
+        bound_count: 0,
+        conflict_count: 0,
         switch_macs_empty: true,
         total_macs_on_switch: 0,
     };
@@ -112,6 +114,8 @@ pub async fn pull_ip_details<P: DbProvider>(
         total.skipped_count += result.skipped_count;
         total.deactivated_count += result.deactivated_count;
         total.ip_change_count += result.ip_change_count;
+        total.bound_count += result.bound_count;
+        total.conflict_count += result.conflict_count;
         total.total_macs_on_switch += result.total_macs_on_switch;
         if !result.switch_macs_empty {
             total.switch_macs_empty = false;
@@ -189,6 +193,8 @@ pub async fn pull_ip_details<P: DbProvider>(
         && total.unchanged_count == 0
         && total.skipped_count == 0
         && total.ip_change_count == 0
+        && total.bound_count == 0
+        && total.conflict_count == 0
     {
         msg("server.ip.mac_sync_no_change")
     } else {
@@ -198,6 +204,8 @@ pub async fn pull_ip_details<P: DbProvider>(
             .with("skipped", total.skipped_count)
             .with("deactivated", total.deactivated_count)
             .with("ip_change", total.ip_change_count)
+            .with("bound", total.bound_count)
+            .with("conflict", total.conflict_count)
     };
 
     Ok(foims_common::ok_json(results, message))

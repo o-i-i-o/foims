@@ -44,6 +44,12 @@ pub struct DeviceInterface {
     pub native_vlan_id: Option<i32>,
     /// 是否由设备模态框托管（在设备编辑界面展示）
     pub device_managed: bool,
+    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+    pub last_change_at: Option<DateTime<Utc>>,
+    /// 24h 链路翻动次数（snmp_events link_flip；仅 /nics 网络配置查询联出，
+    /// 其余查询无该列，FromRow 缺列回默认值）
+    #[sqlx(default)]
+    pub flap_count_24h: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -71,6 +77,8 @@ pub struct DeviceInterfaceWithDevice {
     pub speed: Option<String>,
     pub native_vlan_id: Option<i32>,
     pub device_managed: bool,
+    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+    pub last_change_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

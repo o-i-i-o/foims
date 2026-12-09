@@ -30,6 +30,8 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             sw_rev VARCHAR(64),
             is_fru BOOLEAN,
             parent_index INTEGER,
+            -- 别名映射出的接口 ifIndex 数组（E13，entAliasMappingIdentifier）
+            interface_ifindexes JSONB NOT NULL DEFAULT '[]'::jsonb,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             UNIQUE(device_id, ent_index)
@@ -49,6 +51,8 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             sensor_value DOUBLE PRECISION,
             sensor_status INTEGER,
             name VARCHAR(255),
+            -- 计量单位文本（E13，按 entPhySensorType 映射：V/A/W/Hz/℃/%RH/rpm）
+            sensor_unit VARCHAR(16),
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             UNIQUE(device_id, ent_index)
@@ -65,6 +69,11 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             name VARCHAR(64),
             member_ports JSONB NOT NULL DEFAULT '[]'::jsonb,
             untagged_ports JSONB NOT NULL DEFAULT '[]'::jsonb,
+            -- 成员端口名数组（E5，与 member_ports 按 ifIndex 对齐）
+            member_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+            -- 运行态成员端口 ifIndex 数组（E7，dot1qVlanCurrentEgressPorts；
+            -- 设备未实现运行态表时为 NULL）
+            current_member_ports JSONB,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             UNIQUE(device_id, vlan_id)
@@ -82,6 +91,8 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             neighbor_port VARCHAR(100),
             neighbor_address VARCHAR(64),
             neighbor_platform VARCHAR(128),
+            -- 邻居 Native VLAN（E9，cdpCacheNativeVLAN）
+            native_vlan INTEGER,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             UNIQUE(device_id, local_port, neighbor_device_id)
@@ -117,9 +128,25 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             detection_status INTEGER,
             power_class INTEGER,
             measured_power_w DOUBLE PRECISION,
+            -- 供电优先级（E12，pethPsePortPowerPriority：1 critical/2 high/3 low）
+            power_priority INTEGER,
+            -- 供电线对（E12，pethPsePortPowerPairs：1 signal/2 spare）
+            power_pairs INTEGER,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             UNIQUE(device_id, if_index)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // PoE 供电预算（E12，pethMainPseTable 标量，每设备一行覆盖式更新）
+    sqlx::query(
+        r"CREATE TABLE IF NOT EXISTS device_poe_budget (
+            device_id UUID PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+            capacity_watts DOUBLE PRECISION,
+            consumed_watts DOUBLE PRECISION,
+            updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
         )",
     )
     .execute(pool)

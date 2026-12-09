@@ -3,4 +3,8 @@
 /**
  * `device_entities` 表行模型：设备硬件物理实体清单（含序列号/固件版本等）。
  */
-export type DeviceEntity = { id: string, device_id: string, ent_index: number, ent_class: string | null, name: string | null, descr: string | null, model_name: string | null, serial_num: string | null, mfg_name: string | null, hw_rev: string | null, fw_rev: string | null, sw_rev: string | null, is_fru: boolean | null, parent_index: number | null, created_at: string, updated_at: string, };
+export type DeviceEntity = { id: string, device_id: string, ent_index: number, ent_class: string | null, name: string | null, descr: string | null, model_name: string | null, serial_num: string | null, mfg_name: string | null, hw_rev: string | null, fw_rev: string | null, sw_rev: string | null, is_fru: boolean | null, parent_index: number | null, 
+/**
+ * 别名映射出的接口 ifIndex 数组（E13，entAliasMappingIdentifier）
+ */
+interface_ifindexes: unknown, created_at: string, updated_at: string, };

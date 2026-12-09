@@ -150,9 +150,14 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_string();
+            // 速率归一：ifSpeed 饱和值（Gauge32 4294967295）与 0 视为未知，
+            // 与趋势路径共用同一口径（修复方案 P0-A/M3）
             let speed_bps = match high_speeds.get(&if_index).and_then(Value::as_u64) {
                 Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(1_000_000)),
-                _ => speeds.get(&if_index).and_then(Value::as_u64),
+                _ => speeds
+                    .get(&if_index)
+                    .and_then(Value::as_u64)
+                    .and_then(crate::core::speed::normalize_if_speed_bps),
             };
             Some(PortMeta {
                 if_index,
@@ -207,6 +212,15 @@ mod tests {
                         .ok_or_else(|| "noSuchName".to_string())
                 })
                 .collect()
+        }
+
+        async fn get_many_classified(
+            &self,
+            oids: &[Oid],
+        ) -> Result<Vec<VarBind>, crate::core::SnmpGetError> {
+            self.get_many(oids)
+                .await
+                .map_err(crate::core::SnmpGetError::Transport)
         }
 
         async fn walk(&self, base: &Oid) -> Result<Vec<VarBind>, String> {

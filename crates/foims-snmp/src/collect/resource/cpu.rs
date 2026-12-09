@@ -31,20 +31,17 @@ pub struct CpuCounters {
     pub values: [Option<u64>; UCD_CPU_ARCS.len()],
 }
 
-/// Counter32 差值（回绕校正：cur < prev 时按 2^32 计数空间回绕）。
-pub fn delta32(prev: u64, cur: u64) -> u64 {
-    if cur >= prev {
-        cur - prev
-    } else {
-        (u64::from(u32::MAX) - prev) + cur + 1
-    }
-}
-
 /// CPU 使用率（%）：100×(1−Δidle/Δtotal)；Δtotal=0 或基线分量不可比时
 /// 返回 None，结果钳制 [0, 100]。
 ///
 /// 仅对两轮都存在的分量求差；若 idle 两列任一缺失，则不计算 idle 占比，
 /// 避免把缺失误认为 0 而产生 100% 忙的假象。
+///
+/// 分量 `cur < prev` 视为设备重启/计数器清零（修复方案 P0-A/M5）：清零若
+/// 仍按 2^32 回绕校正会产出虚假使用率。UCD jiffies 单核回绕窗口约 497 天
+/// （100 jiffies/s），真回绕造成的单轮跳过可忽略，故直接按清零处理——
+/// 语义与共享实现 Bits32 分支的「窗口外 cur<prev → Reset」一致；调用方
+/// 每轮都会重建基线，None 仅跳过本轮读数。
 pub fn cpu_usage_pct(prev: CpuCounters, cur: CpuCounters) -> Option<f64> {
     let mut total = 0u64;
     let mut busy_components_seen = false;
@@ -55,7 +52,7 @@ pub fn cpu_usage_pct(prev: CpuCounters, cur: CpuCounters) -> Option<f64> {
         if idx != UCD_CPU_IDLE_IDX && idx != UCD_CPU_WAIT_IDX {
             busy_components_seen = true;
         }
-        total = total.saturating_add(delta32(p, c));
+        total = total.saturating_add(c.checked_sub(p)?);
     }
     // 只有 idle 两列可用时无法衡量忙时占比，不能把缺失的 busy 分量当作 0
     // 而报出虚假的 0% 使用率。
@@ -67,7 +64,7 @@ pub fn cpu_usage_pct(prev: CpuCounters, cur: CpuCounters) -> Option<f64> {
         let (Some(p), Some(c)) = (prev.values[idx], cur.values[idx]) else {
             return None;
         };
-        idle = idle.saturating_add(delta32(p, c));
+        idle = idle.saturating_add(c.checked_sub(p)?);
     }
     Some((100.0 * (1.0 - idle as f64 / total as f64)).clamp(0.0, 100.0))
 }
@@ -177,14 +174,6 @@ async fn fetch_ucd_counters<R: crate::core::SnmpReader>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn counter32差值_正常与回绕() {
-        assert_eq!(delta32(100, 250), 150, "正常递增");
-        assert_eq!(delta32(0, 0), 0, "无变化");
-        // 回绕：prev=2^32−101 处回绕到 50，实际步进 = 100(到 MAX) + 1(归零) + 50
-        assert_eq!(delta32(u64::from(u32::MAX) - 100, 50), 151);
-    }
-
     fn counters(values: [u64; 6]) -> CpuCounters {
         CpuCounters {
             values: values.map(Some),
@@ -205,19 +194,19 @@ mod tests {
     }
 
     #[test]
-    fn cpu使用率_单分量回绕按列校正() {
-        // user 从 2^32-100 增长并回绕到 50（Δ=151），idle 从 9000 到 9500
-        // （Δ=500），其余分量不变：Δtotal=651，Δidle=500。
+    fn cpu使用率_分量变小视为清零不按回绕校正() {
+        // M5 回归：设备重启清零若按 2^32 回绕校正会产出虚假使用率。
+        // user 从 2^32-100 清零到 50 → 整轮判 None（调用方重建基线）
         let prev = counters([u64::from(u32::MAX) - 100, 0, 0, 9000, 0, 0]);
         let cur = counters([50, 0, 0, 9500, 0, 0]);
-        let usage = cpu_usage_pct(prev, cur).unwrap();
-        let expected = 100.0 * (1.0 - 500.0 / 651.0);
-        assert!((usage - expected).abs() < 1e-9);
+        assert_eq!(cpu_usage_pct(prev, cur), None, "清零分量应使整轮 None");
 
-        // 总和口径在 prev.total 远大于 cur.total 时会下溢；逐列计算必须正常。
-        let prev = counters([u64::from(u32::MAX) - 100, 4_000_000_000, 0, 1000, 0, 0]);
-        let cur = counters([50, 4_000_000_100, 0, 1100, 0, 0]);
-        assert!(cpu_usage_pct(prev, cur).is_some());
+        // 正常递增路径不受影响：user 100→150，idle 9000→9500
+        let prev = counters([100, 0, 0, 9000, 0, 0]);
+        let cur = counters([150, 0, 0, 9500, 0, 0]);
+        let usage = cpu_usage_pct(prev, cur).unwrap();
+        let expected = 100.0 * (1.0 - 500.0 / 550.0);
+        assert!((usage - expected).abs() < 1e-9);
     }
 
     #[test]

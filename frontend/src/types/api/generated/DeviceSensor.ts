@@ -3,4 +3,8 @@
 /**
  * `device_sensors` 表行模型：设备传感器读数（温度/电压等，当前态）。
  */
-export type DeviceSensor = { id: string, device_id: string, ent_index: number, sensor_type: number | null, sensor_scale: number | null, sensor_precision: number | null, sensor_value: number | null, sensor_status: number | null, name: string | null, created_at: string, updated_at: string, };
+export type DeviceSensor = { id: string, device_id: string, ent_index: number, sensor_type: number | null, sensor_scale: number | null, sensor_precision: number | null, sensor_value: number | null, sensor_status: number | null, name: string | null, 
+/**
+ * 计量单位文本（E13）
+ */
+sensor_unit: string | null, created_at: string, updated_at: string, };

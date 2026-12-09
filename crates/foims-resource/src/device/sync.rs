@@ -19,6 +19,14 @@ use foims_common::{AppError, msg};
 static DEVICE_SYNC_LOCKS: std::sync::LazyLock<DashMap<Uuid, Arc<Mutex<()>>>> =
     std::sync::LazyLock::new(DashMap::new);
 
+/// 单段台账同步计数：手动路由用于组装结果消息，系统任务
+/// `snmp_inventory_sync` 用于单设备单 section 的隔离计数与摘要。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCounts {
+    pub synced: usize,
+    pub failed: usize,
+}
+
 /// 端口人工写入与 SNMP/设备编辑共用的台账类型。
 pub const INTERFACE_SYNC_KIND: &str = "interfaces";
 

@@ -11,6 +11,7 @@
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { apiGet, apiPost } from "../../api/client";
+import { formatDateTime } from "../../utils/formatter";
 import { useSyncTimer } from "../../composables/useSyncTimer";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
@@ -72,6 +73,11 @@ async function syncData(): Promise<void> {
 
 function orDash(value: string | number | null | undefined): string {
   return value === null || value === undefined || value === "" ? "-" : String(value);
+}
+
+// E13：实体别名映射的接口 ifIndex 列表（unknown → number[] 收窄）
+function aliasIfindexes(e: DeviceEntity): number[] {
+  return Array.isArray(e.interface_ifindexes) ? (e.interface_ifindexes as number[]) : [];
 }
 
 // 实体表按父索引分组展示：根实体（parent_index 空/0）键为 0 排最前，
@@ -150,12 +156,13 @@ loadData();
               <th>{{ t("device.entity.col_fw") }}</th>
               <th>{{ t("device.entity.col_sw") }}</th>
               <th>{{ t("device.entity.col_fru") }}</th>
+              <th>{{ t("device.entity.col_interfaces") }}</th>
             </tr>
           </thead>
           <tbody>
             <template v-for="group in groupedEntities" :key="group.parent">
               <tr class="entity-group-row">
-                <td colspan="11" class="entity-group-cell">
+                <td colspan="12" class="entity-group-cell">
                   <template v-if="group.parent === 0">{{ t("device.entity.group_root") }}</template>
                   <template v-else>{{ t("device.entity.group_parent") }} {{ group.parent }}</template>
                   <template v-if="group.parentEntity"> · {{ group.parentEntity.name || group.parentEntity.descr }}</template>
@@ -176,6 +183,8 @@ loadData();
                 <td>{{ orDash(e.fw_rev) }}</td>
                 <td>{{ orDash(e.sw_rev) }}</td>
                 <td>{{ e.is_fru === null ? "-" : (e.is_fru ? t("device.entity.fru_yes") : t("device.entity.fru_no")) }}</td>
+                <!-- E13：别名映射出的接口 ifIndex（entAliasMappingIdentifier） -->
+                <td class="lldp-port">{{ aliasIfindexes(e).join("、") || "-" }}</td>
               </tr>
             </template>
           </tbody>
@@ -190,12 +199,14 @@ loadData();
               <th class="lldp-col-index">{{ t("device.sensors.col_scale") }}</th>
               <th class="lldp-col-index">{{ t("device.sensors.col_precision") }}</th>
               <th>{{ t("device.sensors.col_value") }}</th>
+              <th>{{ t("device.sensors.col_unit") }}</th>
               <th class="lldp-col-index">{{ t("device.sensors.col_status") }}</th>
+              <th>{{ t("device.sensors.col_updated") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="sensors.length === 0">
-              <td colspan="7" class="lldp-desc">{{ t("device.sensors.empty") }}</td>
+              <td colspan="9" class="lldp-desc">{{ t("device.sensors.empty") }}</td>
             </tr>
             <tr v-for="(s, i) in sensors" :key="`${s.ent_index}-${i}`">
               <td class="lldp-index">{{ s.ent_index }}</td>
@@ -204,7 +215,9 @@ loadData();
               <td class="lldp-index">{{ orDash(s.sensor_scale) }}</td>
               <td class="lldp-index">{{ orDash(s.sensor_precision) }}</td>
               <td>{{ orDash(s.sensor_value) }}</td>
+              <td>{{ orDash(s.sensor_unit) }}</td>
               <td class="lldp-index">{{ orDash(s.sensor_status) }}</td>
+              <td class="lldp-desc">{{ formatDateTime(s.updated_at) }}</td>
             </tr>
           </tbody>
         </table>

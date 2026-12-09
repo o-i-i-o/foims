@@ -44,6 +44,22 @@ export function formatUptime(totalSeconds: number): string {
   return result;
 }
 
+/** MAC/IP 认领冲突原因 → 本地化文案；未知原因保留原始技术值便于排查。 */
+const MAC_CLAIM_REASON_KEYS: Record<string, string> = {
+  duplicate_mac: "device.mac_conflict_duplicate",
+  registered_elsewhere: "device.mac_conflict_registered",
+  multiple_macs: "device.mac_conflict_multiple",
+  unregistered_mac: "device.mac_conflict_unregistered"
+};
+
+export function macClaimReasonLabel(reason: unknown): string {
+  if (typeof reason !== "string" || reason === "") {
+    return "";
+  }
+  const key = MAC_CLAIM_REASON_KEYS[reason];
+  return key ? i18n.global.t(key) : reason;
+}
+
 /** 下划线命名转空格首字母大写（翻译键缺失时的展示回退） */
 function titleCase(value: string): string {
   return value

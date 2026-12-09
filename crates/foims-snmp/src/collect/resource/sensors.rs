@@ -75,7 +75,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            &[col_oid(COL_VALUE)],
+            &[(col_oid(COL_VALUE), true)],
             selection.rows.keys().copied(),
         )
         .await?;

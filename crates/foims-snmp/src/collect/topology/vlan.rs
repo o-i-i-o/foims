@@ -24,7 +24,9 @@ pub(crate) const VLAN_ID_MAX: u32 = 4094;
 ///
 /// 错误仅来自鉴权构造与会话建立、以及 Q-BRIDGE 三列 walk 最终失败；
 /// 无 Q-BRIDGE-MIB 的设备三列 walk 以 EndOfMibView 正常终止，返回空集。
-/// VLAN id 只保留 1..=4094。
+/// VLAN id 只保留 1..=4094。E5 成员名经 ifName（ifDescr 回退）映射；
+/// E7 运行态成员按 dot1qVlanCurrentTable 补充标注，动态-only 的 VLAN
+/// 不建台账行（无静态名称/成员，建行意义有限）。
 pub async fn get_vlans_via_snmp(params: &SnmpParams) -> Result<Vec<VlanRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
@@ -49,10 +51,20 @@ pub async fn get_vlans_via_snmp(params: &SnmpParams) -> Result<Vec<VlanRecord>, 
     let names_oid = crate::core::oids::dot1q_vlan_static_name();
     let egress_oid = crate::core::oids::dot1q_vlan_static_egress_ports();
     let untagged_oid = crate::core::oids::dot1q_vlan_static_untagged_ports();
-    let (names, egress, untagged) = tokio::join!(
+    let if_name_oid = crate::core::oids::if_name();
+    let if_descr_oid = crate::core::oids::if_descr();
+    let current_egress_oid = crate::core::oids::dot1q_vlan_current_egress_ports();
+    let (names, egress, untagged, if_names, if_descr, current_egress) = tokio::join!(
         walk_index_value_map_checked(&client, names_oid),
         walk_index_value_map_checked(&client, egress_oid),
-        walk_index_value_map_checked(&client, untagged_oid)
+        walk_index_value_map_checked(&client, untagged_oid),
+        walk_index_value_map(&client, if_name_oid, "log.device.snmp.vlan_walk_failed"),
+        walk_index_value_map(&client, if_descr_oid, "log.device.snmp.vlan_walk_failed"),
+        walk_index_value_map(
+            &client,
+            current_egress_oid,
+            "log.device.snmp.vlan_walk_failed"
+        )
     );
     let names = names?;
     let egress = egress?;
@@ -69,6 +81,18 @@ pub async fn get_vlans_via_snmp(params: &SnmpParams) -> Result<Vec<VlanRecord>, 
             })
             .unwrap_or_default()
     };
+
+    // E5：ifIndex → 端口名（ifName 优先、ifDescr 回退、ifIndex 占位）
+    let name_of = |idx: u32| -> String {
+        clean_snmp_text(if_names.get(&idx).and_then(|v| v.as_str()))
+            .or_else(|| clean_snmp_text(if_descr.get(&idx).and_then(|v| v.as_str())))
+            .unwrap_or_else(|| idx.to_string())
+    };
+    // E7：运行态成员位图解析为 ifIndex 集合（失败/无该表降级为空映射）
+    let current_members: HashMap<u32, Vec<u32>> = current_egress
+        .iter()
+        .map(|(vlan, value)| (*vlan, to_ifindexes(Some(value))))
+        .collect();
 
     let mut vlans = Vec::new();
     // 驱动集合取三列索引并集：部分 VLAN 行存在却不返回名称列，只按
@@ -87,11 +111,18 @@ pub async fn get_vlans_via_snmp(params: &SnmpParams) -> Result<Vec<VlanRecord>, 
             continue;
         }
         let name = clean_snmp_text(names.get(vlan).and_then(|v| v.as_str()));
+        let member_ports = to_ifindexes(egress.get(vlan));
+        let member_names: Vec<String> = member_ports.iter().map(|idx| name_of(*idx)).collect();
+        // E7：静态行存在且运行态表也有该 VLAN 才标注；运行态为空位图
+        // 保留空集（「配置了但未生效」的证据）
+        let current_member_ports = current_members.get(vlan).cloned();
         vlans.push(VlanRecord {
             vlan_id: i32::try_from(*vlan).unwrap_or(0),
             name,
-            member_ports: to_ifindexes(egress.get(vlan)),
+            member_ports,
             untagged_ports: to_ifindexes(untagged.get(vlan)),
+            member_names,
+            current_member_ports,
         });
     }
 
@@ -148,6 +179,8 @@ fn vlan_records_from_names(names: &HashMap<u32, Value>) -> Vec<VlanRecord> {
                 name: clean_snmp_text(value.as_str()),
                 member_ports: Vec::new(),
                 untagged_ports: Vec::new(),
+                member_names: Vec::new(),
+                current_member_ports: None,
             })
         })
         .collect();

@@ -13,6 +13,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceLag;
 
+use super::sync::SyncCounts;
 use foims_snmp::collect::topology::lag::get_lags_via_snmp;
 use foims_snmp::core::{get_device_snmp_config, truncate_to_column_width};
 
@@ -55,14 +56,15 @@ pub async fn get_device_lags<P: DbProvider>(
     Ok(foims_common::ok_json(rows, "server.device.lag.fetched"))
 }
 
-/// POST /api/resources/devices/{id}/lag/sync：采集并落库设备 LAG 聚合口台账；
-/// 设备未配 IP 或 SNMP 凭据、采集失败均 400。
-pub async fn sync_lags_from_snmp<P: DbProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+/// LAG 台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync` 共用）：
+/// 采集并落库设备 LAG 聚合口台账，返回同步计数；设备未配 IP 或 SNMP 凭据、
+/// 采集失败均返回错误。
+pub async fn sync_lags_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+) -> Result<SyncCounts, AppError> {
     let generation = super::sync::next_generation();
-    let conn = state.pool()?.get_conn();
+    let conn = pool.clone();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
     let ip_address =
@@ -80,8 +82,7 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
 
     let sync_guard = super::sync::lock_fresh_sync(device_id, "lag", generation).await?;
     let now = chrono::Utc::now();
-    let mut synced = 0usize;
-    let mut failed = 0usize;
+    let mut counts = SyncCounts::default();
     let mut seen: Vec<i32> = Vec::with_capacity(records.len());
 
     let mut tx = conn.begin().await?;
@@ -111,9 +112,9 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
         .bind(&r.lacp_state)
         .bind(now);
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.lag.record_write_failed",
                     agg_ifindex = r.agg_ifindex,
@@ -133,19 +134,30 @@ pub async fn sync_lags_from_snmp<P: DbProvider>(
     super::sync::mark_sync_applied(device_id, "lag", generation);
     drop(sync_guard);
 
+    Ok(counts)
+}
+
+/// POST /api/resources/devices/{id}/lag/sync：采集并落库设备 LAG 聚合口台账；
+/// 设备未配 IP 或 SNMP 凭据、采集失败均 400。
+pub async fn sync_lags_from_snmp<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let counts = sync_lags_from_snmp_inner(&state.pool()?.get_conn(), device_id).await?;
+
     let saved: Vec<DeviceLag> = sqlx::query_as::<_, DeviceLag>(
         "SELECT * FROM device_lags WHERE device_id = $1 ORDER BY agg_ifindex",
     )
     .bind(device_id)
-    .fetch_all(&conn)
+    .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if failed > 0 {
+    let message = if counts.failed > 0 {
         msg("server.device.lag.sync_partial")
-            .with("synced", synced)
-            .with("failed", failed)
-    } else if synced > 0 {
-        msg("server.device.lag.sync_changed").with("synced", synced)
+            .with("synced", counts.synced)
+            .with("failed", counts.failed)
+    } else if counts.synced > 0 {
+        msg("server.device.lag.sync_changed").with("synced", counts.synced)
     } else {
         msg("server.device.lag.sync_unchanged")
     };

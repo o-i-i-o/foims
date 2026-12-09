@@ -2,10 +2,40 @@
 
 /**
  * SNMP 观测表 snmp_neighbor_entries 行模型：设备邻居表（IPv4 ARP / IPv6 NDP）
- * 学到的 IP ↔ MAC 条目
+ * 学到的 IP ↔ MAC 条目，含本机学习口归属
  */
 export type SnmpMac = { id: string, device_id: string, ip_address: string, mac_address: string, 
 /**
  * 观测端口名（如 G1/0/1）
  */
-interface: string | null, vlan_id: number | null, created_at: string, updated_at: string, };
+interface: string | null, vlan_id: number | null, 
+/**
+ * 本机学习口 ifIndex（LLDP/FDB 归属成功时有值）
+ */
+local_if_index: number | null, 
+/**
+ * 本机学习口接口台账 ID（按 ifIndex 解析；未解析为 NULL）
+ */
+local_interface_id: string | null, 
+/**
+ * 本机学习口接口名（LEFT JOIN device_interfaces）
+ */
+local_interface_name: string | null, 
+/**
+ * 归属来源：lldp/fdb/arp/ndp
+ */
+local_source: string, 
+/**
+ * FDB 学到的端口数（>1 表示多端口学习，主端口取 ifIndex 最小）
+ */
+local_port_count: number, 
+/**
+ * MAC 优先认领绑定状态：bound/conflict（该 IP 无认领绑定行为 NULL，
+ * LEFT JOIN mac_ip_bindings，键 device_id + ip_address）
+ */
+binding_state: string | null, 
+/**
+ * 绑定证据（mac_ip_bindings.evidence JSONB 原文：认领来源/接口名/冲突原因）；
+ * TS 侧导出为 unknown（递归 JsonValue 会在 SFC 泛型推导中超限），前端自行收窄
+ */
+binding_evidence: unknown, created_at: string, updated_at: string, };

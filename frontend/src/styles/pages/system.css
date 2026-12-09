@@ -826,6 +826,15 @@
     background: var(--glass-control);
   }
 
+  /* SNMP 卡片台账同步段复选：横向换行排列（7 个固定短标签，无需滚动列表） */
+  .snmp-inventory-sections {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.5rem;
+    max-height: none;
+    overflow-y: visible;
+  }
+
   .users-checkbox-list .user-checkbox-item {
     display: flex;
     align-items: center;

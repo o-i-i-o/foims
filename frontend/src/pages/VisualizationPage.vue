@@ -17,6 +17,7 @@ import WorkstationCanvas from "../components/visualization/WorkstationCanvas.vue
 import CabinetCanvas from "../components/visualization/CabinetCanvas.vue";
 import TopologyCanvas from "../components/visualization/TopologyCanvas.vue";
 import ConnectionCreateModal from "../components/visualization/ConnectionCreateModal.vue";
+import LinkCandidatesModal from "../components/visualization/LinkCandidatesModal.vue";
 import ConnectionDetailModal from "../components/visualization/ConnectionDetailModal.vue";
 import ContainerCoordModal from "../components/visualization/ContainerCoordModal.vue";
 import DeviceDetailPanel from "../components/visualization/DeviceDetailPanel.vue";
@@ -1043,6 +1044,8 @@ function onZoomSelectChange(event: Event): void {
 // 拓扑弹窗
 
 const connectionCreateOpen = ref(false);
+/** LLDP/CDP 链路候选面板开关（发现候选面板） */
+const linkCandidatesOpen = ref(false);
 const connectionDetail = ref<TopologyConnection | null>(null);
 const devicePanel = reactive({
   open: false,
@@ -1419,6 +1422,9 @@ onBeforeUnmount(() => {
         <button type="button" class="btn btn-info btn-sm" @click="autoDiscoverTopologyFromToolbar">
           {{ t('visualization.auto_discover') }}
         </button>
+        <button type="button" class="btn btn-info btn-sm" @click="linkCandidatesOpen = true">
+          {{ t('viz.candidates_title') }}
+        </button>
         <button type="button" class="btn btn-primary btn-sm" @click="autoLayoutTopology">
           {{ t('visualization.auto_layout') }}
         </button>
@@ -1546,6 +1552,11 @@ onBeforeUnmount(() => {
       :connections="topologyConnections"
       @created="onConnectionCreated"
       @close="connectionCreateOpen = false"
+    />
+    <LinkCandidatesModal
+      v-if="linkCandidatesOpen"
+      @changed="onConnectionCreated"
+      @close="linkCandidatesOpen = false"
     />
     <ConnectionDetailModal
       v-if="connectionDetail"

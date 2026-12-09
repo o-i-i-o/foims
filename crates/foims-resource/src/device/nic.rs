@@ -539,7 +539,20 @@ pub async fn fetch_device_network_config(
         .bind(device_id)
         .fetch_all(pool),
         sqlx::query_as::<_, DeviceInterface>(
-            "SELECT * FROM device_interfaces WHERE device_id = $1 ORDER BY sort_order, name",
+            // F6：24h link_flip 事件数按 (device, 端口名) 联出；仅本查询
+            // 携带 flap_count_24h，其余查询缺列由 #[sqlx(default)] 兜底
+            r"SELECT di.*, flap.flap_count_24h
+                FROM device_interfaces di
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*) AS flap_count_24h
+                      FROM snmp_events e
+                     WHERE e.device_id = di.device_id
+                       AND e.event_type = 'link_flip'
+                       AND e.interface = di.name
+                       AND e.occurred_at > NOW() - INTERVAL '24 hours'
+                ) flap ON true
+               WHERE di.device_id = $1
+               ORDER BY di.sort_order, di.name",
         )
         .bind(device_id)
         .fetch_all(pool),

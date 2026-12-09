@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use async_snmp::{Client, Value, oid};
 use tracing::debug;
 
-use foims_models::{DevicePoePort, PoeRecord, SNMP_EVENT_POE_OFF, SNMP_SEVERITY_WARNING};
+use foims_models::{
+    DevicePoePort, PoeBudget, PoeRecord, SNMP_EVENT_POE_OFF, SNMP_SEVERITY_WARNING,
+};
 
 use super::ports::value_as_i32;
 use crate::core::{SnmpError, SnmpParams, clean_snmp_text};
@@ -23,12 +25,14 @@ const PSE_DELIVERING: i32 = 3;
 
 /// walk pethPsePortTable 单列，返回 `(group, port) → 值` 映射。
 ///
-/// RFC 3621 pethPsePortEntry：AdminEnable(3)/DetectionStatus(6)/
-/// PowerClassifications(10)；越界列号显式拒绝，禁止兜底分支静默 walk 错列。
+/// RFC 3621 pethPsePortEntry：AdminEnable(3)/PowerPriority(4)/PowerPairs(5)/
+/// PowerPairsDetectionStatus(6)/PowerClassifications(10)；越界列号显式拒绝，
+/// 禁止兜底分支静默 walk 错列。
 async fn walk_poe_column(client: &Client, col: u32) -> HashMap<(u32, u32), Value> {
-    // RFC 3621 pethPsePortEntry：AdminEnable(3)/DetectionStatus(6)/
-    // PowerClassifications(10)；越界列号显式拒绝，禁止兜底分支静默 walk 错列
-    if !matches!(col, 3 | 6 | 10) {
+    // RFC 3621 pethPsePortEntry：AdminEnable(3)/PowerPriority(4)/
+    // PowerPairs(5)/DetectionStatus(6)/PowerClassifications(10)；
+    // 越界列号显式拒绝，禁止兜底分支静默 walk 错列
+    if !matches!(col, 3 | 4 | 5 | 6 | 10) {
         tracing::debug!("未知 PoE 列号 {col}，跳过");
         return HashMap::new();
     }
@@ -55,32 +59,59 @@ async fn walk_poe_power_consumption(client: &Client) -> HashMap<(u32, u32), f64>
     .collect()
 }
 
-/// 采集 PoE 端口：pethPsePortTable 列 3/6/10（管理态/检测态/功率类别）
-/// 逐列 walk，行由三列键并集驱动，再按 (group, port) 对齐实测功率。
+/// 采集 PoE 端口与供电预算：pethPsePortTable 列 3/4/5/6/10（管理态/优先级/
+/// 线对/检测态/功率类别）逐列 walk，行由列键并集驱动，再按 (group, port)
+/// 对齐实测功率；预算取 pethMainPseTable 标量列 2/4（容量/实测，瓦）。
 ///
 /// 错误仅来自鉴权构造与会话建立；表缺失或列缺失只降级为空值。
-pub async fn get_poe_ports_via_snmp(params: &SnmpParams) -> Result<Vec<PoeRecord>, SnmpError> {
+pub async fn get_poe_ports_via_snmp(
+    params: &SnmpParams,
+) -> Result<(Vec<PoeRecord>, PoeBudget), SnmpError> {
     let client = crate::core::open_session(params).await?;
 
-    // 端口名 + 三列 + 实测功率互不依赖：并发下发
-    let (if_descr, admin, detection, class_map, power_map) = tokio::join!(
+    // 端口名 + 列 + 实测功率 + 预算标量互不依赖：并发下发
+    let (
+        if_descr,
+        admin,
+        priority,
+        pairs,
+        detection,
+        class_map,
+        power_map,
+        main_power,
+        main_consumed,
+    ) = tokio::join!(
         crate::collect::walk::walk_index_value_map(
             &client,
             crate::core::oids::if_descr(),
             "log.device.snmp.poe_walk_failed",
         ),
         walk_poe_column(&client, 3),
+        walk_poe_column(&client, 4),
+        walk_poe_column(&client, 5),
         walk_poe_column(&client, 6),
         walk_poe_column(&client, 10),
         walk_poe_power_consumption(&client),
+        crate::collect::walk::walk_index_value_map(
+            &client,
+            crate::core::oids::peth_main_pse_power(),
+            "log.device.snmp.poe_walk_failed"
+        ),
+        crate::collect::walk::walk_index_value_map(
+            &client,
+            crate::core::oids::peth_main_pse_consumption_power(),
+            "log.device.snmp.poe_walk_failed"
+        ),
     );
 
-    // 行由三列键并集驱动；RFC 3621 无 IfIndex 列，主流厂商 pethPsePortIndex
+    // 行由列键并集驱动；RFC 3621 无 IfIndex 列，主流厂商 pethPsePortIndex
     // 即 ifIndex，直接以表内端口号归属端口（见模块注释）
     let mut keys: Vec<(u32, u32)> = admin
         .keys()
         .chain(detection.keys())
         .chain(class_map.keys())
+        .chain(priority.keys())
+        .chain(pairs.keys())
         .copied()
         .collect();
     keys.sort_unstable();
@@ -98,11 +129,28 @@ pub async fn get_poe_ports_via_snmp(params: &SnmpParams) -> Result<Vec<PoeRecord
             detection_status: i32_at(&detection, &(group, port)),
             power_class: i32_at(&class_map, &(group, port)),
             measured_power_w: power_map.get(&(group, port)).copied(),
+            power_priority: i32_at(&priority, &(group, port)),
+            power_pairs: i32_at(&pairs, &(group, port)),
         });
     }
+    // 预算标量：每设备一组，取首实例值（多电源模块设备各实例按组号区分，
+    // 求和无统一口径，首组即主 PSE）
+    let budget = PoeBudget {
+        // RFC 3621 pethMainPsePower/pethMainPseConsumptionPower 单位均为瓦
+        capacity_watts: main_power
+            .values()
+            .next()
+            .and_then(Value::as_u32)
+            .map(f64::from),
+        consumed_watts: main_consumed
+            .values()
+            .next()
+            .and_then(Value::as_u32)
+            .map(f64::from),
+    };
 
     debug!("获取 PoE 端口完成: {} 条记录", ports.len());
-    Ok(ports)
+    Ok((ports, budget))
 }
 
 /// 比对上一轮与本轮 PoE 端口：`delivering(3)` 转入非供电态即产出
@@ -155,6 +203,8 @@ mod tests {
             detection_status: Some(status),
             power_class: Some(2),
             measured_power_w: None,
+            power_priority: None,
+            power_pairs: None,
         }
     }
 
@@ -168,6 +218,8 @@ mod tests {
             detection_status: Some(status),
             power_class: Some(2),
             measured_power_w: None,
+            power_priority: None,
+            power_pairs: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

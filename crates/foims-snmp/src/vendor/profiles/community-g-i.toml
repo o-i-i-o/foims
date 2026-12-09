@@ -976,8 +976,8 @@ sysobjectid = ["1.3.6.1.4.1.2011.6.164"]
 
 [[profile.match.probes]]
 oid = "1.3.6.1.4.1.2011.6.164.1.1.1.4.0"
-op = "starts"
-value = "['HUAWEI SMU', 'huawei description']"
+op = "regex"
+value = "^(HUAWEI SMU|huawei description)"
 
 [[profile]]
 id = "hwg-perseus"

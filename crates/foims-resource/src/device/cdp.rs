@@ -15,6 +15,7 @@ use foims_common::log_error;
 use foims_common::{AppError, msg};
 use foims_models::DeviceCdp;
 
+use super::sync::SyncCounts;
 use foims_snmp::collect::topology::cdp::{diff_cdp_neighbors, get_cdp_neighbors_via_snmp};
 use foims_snmp::core::{
     get_device_snmp_config, truncate_opt_to_column_width, truncate_to_column_width,
@@ -58,14 +59,15 @@ pub async fn get_device_cdps<P: DbProvider>(
     Ok(foims_common::ok_json(rows, "server.device.cdp.fetched"))
 }
 
-/// POST /api/resources/devices/{id}/cdp/sync：采集并落库设备 CDP 邻居，同时产出
-/// 邻居增删事件；设备未配 IP 或 SNMP 凭据、采集失败均 400。
-pub async fn sync_cdps_from_snmp<P: DbProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+/// CDP 台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync` 共用）：
+/// 采集并落库设备 CDP 邻居，同时产出邻居增删事件，返回同步计数；
+/// 设备未配 IP 或 SNMP 凭据、采集失败均返回错误。
+pub async fn sync_cdps_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+) -> Result<SyncCounts, AppError> {
     let generation = super::sync::next_generation();
-    let conn = state.pool()?.get_conn();
+    let conn = pool.clone();
 
     let (switch, ip_address) = get_device_snmp_config(&conn, &device_id).await?;
     let ip_address =
@@ -91,8 +93,7 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
     let obs_events = diff_cdp_neighbors(&prev_rows, &records);
 
     let now = chrono::Utc::now();
-    let mut synced = 0usize;
-    let mut failed = 0usize;
+    let mut counts = SyncCounts::default();
     // 复合键 (local_port, neighbor_device_id) 拼接串：入库与过期清理同一口径
     let mut seen_keys: Vec<String> = Vec::with_capacity(records.len());
 
@@ -110,11 +111,12 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
         seen_keys.push(format!("{local_port}::{dev}"));
 
         let query = sqlx::query(
-            r"INSERT INTO device_cdps (id, device_id, local_port, neighbor_device_id, neighbor_port, neighbor_address, neighbor_platform, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+            r"INSERT INTO device_cdps (id, device_id, local_port, neighbor_device_id, neighbor_port, neighbor_address, neighbor_platform, native_vlan, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
                ON CONFLICT (device_id, local_port, neighbor_device_id) DO UPDATE SET
                     neighbor_port=EXCLUDED.neighbor_port, neighbor_address=EXCLUDED.neighbor_address,
-                    neighbor_platform=EXCLUDED.neighbor_platform, updated_at=EXCLUDED.updated_at",
+                    neighbor_platform=EXCLUDED.neighbor_platform, native_vlan=EXCLUDED.native_vlan,
+                    updated_at=EXCLUDED.updated_at",
         )
         .bind(Uuid::new_v4())
         .bind(device_id)
@@ -132,11 +134,12 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
             r.neighbor_platform.as_deref(),
             NEIGHBOR_PLATFORM_MAX_CHARS,
         ))
+        .bind(r.native_vlan)
         .bind(now);
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.cdp.record_write_failed",
                     port = local_port,
@@ -169,19 +172,30 @@ pub async fn sync_cdps_from_snmp<P: DbProvider>(
         );
     }
 
+    Ok(counts)
+}
+
+/// POST /api/resources/devices/{id}/cdp/sync：采集并落库设备 CDP 邻居，同时产出
+/// 邻居增删事件；设备未配 IP 或 SNMP 凭据、采集失败均 400。
+pub async fn sync_cdps_from_snmp<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let counts = sync_cdps_from_snmp_inner(&state.pool()?.get_conn(), device_id).await?;
+
     let saved: Vec<DeviceCdp> = sqlx::query_as::<_, DeviceCdp>(
         "SELECT * FROM device_cdps WHERE device_id = $1 ORDER BY local_port",
     )
     .bind(device_id)
-    .fetch_all(&conn)
+    .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if failed > 0 {
+    let message = if counts.failed > 0 {
         msg("server.device.cdp.sync_partial")
-            .with("synced", synced)
-            .with("failed", failed)
-    } else if synced > 0 {
-        msg("server.device.cdp.sync_changed").with("synced", synced)
+            .with("synced", counts.synced)
+            .with("failed", counts.failed)
+    } else if counts.synced > 0 {
+        msg("server.device.cdp.sync_changed").with("synced", counts.synced)
     } else {
         msg("server.device.cdp.sync_unchanged")
     };

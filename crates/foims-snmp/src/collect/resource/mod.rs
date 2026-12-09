@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_snmp::{Oid, Value, VarBind};
 use futures_util::future::join_all;
 
+use crate::core::SnmpGetError;
 use crate::core::SnmpReader;
 use crate::vendor::PlatformCaps;
 use crate::vendor::model::{Candidate, CandidateKind, Column, Family, Pick, SensorKind};
@@ -534,7 +535,7 @@ fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
 // ───────────────────────── 执行器公共协议 ─────────────────────────
 
 /// 候选失败分类（§5.6）。
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum CandidateFailure {
     /// walk 无数据 / 候选行全空
     Empty,
@@ -669,17 +670,54 @@ pub(super) fn index_after(response: &Oid, base: &Oid) -> Option<u32> {
     }
 }
 
-/// 批量定向 GET：列 OID × 行索引 → 实例值表（键为 (列下标, 行索引)）。
-/// 传输失败返回候选 Error。
+/// 单块隔离 GET：块内任一 OID 触发代理错误状态时二分重试定位并剔除该
+/// OID（修复方案 P0-A/M4：v1 设备单行缺失不再中止整族）；剔除以 debug
+/// 留痕。返回（响应 varbind，剔除数）。
+async fn get_many_isolated<R: SnmpReader>(
+    reader: &R,
+    oids: &[Oid],
+) -> Result<(Vec<async_snmp::VarBind>, usize), CandidateFailure> {
+    match reader.get_many_classified(oids).await {
+        Ok(binds) => Ok((binds, 0)),
+        Err(SnmpGetError::Transport(detail)) => Err(CandidateFailure::Error(detail)),
+        Err(SnmpGetError::Protocol(detail)) => {
+            if let [oid] = oids {
+                tracing::debug!(oid = %oid, error = %detail, "SNMP 定向 GET 单 OID 被代理拒绝，剔除该行");
+                return Ok((Vec::new(), 1));
+            }
+            let (left, right) = oids.split_at(oids.len() / 2);
+            // 递归 async fn 需装箱定尺寸
+            let left = Box::pin(get_many_isolated(reader, left));
+            let right = Box::pin(get_many_isolated(reader, right));
+            let (mut binds, mut skipped) = left.await?;
+            let (right_binds, right_skipped) = right.await?;
+            binds.extend(right_binds);
+            skipped += right_skipped;
+            Ok((binds, skipped))
+        }
+    }
+}
+
+/// 批量定向 GET：列（OID + 是否表列）× 行索引 → 实例值表（键为
+/// (列下标, 行索引)）。表列拼子实例 OID；标量列（`indexed = false`）直取
+/// 原始 OID——标量 OID 被拼上行索引会采到不存在的实例（修复方案 C1）。
+///
+/// 全部实例都被代理拒绝时返回 Empty（该候选无数据，交后续候选），
+/// 传输失败返回 Error。
 pub(super) async fn get_rows<R: SnmpReader>(
     reader: &R,
-    columns: &[Oid],
+    columns: &[(Oid, bool)],
     indexes: impl Iterator<Item = u32>,
 ) -> Result<BTreeMap<(usize, u32), Value>, CandidateFailure> {
     let mut pairs: Vec<((usize, u32), Oid)> = Vec::new();
     for index in indexes {
-        for (ci, base) in columns.iter().enumerate() {
-            pairs.push(((ci, index), child_oid(base, index)));
+        for (ci, (base, indexed)) in columns.iter().enumerate() {
+            let oid = if *indexed {
+                child_oid(base, index)
+            } else {
+                base.clone()
+            };
+            pairs.push(((ci, index), oid));
         }
     }
     // 分块并发：库层 get_many 会按单请求上限把 OID 串行切片，行数多时
@@ -690,10 +728,14 @@ pub(super) async fn get_rows<R: SnmpReader>(
             .map(|chunk| {
                 let oids: Vec<Oid> = chunk.iter().map(|(_, oid)| oid.clone()).collect();
                 async move {
-                    let binds = reader
-                        .get_many(&oids)
-                        .await
-                        .map_err(CandidateFailure::Error)?;
+                    let (binds, skipped) = get_many_isolated(reader, &oids).await?;
+                    if skipped > 0 {
+                        tracing::debug!(
+                            skipped,
+                            total = oids.len(),
+                            "SNMP 定向采样剔除被代理拒绝的 OID"
+                        );
+                    }
                     // 按响应 OID 反查实例键：async-snmp 明确不保证响应与
                     // 请求的位置对应（只保留收到顺序），位置 zip 会在多列
                     // 或代理重排时把值错配到其他列/行。
@@ -703,18 +745,26 @@ pub(super) async fn get_rows<R: SnmpReader>(
                             out.push((*key, vb));
                         }
                     }
-                    Ok::<_, CandidateFailure>(out)
+                    Ok::<_, CandidateFailure>((out, skipped, oids.len()))
                 }
             }),
     )
     .await;
     let mut out = BTreeMap::new();
+    let mut total = 0usize;
+    let mut skipped = 0usize;
     for batch in batches {
-        for (key, vb) in batch? {
+        let (batch_out, batch_skipped, batch_total) = batch?;
+        total += batch_total;
+        skipped += batch_skipped;
+        for (key, vb) in batch_out {
             if let Some(value) = varbind_value(&vb) {
                 out.insert(key, value);
             }
         }
+    }
+    if out.is_empty() && skipped == total {
+        return Err(CandidateFailure::Empty);
     }
     Ok(out)
 }
@@ -736,7 +786,7 @@ where
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            std::slice::from_ref(&col.oid),
+            &[(col.oid.clone(), col.indexed)],
             selection.rows.keys().copied(),
         )
         .await?;

@@ -113,6 +113,28 @@ fn is_aggregate_name(name: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
+/// LACP 成员运行态位图 → 聚合口状态文本（E11，纯函数）。
+///
+/// 位定义（IEEE 802.3 30.7.2.1.20）：collecting(4)/distributing(5) 同时
+/// 置位为正常转发。成员态全量未知 → None（手工聚合无 LACP 数据，不应
+/// 伪造状态）；全部成员 collecting|distributing → "distributing"；部分
+/// → "degraded"；无成员在转发 → "down"。
+fn lacp_state_text(member_states: &[Option<u32>]) -> Option<String> {
+    if member_states.iter().all(Option::is_none) {
+        return None;
+    }
+    const COLLECTING: u32 = 1 << 4;
+    const DISTRIBUTING: u32 = 1 << 5;
+    let forwarding =
+        |bits: Option<u32>| bits.is_some_and(|b| b & COLLECTING != 0 && b & DISTRIBUTING != 0);
+    let forwarding_count = member_states.iter().filter(|s| forwarding(**s)).count();
+    match forwarding_count {
+        n if n == member_states.len() => Some("distributing".to_string()),
+        0 => Some("down".to_string()),
+        _ => Some("degraded".to_string()),
+    }
+}
+
 /// 读取 sysDescr 判断是否华为设备：厂商扩展表仅对华为发起，避免非华为设备
 /// 对未知 OID 的无效遍历。
 async fn is_huawei_device(client: &Client) -> bool {
@@ -331,10 +353,11 @@ async fn collect_if_stack_members(
     if_stack_members_from(entries, aggregators, if_descr)
 }
 
-/// 采集聚合口台账（聚合口 + 成员端口名/ifIndex）。
+/// 采集聚合口台账（聚合口 + 成员端口名/ifIndex + LACP 运行态）。
 ///
 /// 错误仅来自鉴权构造与会话建立；无聚合口的设备返回空集。
-/// `lacp_state` 本采集器不填（恒为 None）。
+/// `lacp_state` 按成员 dot3adAggPortActorOperState 聚合（E11），无 LACP
+/// 数据（手工聚合）为 None。
 pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
 
@@ -467,6 +490,20 @@ pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, Sn
     let if_stack_count = if_stack_members.values().map(Vec::len).sum::<usize>();
     merge_members(&mut members_by_agg, if_stack_members);
 
+    // E11：成员 LACP 运行态（dot3adAggPortActorOperState，末弧=成员 ifIndex）；
+    // 无 LACP 设备该表为空，成员态全 None → lacp_state 保持 None
+    let oper_states: HashMap<u32, Option<u32>> = walk_optional(
+        &client,
+        crate::core::oids::dot3ad_agg_port_actor_oper_state(),
+    )
+    .await
+    .into_iter()
+    .filter_map(|vb| {
+        let index = vb.oid.arcs().last().copied()?;
+        Some((index, vb.value.as_u32()))
+    })
+    .collect();
+
     info!(
         "聚合口采集: {} 个聚合口（ifType=161 {} / 厂商表 {} / 命名命中 {}），成员 {} 个（ifStack {}）",
         aggregators.len(),
@@ -502,12 +539,19 @@ pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, Sn
                     .unwrap_or_else(|| m.to_string())
             })
             .collect();
+        // E11：按成员 ifIndex 对齐 LACP 运行态，聚合为整组状态文本
+        let lacp_state = lacp_state_text(
+            &member_ifindexes
+                .iter()
+                .map(|m| oper_states.get(m).copied().flatten())
+                .collect::<Vec<_>>(),
+        );
         lags.push(LagRecord {
             agg_ifindex: i32::try_from(agg).unwrap_or(0),
             agg_name: clean_snmp_text(if_descr.get(&agg).and_then(|v| v.as_str())),
             member_ifindexes,
             member_names,
-            lacp_state: None,
+            lacp_state,
         });
     }
 
@@ -518,6 +562,25 @@ pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, Sn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lacp_state_text_按成员转发位聚合() {
+        const COLLECTING: u32 = 1 << 4;
+        const DISTRIBUTING: u32 = 1 << 5;
+        let ok = Some(COLLECTING | DISTRIBUTING);
+        // 全部成员 collecting|distributing
+        assert_eq!(lacp_state_text(&[ok, ok]).as_deref(), Some("distributing"));
+        // 部分成员未转发 → degraded
+        assert_eq!(lacp_state_text(&[ok, Some(0)]).as_deref(), Some("degraded"));
+        // 无成员在转发 → down
+        assert_eq!(
+            lacp_state_text(&[Some(0), Some(16)]).as_deref(),
+            Some("down")
+        );
+        // 成员态全未知 → None（手工聚合不伪造状态）
+        assert_eq!(lacp_state_text(&[None, None]), None);
+        assert_eq!(lacp_state_text(&[]), None);
+    }
 
     #[test]
     fn is_attached_agg_id_哨兵与非法值过滤() {

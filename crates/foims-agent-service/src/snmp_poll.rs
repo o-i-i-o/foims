@@ -13,6 +13,7 @@
 //! 流量/负载/交换分区留 [`foims_snmp::collect::metrics`]。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_snmp::transport::UdpHandle;
 use async_snmp::{Client, Oid};
@@ -23,6 +24,8 @@ use tokio::sync::Semaphore;
 
 use foims_snmp::collect::metrics as snmp_metrics;
 use foims_snmp::collect::resource::IndexCache;
+use foims_snmp::collect::topology::etherlike;
+use foims_snmp::core::counter::{CounterDelta, low_rate_counter_delta, max_pps_from_bps};
 use foims_snmp::core::{DeviceForSnmp, format_snmp_error, truncate_to_column_width};
 use foims_snmp::events::record_events;
 use foims_snmp::vendor;
@@ -64,6 +67,8 @@ struct SnmpSysInfo {
     uptime_secs: Option<i64>,
     /// uptime 来源（"hr"/"sys"）：来源切换时数值不可比，跳过重启判定
     uptime_source: Option<&'static str>,
+    /// 设备时间偏差秒（hrSystemDate − 服务器时间；不可解析为 None，F5）
+    time_offset_secs: Option<i32>,
 }
 
 /// 单轮 SNMP 轮询入口：采集全部已配置设备并 upsert `monitored_hosts`（source='snmp'）行，
@@ -245,11 +250,34 @@ pub(crate) async fn ensure_snmp_host_present(
 /// [`ensure_snmp_host_present`] 先行保证存在，采集任一步失败仅记录日志并提前
 /// 返回（不标记 active、不刷新 last_seen，由调用方计入失败数，
 /// 行 last_seen 不随失败推进，累积触发离线翻转）。
+///
+/// 成败均落轮询健康（[`record_poll_success`]/[`record_poll_failure`]，
+/// F3）：成功记录响应时延与按日成功计数，失败累计连续失败与失败原因。
 async fn poll_and_upsert(
     pool: &PgPool,
     row: &SnmpDeviceRow,
     metrics: &MetricsAggregator,
 ) -> Result<(), ()> {
+    let device_id = row.device.id;
+    match poll_device(pool, row, metrics).await {
+        Ok((rtt_ms, time_offset_secs)) => {
+            record_poll_success(pool, device_id, rtt_ms, time_offset_secs).await;
+            Ok(())
+        }
+        Err(error_text) => {
+            record_poll_failure(pool, device_id, &error_text).await;
+            Err(())
+        }
+    }
+}
+
+/// 单台设备采集主体：成功返回 (响应时延毫秒, 设备时间偏差秒)，失败返回
+/// 失败原因文本（落 device_snmp_status.last_error）。
+async fn poll_device(
+    pool: &PgPool,
+    row: &SnmpDeviceRow,
+    metrics: &MetricsAggregator,
+) -> Result<(i64, Option<i32>), String> {
     let device_id = row.device.id;
     let device_name = row.device.name.as_str();
     let ip = row.ip.as_str();
@@ -262,15 +290,17 @@ async fn poll_and_upsert(
         Ok(p) => p,
         Err(e) => {
             tracing::warn!("SNMP 轮询参数构造失败: 设备 {device_name}（{device_id}）: {e}");
-            return Err(());
+            return Err(format!("参数构造失败: {e}"));
         }
     };
 
+    // 响应时延计时起点：建会话前（口径 = 建会话到系统组读取完成）
+    let poll_started = Instant::now();
     let client = match connect_snmp(&params).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("SNMP 轮询失败: 设备 {device_name}（{device_id}，{ip}）: {e}");
-            return Err(());
+            return Err(format!("创建会话失败: {e}"));
         }
     };
 
@@ -280,8 +310,13 @@ async fn poll_and_upsert(
     // 离线翻转，仪表盘负载卡片与主机状态展示互相矛盾
     if info.hostname.is_none() && info.os.is_none() && info.uptime_secs.is_none() {
         tracing::debug!("SNMP 采集无任何响应: 设备 {device_name}（{device_id}，{ip}），按失败处理");
-        return Err(());
+        return Err("SNMP 无任何响应".to_string());
     }
+    let rtt_ms = i64::try_from(poll_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+    // 链路质量快照（F2）：EtherLike walk 失败（设备不支持）整组跳过，
+    // 不影响本轮采集结果
+    upsert_interface_quality(pool, device_id, &client).await;
     // sysName 缺失/为空时回落设备名，保证列表可读
     let hostname = info.hostname.unwrap_or_else(|| device_name.to_string());
     let hostname = truncate_to_column_width(&hostname, MAX_HOSTNAME_LEN);
@@ -368,9 +403,11 @@ async fn poll_and_upsert(
         now,
     );
 
-    // 热列输入：使用率/最高温度（内存/磁盘取百分比聚合）
+    // 热列输入：使用率/最高温度（内存/磁盘取百分比聚合；仅百分比口径的
+    // 内存直接取读数使用率）
     let cpu_usage = snap.cpu_usage_pct;
-    let mem_pct = snmp_metrics::mem_usage_pct(snap.mem_total.zip(snap.mem_used));
+    let mem_pct =
+        snmp_metrics::mem_usage_pct(snap.mem_total.zip(snap.mem_used)).or(snap.mem_usage_pct);
     let disk_pct = snmp_metrics::disk_usage_pct(&snap.disks);
     let max_temp = snmp_metrics::max_temp(&snap.sensors);
 
@@ -419,7 +456,7 @@ async fn poll_and_upsert(
                 "log.task.agent_snmp_poll_failed",
                 error = format!("设备 {device_name}（{device_id}）入库失败: {e}")
             );
-            return Err(());
+            return Err(format!("monitored_hosts 入库失败: {e}"));
         }
     };
 
@@ -451,7 +488,215 @@ async fn poll_and_upsert(
     // 喂入降采样聚合器（5min 桶趋势层）：趋势存储统一经聚合器落库，
     // 本路径不再直写 host_metrics_history
     metrics.ingest(agent_id, now, &history);
-    Ok(())
+    Ok((rtt_ms, info.time_offset_secs))
+}
+
+/// 轮询健康常量：collect_flags 记录趋势轮询的采集覆盖范围（数据库为事实源，
+/// 配置热重载不影响本口径——本路径覆盖范围由代码固定）。
+fn collect_flags() -> JsonValue {
+    serde_json::json!({
+        "sections": ["system", "resources", "metrics", "traffic", "quality"]
+    })
+}
+
+/// 轮询成功落健康状态：清空失败原因与连续失败计数、记录响应时延与
+/// 设备时间偏差（F5），并累加按日成功计数（可用率分子分母同源，
+/// 见 device_snmp_poll_daily）。
+async fn record_poll_success(
+    pool: &PgPool,
+    device_id: uuid::Uuid,
+    rtt_ms: i64,
+    time_offset_secs: Option<i32>,
+) {
+    let result = sqlx::query(
+        r"WITH upsert AS (
+             INSERT INTO device_snmp_status (device_id, last_poll_at, last_success_at,
+                                             last_error, consecutive_failures, rtt_ms,
+                                             time_offset_secs, poll_enabled, collect_flags, updated_at)
+             VALUES ($1, NOW(), NOW(), NULL, 0, $2, $3, TRUE, $4, NOW())
+             ON CONFLICT (device_id) DO UPDATE SET
+                 last_poll_at = NOW(),
+                 last_success_at = NOW(),
+                 last_error = NULL,
+                 consecutive_failures = 0,
+                 rtt_ms = EXCLUDED.rtt_ms,
+                 time_offset_secs = EXCLUDED.time_offset_secs,
+                 poll_enabled = TRUE,
+                 collect_flags = EXCLUDED.collect_flags,
+                 updated_at = NOW()
+           )
+           INSERT INTO device_snmp_poll_daily (device_id, day, planned, success)
+           VALUES ($1, CURRENT_DATE, 1, 1)
+           ON CONFLICT (device_id, day) DO UPDATE SET
+               planned = device_snmp_poll_daily.planned + 1,
+               success = device_snmp_poll_daily.success + 1,
+               updated_at = NOW()",
+    )
+    .bind(device_id)
+    .bind(rtt_ms)
+    .bind(time_offset_secs)
+    .bind(collect_flags())
+    .execute(pool)
+    .await;
+    if let Err(e) = result {
+        foims_common::log_error!(
+            "log.task.agent_snmp_poll_failed",
+            error = format!("设备 {device_id} 轮询健康记录失败: {e}")
+        );
+    }
+}
+
+/// 轮询失败落健康状态：累计连续失败、记录失败原因，并累加按日计划计数。
+async fn record_poll_failure(pool: &PgPool, device_id: uuid::Uuid, error_text: &str) {
+    let result = sqlx::query(
+        r"WITH upsert AS (
+             INSERT INTO device_snmp_status (device_id, last_poll_at, last_success_at,
+                                             last_error, consecutive_failures, rtt_ms,
+                                             time_offset_secs, poll_enabled, collect_flags, updated_at)
+             VALUES ($1, NOW(), NULL, $2, 1, NULL, NULL, TRUE, $3, NOW())
+             ON CONFLICT (device_id) DO UPDATE SET
+                 last_poll_at = NOW(),
+                 last_error = EXCLUDED.last_error,
+                 consecutive_failures = device_snmp_status.consecutive_failures + 1,
+                 poll_enabled = TRUE,
+                 collect_flags = EXCLUDED.collect_flags,
+                 updated_at = NOW()
+           )
+           INSERT INTO device_snmp_poll_daily (device_id, day, planned, success)
+           VALUES ($1, CURRENT_DATE, 1, 0)
+           ON CONFLICT (device_id, day) DO UPDATE SET
+               planned = device_snmp_poll_daily.planned + 1,
+               updated_at = NOW()",
+    )
+    .bind(device_id)
+    .bind(error_text)
+    .bind(collect_flags())
+    .execute(pool)
+    .await;
+    if let Err(e) = result {
+        foims_common::log_error!(
+            "log.task.agent_snmp_poll_failed",
+            error = format!("设备 {device_id} 轮询健康记录失败: {e}")
+        );
+    }
+}
+
+/// EtherLike 链路质量快照落库（F2）：walk dot3StatsTable（设备不支持时
+/// 空集整组跳过），对每行按上一轮快照计数器计算错误/冲突增量——低速
+/// 计数器走 [`low_rate_counter_delta`]（单次回绕校正 + 包率物理预算），
+/// 与标准 [`CounterDelta`] 口径同源（见 core/counter.rs 文档）。
+async fn upsert_interface_quality(
+    pool: &PgPool,
+    device_id: uuid::Uuid,
+    client: &Client<UdpHandle>,
+) {
+    let samples = etherlike::read_etherlike_samples(client).await;
+    if samples.is_empty() {
+        return;
+    }
+    // 错误/冲突计数的物理预算基准：100G 线速最小帧包率（无 per 端口速率时
+    // 的保守上限，预算校验只拦截异常跳变，真实劣化增量远低于此）
+    let max_pps = max_pps_from_bps(100_000_000_000);
+    let now = Utc::now();
+
+    for sample in &samples {
+        // 上一轮快照（计数器 + 时间）：行缺失或时间不可解析 → 首轮不出增量
+        let prev: Option<(Vec<i64>, chrono::DateTime<Utc>)> = sqlx::query_as(
+            r"SELECT alignment_errors, fcs_errors, carrier_sense_errors, frame_too_longs,
+                      internal_mac_rx_errors, symbol_errors, single_collisions,
+                      multiple_collisions, late_collisions, excessive_collisions, collected_at
+                 FROM device_interface_quality
+                WHERE device_id = $1 AND if_index = $2",
+        )
+        .bind(device_id)
+        .bind(sample.if_index)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+
+        // 增量计算：两组计数器逐列判差后求和，任一列不可信 → 整组 NULL
+        let delta_of = |prev_values: &[i64], cur: &[u64]| -> Option<i64> {
+            let prev_ts = prev.as_ref()?.1;
+            let elapsed = (now - prev_ts).num_seconds();
+            let mut total = 0i64;
+            for (p, c) in prev_values.iter().zip(cur.iter()) {
+                let delta = match low_rate_counter_delta(
+                    u64::try_from(*p).unwrap_or(u64::MAX),
+                    *c,
+                    elapsed,
+                    max_pps,
+                ) {
+                    CounterDelta::Value(d) => d,
+                    _ => return None,
+                };
+                total += i64::try_from(delta).unwrap_or(i64::MAX);
+            }
+            Some(total)
+        };
+        let prev_counters = prev.as_ref().map(|(c, _)| c.clone());
+        let errors_delta = prev_counters
+            .as_deref()
+            .and_then(|c| delta_of(&c[..6], &sample.errors));
+        let collisions_delta = prev_counters
+            .as_deref()
+            .and_then(|c| delta_of(&c[6..10], &sample.collisions));
+
+        let duplex = etherlike::duplex_status_text(sample.duplex_raw);
+        let result = sqlx::query(
+            r"INSERT INTO device_interface_quality (device_id, if_index, duplex_status,
+                     alignment_errors, fcs_errors, single_collisions, multiple_collisions,
+                     late_collisions, excessive_collisions, carrier_sense_errors,
+                     frame_too_longs, internal_mac_rx_errors, symbol_errors,
+                     errors_delta, collisions_delta, prev_collected_at, collected_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)
+             ON CONFLICT (device_id, if_index) DO UPDATE SET
+                 duplex_status = EXCLUDED.duplex_status,
+                 alignment_errors = EXCLUDED.alignment_errors,
+                 fcs_errors = EXCLUDED.fcs_errors,
+                 single_collisions = EXCLUDED.single_collisions,
+                 multiple_collisions = EXCLUDED.multiple_collisions,
+                 late_collisions = EXCLUDED.late_collisions,
+                 excessive_collisions = EXCLUDED.excessive_collisions,
+                 carrier_sense_errors = EXCLUDED.carrier_sense_errors,
+                 frame_too_longs = EXCLUDED.frame_too_longs,
+                 internal_mac_rx_errors = EXCLUDED.internal_mac_rx_errors,
+                 symbol_errors = EXCLUDED.symbol_errors,
+                 errors_delta = EXCLUDED.errors_delta,
+                 collisions_delta = EXCLUDED.collisions_delta,
+                 prev_collected_at = device_interface_quality.collected_at,
+                 collected_at = EXCLUDED.collected_at,
+                 updated_at = NOW()",
+        )
+        .bind(device_id)
+        .bind(sample.if_index)
+        .bind(duplex)
+        .bind(i64::try_from(sample.errors[0]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.errors[1]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.collisions[0]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.collisions[1]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.collisions[2]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.collisions[3]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.errors[2]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.errors[3]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.errors[4]).unwrap_or(i64::MAX))
+        .bind(i64::try_from(sample.errors[5]).unwrap_or(i64::MAX))
+        .bind(errors_delta)
+        .bind(collisions_delta)
+        .bind(prev.as_ref().map(|(_, ts)| *ts))
+        .bind(now)
+        .execute(pool)
+        .await;
+        if let Err(e) = result {
+            foims_common::log_error!(
+                "log.task.agent_snmp_poll_failed",
+                error = format!(
+                    "设备 {device_id} 端口 {} 链路质量落库失败: {e}",
+                    sample.if_index
+                )
+            );
+        }
+    }
 }
 
 /// 读取上一轮差值状态（raw_metrics 私有键 `_snmp_state`）；行不存在/
@@ -537,12 +782,25 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     let uptime = read_uptime_ticks(client).await;
     let uptime_secs = uptime.map(|(ticks, _)| i64::from(ticks) / 100);
 
+    // 设备时间偏差（F5）：hrSystemDate 可解析时算与服务器时间的偏移秒，
+    // 不可解析（不支持/格式差异）容忍为 None，不影响其余采集
+    let time_offset_secs = match client.get(&foims_snmp::core::oids::hr_system_date()).await {
+        Ok(v) => v
+            .varbinds
+            .first()
+            .filter(|vb| !vb.value.is_exception())
+            .and_then(|vb| vb.value.as_bytes())
+            .and_then(|bytes| snmp_metrics::hr_system_date_offset_secs(bytes, Utc::now())),
+        _ => None,
+    };
+
     SnmpSysInfo {
         object_id,
         hostname,
         os,
         uptime_secs,
         uptime_source: uptime.map(|(_, source)| source),
+        time_offset_secs,
     }
 }
 

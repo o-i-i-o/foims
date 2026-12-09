@@ -156,4 +156,8 @@ pub(crate) struct LiveCounters {
 pub(crate) struct PortCounters {
     pub in_octets: u64,
     pub out_octets: u64,
+    /// 入向字节计数器位宽：画像按设备是否支持 HC 统一选择（use_hc）
+    pub in_width: crate::core::counter::CounterWidth,
+    /// 出向字节计数器位宽
+    pub out_width: crate::core::counter::CounterWidth,
 }

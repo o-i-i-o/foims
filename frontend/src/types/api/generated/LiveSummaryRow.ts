@@ -42,7 +42,7 @@ fans: Array<LiveSensorRow>,
 /**
  * 厂商设计是否必须配备风扇：为 true 且 fans 为空时前端按故障展示
  */
-fans_required: boolean,
+fans_required: boolean, 
 /**
  * IPMI 电压读数列表（SNMP 行为空）
  */

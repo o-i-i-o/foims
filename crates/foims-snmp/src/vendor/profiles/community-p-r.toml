@@ -1207,8 +1207,8 @@ sysobjectid = ["1.3.6.1.4.1.25053.3.1.5"]
 
 [[profile.match.probes]]
 oid = "1.3.6.1.4.1.25053.1.2.1.1.1.1.9.0"
-op = "starts"
-value = "['ZD', 'zd']"
+op = "regex"
+value = "^(ZD|zd)"
 
 [profile.collect.cpu]
 pick = "max"
@@ -1389,8 +1389,8 @@ sysobjectid = ["1.3.6.1.4.1.48690"]
 
 [[profile.match.probes]]
 oid = "1.3.6.1.4.1.48690.1.3.0"
-op = "starts"
-value = "['RUTM']"
+op = "regex"
+value = "^RUTM"
 
 [profile.collect.temp]
 [[profile.collect.temp.candidate]]
@@ -1408,8 +1408,8 @@ display_name = "Teltonika RutOS RUTX Series"
 
 [[profile.match.probes]]
 oid = "1.3.6.1.4.1.48690.1.3.0"
-op = "starts"
-value = "['RUT2', 'RUT360', 'RUT950', 'RUT955', 'RUT956', 'RUTX', 'TRB160', 'TRB255', 'TRB500']"
+op = "regex"
+value = "^(RUT2|RUT360|RUT950|RUT955|RUT956|RUTX|TRB160|TRB255|TRB500)"
 
 [profile.collect.temp]
 [[profile.collect.temp.candidate]]

@@ -2,8 +2,50 @@
 //!
 //! topology_connections 仅存储手动连线（物理示意）与逻辑连线（链路聚合）；
 //! 设备间的真实物理连线由 cable_links 实时派生，不再落库。
+//! topology_link_candidates 存储 LLDP/CDP 自动发现的链路候选（E18）：
+//! 仅产候选不自动写线，人工接受后写入 cable_links 进入物理连线派生。
 
 pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r"CREATE TABLE IF NOT EXISTS topology_link_candidates (
+            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            discovery_source VARCHAR(8) NOT NULL CHECK (discovery_source IN ('lldp','cdp')),
+            device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            local_port VARCHAR(50) NOT NULL,
+            local_interface_id UUID REFERENCES device_interfaces(id) ON DELETE SET NULL,
+            peer_device_id UUID REFERENCES devices(id) ON DELETE SET NULL,
+            peer_chassis_id VARCHAR(100) NOT NULL,
+            peer_port_id VARCHAR(100),
+            confidence VARCHAR(8) NOT NULL CHECK (confidence IN ('high','medium','low')),
+            status VARCHAR(8) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected')),
+            evidence JSONB NOT NULL DEFAULT '{}',
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // 候选幂等键：接口未解析/对端端口为空时以哨兵值参与唯一索引，
+    // 生成器 upsert 的 ON CONFLICT 推断与该表达式完全一致
+    sqlx::query(
+        r"CREATE UNIQUE INDEX IF NOT EXISTS uq_topology_link_candidates_key
+           ON topology_link_candidates (
+             device_id,
+             COALESCE(local_interface_id, '00000000-0000-0000-0000-000000000000'::uuid),
+             discovery_source,
+             peer_chassis_id,
+             COALESCE(peer_port_id, '')
+           )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_topology_link_candidates_status ON topology_link_candidates(status, updated_at DESC)",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         r"CREATE TABLE IF NOT EXISTS topology_nodes (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

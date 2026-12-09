@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.56"
+version = "0.33.66"
 dependencies = [
  "async-trait",
  "axum",
@@ -1519,6 +1519,7 @@ dependencies = [
  "foims-snmp",
  "foims-visualization",
  "foims-x509-management",
+ "rand 0.10.4",
  "regex",
  "rust-i18n",
  "rustls",
@@ -1540,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "foims-agent-service"
-version = "0.1.46"
+version = "0.1.50"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1552,6 +1553,7 @@ dependencies = [
  "foims-auth",
  "foims-common",
  "foims-ipmi",
+ "foims-models",
  "foims-notify",
  "foims-scheduler",
  "foims-snmp",
@@ -1613,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "foims-common"
-version = "0.3.27"
+version = "0.3.30"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1642,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "foims-data-management"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -1663,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.31"
+version = "0.1.38"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1702,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "foims-models"
-version = "0.2.25"
+version = "0.2.32"
 dependencies = [
  "chrono",
  "foims-common",
@@ -1751,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.32"
+version = "0.1.39"
 dependencies = [
  "axum",
  "chrono",
@@ -1803,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.32"
+version = "0.1.38"
 dependencies = [
  "async-snmp",
  "axum",
@@ -1828,9 +1830,10 @@ dependencies = [
 
 [[package]]
 name = "foims-visualization"
-version = "0.2.9"
+version = "0.2.11"
 dependencies = [
  "axum",
+ "chrono",
  "foims-auth",
  "foims-common",
  "foims-models",

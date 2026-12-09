@@ -1,10 +1,12 @@
 //! SNMP 协议参数层：设备凭据解密、参数构造、鉴权组装、目标地址与错误文案。
 
 pub mod config;
+pub mod counter;
 pub mod oids;
 pub mod reader;
+pub mod speed;
 
-pub use reader::{SnmpReader, get_many_tolerant, probe_oid_values};
+pub use reader::{SnmpGetError, SnmpReader, get_many_tolerant, probe_oid_values};
 
 use std::sync::RwLock;
 use std::time::Duration;

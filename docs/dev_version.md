@@ -969,3 +969,129 @@ v0.120.0
 8. 前端 useToast 新增 showErrorWithDetail 失败通知拼接助手（标点由 common.detail_join 模板随语言决定），迁移 68 处 `${t(key)}: ${msg}` 硬拼接与 UsersTab 词串拼接（新增 user.delete_success/delete_failed 语义键）；NeighborModal/LldpModal 内联错误拼接同步改模板；VisualizationPage 自动发现汇总改单模板（auto_discover_done 增 connections 参数，删 connections_unit）。
 9. 语言包清理：删除无引用的 help.* 整组、resource_tabs.load_tab_data、device.sync_added/sync_overwritten/sync_skipped/sync_result、device.conflict_* 九键、device.interface.sync_all_skipped；修正 security.app_fail2ban 英文为 "Login lockout"、port_type_invalid 枚举补 hybrid；SnmpEventsModal 失效键 device.direction/downtime 改 device.snmp_events.direction/downtime。zh/en 各 3024 键集合与占位符一致，1409 个静态 t() 引用全部存在。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test -p foims-snmp（141）、cargo test -p foims-resource device::interface（5）、cargo test -p foims-init、npm run typecheck、npm run build、oxlint（374 文件 0 警告 0 错误）、npx biome check 通过。版本联动：根 Cargo.toml 0.33.55→0.33.56，foims-snmp 0.1.31→0.1.32，foims-resource 0.1.31→0.1.32，foims-init 0.1.30→0.1.31，foims-x509-management 0.3.0→0.3.1，frontend/package.json 0.2.9→0.2.10。数据库结构不变，无需升级 SQL。
+
+v0.120.1
+2026121000000001
+实施 SNMP 修复方案 P0-A/P0-B（计数器与速率正确性 + 内存链修复，y 段 +1，仅后端）：
+1. 新增 crates/foims-snmp/src/core/counter.rs 共享差值判定 counter_delta：位宽分道（CounterWidth）、32 位预算（上限增速×间隔）覆盖 2^32 计数空间判 Ambiguous 不产出速率（高项：无 HC 的 Gbps 链路 300s 不再产出偏低虚假速率）、cur<prev 仅回绕窗口内单次校正否则 Reset、增量超预算 1.1 倍判 Implausible；附 bytes_per_sec_from_bps/max_pps_from_bps。
+2. 新增 core/speed.rs 速率归一 normalize_if_speed_bps（0 与 Gauge32 饱和值 4294967295 视为未知）与 format_speed_mbps，ports.rs derive_port_speed/live/profile.rs discover_ports/traffic.rs collect_nets 三处共用（M3）；derive_port_speed 不再对饱和 ifSpeed 产出误导性 4294Mbps。
+3. traffic.rs：IfaceCounters 增加 in_width/out_width（serde default 兼容存量状态 JSON），iface_rate_bps 改签名（prev/cur 各带位宽 + cap_bps），位宽跨轮变化差值判 None；错误/丢弃 Counter32 包计数改用最小帧包率物理预算（M2），清零/超预算不产出增量。
+4. live/collector.rs：PortCounters 增加位宽字段，实时速率与趋势路径共用同一判定；cpu.rs 删除本地 delta32，cpu_usage_pct 分量 cur<prev 一律视为清零返回 None（M5：重启清零不再按 2^32 回绕校正产出虚假使用率，UCD jiffies 真回绕窗口约 497 天单轮跳过可忽略）。
+5. SnmpReader 新增 get_many_classified（传输级/协议级错误分道，async_snmp ErrorKind::Snmp 即代理错误状态）；resource get_rows 批量 GET 失败仅在协议级错误时二分递归隔离被拒绝单 OID（Box::pin 防递归尺寸循环），单行缺失不再中止整族（M4），全部被拒才 Empty；传输级失败立即返回。
+6. get_rows 列签名改为 &[(Oid, indexed)]：标量列（indexed=false）直取原始 OID 不再拼上行索引（C1：标量 percent/entity 定向采样隔轮丢失修复），mem.rs exec_percent/exec_entity、storage/sensors/temp/cpu 各调用点同步；mem exec_percent total 改为可选（C2：无 total 候选退化为仅百分比口径，读数只含 usage_percent 多行算术平均，used/free/total 为 None），TrendResources/SnmpSnapshot 增加 mem_usage_pct 承载仅百分比读数，agent-service 热列 mem_pct 以字节聚合优先、仅百分比口径回退读数；generic.toml 两条 UCD 池候选 total/free 标量字段补 indexed=false（C3）。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test -p foims-snmp（148）、cargo test -p foims-agent-service（115）通过。版本联动：根 Cargo.toml 0.33.56→0.33.57，foims-snmp 0.1.32→0.1.33，foims-agent-service 0.1.46→0.1.47。数据库结构不变，无需升级 SQL。
+
+v0.121.0
+2026121001210001
+实施 SNMP 修复方案 P0-C 台账自动同步（y 段 +1，前后端混合）：
+1. foims-common 新增 [snmp.inventory] 配置段（SnmpInventoryConfig）：enabled=false 默认关闭、interval_secs=3600（60 的倍数，300-3600）、jitter_secs=90、max_concurrency=2、sections 默认全段（ports/vlans/lag/poe/cdp/lldp/entities，空列表=全关）；validate_runtime 校验间隔倍数与区间、抖动不超间隔、并发 1-64、段名白名单；cron_expression() 由间隔推导 6 段 cron（分钟步进 5-59，≥3600 每小时整点）；config.toml.example 同步示例段。
+2. 台账同步「服务函数化」：foims-resource 七个手动同步 handler（ports/vlans/lag/poe/cdp/lldp/entities）拆为 *_inner(pool, device_id[, lldp_timeout_secs]) 服务函数（返回 SyncCounts/LldpSyncCounts/PortSyncOutcome 计数），axum handler 仅保留参数解包、回读清单与结果消息组装；ports 段计数结构新增 ports_collected 供「设备无端口」消息判定；事件产出（PoE 断电/CDP 增删）随 inner 保留。
+3. 新系统任务 snmp_inventory_sync（SnmpInventorySyncTaskExecutor，注册进 TaskRegistry，SystemTaskSeed 9→10 条）：选择已配置 SNMP 凭据（community 或 username 非空）的设备，按 max_concurrency 信号量小并发 + jitter 随机抖动启动，按固定段序执行 ports(+自身 IP)→vlans→lag→poe→cdp→lldp→entities；单设备单段失败隔离计数（warn 日志），任务摘要（设备数/全段成功/含失败段/失败段数/累计写入）写入 last_result；开关关闭或段集为空时 no-op；与 mac_sync 职责边界不变（不写邻居表）。
+4. 系统设置页 SNMP 卡片（SnmpTrapCard.vue）扩展为 SNMP 服务卡片：新增「台账自动同步」区（启用开关/周期/抖动/并发/7 个段复选，保存前与后端同口径校验）；卡片标题与保存文案去 Trap 专名化（i18n zh/en snmp_trap.inventory_* 等 20 键）；server.task.inventory_* 任务消息与 scheduled_tasks.task_types.snmp_inventory_sync 标签 zh/en 补齐；system.css 新增段复选横向换行样式。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test -p foims-common（166 含新增 cron/默认值单测）、cargo test -p foims-resource（68）、cargo test -p foims --lib（41）、npm run typecheck、npm run build 通过。版本联动：根 Cargo.toml 0.33.57→0.33.58，foims-common 0.3.27→0.3.28，foims-resource 0.1.32→0.1.33，frontend/package.json 0.2.10→0.2.11。数据库结构不变，无需升级 SQL。
+
+v0.122.0
+2026121012000001
+实施 SNMP 修复方案 §5 P1-1 FDB 本机学习口（报告 E6/D2/§11，y 段 +1，前后端混合）：
+1. 新表 snmp_fdb_entries（FDB 原始观测：device/mac/vlan/bridge_port/if_index/fdb_status/first_seen/last_seen，唯一 (device_id, mac, vlan, if_index)）；snmp_neighbor_entries 增 local_if_index/local_interface_id(local_source/local_port_count 四列承载本机学习口归属。建表 SQL 同步 foims-init device_snmp.rs + indexes.rs（idx_snmp_neighbor_entries_local_interface、idx_snmp_fdb_entries_device_if/device_mac）+ check.rs 必需表/列/索引清单；存量库执行 upgrade/1.0/snmp-fdb-local-port.sql（幂等）。
+2. 采集层 neighbor_table.rs：walk_vlan_map 改 walk_fdb_map（Q-BRIDGE dot1qTpFdbPort/Status + dot1qVlanFdbId + dot1dBasePortIfIndex 优先，BRIDGE dot1dTpFdbPort/Status 回退 vlan_id=0），单轮上限 50,000 超限置 truncated；get_neighbor_table_via_snmp 改返回 NeighborCollectResult（entries + fdb_entries + fdb_truncated + fdb_failed），FDB 失败不阻断 ARP/NDP；NeighborEntry 增 if_index（观测实例 ifIndex，降级归属用）；OID 补 dot1qTpFdbStatus/dot1dTpFdbPort/dot1dTpFdbStatus。
+3. 落库层 mac.rs：FDB 单批原子 upsert（unnest 数组 + SAVEPOINT 隔离，失败仅降级归属）；仅完整采集且写入成功时按 last_seen < 本轮时间清理旧快照（截断/失败轮保留旧快照待下轮收敛）；归属决策纯函数 decide_local_attribution（LLDP chassis MAC 命中 device_lldps → 本地端口优先；FDB learned 候选次之，主端口取 ifIndex 最小、排除三层虚拟口与未映射项，local_port_count 记端口数；无证据降级 ARP/NDP）；self 过滤沿用接口 MAC 集合；读回查询 LEFT JOIN device_interfaces 带 local_interface_name。
+4. 前端：NeighborModal MAC 表与拓扑设备详情 MAC 页签新增「学习本机接口/来源/关联端口数」列；设备详情端口行点击反查该端口学习到的 MAC（切入 MAC 页签带过滤条可清除）；gen-ts-types 再生成 SnmpMac.ts；i18n zh/en 新增 device.mac_learn_interface/mac_learn_source/mac_port_count/mac_filter_port/mac_filter_clear；visualization.css 补端口行可点击与过滤条样式。
+5. 修复 foims-common config.rs clippy is_multiple_of lint（§4 遗留，顺带 foims-common 版本 z 联动）。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace（全绿，含 neighbor_table 16 项与归属决策 4 项新增单测）、bash da-scripts/gen-ts-types.sh（TS_RS_EXPORT_DIR/TS_RS_LARGE_INT=number 口径）、npm run typecheck、npm run build、oxlint、biome 通过。版本联动：根 Cargo.toml 0.33.58→0.33.59，foims-models 0.2.25→0.2.26，foims-snmp 0.1.33→0.1.34，foims-resource 0.1.33→0.1.34，foims-init 0.1.31→0.1.32，foims-common 0.3.28→0.3.29，frontend/package.json 0.2.11→0.2.12。
+部署注意：已有数据库需先执行 upgrade/1.0/snmp-fdb-local-port.sql，否则 MAC 同步因缺列失败。
+
+v0.123.0
+2026121012300001
+实施 SNMP 修复方案 §7 P1-3 LLDP 同端口多邻居（报告 E10，y 段 +1，前后端混合）：
+1. 采集层 lldp.rs：LldpNeighbor 保留 lldpRemIndex（lldpRemTable 索引第三段，i32 溢出按 0 兜底），同端口多邻居不再在组装层合并丢失。
+2. device_lldps 唯一键改 (device_id, local_port, rem_index)，rem_index INTEGER NOT NULL DEFAULT 0；建表 SQL 同步 foims-init device_snmp.rs + check.rs 列清单；存量库执行 upgrade/1.0/lldp-rem-index.sql（先按旧键每 (device_id, local_port) 保留 (updated_at,id) 最大一行去重，再重建唯一约束，幂等）。
+3. 落库层 lldp.rs：upsert ON CONFLICT 改 (device_id, local_port, rem_index)；消失邻居清理改按 (local_port, rem_index) 对（unnest 数组 NOT EXISTS），同端口其余邻居不再误删。
+4. 前端：gen-ts-types 再生成 DeviceLldp.ts；LldpModal 与拓扑设备详情 LLDP 页签新增「邻居索引」列（i18n device.lldp_rem_index zh/en），同端口多邻居按行展开。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿、npm run typecheck、npm run build、oxlint 通过。版本联动：根 Cargo.toml 0.33.59→0.33.60，foims-models 0.2.26→0.2.27，foims-snmp 0.1.34→0.1.35，foims-resource 0.1.34→0.1.35，foims-init 0.1.32→0.1.33，frontend/package.json 0.2.12→0.2.13。
+部署注意：已有数据库需先执行 upgrade/1.0/lldp-rem-index.sql，否则 LLDP 同步 ON CONFLICT 会因缺列/旧唯一键失败。
+
+v0.124.0
+2026121014000001
+实施 SNMP 修复方案 §8 P1-4 LLDP/CDP 拓扑链路候选（报告 E18/D3 闭环，y 段 +1，前后端混合）：
+1. 新表 topology_link_candidates（来源 lldp/cdp、本端设备/端口/接口、对端设备/chassis/端口、置信度 high|medium|low、状态 pending|accepted|rejected、证据 JSONB）；幂等键为表达式唯一索引 uq_topology_link_candidates_key（device_id + COALESCE(local_interface_id,nil) + discovery_source + peer_chassis_id + COALESCE(peer_port_id,'')）；建表 SQL 同步 foims-init topology.rs + check.rs（表/列/索引），存量库执行 upgrade/1.0/topology-link-candidates.sql（幂等）。
+2. 生成器（foims-visualization/topology.rs）：refresh_link_candidates 读 device_lldps/device_cdps/device_interfaces/devices 全量快照，纯函数 generate_link_candidates 匹配——LLDP chassis MAC 命中接口台账识别对端、双向命中（对端 LLDP 指回且端口对应）=high，单侧=medium，chassis 非 MAC/不可解析=low；CDP 按邻居设备名/主机名文本匹配=medium；落库先 UPDATE 后 INSERT（status 不回退），本轮未再观测到的 pending 候选按快照口径清理（accepted/rejected 保留）。单测 4 项覆盖双向/单侧/CDP/去重。
+3. 动作与 API：GET/POST /api/resources/topology/link-candidates（列表带 status 过滤白名单 / 手动重生成）、POST .../{id}/accept（pending 候选写 cable_links，端点按 UUID 排序满足 chk_cable_links_canonical，ON CONFLICT DO NOTHING 容忍重复接受；端点未解析 400）、POST .../{id}/reject；http.rs 泛型 handler + routes 注册。
+4. 任务编排：SnmpInventorySyncTaskExecutor 在本轮 sections 含 lldp/cdp 时于台账同步后调用 refresh_link_candidates，失败仅记日志不影响同步结果。
+5. 前端：拓扑页工具栏新增「链路发现候选」入口，新组件 LinkCandidatesModal.vue（状态过滤/重生成/证据展示/接受/拒绝，接受后刷新拓扑连线）；api/visualization.ts 增 4 个候选接口；gen-ts-types 生成 TopologyLinkCandidate/LinkCandidateGenerateResult；i18n zh/en 增 viz.candidates_* 与 server.visualization.candidate_*；visualization.css 补工具条与证据列样式。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿、TS_RS_EXPORT_DIR 口径 export_bindings、npm run typecheck、npm run build、oxlint、biome 通过。版本联动：根 Cargo.toml 0.33.60→0.33.61，foims-init 0.1.33→0.1.34，foims-visualization 0.2.9→0.2.10（新增 chrono 依赖），frontend/package.json 0.2.13→0.2.14。
+部署注意：已有数据库需先执行 upgrade/1.0/topology-link-candidates.sql，否则候选相关接口/任务因缺表失败。
+
+v0.125.0
+2026121016000001
+实施 SNMP 修复方案 §9 P1-5 运行态能力（报告 F1/F2/F3，y 段 +1，前后端混合）：
+1. 新表五张（foims-init device_snmp.rs + indexes.rs + check.rs 表/列/索引清单，存量库 upgrade/1.0/snmp-runtime-state.sql 幂等）：device_stp_bridge（STP 桥级快照，device_id 主键）/device_stp_ports（STP 端口快照，唯一 (device_id, if_index)）/device_interface_quality（EtherLike 链路质量快照，唯一 (device_id, if_index)，含 errors_delta/collisions_delta/prev_collected_at）/device_snmp_status（轮询健康状态，device_id 主键）/device_snmp_poll_daily（按日计划/成功计数，可用率分子分母）。
+2. F1 STP 采集（foims-snmp collect/topology/stp.rs）：walk dot1dStpPortTable（state/enable/pathCost/designatedRoot/Bridge/Port/forwardTransitions）+ GET 桥级标量 + dot1dBasePortIfIndex 映射桥端口→ifIndex；OID 按 RFC 4188 修正报告 §5.1 的 dot1dStpPriority 标注（17.2.2.0 而非 17.2.1.2.0）；非网桥设备空快照跳过落库不记失败；foims-resource device/stp.rs 事务内覆盖式 upsert + 消失端口清理，GET /devices/{id}/stp 与 POST .../stp/sync 路由；台账自动同步段白名单增 stp（INVENTORY_SECTIONS 7→8，config.toml.example 同步），task_executors 增 stp 分支。
+3. F2 链路质量：foims-snmp collect/topology/etherlike.rs walk dot3StatsTable（alignment/fcs/单次/多次/迟到/过度冲突/载波/超长帧/内部MAC接收/符号错误 + 双工），设备不支持整组跳过；snmp_poll.rs 在趋势轮询内追加采集并落库，增量走 core/counter.rs 新增 low_rate_counter_delta（低速计数器单次回绕校正 + 包率物理预算，理由：错误类计数器自身回绕物理不可达，标准 32 位判定在 5min 预算下整轮 Ambiguous 会致特性失效），任一列不可信整组 NULL；GET /devices/{id}/interface-quality 联查端口名。
+4. F3 轮询健康：snmp_poll.rs poll_and_upsert 拆分 poll_device（成功返回建会话到系统组读取完成的 rtt_ms，失败返回原因文本），成败均 upsert device_snmp_status（last_poll_at/last_success_at/last_error/consecutive_failures/rtt_ms/collect_flags）并累加 device_snmp_poll_daily 按日计数；GET /devices/{id}/snmp-status 返回状态 + 24h/7d 可用率（分母为计划轮次，无计划轮次返回 null 避免新设备误报 100%）。
+5. 前端：DeviceSnmpModal 页签 9→12（STP/链路质量/采集健康），新组件 StpModal.vue（桥标量摘要 + 端口状态徽标，forwarding 绿/blocking 红环路风险）、QualityModal.vue（错误/冲突累计与增量、双工）、SnmpHealthModal.vue（最近采集/失败原因/响应时延/可用率）；i18n zh/en 新增 device.stp.*/device.quality.*/device.snmp_health.* 与 server.device.stp.*/quality.*/snmp_health.*；gen-ts-types 生成 DeviceStpBridge/DeviceStpPort/DeviceStpView/DeviceInterfaceQuality/DeviceSnmpStatus/DeviceSnmpAvailability/DeviceSnmpHealth（collect_flags ts 覆盖 unknown 规避递归 JsonValue 深度实例化）。
+6. 顺带修复 §5/§8 批次遗留 lint 与测试问题（-D warnings 下暴露）：routes/mod.rs 单 .route() 误并三组路由致测试目标编译失败（拆分为三条）；foims-visualization 拓扑候选 unused import/variable、collapsible_if、CDP fixture 缺主机名与同键去重测试口径（连接键含对端 chassis，不同 chassis 各自成键）；foims-common config.rs 测试 field_reassign_with_default；foims-snmp neighbor_table doc_lazy_continuation；foims-resource mac.rs type_complexity 且 lib.rs 补 cfg_attr(test) unwrap/expect 豁免（与其他 crate 同口径）。
+验收偏差说明：F2 阈值告警接线与 F1 端口抽屉徽标/设备列表健康徽标未在本批实现（验收标准「STP/链路质量/健康状态在设备页可见」已达成），待 §6/§10 后续批次评估接线。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿（新增 stp 2 项/etherlike 1 项/counter 1 项/可用率 1 项单测）、export_bindings、npm run typecheck、npm run build、oxlint、biome 通过。版本联动：根 Cargo.toml 0.33.61→0.33.62，foims-snmp 0.1.35→0.1.36，foims-models 0.2.27→0.2.28，foims-init 0.1.34→0.1.35，foims-resource 0.1.35→0.1.36，foims-agent-service 0.1.47→0.1.48，foims-visualization 0.2.10→0.2.11，foims-common 0.3.29→0.3.30，frontend/package.json 0.2.14→0.2.15。
+部署注意：已有数据库需先执行 upgrade/1.0/snmp-runtime-state.sql，否则 STP 同步/链路质量/轮询健康落库因缺表失败；[snmp.inventory] 若显式配置 sections 需追加 "stp" 段（未配置则默认全段含 stp）。
+
+v0.126.0
+2026121003262101
+实施 SNMP 修复方案 §6 P1-2 MAC 优先认领（报告 D3 闭环，y 段 +1，前后端混合）：
+1. 新表 mac_ip_bindings（观测来源交换机 device_id + 认领网口 device_interface_id + ip_address/mac_address/state(bound|conflict)/evidence JSONB，唯一 (device_id, ip_address)，网口删除级联清绑定）；foims-init device_snmp.rs 建表 + indexes.rs 二级索引 + check.rs 表/列/索引清单，存量库 upgrade/1.0/mac-ip-bindings.sql（幂等）。
+2. 认领决策纯函数 decide_mac_claim（mac_sync.rs，6 项单测）：MAC 归一反查 device_interfaces——未命中不产绑定（保持现有 IP 锚逻辑）；唯一命中且 IP 未登记或登记在同网口 → bound（同 MAC 换 IP 自动归位）；唯一命中但 IP 已登记到其他网口 → conflict（不抢占人工 IP，interface_ips 零写入）；命中多网口 → conflict（duplicate_mac）。
+3. sync_switch_macs 接入 apply_mac_claims：邻居观测剔链路本地/组播后逐条决策，单语句 unnest 批量 upsert（绑定/冲突证据含 claim_source=mac_reverse|ip_registered、冲突 reason、候选/登记网口名）；变更检测仅绑定新建或网口/状态变化时产出事件与计数，稳态轮次零事件；全量拉取清理本轮未认领绑定（解绑跟随 MAC 注销），子网拉取为部分快照跳过清理；事件 mac_ip_bound(info)/mac_ip_conflict(warning) 常量入 foims-models，事务提交后经 record_events 落 snmp_events（30 分钟抑制窗口生效）；空观测路径由回滚改为提交（认领绑定仍需落库）。
+4. MacSyncResult 增 bound_count/conflict_count，pull 聚合与 server.ip.mac_sync_completed 文案（zh/en）补绑定/冲突计数。
+5. 前端 NeighborModal IPv4/IPv6 表增「绑定状态/绑定证据」两列（SnmpMac 增 binding_state/binding_evidence，两处查询 LEFT JOIN mac_ip_bindings；证据 JSONB 以 #[ts(type="unknown")] 导出规避递归 JsonValue 深度实例化，前端 unknown 收窄）；i18n zh/en 增 device.mac_binding_*/mac_conflict_*。
+6. 顺带修复 foims-init 建表顺序缺陷（v0.122.0 引入）：device_snmp::create 原位于 device_interfaces::create 之前，而 snmp_neighbor_entries.local_interface_id 外键引用后者，全新部署初始化必败；调整为 device_interfaces 之后创建（mac_ip_bindings 同依赖该顺序）。
+验收：同 MAC 换 IP 自动归位（未登记新 IP 产 bound 绑定）；冲突不抢占人工 IP（conflict 态 + 事件，interface_ips 不动）；绑定事件可追溯（snmp_events 可查，MAC 页证据列展示认领接口/冲突原因）。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿（新增认领决策 6 项单测）、export_bindings、npm run typecheck、npm run build、oxlint 通过。版本联动：根 Cargo.toml 0.33.62→0.33.63，foims-models 0.2.28→0.2.29，foims-init 0.1.35→0.1.36，foims-resource 0.1.36→0.1.37，frontend/package.json 0.2.15→0.2.16。
+部署注意：已有数据库需先执行 upgrade/1.0/mac-ip-bindings.sql，否则 MAC 页查询/认领落库因缺表失败；全新部署由 foims-init 直接建表（含顺序修复）。
+
+v0.127.0
+2026121012000001
+实施 SNMP 修复方案 §10 批次1（E3 + E19 + F5/F6，y 段 +1，前后端混合）：
+1. E3 physical_type 映射（foims-resource/device/interface.rs 纯函数 map_physical_type，11 项断言单测）：ifType 24/53/131/136→virtual、71→wifi；以太网类 6/62/117 按 ifDescr 关键词（sfp/xfp/qsfp/fiber/fibre/光/basex/base-x）区分光口→sfp、否则 rj45；其余→other。同步路径双写：新端口按映射落库；存量行仅在「本轮判虚拟」或「历史值为 other」时覆盖（人工设置的 rj45/sfp 等不被抢占）。
+2. E19 数据导出/清理覆盖（foims-data-management）：spec.rs 新增 7 张 TableSpec（device_entities/device_sensors/device_vlans/device_cdps/device_lags/device_poe_ports/snmp_events，均仅引用 devices；JSONB 成员数组、occurred_at 事实时间原样导出导入），modules.rs device 模块表清单 7→14；import/resolve.rs upsert_row 增两条路由——snmp_events 无唯一约束、device_cdps.neighbor_device_id 可空参与唯一键，均走 IS NOT DISTINCT FROM 匹配路径（同 positions.cabinet_id 口径），避免 ON CONFLICT 规格失配报错。
+3. F5 设备时间偏差：oids.rs 增 hr_system_date；foims-snmp collect/metrics.rs 纯函数 hr_system_date_offset_secs（DateAndTime 8/11 字节解析，11 字节按携带时区换算 UTC、8 字节视为 UTC，6 项断言单测）；snmp_poll.rs 每轮 GET hrSystemDate 计算偏差秒，成功轮写入 device_snmp_status 新列 time_offset_secs（INTEGER，失败轮不覆盖）；NTP 状态 OID 需真机核对，首版不做（报告 §5.5 口径）。
+4. F6 链路稳定性：oids.rs 增 if_last_change；collect/topology/ports.rs 并发 walk ifLastChange + GET sysUpTime（与 ifLastChange 同钟口径），纯函数 if_last_change_at 换算绝对时刻（last_change>uptime 回绕期返回 None 不猜测，回归单测并入 assemble_ports 用例）；SnmpPort/DeviceInterface/DeviceInterfaceWithDevice 增 last_change_at，DeviceInterface 另增 #[sqlx(default)] flap_count_24h（仅 /nics 查询经 LATERAL 统计 snmp_events 24h link_flip 按设备+端口名联出）；同步路径 UPDATE COALESCE 保留旧值、INSERT 直写。
+5. 数据库：device_interfaces 增 last_change_at TIMESTAMPTZ、device_snmp_status 增 time_offset_secs INTEGER；foims-init 两处建表 + check.rs 列清单同步，存量库 upgrade/1.0/snmp-clock-link-stability.sql（幂等）。
+6. 前端：gen-ts-types 再生成 SnmpPort/DeviceInterface/DeviceInterfaceWithDevice/DeviceSnmpStatus；UnifiedDevicePortsModal 端口 tooltip 增「最近链路变化/24h 翻动次数」两行；SnmpHealthModal 增「时间同步」行（≤60s 显示正常，超限显示偏差秒）；i18n zh/en 增 device.last_change_at/flap_count_24h 与 device.snmp_health.time_sync*。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿（新增 hrSystemDate 解析/ifLastChange 换算/physical_type 映射单测）、export_bindings、npm run typecheck、npm run build、oxlint、biome 通过。版本联动：根 Cargo.toml 0.33.63→0.33.64，foims-snmp 0.1.36→0.1.37，foims-models 0.2.29→0.2.30，foims-init 0.1.36→0.1.37，foims-resource 0.1.37→0.1.38，foims-agent-service 0.1.48→0.1.49，foims-data-management 0.2.16→0.2.17，frontend/package.json 0.2.16→0.2.17。
+部署注意：已有数据库需先执行 upgrade/1.0/snmp-clock-link-stability.sql，否则端口同步/轮询健康落库因缺列失败；存量端口的 physical_type 将在下一次 SNMP 端口同步时自动从 other 补映射为 rj45/sfp/wifi（人工设置值不覆盖）。
+
+v0.128.0
+2026121014000001
+实施 SNMP 修复方案 §10 批次2（E5/E7/E8/E9/E11/E12/E13/E14 台账能力补齐，y 段 +1，前后端混合）：
+1. E5/E7 VLAN：collect/topology/vlan.rs 并发 walk ifName/ifDescr 与 dot1qVlanCurrentEgressPorts，VlanRecord 增 member_names（ifName 优先、ifDescr 回退、ifIndex 占位）与 current_member_ports（仅对静态台账行标注运行态成员，动态-only VLAN 不建行）；device_vlans 增 member_names/current_member_ports JSONB 列，同步 INSERT/UPDATE 双写；VlanLedgerModal 增成员端口名列 + 运行态与配置成员不一致计数提示。
+2. E8 LLDP：oids 增 lldp_rem_man_addr（1.0.8802.1.1.2.1.4.2.1.2），实例尾段= subtype+ManAddr 字节弧、按值长度从尾部反推 (local,rem) 键，同键优先 IPv4（地址族 1）；LldpNeighbor/DeviceLldp 增 neighbor_mgmt_address，device_lldps 增 VARCHAR(64) 列，LLDP 同步落库；LldpModal 增邻居管理地址列。
+3. E9 包级计数/CDP：traffic.rs 同一 ifTable walk 增解析 col11/15/17（收发 unicast/未知协议）与 col21 ifOutQLen（Gauge 当前态），ifXTable 增 col2-5 组播/广播包计数；IfaceCounters 增 in_pkts/out_pkts/unknown_protos（存量状态 JSON serde default 兼容），NetRate 增 pkts_in_pps/pkts_out_pps（三列合计差值/秒）/unknown_protos_delta/out_qlen，趋势快照 nets JSON 增 packets/out_qlen；CDP walk 增 cdpCacheNativeVLAN（col 11），CdpRecord/DeviceCdp 增 native_vlan，device_cdps 增 INTEGER 列，CdpModal 增 Native VLAN 列。
+4. E11 LACP：oids 增 dot3ad_agg_port_actor_oper_state（…1.2.1.1.21），纯函数 lacp_state_text 按成员 collecting|distributing 位聚合（全转发=distributing/部分=degraded/无=down/全未知=None 不伪造状态，单测覆盖）；get_lags_via_snmp 填充既有 device_lags.lacp_state 列，LagModal 无需改动。
+5. E12 PoE：walk 增 pethPsePortPowerPriority(col4)/PowerPairs(col5) 与 pethMainPseTable col2/4（容量/实测瓦）；get_poe_ports_via_snmp 返回值扩为 (ports, PoeBudget)；新表 device_poe_budget（device_id PK，capacity_watts/consumed_watts，覆盖式 upsert 且 COALESCE 保留上轮有效读数），device_poe_ports 增 power_priority/power_pairs；GET /poe 响应改 {ports, budget}；PoeModal 增优先级/线对列与预算行。
+6. E13 实体/传感器：oids 增 ent_alias_mapping_identifier（47.1.3.2.1.2），collect_entities 并发 walk 别名映射（实例尾 2 弧=逻辑实体.ifIndex），EntityRecord/DeviceEntity 增 interface_ifindexes JSONB；纯函数 sensor_unit 按 entPhySensorType 映射单位（3V/4A/5W/6Hz/7℃/8%RH/9rpm/10cmm），SensorRecord/DeviceSensor 增 sensor_unit VARCHAR(16)；EntityModal 实体表增关联接口列、传感器表增单位/采集时间列。
+7. E14 磁盘 IO：oids 增 UCD-DISKIO-MIB diskIODevice/Reads/Writes 三列，collect() 第四路并发 walk，纯函数 match_disk_io（basename 优先、子串回退）对齐 hrStorage 磁盘行、disk_io_iops 差值算 IOPS（回绕/非正间隔→None）；SnmpState 增 disk_io 计数状态（serde default），DiskRow 增 read_iops/write_iops 并进快照 JSON（此前恒 Null）；util_pct 无 UCD 口径维持 Null。
+8. 数据库：device_lldps/device_vlans/device_cdps/device_poe_ports/device_entities/device_sensors 各增列 + 新表 device_poe_budget；foims-init 建表与 check.rs 列/表清单同步；存量库 upgrade/1.0/snmp-ledger-capabilities.sql（幂等）；E19 导出规格同步补 member_names/current_member_ports/interface_ifindexes/sensor_unit。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿、export_bindings、npm run typecheck/build、oxlint（383 文件 0 警告）、biome 通过。版本联动：根 Cargo.toml 0.33.64→0.33.65，foims-snmp 0.1.37→0.1.38，foims-models 0.2.30→0.2.31，foims-init 0.1.37→0.1.38，foims-resource 0.1.38→0.1.39，foims-data-management 0.2.17→0.2.18，frontend/package.json 0.2.17→0.2.18。
+部署注意：已有数据库需先执行 upgrade/1.0/snmp-ledger-capabilities.sql，否则 VLAN/LLDP/CDP/PoE/实体同步与 PoE 列表接口将因缺列失败；GET /poe 响应结构由数组改为 {ports, budget}（前端 PoeModal 已同步适配）。
+
+v0.129.0
+2026121015000001
+实施 SNMP 修复方案 §10 批次3（E15 Trap 持久化与外发，y 段 +1，前后端混合）：
+1. 落 snmp_events：agent-service/trap.rs 站内通知成功落库后新增 record_trap_event——来源 IP 经 device_interfaces+interface_ips 反查台账设备（未匹配设备的通知不入事实表，避免外部来源撑爆），INSERT event_type=trap_received（foims-models 新常量 SNMP_EVENT_TRAP_RECEIVED）、severity 纯函数 trap_event_severity（linkDown/authenticationFailure/egpNeighborLoss→warning，其余→info）、detail JSONB 携带 source/version/kind/trap_oid/trap_name/varbinds；纯函数 standard_trap_name 映射标准 Trap OID（1.3.6.1.6.3.1.1.5.1-7，企业私有 OID 无标准名），单测覆盖。
+2. 按配置外发：push_trap_external 经 foims_notify::push 双渠道（邮件+Webhook）分发，NotifyKind::SnmpEvent、订阅范围由 NotifyScope.snmp_event 门控（系统-通知配置页既有开关即「按配置」，无新增配置键）；文案发送方内联中英双语文案（与观测事件外发同口径）；落库/外发失败均仅记日志，不影响已完成的站内通知。
+3. 冷却语义不变：落事件与外发同站内通知共用同一冷却窗口（cooldown_secs>0 且站内通知写入成功才标记），重复 Trap 不重复入库/外发。
+4. 前端：SnmpEventsModal 事件类型筛选与列表增 trap_received，detail 摘要增 Trap 类型/版本/来源三段；i18n zh/en 增 device.snmp_events.type_trap_received/trap_name/trap_version/trap_source。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿（新增 standard_trap_name/trap_event_severity 单测）、npm run typecheck/build、oxlint（383 文件 0 警告）、biome 通过；本批无 ts_rs 类型变更，生成物无需再生成。版本联动：根 Cargo.toml 0.33.65→0.33.66，foims-models 0.2.31→0.2.32，foims-agent-service 0.1.49→0.1.50，frontend/package.json 0.2.18→0.2.19。
+无表结构变更：trap_received 复用 snmp_events 既有列（interface 为 NULL），存量库无需执行升级脚本。
+
+v0.129.1
+2026121007150001
+SNMP 审计报告实施后独立复核与回归修复（普通缺陷修复，z 段 +1，前后端混合）：
+1. 修复 Q-BRIDGE FDB 实例解析：RFC 4363 标准索引为 FdbId+6 MAC（20 弧），原实现误要求额外 VLAN 弧（21 弧），导致标准设备 FDB 行全部跳过；现接受 20 弧并兼容 21 弧厂商形态，补标准/扩展回归用例。
+2. 修复 LLDP 管理地址采集：lldpRemManAddr 为 not-accessible，改从 lldpRemManAddrSubtype 行的 OID 索引解析 TimeMark/LocalPort/RemIndex/Family/Len/Address，支持 IPv4/IPv6 与有无 TimeMark，补构造实例测试。
+3. 修复 MAC 优先认领同 IP 多 MAC 的批量 upsert 冲突：mac_ip_bindings 唯一键为 (device_id,ip)，原逐 MAC 行会触发同键二次更新并回滚整个 mac_sync；现按 IP 合并，冲突优先，多 MAC 指向不同网口或存在未登记 MAC 时不自动绑定，每 IP 仅一行并补单测；事件详情补 IP。
+4. lldp-rem-index.sql 改为仅在新唯一键不存在时执行首次去重与约束迁移，重复执行不再报 duplicate constraint，也不会误删同端口 rem_index 不同的多邻居。
+5. 事件中心补 mac_ip_bound/mac_ip_conflict 筛选、zh/en 类型文案与认领原因/候选网口详情；冲突原因映射收敛到 formatter.ts 的 macClaimReasonLabel，NeighborModal 与 SnmpEventsModal 共用。
+6. 清理 C4/C5/C6 存量配置：5 处列表字面量 probe 改等价 regex；删除 epson-scanner ASCII 编码 OID、netgear 拼接前缀、apc-epdu enterprise 0 前缀。
+7. 审计报告状态按 v0.120-v0.129 实施结果更新；按 RFC 4188 纠正 STP 桥组标量 OID（Priority=17.2.2.0，TimeSince/TopChanges/Root=17.2.3..7.0），新增 §15 记录 R1-R7 与未接线边界；删除本文件重复的 v0.129.0 条目。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿、gen-ts-types 无新增漂移、npm run typecheck/build、oxlint（383 文件 0 警告 0 错误）通过；未连接真机，厂商 OID 差异仍需现场验收。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、受影响 crate 与 frontend/package.json 均不联动。

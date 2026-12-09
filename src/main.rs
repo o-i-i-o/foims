@@ -22,7 +22,7 @@ use foims::shutdown::{ShutdownSignal, wait_for_shutdown_signal};
 use foims::system::config::record_start_time;
 use foims::system::task_executors::{
     BackupTaskExecutor, IpStatusSyncTaskExecutor, LogCleanupTaskExecutor, MacSyncTaskExecutor,
-    PasswordExpirySyncTaskExecutor, TokenCleanupTaskExecutor,
+    PasswordExpirySyncTaskExecutor, SnmpInventorySyncTaskExecutor, TokenCleanupTaskExecutor,
 };
 use foims_agent_service::tasks::{
     AGENT_OFFLINE_BASE_INTERVAL_SECS, AgentHistoryCleanupTaskExecutor, AgentIpmiPollTaskExecutor,
@@ -597,6 +597,11 @@ async fn main() -> std::io::Result<()> {
         registry.register(Box::new(MacSyncTaskExecutor));
         registry.register(Box::new(IpStatusSyncTaskExecutor));
         registry.register(Box::new(PasswordExpirySyncTaskExecutor));
+        // SNMP 台账自动同步：间隔/并发/抖动由执行器每次运行从共享配置读取，
+        // 配置页保存后下一轮即生效（任务行不承载派生值）
+        registry.register(Box::new(SnmpInventorySyncTaskExecutor::new(
+            shared_config.clone(),
+        )));
         // 离线判定：固定基准间隔；离线倍数每次执行从共享配置读取，
         // 配置页保存后下一轮即生效（任务行不再承载派生值）
         registry.register(Box::new(AgentOfflineTaskExecutor::new(
@@ -633,7 +638,9 @@ async fn main() -> std::io::Result<()> {
                 // 系统任务统一「启动播种 + 按库注册」：scheduled_tasks 中的
                 // is_system 行是当前代码与配置的投影（任务管理页只读展示），
                 // cron/config 每次启动重算回写，避免代码与 DB 两份定义漂移
-                let seeds: [SystemTaskSeed<'_>; 9] = [
+                // 台账自动同步的 cron 按当前配置间隔推导（间隔调整随重启生效）
+                let inventory_cron = config.snmp.inventory.cron_expression();
+                let seeds: [SystemTaskSeed<'_>; 10] = [
                     (
                         "system_backup",
                         "backup",
@@ -702,6 +709,14 @@ async fn main() -> std::io::Result<()> {
                         "system_agent_metrics_rollup",
                         "agent_metrics_rollup",
                         "0 10 * * * *",
+                        serde_json::json!({}),
+                    ),
+                    // SNMP 台账自动同步：cron 按配置间隔推导（[snmp.inventory]），
+                    // 开关关闭时执行器 no-op，任务行仅承载调度定义
+                    (
+                        "system_snmp_inventory_sync",
+                        "snmp_inventory_sync",
+                        &inventory_cron,
                         serde_json::json!({}),
                     ),
                 ];

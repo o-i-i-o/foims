@@ -12,6 +12,17 @@ use async_snmp::{Client, Oid, Value, VarBind, transport::UdpHandle};
 use crate::core::format_snmp_error;
 use crate::live::MAX_OIDS_PER_REQUEST;
 
+/// 批量 GET 错误分类（修复方案 P0-A/M4）：决定定向采样失败后的处理方式——
+/// 传输级整块放弃（重试无意义且昂贵），协议级逐块二分隔离被拒绝的 OID
+/// （v1 代理对 PDU 中任一不支持 OID 整包拒绝，响应快、可定位）。
+#[derive(Debug, Clone)]
+pub enum SnmpGetError {
+    /// 传输失败（超时/网络/编解码），重试无意义
+    Transport(String),
+    /// 代理返回错误状态，可隔离被拒绝的单 OID
+    Protocol(String),
+}
+
 /// SNMP 读操作抽象。
 ///
 /// 方法用 RPITIT 而非 `async fn` 声明：显式 `+ Send` 保证返回的 Future
@@ -19,6 +30,14 @@ use crate::live::MAX_OIDS_PER_REQUEST;
 pub trait SnmpReader {
     /// 多 OID 精确 GET：请求/响应等长有序，任一 OID 失败即整体 Err。
     fn get_many(&self, oids: &[Oid]) -> impl Future<Output = Result<Vec<VarBind>, String>> + Send;
+
+    /// 分类版批量 GET：传输级错误与协议级错误（代理错误状态，v1 代理对
+    /// PDU 中任一不支持 OID 整包拒绝）分道，供定向采样隔离被拒绝的单 OID
+    /// （修复方案 P0-A/M4）。
+    fn get_many_classified(
+        &self,
+        oids: &[Oid],
+    ) -> impl Future<Output = Result<Vec<VarBind>, SnmpGetError>> + Send;
     /// walk 子树：返回 base 子树内全部 varbind；空子树返回空集，底层失败
     ///（超时/网络/协议/截断）返回 Err，供调用方区分「无数据」与「采集失败」。
     fn walk(&self, base: &Oid) -> impl Future<Output = Result<Vec<VarBind>, String>> + Send;
@@ -30,6 +49,21 @@ impl SnmpReader for Client<UdpHandle> {
             .await
             .map(|resp| resp.varbinds)
             .map_err(|e| format_snmp_error(e).log_string())
+    }
+
+    async fn get_many_classified(&self, oids: &[Oid]) -> Result<Vec<VarBind>, SnmpGetError> {
+        Client::get_many(self, oids)
+            .await
+            .map(|resp| resp.varbinds)
+            .map_err(|e| {
+                let kind = e.kind();
+                let detail = format_snmp_error(e).log_string();
+                if kind == async_snmp::ErrorKind::Snmp {
+                    SnmpGetError::Protocol(detail)
+                } else {
+                    SnmpGetError::Transport(detail)
+                }
+            })
     }
 
     async fn walk(&self, base: &Oid) -> Result<Vec<VarBind>, String> {

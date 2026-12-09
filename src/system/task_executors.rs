@@ -1,10 +1,16 @@
 //! 定时任务执行器实现（绑定具体业务任务类型）。
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
+use foims_common::config::{INVENTORY_SECTIONS, SharedConfig};
 use foims_scheduler::{SchedulerError, SchedulerResult, TaskContext, TaskExecutor};
+use rand::RngExt;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use foims_common::{AppMessage, log_debug, log_info, msg};
+use foims_common::{AppMessage, log_debug, log_info, log_warn, msg};
 
 /// 提取数据层错误内部的 i18n 消息（避免拼接中文前缀导致文案泄漏）
 pub(crate) fn data_error_message(e: foims_data_management::DataError) -> AppMessage {
@@ -231,6 +237,212 @@ impl TaskExecutor for PasswordExpirySyncTaskExecutor {
             })?;
         log_debug!("log.task.password_expiry_sync_completed", count = count);
         Ok(msg("server.task.password_expiry_sync_completed"))
+    }
+}
+
+/// 单设备台账同步摘要：全段合计的写入计数与失败段数。
+#[derive(Debug, Default)]
+struct DeviceSyncSummary {
+    synced: usize,
+    failed: usize,
+    failed_sections: usize,
+}
+
+/// 单设备台账同步：按 [`INVENTORY_SECTIONS`] 固定顺序执行启用的段
+/// （ports 同时覆盖端口与自身 IP），单段失败仅计数并记日志，不中断
+/// 该设备其余段；返回设备级摘要。
+async fn sync_one_device_inventory(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+    lldp_timeout_secs: u64,
+    sections: &[String],
+) -> DeviceSyncSummary {
+    let mut summary = DeviceSyncSummary::default();
+    for section in INVENTORY_SECTIONS {
+        if !sections.iter().any(|enabled| enabled == section) {
+            continue;
+        }
+        let counts = match section {
+            "ports" => foims_resource::device::sync_ports_from_snmp_inner(pool, device_id)
+                .await
+                .map(|outcome| foims_resource::device::SyncCounts {
+                    synced: outcome.saved + outcome.updated,
+                    failed: outcome.port_failures,
+                }),
+            "vlans" => foims_resource::device::sync_vlans_from_snmp_inner(pool, device_id).await,
+            "lag" => foims_resource::device::sync_lags_from_snmp_inner(pool, device_id).await,
+            "poe" => foims_resource::device::sync_poe_from_snmp_inner(pool, device_id).await,
+            "cdp" => foims_resource::device::sync_cdps_from_snmp_inner(pool, device_id).await,
+            "lldp" => foims_resource::device::sync_lldp_from_snmp_inner(
+                pool,
+                device_id,
+                lldp_timeout_secs,
+            )
+            .await
+            .map(|counts| foims_resource::device::SyncCounts {
+                synced: counts.synced,
+                failed: counts.failed,
+            }),
+            "entities" => {
+                foims_resource::device::sync_entities_from_snmp_inner(pool, device_id).await
+            }
+            "stp" => foims_resource::device::sync_stp_from_snmp_inner(pool, device_id).await,
+            // 配置白名单校验兜底：未知段名不应出现在此处
+            other => {
+                log_warn!("log.task.inventory_sync_unknown_section", section = other);
+                continue;
+            }
+        };
+        match counts {
+            Ok(counts) => {
+                summary.synced += counts.synced;
+                summary.failed += counts.failed;
+            }
+            Err(error) => {
+                summary.failed_sections += 1;
+                log_warn!(
+                    "log.task.inventory_sync_section_failed",
+                    device_id = device_id,
+                    section = section,
+                    error = error
+                );
+            }
+        }
+    }
+    summary
+}
+
+/// SNMP 台账自动同步任务执行器：按 `[snmp.inventory]` 配置周期同步
+/// 端口(+自身 IP)/VLAN/LAG/PoE/CDP/LLDP/实体台账。设备间小并发
+/// （max_concurrency）、启动抖动（jitter_secs）；单设备单段失败隔离。
+///
+/// 职责边界：本任务只写设备台账，不做邻居→IP 认领（mac_sync 负责）。
+pub struct SnmpInventorySyncTaskExecutor {
+    config: SharedConfig,
+}
+
+impl SnmpInventorySyncTaskExecutor {
+    pub fn new(config: SharedConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl TaskExecutor for SnmpInventorySyncTaskExecutor {
+    fn task_type(&self) -> &str {
+        "snmp_inventory_sync"
+    }
+
+    async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
+        let inventory = self.config.load().snmp.inventory.clone();
+        // 关闭开关（或显式配置为空段集）时任务 no-op，不产生任何采集与写库
+        if !inventory.enabled || inventory.sections.is_empty() {
+            log_debug!("log.task.inventory_sync_disabled");
+            return Ok(msg("server.task.inventory_sync_disabled"));
+        }
+
+        // 启动抖动：避免整点并发采集风暴
+        if inventory.jitter_secs > 0 {
+            let delay = rand::rng().random_range(0..inventory.jitter_secs);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+
+        // 设备清单：已配置 SNMP 凭据的设备（community 或 username 任一非空，
+        // 与设备列表 snmp_configured / agent_snmp_poll 清单同口径）；未配
+        // 管理地址的设备由各段服务函数返回校验错误，按失败段隔离计数
+        let device_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM devices WHERE snmp_community IS NOT NULL OR snmp_username IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .map_err(|e| {
+            SchedulerError::Execution(msg("server.task.inventory_sync_failed").with("error", e))
+        })?;
+
+        let lldp_timeout_secs = self.config.load().snmp.lldp_timeout_secs;
+        let semaphore = Arc::new(Semaphore::new(inventory.max_concurrency));
+        let mut handles: Vec<
+            tokio::task::JoinHandle<Result<(Uuid, DeviceSyncSummary), SchedulerError>>,
+        > = Vec::with_capacity(device_ids.len());
+        for device_id in device_ids {
+            let pool = ctx.pool.clone();
+            let semaphore = Arc::clone(&semaphore);
+            let sections = inventory.sections.clone();
+            handles.push(tokio::spawn(async move {
+                // 并发许可：信号量仅在 close 时才会出错，本任务从不 close，
+                // 错误分支按执行失败兜底
+                let permit = semaphore.acquire().await.map_err(|e| {
+                    SchedulerError::Execution(
+                        msg("server.task.inventory_sync_failed").with("error", e),
+                    )
+                })?;
+                let summary =
+                    sync_one_device_inventory(&pool, device_id, lldp_timeout_secs, &sections).await;
+                drop(permit);
+                Ok((device_id, summary))
+            }));
+        }
+
+        let mut total = 0u64;
+        let mut ok_devices = 0u64;
+        let mut failed_devices = 0u64;
+        let mut failed_sections = 0u64;
+        let mut synced = 0u64;
+        for handle in handles {
+            let (device_id, summary) = handle
+                .await
+                .map_err(|e| {
+                    SchedulerError::Execution(
+                        msg("server.task.inventory_sync_failed").with("error", e),
+                    )
+                })?
+                .map_err(|e| {
+                    SchedulerError::Execution(
+                        msg("server.task.inventory_sync_failed").with("error", e),
+                    )
+                })?;
+            total += 1;
+            if summary.failed_sections == 0 {
+                ok_devices += 1;
+            } else {
+                failed_devices += 1;
+                failed_sections += summary.failed_sections as u64;
+            }
+            synced += summary.synced as u64;
+            log_debug!(
+                "log.task.inventory_sync_device",
+                device_id = device_id,
+                synced = summary.synced,
+                failed = summary.failed,
+                failed_sections = summary.failed_sections
+            );
+        }
+
+        // 台账同步后刷新 LLDP/CDP 链路候选（E18 闭环）：仅本轮包含
+        // lldp/cdp 段时执行；候选刷新失败不影响台账同步结果返回（候选
+        // 可由拓扑页手动重生成），仅记日志
+        let candidates_refreshed = inventory.sections.iter().any(|s| s == "lldp" || s == "cdp");
+        if candidates_refreshed {
+            match foims_visualization::topology::refresh_link_candidates(&ctx.pool).await {
+                Ok(result) => {
+                    log_debug!(
+                        "log.task.link_candidates_refreshed",
+                        generated = result.generated,
+                        removed = result.removed
+                    );
+                }
+                Err(e) => {
+                    log_warn!("log.task.link_candidates_refresh_failed", error = e);
+                }
+            }
+        }
+
+        Ok(msg("server.task.inventory_sync_completed")
+            .with("devices", total)
+            .with("ok_devices", ok_devices)
+            .with("failed_devices", failed_devices)
+            .with("failed_sections", failed_sections)
+            .with("synced", synced))
     }
 }
 

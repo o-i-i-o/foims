@@ -3,4 +3,12 @@
 /**
  * `device_poe_ports` 表行模型：设备 PoE 供电端口当前态。
  */
-export type DevicePoePort = { id: string, device_id: string, if_index: number, if_name: string | null, admin_status: number | null, detection_status: number | null, power_class: number | null, measured_power_w: number | null, created_at: string, updated_at: string, };
+export type DevicePoePort = { id: string, device_id: string, if_index: number, if_name: string | null, admin_status: number | null, detection_status: number | null, power_class: number | null, measured_power_w: number | null, 
+/**
+ * 供电优先级（E12，1 critical/2 high/3 low）
+ */
+power_priority: number | null, 
+/**
+ * 供电线对（E12，1 signal/2 spare）
+ */
+power_pairs: number | null, created_at: string, updated_at: string, };

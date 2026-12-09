@@ -135,10 +135,24 @@ pub async fn get_entities_via_snmp(
 }
 
 /// 实体清单与名称映射同次采集：供同步入口复用名称，避免传感器再走一遍
-/// entPhysicalName 全表。
+/// entPhysicalName 全表。E13 别名映射（entAliasMappingTable）同步 walk：
+/// 实例索引 = 逻辑实体号.ifIndex，值为实体索引，按 ifIndex 归到实体。
 async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, Value>) {
-    // 11 列互不依赖：并发下发，避免串行 RTT 叠加（端口/LLDP 采集同口径）
-    let (descr, class_map, contained, name_map, hw_rev, fw_rev, sw_rev, serial, mfg, model, is_fru) = tokio::join!(
+    // 12 项互不依赖：并发下发，避免串行 RTT 叠加（端口/LLDP 采集同口径）
+    let (
+        descr,
+        class_map,
+        contained,
+        name_map,
+        hw_rev,
+        fw_rev,
+        sw_rev,
+        serial,
+        mfg,
+        model,
+        is_fru,
+        alias,
+    ) = tokio::join!(
         walk_index_value_map(
             client,
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 2),
@@ -194,7 +208,22 @@ async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, V
             oid!(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 16),
             "log.device.snmp.entity_walk_failed",
         ),
+        walk_index_value_map(
+            client,
+            crate::core::oids::ent_alias_mapping_identifier(),
+            "log.device.snmp.entity_walk_failed",
+        ),
     );
+
+    // E13：别名映射 ifIndex → 实体索引（实例尾 2 弧 = 逻辑实体号.ifIndex）
+    let mut if_to_entity: HashMap<u32, u32> = HashMap::new();
+    for (if_index, value) in &alias {
+        if let Some(entity) = value_as_i32(Some(value))
+            && let Some(entity) = u32::try_from(entity).ok()
+        {
+            if_to_entity.insert(*if_index, entity);
+        }
+    }
 
     let mut entities = Vec::new();
     // 排序去重保证台账输出确定性
@@ -223,6 +252,11 @@ async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, V
             sw_rev: str_value(&sw_rev, *index),
             is_fru: truth_to_bool(value_as_i32(is_fru.get(index))),
             parent_index: value_as_i32(contained.get(index)),
+            interface_ifindexes: if_to_entity
+                .iter()
+                .filter(|(_, entity)| **entity == *index)
+                .map(|(&if_index, _)| if_index)
+                .collect(),
         });
     }
 
@@ -230,7 +264,23 @@ async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, V
     (entities, name_map)
 }
 
-/// 采集传感器读数（类型/量程标度/精度/当前值/状态/名称，按实体索引归属）。
+/// RFC 3433 entPhySensorType → 计量单位文本（E13）：unknown 类型与
+/// other/truthvalue 不出单位；未知类型值回退 None。
+fn sensor_unit(sensor_type: Option<i32>) -> Option<&'static str> {
+    match sensor_type? {
+        3 => Some("V"),
+        4 => Some("A"),
+        5 => Some("W"),
+        6 => Some("Hz"),
+        7 => Some("°C"),
+        8 => Some("%RH"),
+        9 => Some("rpm"),
+        10 => Some("cmm"),
+        _ => None,
+    }
+}
+
+/// 采集传感器读数（类型/量程标度/精度/当前值/状态/名称/单位，按实体索引归属）。
 ///
 /// 名称取自 entPhysicalTable 的 entPhysicalName（同一 entPhysicalIndex 索引）。
 pub async fn get_sensors_via_snmp(
@@ -290,11 +340,12 @@ async fn collect_sensors(
         let precision_factor = crate::collect::resource::transform::entity_precision_factor(
             sensor_precision.unwrap_or(0),
         );
+        let sensor_type = value_as_i32(type_map.get(&key));
         by_key.insert(
             key,
             SensorRecord {
                 ent_index: i32::try_from(key).unwrap_or(0),
-                sensor_type: value_as_i32(type_map.get(&key)),
+                sensor_type,
                 sensor_scale,
                 sensor_precision,
                 sensor_value: value_map
@@ -307,6 +358,7 @@ async fn collect_sensors(
                     .map(|raw| raw * scale_factor * precision_factor),
                 sensor_status: value_as_i32(status_map.get(&key)),
                 name: str_value(name_map, key),
+                sensor_unit: sensor_unit(sensor_type).map(str::to_string),
             },
         );
     }

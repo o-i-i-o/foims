@@ -83,9 +83,12 @@ const rows = computed(() =>
   neighbors.value.map((n, i) => ({
     index: i + 1,
     localPort: n.local_port || "-",
+    remIndex: String(n.rem_index),
     sysName: n.neighbor_sys_name || "-",
     port: neighborPortOf(n),
     chassisId: n.neighbor_chassis_id || "-",
+    // E8：邻居管理地址（lldpRemManAddr，优先 IPv4）
+    mgmtAddr: n.neighbor_mgmt_address || "-",
     sysDesc: n.neighbor_sys_desc || "",
     sysDescText: n.neighbor_sys_desc || "-"
   }))
@@ -123,9 +126,11 @@ loadData();
           <tr>
             <th class="lldp-col-index">{{ t("common.index") }}</th>
             <th>{{ t("device.local_port") }}</th>
+            <th>{{ t("device.lldp_rem_index") }}</th>
             <th>{{ t("device.neighbor_device") }}</th>
             <th>{{ t("device.neighbor_port") }}</th>
             <th>Chassis ID</th>
+            <th>{{ t("device.neighbor_mgmt_address") }}</th>
             <th>{{ t("device.system_description") }}</th>
           </tr>
         </thead>
@@ -133,9 +138,11 @@ loadData();
           <tr v-for="row in rows" :key="row.index">
             <td class="lldp-index">{{ row.index }}</td>
             <td class="lldp-port">{{ row.localPort }}</td>
+            <td>{{ row.remIndex }}</td>
             <td>{{ row.sysName }}</td>
             <td>{{ row.port }}</td>
             <td class="lldp-chassis">{{ row.chassisId }}</td>
+            <td class="lldp-chassis">{{ row.mgmtAddr }}</td>
             <td class="lldp-desc" :title="row.sysDesc">{{ row.sysDescText }}</td>
           </tr>
         </tbody>

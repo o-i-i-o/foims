@@ -16,7 +16,7 @@ import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet, apiPost } from "../../api/client";
 import { showToast } from "../../composables/useToast";
 import { useLiveDevicePorts } from "../../composables/useLiveAgents";
-import { formatBps } from "../../utils/formatter";
+import { formatBps, formatDateTime } from "../../utils/formatter";
 import { invalidateDeviceWrite, queryKeys } from "../../utils/queryKeys";
 import { useAuthStore } from "../../stores/auth";
 import { useSyncTimer } from "../../composables/useSyncTimer";
@@ -146,6 +146,13 @@ function portTooltip(iface: NicPort): string {
   }
   if (iface.speed) {
     parts.push(`${t("device.speed")}: ${iface.speed}`);
+  }
+  // F6 链路稳定性：最近变化时刻 + 24h 翻动次数（SNMP 同步/事件采集维护）
+  if (iface.last_change_at) {
+    parts.push(`${t("device.last_change_at")}: ${formatDateTime(iface.last_change_at)}`);
+  }
+  if (iface.flap_count_24h != null && iface.flap_count_24h > 0) {
+    parts.push(`${t("device.flap_count_24h")}: ${iface.flap_count_24h}`);
   }
   const live = livePort(iface);
   if (live) {

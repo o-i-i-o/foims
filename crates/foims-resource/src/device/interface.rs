@@ -45,7 +45,28 @@ const INTERFACE_WITH_DEVICE_COLUMNS: &str = "di.id, di.device_id, d.name as devi
                 di.nic_id, di.name, di.if_index, di.if_name, di.if_alias, di.if_type,
                 di.physical_type, di.interface_role, di.mac_address, di.vlan_id,
                 di.description, di.sort_order, di.port_type, di.status, di.speed, di.native_vlan_id,
-                di.device_managed, di.created_at, di.updated_at";
+                di.device_managed, di.last_change_at, di.created_at, di.updated_at";
+
+/// ifType → 物理类型映射（E3，纯函数）：虚拟类 ifType（软件环路/propVirtual/
+/// tunnel/L3VLAN）→ virtual，无线（ieee802dot11）→ wifi；以太网类
+///（6/62/117）按 ifDescr 关键词区分铜口/光口（SFP/XFP/QSFP/光纤词命中
+/// → sfp，否则 rj45），其余 ifType → other。
+fn map_physical_type(if_type: Option<i32>, descr: &str) -> &'static str {
+    match if_type {
+        Some(24 | 53 | 131 | 136) => "virtual",
+        Some(71) => "wifi",
+        Some(6 | 62 | 117) => {
+            let lower = descr.to_lowercase();
+            let fiber = [
+                "sfp", "xfp", "qsfp", "fiber", "fibre", "光", "basex", "base-x",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw));
+            if fiber { "sfp" } else { "rj45" }
+        }
+        _ => "other",
+    }
+}
 
 /// 校验二层端口类型枚举（与 device_interfaces.port_type CHECK 一致）。
 fn validate_port_type(port_type: &str) -> Result<(), AppError> {
@@ -578,6 +599,8 @@ struct SyncPortRow {
     status: Option<String>,
     speed: Option<String>,
     description: Option<String>,
+    /// 最近一次链路状态变化时刻（采集侧已换算，缺测保留原值）
+    last_change_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// 清洗 SNMP 文本字段：trim、去控制字符、按列宽截断；空串归为 None。
@@ -624,6 +647,7 @@ fn build_sync_port(port: &SnmpPort) -> SyncPortRow {
         status: sanitize_enum(port.status.as_deref(), &["up", "down", "admin-down"]),
         speed: port.speed.clone(),
         description: clean_snmp_field(port.description.as_deref(), 4096),
+        last_change_at: port.last_change_at,
     }
 }
 
@@ -754,9 +778,27 @@ async fn resolve_interface_subnet(
     .await
 }
 
-/// POST /api/resources/devices/{id}/interfaces/sync-snmp：从 SNMP 同步设备端口
-/// （批量入库，未指定类型时回退默认值）：设备不存在 404、未配管理地址或采集
-/// 失败 400。
+/// 端口同步计数（手动路由响应组装与系统任务 `snmp_inventory_sync` 摘要共用）。
+/// `port_failures` 为逐行隔离后仍失败的行数；`ports_collected` 为本轮
+/// SNMP walk 到的端口数（为 0 时路由消息提示设备无端口产出）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PortSyncOutcome {
+    pub saved: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub ips_saved: usize,
+    pub ips_conflict: usize,
+    pub ips_skipped_no_subnet: usize,
+    pub port_failures: usize,
+    pub ports_collected: usize,
+    pub mgmt_renamed: bool,
+    pub mgmt_rename_skipped: bool,
+    pub mgmt_ip_not_found: bool,
+}
+
+/// 端口台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync` 共用）：
+/// 经 SNMP 采集端口与自身 IP 并落库，返回同步计数；设备不存在 404、
+/// 未配管理地址或采集失败均返回错误。
 ///
 /// 两语句同事务，先 UPDATE 后 INSERT：
 /// 1. UPDATE 以本批 SNMP 采集值刷新已存在端口的二层属性
@@ -768,10 +810,10 @@ async fn resolve_interface_subnet(
 ///    不进设备模态框）。
 ///
 /// UPDATE 先行保证 INSERT 的新行不会被同一事务再次更新。
-pub async fn sync_ports_from_snmp<P: DbProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+pub async fn sync_ports_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+) -> Result<PortSyncOutcome, AppError> {
     let generation = super::sync::next_generation();
     let switch_data = sqlx::query_as::<_, DeviceForSnmp>(
         r"SELECT
@@ -782,11 +824,11 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         FROM devices WHERE id = $1",
     )
     .bind(device_id)
-    .fetch_optional(&state.pool()?.get_conn())
+    .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound(msg("server.device.not_found")))?;
 
-    let ip_address = foims_common::db::device_probe_ip(&state.pool()?.get_conn(), &device_id)
+    let ip_address = foims_common::db::device_probe_ip(pool, &device_id)
         .await?
         .ok_or_else(|| AppError::Validation(msg("server.device.no_ip_configured")))?;
 
@@ -810,27 +852,17 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
     };
 
     let now = Utc::now();
-    let mut result = PortSyncResult {
-        interfaces: Vec::new(),
-        saved: 0,
-        updated: 0,
-        removed: 0,
-        ips_saved: 0,
-        ips_conflict: 0,
-        ips_skipped_no_subnet: 0,
-        mgmt_renamed: false,
-        mgmt_rename_skipped: false,
-        mgmt_ip_not_found: false,
+    let mut outcome = PortSyncOutcome {
+        ports_collected: ports.len(),
+        ..PortSyncOutcome::default()
     };
     let mut mgmt_interface_id: Option<Uuid> = None;
-    // 端口写入失败数（逐行隔离后仍失败），用于结果消息展示真实计数
-    let mut port_failures = 0usize;
 
     if !ports.is_empty() {
         let sync_guard =
             super::sync::lock_fresh_sync(device_id, super::sync::INTERFACE_SYNC_KIND, generation)
                 .await?;
-        let mut tx = state.pool()?.get_conn().begin().await?;
+        let mut tx = pool.begin().await?;
 
         let mut rows: Vec<SyncPortRow> = ports.iter().map(build_sync_port).collect();
         dedupe_batch_macs(&mut rows);
@@ -901,7 +933,7 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                                 canonical.clone()
                             };
                             if rename_conflict && canonical.is_some() {
-                                result.mgmt_rename_skipped = true;
+                                outcome.mgmt_rename_skipped = true;
                             }
 
                             let virtual_port = matches!(port.if_type, Some(24 | 53 | 131 | 136));
@@ -952,7 +984,7 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                                 Ok(_) => {
                                     // 名字实际变化才算纠正改名（重名跳过/原名相同不算）
                                     if new_name.as_deref().is_some_and(|n| n != old_name) {
-                                        result.mgmt_renamed = true;
+                                        outcome.mgmt_renamed = true;
                                     }
                                     mgmt_interface_id = Some(manual_id);
                                 }
@@ -966,13 +998,13 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                                 }
                             }
                         }
-                        None => result.mgmt_ip_not_found = true,
+                        None => outcome.mgmt_ip_not_found = true,
                     }
                 } else {
-                    result.mgmt_ip_not_found = true;
+                    outcome.mgmt_ip_not_found = true;
                 }
             }
-            None => result.mgmt_ip_not_found = true,
+            None => outcome.mgmt_ip_not_found = true,
         }
 
         // 逐端口 upsert：优先 if_index，首轮兜底 name；逐行 savepoint 隔离
@@ -1021,6 +1053,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             let vlan_id = row.vlan_id.filter(|v| (1..=4094).contains(v));
 
             let query = if let Some(id) = existing_id {
+                // E3：physical_type 仅在「本轮 ifType 判虚拟」或「历史值为
+                // other（未映射过）」时覆盖，人工设置的 rj45/sfp 等不被抢占；
+                // last_change_at 缺测保留原值
                 sqlx::query(
                     r"UPDATE device_interfaces
                           SET if_index = COALESCE($2, if_index),
@@ -1032,7 +1067,11 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                               speed = COALESCE($8, speed),
                               vlan_id = COALESCE($9, vlan_id),
                               mac_address = COALESCE(mac_address, $10),
-                              updated_at = $11
+                              last_change_at = COALESCE($11, last_change_at),
+                              physical_type = CASE WHEN $13 THEN 'virtual'
+                                                   WHEN physical_type = 'other' THEN $12
+                                                   ELSE physical_type END,
+                              updated_at = $14
                         WHERE id = $1",
                 )
                 .bind(id)
@@ -1045,22 +1084,23 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 .bind(row.speed.as_deref())
                 .bind(vlan_id)
                 .bind(mac.as_deref())
+                .bind(row.last_change_at)
+                .bind(map_physical_type(row.if_type, &row.name))
+                .bind(matches!(row.if_type, Some(24 | 53 | 131 | 136)))
                 .bind(now)
             } else {
                 let nic_id =
                     get_or_create_auto_nic(&mut tx, device_id, port_group_prefix(&row.name))
                         .await?;
-                let physical_type = if matches!(row.if_type, Some(24 | 53 | 131 | 136)) {
-                    "virtual"
-                } else {
-                    "other"
-                };
+                let physical_type = map_physical_type(row.if_type, &row.name);
                 sqlx::query(
                     r"INSERT INTO device_interfaces
                           (id, device_id, nic_id, name, if_index, if_name, if_alias, if_type,
                            physical_type, interface_role, mac_address, vlan_id, description,
-                           port_type, status, speed, device_managed, sort_order, created_at, updated_at)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'business', $10, $11, $12, $13, $14, $15, false, 0, $16, $16)",
+                           port_type, status, speed, last_change_at, device_managed, sort_order,
+                           created_at, updated_at)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'business', $10, $11, $12,
+                               $13, $14, $15, $16, false, 0, $17, $17)",
                 )
                 .bind(Uuid::new_v4())
                 .bind(device_id)
@@ -1077,20 +1117,21 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 .bind(row.port_type.as_deref().unwrap_or("access"))
                 .bind(row.status.as_deref().unwrap_or("up"))
                 .bind(row.speed.as_deref())
+                .bind(row.last_change_at)
                 .bind(now)
             };
 
             match super::sync::execute_row_isolated(&mut tx, query).await? {
                 Ok(affected) if affected > 0 => {
                     if existing_id.is_some() {
-                        result.updated += 1;
+                        outcome.updated += 1;
                     } else {
-                        result.saved += 1;
+                        outcome.saved += 1;
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    port_failures += 1;
+                    outcome.port_failures += 1;
                     foims_common::log_warn!(
                         "log.device.snmp.port_save_failed",
                         device_id = device_id,
@@ -1127,7 +1168,7 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
                 continue;
             };
             let Some(subnet_id) = resolve_interface_subnet(&mut tx, device_id, &ip).await? else {
-                result.ips_skipped_no_subnet += 1;
+                outcome.ips_skipped_no_subnet += 1;
                 continue;
             };
             let query = sqlx::query(
@@ -1161,9 +1202,9 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
             .bind(now);
             match super::sync::execute_row_isolated(&mut tx, query).await? {
                 Ok(affected) if affected > 0 => {
-                    result.ips_saved += 1;
+                    outcome.ips_saved += 1;
                 }
-                Ok(_) => result.ips_conflict += 1,
+                Ok(_) => outcome.ips_conflict += 1,
                 Err(error) => {
                     foims_common::log_warn!(
                         "log.device.snmp.ip_save_failed",
@@ -1204,7 +1245,7 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         // 不经端口 DELETE 级联丢失人工地址）
         let observed_if_indexes: Vec<i32> = rows.iter().filter_map(|row| row.if_index).collect();
         if !observed_if_indexes.is_empty() {
-            result.removed = sqlx::query(
+            outcome.removed = sqlx::query(
                 r"DELETE FROM device_interfaces d
                    WHERE d.device_id = $1
                      AND d.device_managed = false
@@ -1238,27 +1279,50 @@ pub async fn sync_ports_from_snmp<P: DbProvider>(
         drop(sync_guard);
     }
 
-    let saved_interfaces = sqlx::query_as::<_, DeviceInterface>(
+    Ok(outcome)
+}
+
+/// POST /api/resources/devices/{id}/interfaces/sync-snmp：从 SNMP 同步设备端口。
+/// 复用 [`sync_ports_from_snmp_inner`] 完成采集与落库，此处仅组装响应：
+/// 回读接口清单并按计数生成结果消息。
+pub async fn sync_ports_from_snmp<P: DbProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let outcome = sync_ports_from_snmp_inner(&state.pool()?.get_conn(), device_id).await?;
+
+    let interfaces = sqlx::query_as::<_, DeviceInterface>(
         "SELECT * FROM device_interfaces WHERE device_id = $1 ORDER BY name",
     )
     .bind(device_id)
     .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if ports.is_empty() {
+    let message = if outcome.ports_collected == 0 {
         msg("server.device.interface.snmp_no_ports")
-    } else if port_failures > 0 {
+    } else if outcome.port_failures > 0 {
         msg("server.device.interface.sync_partial")
-            .with("saved", result.saved)
-            .with("updated", result.updated)
-            .with("failed", port_failures)
+            .with("saved", outcome.saved)
+            .with("updated", outcome.updated)
+            .with("failed", outcome.port_failures)
     } else {
         msg("server.device.interface.sync_saved")
-            .with("saved", result.saved)
-            .with("updated", result.updated)
+            .with("saved", outcome.saved)
+            .with("updated", outcome.updated)
     };
 
-    result.interfaces = saved_interfaces;
+    let result = PortSyncResult {
+        interfaces,
+        saved: outcome.saved,
+        updated: outcome.updated,
+        removed: outcome.removed,
+        ips_saved: outcome.ips_saved,
+        ips_conflict: outcome.ips_conflict,
+        ips_skipped_no_subnet: outcome.ips_skipped_no_subnet,
+        mgmt_renamed: outcome.mgmt_renamed,
+        mgmt_rename_skipped: outcome.mgmt_rename_skipped,
+        mgmt_ip_not_found: outcome.mgmt_ip_not_found,
+    };
     Ok(foims_common::ok_json(result, message))
 }
 
@@ -1285,7 +1349,32 @@ mod tests {
             status: Some("up".to_string()),
             speed: None,
             description: Some(name.to_string()),
+            last_change_at: None,
         }
+    }
+
+    #[test]
+    fn map_physical_type_按iftype与描述词映射() {
+        // 以太网类默认铜口 rj45；光口关键词命中 → sfp
+        assert_eq!(map_physical_type(Some(6), "GigabitEthernet0/0/1"), "rj45");
+        assert_eq!(
+            map_physical_type(Some(117), "TenGigabitEthernet1/0/1"),
+            "rj45"
+        );
+        assert_eq!(
+            map_physical_type(Some(6), "XGigabitEthernet0/0/1 (SFP+)"),
+            "sfp"
+        );
+        assert_eq!(map_physical_type(Some(62), "GE1/0/2 光口"), "sfp");
+        assert_eq!(map_physical_type(Some(6), "Ethernet0 Fiber"), "sfp");
+        // 无线与虚拟类 ifType
+        assert_eq!(map_physical_type(Some(71), "Dot11Radio0"), "wifi");
+        assert_eq!(map_physical_type(Some(24), "lo"), "virtual");
+        assert_eq!(map_physical_type(Some(53), "Vlanif10"), "virtual");
+        assert_eq!(map_physical_type(Some(136), "Vlan20"), "virtual");
+        // 未知 ifType / 缺失 → other
+        assert_eq!(map_physical_type(Some(1), "unknown0"), "other");
+        assert_eq!(map_physical_type(None, "eth0"), "other");
     }
 
     #[test]

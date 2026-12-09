@@ -15,7 +15,7 @@
  * 遮罩用 mousedown 关闭：浮层由节点 mouseup 打开，浏览器随后补发的 click
  * 会命中刚出现的全屏遮罩，click 监听会让浮层一闪而过。
  */
-import { onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { apiGet } from "../../api/client";
 import {
@@ -71,8 +71,17 @@ const phases = ref<Record<PanelKey, LoadPhase>>({
 const ports = ref<DeviceInterface[]>([]);
 const macs = ref<SnmpMac[]>([]);
 const neighbors = ref<DeviceLldp[]>([]);
+/** 端口反查过滤：端口页签点击行后进入 MAC 页签，只显示该端口学习到的 MAC */
+const macPortFilter = ref<DeviceInterface | null>(null);
 const coordX = ref(String(Math.round(props.position?.x ?? 0)));
 const coordY = ref(String(Math.round(props.position?.y ?? 0)));
+
+/** 按端口过滤后的 MAC 列表（未设置过滤时为全量） */
+const filteredMacs = computed(() =>
+  macPortFilter.value
+    ? macs.value.filter((entry) => entry.local_interface_id === macPortFilter.value?.id)
+    : macs.value
+);
 
 /** 面板加载代次：切换页签/设备后旧响应到达即作废 */
 let loadSeq = 0;
@@ -133,13 +142,25 @@ async function loadPanel(panel: PanelKey): Promise<void> {
   }
 }
 
-/** 页签互斥切换（重复点击当前页签无操作） */
+/** 页签互斥切换（重复点击当前页签无操作）；切换页签不携带端口过滤，
+ *  端口反查须显式经 showPortMacs 设置 */
 function selectPanel(panel: PanelKey): void {
+  macPortFilter.value = null;
   if (activePanel.value === panel) {
     return;
   }
   activePanel.value = panel;
   void loadPanel(panel);
+}
+
+/** 端口反查：携带过滤条件切入 MAC 页签，仅显示该端口学习到的 MAC */
+function showPortMacs(port: DeviceInterface): void {
+  macPortFilter.value = port;
+  if (activePanel.value === "macs") {
+    return;
+  }
+  activePanel.value = "macs";
+  void loadPanel("macs");
 }
 
 function savePosition(): void {
@@ -231,7 +252,13 @@ onBeforeUnmount(useModalStack(() => emit("close")));
               </tr>
             </thead>
             <tbody>
-              <tr v-for="port in ports" :key="port.id">
+              <tr
+                v-for="port in ports"
+                :key="port.id"
+                class="topology-port-row"
+                :title="t('device.mac_filter_port', { port: port.name })"
+                @click="showPortMacs(port)"
+              >
                 <td>{{ port.name }}</td>
                 <td>{{ port.description ?? "" }}</td>
                 <td>{{ port.status }}</td>
@@ -246,22 +273,36 @@ onBeforeUnmount(useModalStack(() => emit("close")));
           <div v-if="phases.macs === 'empty'" class="topology-empty">
             {{ t("visualization.no_macs_data") }}
           </div>
-          <table v-else class="topology-detail-table">
-            <thead>
-              <tr>
-                <th>{{ t("visualization.mac_address") }}</th>
-                <th>{{ t("visualization.mac_vlan") }}</th>
-                <th>{{ t("visualization.mac_port") }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="entry in macs" :key="entry.id">
-                <td>{{ entry.mac_address }}</td>
-                <td>{{ vlanText(entry.vlan_id) }}</td>
-                <td>{{ entry.interface ?? "" }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <template v-else>
+            <p v-if="macPortFilter" class="topology-mac-filter">
+              {{ t("device.mac_filter_port", { port: macPortFilter.name }) }}
+              <button type="button" class="btn btn-secondary btn-sm" @click="macPortFilter = null">
+                {{ t("device.mac_filter_clear") }}
+              </button>
+            </p>
+            <table class="topology-detail-table">
+              <thead>
+                <tr>
+                  <th>{{ t("visualization.mac_address") }}</th>
+                  <th>{{ t("visualization.mac_vlan") }}</th>
+                  <th>{{ t("visualization.mac_port") }}</th>
+                  <th>{{ t("device.mac_learn_interface") }}</th>
+                  <th>{{ t("device.mac_learn_source") }}</th>
+                  <th>{{ t("device.mac_port_count") }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="entry in filteredMacs" :key="entry.id">
+                  <td>{{ entry.mac_address }}</td>
+                  <td>{{ vlanText(entry.vlan_id) }}</td>
+                  <td>{{ entry.interface ?? "" }}</td>
+                  <td>{{ entry.local_interface_name ?? "-" }}</td>
+                  <td>{{ entry.local_source.toUpperCase() }}</td>
+                  <td>{{ entry.local_port_count > 0 ? String(entry.local_port_count) : "-" }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
         </template>
 
         <template v-else>
@@ -272,6 +313,7 @@ onBeforeUnmount(useModalStack(() => emit("close")));
             <thead>
               <tr>
                 <th>{{ t("visualization.lldp_port") }}</th>
+                <th>{{ t("device.lldp_rem_index") }}</th>
                 <th>{{ t("visualization.lldp_system") }}</th>
                 <th>{{ t("visualization.lldp_neighbor_port") }}</th>
               </tr>
@@ -279,6 +321,7 @@ onBeforeUnmount(useModalStack(() => emit("close")));
             <tbody>
               <tr v-for="entry in neighbors" :key="entry.id">
                 <td>{{ entry.local_port }}</td>
+                <td>{{ entry.rem_index }}</td>
                 <td>{{ entry.neighbor_sys_name ?? "" }}</td>
                 <td>{{ neighborPort(entry) }}</td>
               </tr>

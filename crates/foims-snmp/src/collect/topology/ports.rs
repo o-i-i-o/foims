@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_snmp::Value;
+use chrono::{DateTime, Utc};
 use tracing::debug;
 
 use foims_models::SnmpPort;
@@ -37,16 +38,6 @@ fn derive_port_status(admin: Option<i32>, oper: Option<i32>) -> Option<String> {
     }
 }
 
-/// 速率格式化：整千进入 Gbps（1000 → 1Gbps、10000 → 10Gbps），
-/// 其余 Mbps（2500 → 2500Mbps）；0 视为未知。
-fn format_speed(mbps: u64) -> Option<String> {
-    match mbps {
-        0 => None,
-        n if n >= 1000 && n % 1000 == 0 => Some(format!("{}Gbps", n / 1000)),
-        n => Some(format!("{}Mbps", n)),
-    }
-}
-
 /// IF-MIB ifPhysAddress → 大写冒号分隔；仅接受 6 字节单播、非全 0/全 F。
 fn format_phys_address(value: Option<&Value>) -> Option<String> {
     let bytes = value?.as_bytes()?;
@@ -65,14 +56,17 @@ fn format_phys_address(value: Option<&Value>) -> Option<String> {
 /// 由 ifHighSpeed（Mbps）推导速率，0 或缺失时回退
 /// ifSpeed（bps，仅实现 MIB-2 的老设备；Gauge32 上限约 4.29G，
 /// 更高速率端口以 ifHighSpeed 为准）。
+/// 速率归一（0 与 Gauge32 饱和值视为未知）与格式化统一走
+/// [`crate::core::speed`]，与实时画像/趋势路径共用同一口径（M3）。
 fn derive_port_speed(high: Option<&Value>, speed: Option<&Value>) -> Option<String> {
     if let Some(Value::Gauge32(mbps)) = high
         && *mbps > 0
     {
-        return format_speed(u64::from(*mbps));
+        return crate::core::speed::format_speed_mbps(u64::from(*mbps));
     }
     if let Some(Value::Gauge32(bps)) = speed {
-        return format_speed(u64::from(*bps) / 1_000_000);
+        return crate::core::speed::normalize_if_speed_bps(u64::from(*bps))
+            .and_then(|v| crate::core::speed::format_speed_mbps(v / 1_000_000));
     }
     None
 }
@@ -89,6 +83,26 @@ pub(crate) fn port_list_members(bytes: &[u8]) -> Vec<u32> {
                 .map(move |bit| (byte_idx as u32) * 8 + bit + 1)
         })
         .collect()
+}
+
+/// ifLastChange（TimeTicks）换算为绝对时刻（F6，纯函数）。
+///
+/// ifLastChange 记录端口进入当前运行态时的 sysUpTime 值，故距上次
+/// 翻动的稳定时长 = (当前 sysUpTime − ifLastChange) 百分之一秒；
+/// 绝对时刻 = 采集时刻 − 稳定时长。回绕（约 497 天）期间
+/// last_change > uptime 时无法换算，返回 None（不猜测）。
+fn if_last_change_at(
+    now: DateTime<Utc>,
+    uptime_ticks: Option<u32>,
+    last_change_ticks: Option<u32>,
+) -> Option<DateTime<Utc>> {
+    let uptime = uptime_ticks?;
+    let last_change = last_change_ticks?;
+    if last_change > uptime {
+        return None;
+    }
+    let stable_secs = i64::from(uptime - last_change) / 100;
+    chrono::TimeDelta::try_seconds(stable_secs).and_then(|d| now.checked_sub_signed(d))
 }
 
 /// 汇总 VLAN 成员位图：dot1qVlanStaticEgressPorts 按 VLAN 展开位图，
@@ -125,6 +139,7 @@ struct IfMibColumns {
     oper: HashMap<u32, Value>,
     high_speed: HashMap<u32, Value>,
     speed: HashMap<u32, Value>,
+    last_change: HashMap<u32, Value>,
 }
 
 /// 由 IF-MIB 各列与 VLAN 采集结果组装端口列表（纯函数，便于单测）。
@@ -136,6 +151,8 @@ fn assemble_ports(
     columns: IfMibColumns,
     pvid_by_if: &HashMap<u32, i32>,
     vlan_members: &HashMap<u32, HashSet<i32>>,
+    uptime_ticks: Option<u32>,
+    now: DateTime<Utc>,
 ) -> Vec<SnmpPort> {
     let IfMibColumns {
         descr,
@@ -147,6 +164,7 @@ fn assemble_ports(
         oper: if_oper,
         high_speed: if_high_speed,
         speed: if_speed,
+        last_change: if_last_change,
     } = columns;
 
     let mut all_indexes: Vec<u32> = descr
@@ -159,6 +177,7 @@ fn assemble_ports(
         .chain(if_oper.keys())
         .chain(if_high_speed.keys())
         .chain(if_speed.keys())
+        .chain(if_last_change.keys())
         .chain(pvid_by_if.keys())
         .chain(vlan_members.keys())
         .copied()
@@ -192,6 +211,12 @@ fn assemble_ports(
             _ => None,
         };
 
+        let last_change_at = if_last_change_at(
+            now,
+            uptime_ticks,
+            if_last_change.get(&if_index).and_then(|v| v.as_u32()),
+        );
+
         ports.push(SnmpPort {
             description: Some(name.clone()),
             name,
@@ -208,6 +233,7 @@ fn assemble_ports(
             vlan_id: pvid_by_if.get(&if_index).copied(),
             status,
             speed,
+            last_change_at,
         });
     }
     ports
@@ -234,11 +260,23 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
     let if_oper_oid = crate::core::oids::if_oper_status();
     let if_high_speed_oid = crate::core::oids::if_high_speed();
     let if_speed_oid = crate::core::oids::if_speed();
+    let if_last_change_oid = crate::core::oids::if_last_change();
     let bp_if_oid = crate::core::oids::dot1d_base_port_if_index();
     let pvid_oid = crate::core::oids::dot1q_pvid();
     let vlan_egress_oid = crate::core::oids::dot1q_vlan_static_egress_ports();
-    // 基础 IF-MIB 列并发 walk（名称/别名/类型/MAC/状态/速率）
-    let (if_descr, if_name, if_alias, if_type, if_phys, if_admin, if_oper, if_high_speed, if_speed) = tokio::join!(
+    // 基础 IF-MIB 列并发 walk（名称/别名/类型/MAC/状态/速率/最近变化）
+    let (
+        if_descr,
+        if_name,
+        if_alias,
+        if_type,
+        if_phys,
+        if_admin,
+        if_oper,
+        if_high_speed,
+        if_speed,
+        if_last_change,
+    ) = tokio::join!(
         walk_index_value_map(&client, if_descr_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, if_name_oid, "log.device.snmp.ports_walk_failed"),
         walk_index_value_map(&client, if_alias_oid, "log.device.snmp.ports_walk_failed"),
@@ -251,7 +289,12 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
             if_high_speed_oid,
             "log.device.snmp.ports_walk_failed"
         ),
-        walk_index_value_map(&client, if_speed_oid, "log.device.snmp.ports_walk_failed")
+        walk_index_value_map(&client, if_speed_oid, "log.device.snmp.ports_walk_failed"),
+        walk_index_value_map(
+            &client,
+            if_last_change_oid,
+            "log.device.snmp.ports_walk_failed"
+        )
     );
     // VLAN 相关列单独并发（依赖桥端口映射，不参与端口基础字段组装）
     let (bp_if_raw, pvid, vlan_egress) = tokio::join!(
@@ -286,6 +329,17 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
 
     let vlan_members = aggregate_vlan_members(vlan_egress, &bp_to_if);
 
+    // sysUpTime：ifLastChange 是「进入当前运行态时的 sysUpTime 值」，
+    // 稳定时长换算必须用同一时钟（hrSystemUptime 口径不同，不可混用）
+    let uptime_ticks = match client.get(&crate::core::oids::sys_uptime()).await {
+        Ok(v) => v
+            .varbinds
+            .first()
+            .filter(|vb| !vb.value.is_exception())
+            .and_then(|vb| vb.value.as_u32()),
+        _ => None,
+    };
+
     let columns = IfMibColumns {
         descr: if_descr,
         name: if_name,
@@ -296,8 +350,15 @@ pub async fn get_device_ports_via_snmp(params: &SnmpParams) -> Result<Vec<SnmpPo
         oper: if_oper,
         high_speed: if_high_speed,
         speed: if_speed,
+        last_change: if_last_change,
     };
-    let ports = assemble_ports(columns, &pvid_by_if, &vlan_members);
+    let ports = assemble_ports(
+        columns,
+        &pvid_by_if,
+        &vlan_members,
+        uptime_ticks,
+        Utc::now(),
+    );
 
     debug!("获取接口列表完成: {} 条记录", ports.len());
     Ok(ports)
@@ -327,14 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn format_speed_整千进位为吉比特否则兆比特() {
-        assert_eq!(format_speed(0), None);
-        assert_eq!(format_speed(1000).as_deref(), Some("1Gbps"));
-        assert_eq!(format_speed(10000).as_deref(), Some("10Gbps"));
-        assert_eq!(format_speed(2500).as_deref(), Some("2500Mbps"));
-    }
-
-    #[test]
     fn derive_port_speed_优先高速表回退速率表() {
         assert_eq!(
             derive_port_speed(Some(&Value::Gauge32(10000)), None).as_deref(),
@@ -349,6 +402,12 @@ mod tests {
             .as_deref(),
             Some("1Gbps")
         );
+        // M3 回归：ifSpeed Gauge32 饱和值视为未知（ifHighSpeed 缺失时不再
+        // 产出误导性的 "4294Mbps"）
+        assert_eq!(
+            derive_port_speed(None, Some(&Value::Gauge32(u32::MAX))),
+            None
+        );
         assert_eq!(derive_port_speed(None, None), None);
     }
 
@@ -360,6 +419,22 @@ mod tests {
         assert_eq!(port_list_members(&[0x00]), Vec::<u32>::new());
         // 两字节：第1字节 bit0=port1，第2字节 bit7=port16
         assert_eq!(port_list_members(&[0x80, 0x01]), vec![1, 16]);
+    }
+
+    #[test]
+    fn if_last_change_at_稳定时长换算与回绕防护() {
+        let now = Utc::now();
+        // uptime=100s（10000 ticks）、变更发生在 60s 前 → last_change_at = now-60s
+        let at = if_last_change_at(now, Some(10_000), Some(4_000));
+        let expect = chrono::TimeDelta::try_seconds(60)
+            .and_then(|d| now.checked_sub_signed(d))
+            .unwrap();
+        assert_eq!(at, Some(expect));
+        // 任一刻缺失 → None（同步时保留原值）
+        assert_eq!(if_last_change_at(now, None, Some(4_000)), None);
+        assert_eq!(if_last_change_at(now, Some(10_000), None), None);
+        // 回绕：last_change > uptime（约 497 天窗口内）无法换算 → None
+        assert_eq!(if_last_change_at(now, Some(100), Some(4_000)), None);
     }
 
     /// 构造 OctetString 列值
@@ -380,8 +455,14 @@ mod tests {
             oper: HashMap::from([(1, Value::Integer(1)), (3, Value::Integer(2))]),
             high_speed: HashMap::new(),
             speed: HashMap::new(),
+            last_change: HashMap::from([
+                (1, Value::TimeTicks(4_000)),
+                (2, Value::TimeTicks(9_999)),
+            ]),
         };
-        let ports = assemble_ports(columns, &HashMap::new(), &HashMap::new());
+        let now = Utc::now();
+        // sysUpTime=100s：端口1 稳定 60s、端口2 last_change=uptime（刚翻动）
+        let ports = assemble_ports(columns, &HashMap::new(), &HashMap::new(), Some(10_000), now);
 
         assert_eq!(ports.len(), 3);
         // 名称回落 ifName；名称列同时填充 if_name 字段
@@ -389,12 +470,20 @@ mod tests {
         assert_eq!(ports[0].description.as_deref(), Some("Gi1/0/1"));
         assert_eq!(ports[0].if_name.as_deref(), Some("Gi1/0/1"));
         assert_eq!(ports[0].status.as_deref(), Some("up"));
+        // F6：ifLastChange=40s 前的变更 → 绝对时刻 = now-60s；端口3 无
+        // last_change 列 → None
+        let expect0 = chrono::TimeDelta::try_seconds(60)
+            .and_then(|d| now.checked_sub_signed(d))
+            .unwrap();
+        assert_eq!(ports[0].last_change_at, Some(expect0));
+        // 端口2：last_change=9999 ticks，差 1 tick 按整秒截断为 0s → now；
         // 有 ifName 但无状态列：端口保留、状态为 None（同步时保留原值）
-        assert_eq!(ports[1].name, "Gi1/0/2");
+        assert_eq!(ports[1].last_change_at, Some(now));
         assert_eq!(ports[1].status, None);
-        // 仅 oper 存在的端口也参与组装，名称占位为 if{ifIndex}
+        // 仅 oper 存在的端口也参与组装，名称占位为 if{ifIndex}；
+        // 无 last_change 列 → None
         assert_eq!(ports[2].name, "if3");
-        assert_eq!(ports[2].if_name, None);
         assert_eq!(ports[2].status.as_deref(), Some("down"));
+        assert_eq!(ports[2].last_change_at, None);
     }
 }

@@ -100,6 +100,7 @@ loadData();
             <th>{{ t("device.cdp.col_neighbor_port") }}</th>
             <th>{{ t("device.cdp.col_address") }}</th>
             <th>{{ t("device.cdp.col_platform") }}</th>
+            <th class="lldp-col-index">{{ t("device.cdp.col_native_vlan") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -109,6 +110,7 @@ loadData();
             <td>{{ orDash(n.neighbor_port) }}</td>
             <td class="lldp-chassis">{{ orDash(n.neighbor_address) }}</td>
             <td class="lldp-desc">{{ orDash(n.neighbor_platform) }}</td>
+            <td class="lldp-index">{{ n.native_vlan ?? "-" }}</td>
           </tr>
         </tbody>
       </table>

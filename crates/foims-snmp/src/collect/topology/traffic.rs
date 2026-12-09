@@ -1,8 +1,9 @@
 //! 流量采集原语（docs/SNMP模块重构方案.md §7：collect/metrics.rs 拆解，
 //! 流量部分平移至此）。
 //!
-//! - 计数器差值速率纯函数 [`iface_rate_bps`]：32/64 位计数器分道回绕校正
-//!   + 链路速率合理性校验，实时路径（live/collector.rs）与趋势路径共用；
+//! - 计数器差值速率纯函数 [`iface_rate_bps`]：位宽分道 + 多次回绕不可恢复
+//!   判据 + 清零识别 + 链路速率预算校验（判定逻辑统一在
+//!   [`crate::core::counter`]），实时路径（live/collector.rs）与趋势路径共用；
 //! - [`walk_all`]：统一 walk 原语的增强表容错包装（失败返回空集并降级）；
 //! - [`collect_nets`]：ifTable + ifXTable 差值编排（趋势路径专用，
 //!   上一轮状态由调用方从 raw_metrics._snmp_state 注入；ifTable 失败时
@@ -16,14 +17,17 @@ use std::collections::BTreeMap;
 use async_snmp::value::Value as SnmpValue;
 use async_snmp::{Client, oid, transport::UdpHandle};
 
-use crate::collect::resource::cpu::delta32;
+use crate::core::counter::{
+    CounterDelta, CounterWidth, bytes_per_sec_from_bps, counter_delta, max_pps_from_bps,
+};
+use crate::core::speed::normalize_if_speed_bps;
 
 /// 流量速率合理性兜底上限（bit/s）：ifSpeed 未知/过低（虚拟口）时的
 /// 校验基准，对应 100 Gbps
-const DEFAULT_SPEED_CAP_BPS: u64 = 100_000_000_000;
+pub(crate) const DEFAULT_SPEED_CAP_BPS: u64 = 100_000_000_000;
 /// ifSpeed 视为"已知"的下限（bit/s）：低于该值（如虚拟口 10 bit/s）不参与
 /// 速率合理性校验，避免把正常速率误杀
-const MIN_KNOWN_SPEED_BPS: u64 = 1_000_000;
+pub(crate) const MIN_KNOWN_SPEED_BPS: u64 = 1_000_000;
 /// 速率计算所需的最小轮询间隔（秒）：间隔过短时差值抖动过大，不出速率
 /// （状态仍更新）
 const MIN_RATE_ELAPSED_SECS: i64 = 30;
@@ -32,16 +36,33 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u64 = 24;
 /// 网卡上报条数上限：按接口名排序后截断，防异常设备返回巨量虚拟接口
 /// （48/96 口交换机需完整覆盖，取 128 兼顾保护与常见端口规模）
 const MAX_TREND_IFACES: usize = 128;
-/// 单网卡收发字节与错误/丢弃计数器快照（差值算速率与本轮错误增量）
+/// 单网卡收发字节与错误/丢弃计数器快照（差值算速率与本轮错误增量）。
+/// 字节计数器带位宽标记：HC 列命中为 64 位，回落 ifTable 为 32 位；
+/// 位宽跨轮变化时差值不可信（修复方案 P0-A/M1）。
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfaceCounters {
     pub in_octets: u64,
     pub out_octets: u64,
+    /// 入向字节计数器位宽（存量状态 JSON 缺省按 32 位解析）
+    #[serde(default)]
+    pub in_width: CounterWidth,
+    /// 出向字节计数器位宽
+    #[serde(default)]
+    pub out_width: CounterWidth,
     /// 入向错误计数（Counter32）
     pub in_errors: Option<u64>,
     pub out_errors: Option<u64>,
     pub in_discards: Option<u64>,
     pub out_discards: Option<u64>,
+    /// 入向包计数（E9，unicast+multicast+broadcast 合计，Counter32）
+    #[serde(default)]
+    pub in_pkts: Option<u64>,
+    /// 出向包计数（E9）
+    #[serde(default)]
+    pub out_pkts: Option<u64>,
+    /// 入向未知协议包计数（E9，ifInUnknownProtos）
+    #[serde(default)]
+    pub unknown_protos: Option<u64>,
 }
 
 /// 单网卡速率结果（bit/s；差值不可得时为 None，与 agent 上报口径一致）
@@ -61,6 +82,14 @@ pub struct NetRate {
     pub err_out_delta: Option<u64>,
     pub disc_in_delta: Option<u64>,
     pub disc_out_delta: Option<u64>,
+    /// 入向包速率（E9，包/秒；unicast+multicast+broadcast 差值合计）
+    pub pkts_in_pps: Option<f64>,
+    /// 出向包速率（E9，包/秒）
+    pub pkts_out_pps: Option<f64>,
+    /// 入向未知协议包增量（E9，按包计数差值）
+    pub unknown_protos_delta: Option<u64>,
+    /// 出向队列长度（E9，ifOutQLen Gauge32，当前态非差值）
+    pub out_qlen: Option<u64>,
 }
 
 // 采集入口
@@ -102,6 +131,15 @@ pub(crate) async fn collect_nets(
     let mut out_err: BTreeMap<u32, u64> = BTreeMap::new();
     let mut in_disc: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_disc: BTreeMap<u32, u64> = BTreeMap::new();
+    // E9 包级计数与队列长度
+    let mut in_ucast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut out_ucast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut in_mcast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut in_bcast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut out_mcast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut out_bcast: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut unknown_protos: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut out_qlen: BTreeMap<u32, u64> = BTreeMap::new();
     // ifTable / ifXTable 两次全表 walk 互不依赖：并发下发
     // ifTable 是状态与 32 位计数器的必需来源，失败必须与“设备确实无接口”
     // 区分；ifXTable 仅提供 HC/高速率增强，失败可退回 ifTable。
@@ -137,6 +175,11 @@ pub(crate) async fn collect_nets(
             7 => num_map(&vb.value, &mut admins, idx),
             8 => num_map(&vb.value, &mut opers, idx),
             10 => num_map(&vb.value, &mut in32, idx),
+            // E9：包级计数（col11/12/15/17/18）与队列长度（col21）
+            11 => num_map(&vb.value, &mut in_ucast, idx),
+            15 => num_map(&vb.value, &mut unknown_protos, idx),
+            17 => num_map(&vb.value, &mut out_ucast, idx),
+            21 => num_map(&vb.value, &mut out_qlen, idx),
             13 => num_map(&vb.value, &mut in_disc, idx),
             14 => num_map(&vb.value, &mut in_err, idx),
             16 => num_map(&vb.value, &mut out32, idx),
@@ -146,7 +189,8 @@ pub(crate) async fn collect_nets(
         }
     }
     // ifXTable（base 1.3.6.1.2.1.31.1.1.1 共 10 分量；col1 ifName /
-    // col6 ifHCInOctets / col10 ifHCOutOctets / col15 ifHighSpeed）
+    // col2/3 入向组播/广播 / col4/5 出向组播/广播 / col6 ifHCInOctets /
+    // col10 ifHCOutOctets / col15 ifHighSpeed）
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut hc_in: BTreeMap<u32, u64> = BTreeMap::new();
     let mut hc_out: BTreeMap<u32, u64> = BTreeMap::new();
@@ -157,6 +201,11 @@ pub(crate) async fn collect_nets(
         };
         match col {
             1 => str_map(&vb.value, &mut names, idx),
+            // E9：组播/广播包计数（Counter32，与包合计差值同源）
+            2 => num_map(&vb.value, &mut in_mcast, idx),
+            3 => num_map(&vb.value, &mut in_bcast, idx),
+            4 => num_map(&vb.value, &mut out_mcast, idx),
+            5 => num_map(&vb.value, &mut out_bcast, idx),
             6 => num_map(&vb.value, &mut hc_in, idx),
             10 => num_map(&vb.value, &mut hc_out, idx),
             15 => num_map(&vb.value, &mut hc_speeds, idx),
@@ -222,11 +271,14 @@ pub(crate) async fn collect_nets(
         let Some(name) = name_of(&idx) else {
             continue;
         };
-        let cur_in = hc_in.get(&idx).copied().or_else(|| in32.get(&idx).copied());
-        let cur_out = hc_out
-            .get(&idx)
-            .copied()
-            .or_else(|| out32.get(&idx).copied());
+        let (cur_in, in_width) = match hc_in.get(&idx) {
+            Some(v) => (Some(*v), CounterWidth::Bits64),
+            None => (in32.get(&idx).copied(), CounterWidth::Bits32),
+        };
+        let (cur_out, out_width) = match hc_out.get(&idx) {
+            Some(v) => (Some(*v), CounterWidth::Bits64),
+            None => (out32.get(&idx).copied(), CounterWidth::Bits32),
+        };
         // 链路速率：ifHighSpeed（Mbps，ifXTable col15）优先，10G/25G/100G
         // 接口的 ifSpeed（Gauge32）会饱和为 4294967295，不能作为速率上限；
         // 无 ifHighSpeed 时才回落 ifSpeed，且饱和值视为未知。
@@ -234,24 +286,42 @@ pub(crate) async fn collect_nets(
             .get(&idx)
             .filter(|mbps| **mbps > 0)
             .map(|mbps| mbps.saturating_mul(1_000_000))
-            .or_else(|| {
-                speeds
-                    .get(&idx)
-                    .copied()
-                    .filter(|bps| *bps < u64::from(u32::MAX))
-            });
+            .or_else(|| speeds.get(&idx).copied().and_then(normalize_if_speed_bps));
+        // 速率与错误增量的物理预算基准：速率已知用链路速率，未知/过低
+        // （虚拟口）用兜底上限
+        let cap_bps = match speed {
+            Some(s) if s >= MIN_KNOWN_SPEED_BPS => s,
+            _ => DEFAULT_SPEED_CAP_BPS,
+        };
         let (rx_bps, tx_bps) = match prev_ifaces.get(&name) {
             Some(p) if elapsed >= MIN_RATE_ELAPSED_SECS => (
-                cur_in.and_then(|c| iface_rate_bps(p.in_octets, c, elapsed, speed)),
-                cur_out.and_then(|c| iface_rate_bps(p.out_octets, c, elapsed, speed)),
+                cur_in.and_then(|c| {
+                    iface_rate_bps(p.in_octets, p.in_width, c, in_width, elapsed, cap_bps)
+                }),
+                cur_out.and_then(|c| {
+                    iface_rate_bps(p.out_octets, p.out_width, c, out_width, elapsed, cap_bps)
+                }),
             ),
             _ => (None, None),
         };
-        // 错误/丢弃本轮增量：Counter32 回绕校正；上一轮无该字段时 None
+        // 错误/丢弃本轮增量：Counter32 包计数，按最小帧包率做物理预算，
+        // 清零/回绕不可恢复/超预算一律不产出增量（修复方案 P0-A/M2）；
+        // 上一轮无该字段时 None
         let prev_c = prev_ifaces.get(&name);
         let err_delta = |prev_v: Option<u64>, cur_v: Option<u64>| -> Option<u64> {
             match (prev_v, cur_v) {
-                (Some(pv), Some(cv)) if elapsed >= MIN_RATE_ELAPSED_SECS => Some(delta32(pv, cv)),
+                (Some(pv), Some(cv)) if elapsed >= MIN_RATE_ELAPSED_SECS => {
+                    match counter_delta(
+                        pv,
+                        cv,
+                        CounterWidth::Bits32,
+                        elapsed,
+                        max_pps_from_bps(cap_bps),
+                    ) {
+                        CounterDelta::Value(delta) => Some(delta),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         };
@@ -268,6 +338,37 @@ pub(crate) async fn collect_nets(
             prev_c.and_then(|c| c.out_discards),
             out_disc.get(&idx).copied(),
         );
+        // E9：包合计（unicast+multicast+broadcast，各列缺测按缺失参与求和）
+        // 与差值包率；未知协议仅记增量
+        let sum3 = |parts: [Option<u64>; 3]| -> Option<u64> {
+            match parts {
+                [Some(a), Some(b), Some(c)] => Some(a.saturating_add(b).saturating_add(c)),
+                [Some(a), Some(b), None] | [Some(a), None, Some(b)] | [None, Some(a), Some(b)] => {
+                    Some(a.saturating_add(b))
+                }
+                [Some(a), None, None] | [None, Some(a), None] | [None, None, Some(a)] => Some(a),
+                _ => None,
+            }
+        };
+        let cur_in_pkts = sum3([
+            in_ucast.get(&idx).copied(),
+            in_mcast.get(&idx).copied(),
+            in_bcast.get(&idx).copied(),
+        ]);
+        let cur_out_pkts = sum3([
+            out_ucast.get(&idx).copied(),
+            out_mcast.get(&idx).copied(),
+            out_bcast.get(&idx).copied(),
+        ]);
+        let pkts_delta_pps = |prev_v: Option<u64>, cur_v: Option<u64>| -> Option<f64> {
+            err_delta(prev_v, cur_v).map(|delta| delta as f64 / elapsed as f64)
+        };
+        let pkts_in_pps = pkts_delta_pps(prev_c.and_then(|c| c.in_pkts), cur_in_pkts);
+        let pkts_out_pps = pkts_delta_pps(prev_c.and_then(|c| c.out_pkts), cur_out_pkts);
+        let unknown_protos_delta = err_delta(
+            prev_c.and_then(|c| c.unknown_protos),
+            unknown_protos.get(&idx).copied(),
+        );
 
         if let (Some(ci), Some(co)) = (cur_in, cur_out) {
             state_ifaces.insert(
@@ -275,10 +376,15 @@ pub(crate) async fn collect_nets(
                 IfaceCounters {
                     in_octets: ci,
                     out_octets: co,
+                    in_width,
+                    out_width,
                     in_errors: in_err.get(&idx).copied(),
                     out_errors: out_err.get(&idx).copied(),
                     in_discards: in_disc.get(&idx).copied(),
                     out_discards: out_disc.get(&idx).copied(),
+                    in_pkts: cur_in_pkts,
+                    out_pkts: cur_out_pkts,
+                    unknown_protos: unknown_protos.get(&idx).copied(),
                 },
             );
         }
@@ -291,6 +397,10 @@ pub(crate) async fn collect_nets(
             err_out_delta,
             disc_in_delta,
             disc_out_delta,
+            pkts_in_pps,
+            pkts_out_pps,
+            unknown_protos_delta,
+            out_qlen: out_qlen.get(&idx).copied(),
             iface: name,
             rx_bps,
             tx_bps,
@@ -311,44 +421,38 @@ pub(crate) async fn collect_nets(
 
 // 纯函数与采集原语（单测覆盖）
 
-/// 网卡速率（bit/s）：Δbytes×8/elapsed，按计数器位宽分道回绕处理。
+/// 网卡速率（bit/s）：Δbytes×8/elapsed，差值判定统一走
+/// [`crate::core::counter::counter_delta`]（位宽分道、多次回绕判不可恢复、
+/// 清零识别、链路速率预算校验）。
 ///
-/// 合理性校验：Δbytes ≤ elapsed×cap/8×1.1（cap 取 ifSpeed，低于
-/// [`MIN_KNOWN_SPEED_BPS`] 视为未知用 100 Gbps 兜底）；超限（计数器未校正/
-/// 设备计数清零）→ None，防止出现虚假峰值。
+/// 位宽跨轮变化（HC 列出现/消失）时差值不可信 → None；基线仍按本轮
+/// 位宽更新，下一轮恢复。预算基准 `cap_bps` 由调用方归一（速率已知且
+/// ≥ [`MIN_KNOWN_SPEED_BPS`] 用链路速率，否则用 [`DEFAULT_SPEED_CAP_BPS`]）。
 ///
-/// B2：ifHCInOctets（Counter64）与 ifInOctets（Counter32）共用本函数，
-/// cur<prev 时仅当 prev 落在 32 位计数空间才按 2^32 回绕校正；
-/// prev 超过 u32 最大值说明本轮使用的是 64 位计数器，其 cur<prev 只
-/// 可能是设备重启计数清零（2^64 回绕在现实流量下不可达），无法可信
-/// 差值 → None；无差别加 2^32 会产出虚假峰值，且 prev−cur>2^32 时
-/// u64 减法下溢。
+/// 32 位计数器在 Gbps 链路 300s 窗口内可回绕多次，单次 2^32 校正会把
+/// 「n 次回绕」截断为偏低增量，budget ≥ 2^32 时整轮判 Ambiguous 不出速率
+///（修复方案 P0-A 高项：无 HC 则不产出该轮速率，而不是产出偏低速率）。
 pub fn iface_rate_bps(
     prev: u64,
+    prev_width: CounterWidth,
     cur: u64,
+    cur_width: CounterWidth,
     elapsed_secs: i64,
-    speed_bps: Option<u64>,
+    cap_bps: u64,
 ) -> Option<f64> {
-    if elapsed_secs <= 0 {
+    if prev_width != cur_width {
         return None;
     }
-    let delta = if cur >= prev {
-        cur - prev
-    } else if prev <= u64::from(u32::MAX) {
-        // Counter32 回绕校正，32 位空间内不会下溢
-        (u64::from(u32::MAX) - prev) + cur + 1
-    } else {
-        return None;
-    };
-    let cap = match speed_bps {
-        Some(s) if s >= MIN_KNOWN_SPEED_BPS => s,
-        _ => DEFAULT_SPEED_CAP_BPS,
-    };
-    let max_bytes = elapsed_secs as f64 * cap as f64 / 8.0 * 1.1;
-    if delta as f64 > max_bytes {
-        return None;
+    match counter_delta(
+        prev,
+        cur,
+        cur_width,
+        elapsed_secs,
+        bytes_per_sec_from_bps(cap_bps),
+    ) {
+        CounterDelta::Value(delta) => Some(delta as f64 * 8.0 / elapsed_secs as f64),
+        _ => None,
     }
-    Some(delta as f64 * 8.0 / elapsed_secs as f64)
 }
 
 /// 流量合计（bit/s）：各网卡速率求和，全 None → None（历史快照曲线键）。
@@ -452,34 +556,50 @@ mod tests {
 
     #[test]
     fn 网卡速率_计算与合理性校验() {
-        // 300s 内走 37.5GB → 恰好 1 Gbps
-        let rate = iface_rate_bps(0, 37_500_000_000, 300, Some(1_000_000_000)).unwrap();
+        const W32: CounterWidth = CounterWidth::Bits32;
+        const W64: CounterWidth = CounterWidth::Bits64;
+        // 300s 内走 37.5GB → 恰好 1 Gbps（预算 37.5GB < 2^32，单次回绕可恢复）
+        let rate = iface_rate_bps(0, W64, 37_500_000_000, W64, 300, 1_000_000_000).unwrap();
         assert!((rate - 1_000_000_000.0).abs() < 1.0);
         // 超速（计数器清零类异常）：cap 1Gbps，1.1 倍容差外拒绝
         assert_eq!(
-            iface_rate_bps(0, 500_000_000_000, 300, Some(1_000_000_000)),
+            iface_rate_bps(0, W64, 500_000_000_000, W64, 300, 1_000_000_000),
             None,
             "超出链路速率容差应判 None"
         );
-        // 速率未知用 100Gbps 兜底
-        let rate = iface_rate_bps(0, 3_750_000_000_000, 300, None).unwrap();
+        // 速率未知用 100Gbps 兜底（64 位计数器）
+        let rate = iface_rate_bps(0, W64, 3_750_000_000_000, W64, 300, 100_000_000_000).unwrap();
         assert!((rate - 100_000_000_000.0).abs() < 1.0);
-        // 低速虚拟口（10 bit/s）不作为校验基准
+        // 低速虚拟口（10 bit/s）不作为校验基准，按兜底上限校验
         assert!(
-            iface_rate_bps(0, 37_500_000_000, 300, Some(10)).is_some(),
+            iface_rate_bps(0, W64, 37_500_000_000, W64, 300, 100_000_000_000).is_some(),
             "ifSpeed 过低应视为未知"
         );
-        // 32 位回绕：prev=MAX−149 回绕归零 → Δ=150 字节 → 4 bit/s
-        let rate = iface_rate_bps(u64::from(u32::MAX) - 149, 0, 300, Some(1_000_000)).unwrap();
+        // 32 位回绕：100Mbps 链路预算 3.75GB < 2^32，prev=MAX−149 回绕归零
+        // → Δ=150 字节 → 4 bit/s
+        let rate =
+            iface_rate_bps(u64::from(u32::MAX) - 149, W32, 0, W32, 300, 100_000_000).unwrap();
         assert!((rate - 4.0).abs() < 0.01);
-        // B2 回归：prev 超出 32 位空间（Counter64）时 cur<prev 属计数清零
+        // 高项：32 位计数器 + 1Gbps 链路 300s 可回绕多次，不可恢复 → 不出速率
         assert_eq!(
-            iface_rate_bps(40_000_000_000, 100, 300, Some(1_000_000_000)),
+            iface_rate_bps(0, W32, 37_500_000_000, W32, 300, 1_000_000_000),
+            None,
+            "预算覆盖计数空间时 32 位差值应判 Ambiguous"
+        );
+        // 位宽切换：上一轮 32 位本轮 HC → 差值不可信
+        assert_eq!(
+            iface_rate_bps(100, W32, 200, W64, 300, 1_000_000_000),
+            None,
+            "位宽不一致应判 None"
+        );
+        // B2 回归：64 位计数器 cur<prev 属计数清零
+        assert_eq!(
+            iface_rate_bps(40_000_000_000, W64, 100, W64, 300, 1_000_000_000),
             None,
             "64 位计数器 cur<prev 应判 None"
         );
-        assert_eq!(iface_rate_bps(0, 100, 0, None), None);
-        assert_eq!(iface_rate_bps(0, 100, -5, None), None);
+        assert_eq!(iface_rate_bps(0, W64, 100, W64, 0, 1_000_000_000), None);
+        assert_eq!(iface_rate_bps(0, W64, 100, W64, -5, 1_000_000_000), None);
     }
 
     #[test]

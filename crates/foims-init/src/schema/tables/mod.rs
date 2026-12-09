@@ -66,9 +66,6 @@ pub async fn create_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     // 设备（引用 workstations/positions/device_templates）
     devices::create(pool).await?;
 
-    // 设备 SNMP 采集域：MAC 观测/LLDP 邻居（引用 devices）
-    device_snmp::create(pool).await?;
-
     // SNMP 观测事件（引用 devices）：轮询/同步路径产出的事实源表
     snmp_events::create(pool).await?;
 
@@ -83,6 +80,10 @@ pub async fn create_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
     // 统一端口/网口（引用 devices 与 device_nics）
     device_interfaces::create(pool).await?;
+
+    // 设备 SNMP 采集域：邻居/FDB/LLDP/MAC 认领绑定（引用 devices 与
+    // device_interfaces，必须晚于 device_interfaces 创建）
+    device_snmp::create(pool).await?;
 
     // 信息点（引用 rooms）
     net_outlets::create(pool).await?;

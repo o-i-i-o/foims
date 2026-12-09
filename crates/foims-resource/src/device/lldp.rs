@@ -25,6 +25,15 @@ const NEIGHBOR_ID_MAX_CHARS: usize = 100;
 /// device_lldps.neighbor_port_desc / neighbor_sys_name 列宽（VARCHAR(255)）
 const NEIGHBOR_TEXT_MAX_CHARS: usize = 255;
 
+/// LLDP 台账同步计数（手动路由消息与系统任务摘要共用）；`removed` 为
+/// 本次清理的消失邻居数。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LldpSyncCounts {
+    pub synced: usize,
+    pub failed: usize,
+    pub removed: usize,
+}
+
 /// 获取设备的 LLDP 邻居（先校验设备/IP/SNMP 配置，再走 SNMP 采集）。
 ///
 /// `timeout_secs` 取 `[snmp].lldp_timeout_secs`：LLDP 表通常比系统组大，
@@ -93,27 +102,28 @@ pub async fn get_device_lldp_neighbors<P: DbProvider>(
     Ok(foims_common::ok_json(lldps, "server.device.lldp.fetched"))
 }
 
-/// POST /api/resources/devices/{id}/lldp/sync：经 SNMP 采集邻居并在同一事务内
-/// upsert 全部邻居、清理消失项；设备/IP/SNMP 配置问题与采集失败均 400；
-/// 空采集视为采集异常，跳过清理保留存量。
-pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
-    State(state): State<Arc<P>>,
-    Path(device_id): Path<Uuid>,
-) -> Result<Response, AppError> {
+/// LLDP 台账同步服务函数（手动路由与系统任务 `snmp_inventory_sync` 共用）：
+/// 经 SNMP 采集邻居并在同一事务内 upsert 全部邻居、清理消失项；
+/// 设备/IP/SNMP 配置问题与采集失败均返回错误；空采集视为采集异常，
+/// 跳过清理保留存量。
+pub async fn sync_lldp_from_snmp_inner(
+    pool: &sqlx::PgPool,
+    device_id: Uuid,
+    lldp_timeout_secs: u64,
+) -> Result<LldpSyncCounts, AppError> {
     // 代次在首个数据库 await 前领取，SNMP await 不持锁；落库时拒绝更早批次
     let generation = super::sync::next_generation();
-    let conn = state.pool()?.get_conn();
-    let lldp_timeout_secs = state.config().snmp.lldp_timeout_secs;
+    let conn = pool.clone();
 
     // 邻居采集失败（含设备/IP/SNMP 配置问题）已带语义化错误，直接透传
     let neighbors = get_lldp_neighbors(&conn, &device_id, lldp_timeout_secs).await?;
 
     let sync_guard = super::sync::lock_fresh_sync(device_id, "lldp", generation).await?;
     let now = chrono::Utc::now();
-    let mut synced_count = 0usize;
-    let mut failed_count = 0usize;
-    // 截断后的本地端口名：入库与过期清理必须使用同一口径
+    let mut counts = LldpSyncCounts::default();
+    // 截断后的本地端口名与 rem_index 对：入库与过期清理必须使用同一口径
     let mut local_ports: Vec<String> = Vec::with_capacity(neighbors.len());
+    let mut rem_indexes: Vec<i32> = Vec::with_capacity(neighbors.len());
 
     // 在同一事务内 upsert 全部邻居并清理已消失的邻居，避免逐条 autocommit 造成部分写入与数据漂移
     let mut tx = conn.begin().await?;
@@ -121,24 +131,28 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
     for neighbor in &neighbors {
         // local_port 列宽 VARCHAR(50)：入库前按字符截断（超宽截断优于必败写入）
         let local_port = truncate_to_column_width(&neighbor.local_port, LOCAL_PORT_MAX_CHARS);
+        let rem_index = i32::try_from(neighbor.rem_index).unwrap_or(i32::MAX);
         local_ports.push(local_port.clone());
+        rem_indexes.push(rem_index);
         // 逐行 SAVEPOINT：单行 upsert 失败仅回滚该行（ROLLBACK TO + RELEASE），
         // 事务保持可用后继续处理后续行；单行失败不再令 PostgreSQL 事务
         // 进入 aborted 状态导致整单 500
         let query = sqlx::query(
-            r"INSERT INTO device_lldps (id, device_id, local_port, neighbor_chassis_id, neighbor_port_id, neighbor_port_desc, neighbor_sys_name, neighbor_sys_desc, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
-               ON CONFLICT (device_id, local_port) DO UPDATE SET
+            r"INSERT INTO device_lldps (id, device_id, local_port, rem_index, neighbor_chassis_id, neighbor_port_id, neighbor_port_desc, neighbor_sys_name, neighbor_sys_desc, neighbor_mgmt_address, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+               ON CONFLICT (device_id, local_port, rem_index) DO UPDATE SET
                     neighbor_chassis_id = EXCLUDED.neighbor_chassis_id,
                     neighbor_port_id = EXCLUDED.neighbor_port_id,
                     neighbor_port_desc = EXCLUDED.neighbor_port_desc,
                     neighbor_sys_name = EXCLUDED.neighbor_sys_name,
                     neighbor_sys_desc = EXCLUDED.neighbor_sys_desc,
+                    neighbor_mgmt_address = EXCLUDED.neighbor_mgmt_address,
                     updated_at = EXCLUDED.updated_at",
         )
         .bind(Uuid::new_v4())
         .bind(device_id)
         .bind(&local_port)
+        .bind(rem_index)
         // B7：各变长列入库前按列宽截断（超宽截断优于必败写入）
         .bind(truncate_opt_to_column_width(
             neighbor.neighbor_chassis_id.as_deref(),
@@ -157,12 +171,16 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
             NEIGHBOR_TEXT_MAX_CHARS,
         ))
         .bind(&neighbor.neighbor_sys_desc)
+        .bind(truncate_opt_to_column_width(
+            neighbor.neighbor_mgmt_address.as_deref(),
+            NEIGHBOR_ID_MAX_CHARS,
+        ))
         .bind(now);
 
         match super::sync::execute_row_isolated(&mut tx, query).await? {
-            Ok(_) => synced_count += 1,
+            Ok(_) => counts.synced += 1,
             Err(error) => {
-                failed_count += 1;
+                counts.failed += 1;
                 log_error!(
                     "log.device.lldp.record_write_failed",
                     port = neighbor.local_port,
@@ -175,43 +193,69 @@ pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
     // 清理本次未发现的旧邻居记录（防止数据漂移）；
     // 空采集结果（seen 集为空）时跳过 DELETE 保留存量记录——空结果
     // 视为采集异常而非"邻居全部消失"，与 mac.rs 的 seen_ips 空分支同口径；
-    // 清理失败经 ? 向上传播并回滚事务，避免 removed 计数失真与半提交状态
-    let stale_removed: i64 = if local_ports.is_empty() {
+    // 清理失败经 ? 向上传播并回滚事务，避免 removed 计数失真与半提交状态；
+    // 清理口径按 (local_port, rem_index) 对：同端口多邻居（E10）逐条保留
+    counts.removed = if local_ports.is_empty() {
         0
     } else {
-        sqlx::query_scalar(
+        let removed: i64 = sqlx::query_scalar(
             "WITH deleted AS (
-                DELETE FROM device_lldps WHERE device_id = $1 AND NOT (local_port = ANY($2)) RETURNING 1
+                DELETE FROM device_lldps
+                 WHERE device_id = $1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM unnest($2::text[], $3::int[]) AS t(port, rem)
+                        WHERE port = local_port AND rem = rem_index
+                   )
+                 RETURNING 1
              ) SELECT COUNT(*) FROM deleted",
         )
         .bind(device_id)
         .bind(&local_ports)
+        .bind(&rem_indexes)
         .fetch_one(&mut *tx)
-        .await?
+        .await?;
+        removed as usize
     };
 
     tx.commit().await?;
     super::sync::mark_sync_applied(device_id, "lldp", generation);
     drop(sync_guard);
 
+    Ok(counts)
+}
+
+/// POST /api/resources/devices/{id}/lldp/sync：经 SNMP 采集邻居并在同一事务内
+/// upsert 全部邻居、清理消失项；设备/IP/SNMP 配置问题与采集失败均 400；
+/// 空采集视为采集异常，跳过清理保留存量。
+pub async fn sync_lldp_from_snmp<P: ConfigProvider>(
+    State(state): State<Arc<P>>,
+    Path(device_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let counts = sync_lldp_from_snmp_inner(
+        &state.pool()?.get_conn(),
+        device_id,
+        state.config().snmp.lldp_timeout_secs,
+    )
+    .await?;
+
     let saved_lldps: Vec<DeviceLldp> = sqlx::query_as::<_, DeviceLldp>(
         "SELECT * FROM device_lldps WHERE device_id = $1 ORDER BY local_port",
     )
     .bind(device_id)
-    .fetch_all(&conn)
+    .fetch_all(&state.pool()?.get_conn())
     .await?;
 
-    let message = if failed_count > 0 {
+    let message = if counts.failed > 0 {
         msg("server.device.lldp.sync_partial")
-            .with("synced", synced_count)
-            .with("failed", failed_count)
-            .with("removed", stale_removed)
-    } else if synced_count > 0 {
+            .with("synced", counts.synced)
+            .with("failed", counts.failed)
+            .with("removed", counts.removed)
+    } else if counts.synced > 0 {
         msg("server.device.lldp.sync_changed")
-            .with("synced", synced_count)
-            .with("removed", stale_removed)
+            .with("synced", counts.synced)
+            .with("removed", counts.removed)
     } else {
-        msg("server.device.lldp.sync_unchanged").with("removed", stale_removed)
+        msg("server.device.lldp.sync_unchanged").with("removed", counts.removed)
     };
 
     Ok(foims_common::ok_json(saved_lldps, message))

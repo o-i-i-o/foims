@@ -44,4 +44,13 @@ native_vlan_id: number | null,
 /**
  * 是否由设备模态框托管（在设备编辑界面展示）
  */
-device_managed: boolean, created_at: string, updated_at: string, };
+device_managed: boolean, 
+/**
+ * 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+ */
+last_change_at: string | null, 
+/**
+ * 24h 链路翻动次数（snmp_events link_flip；仅 /nics 网络配置查询联出，
+ * 其余查询无该列，FromRow 缺列回默认值）
+ */
+flap_count_24h: number | null, created_at: string, updated_at: string, };

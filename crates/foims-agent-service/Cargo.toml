@@ -1,6 +1,6 @@
 [package]
 name = "foims-agent-service"
-version = "0.1.46"
+version = "0.1.50"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS 数据采集服务：agent 分发打包与 QUIC mTLS 接收、SNMP 轮询/Trap 接收、证书签发续期"
@@ -42,6 +42,8 @@ zip = { workspace = true }
 
 foims-auth = { path = "../foims-auth" }
 foims-common = { path = "../foims-common" }
+# 共享类型（snmp_events 事件类型/严重级别常量）
+foims-models = { path = "../foims-models" }
 # 告警通知的站内通知原语与邮件/Webhook 渠道外发
 foims-notify = { path = "../foims-notify" }
 # SNMP 域（协议层/性能指标采集/事件通知）

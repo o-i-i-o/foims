@@ -12,6 +12,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { apiGet, apiPost } from "../../api/client";
 import { useSyncTimer } from "../../composables/useSyncTimer";
+import { macClaimReasonLabel } from "../../utils/formatter";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
 import LocateModal from "./LocateModal.vue";
@@ -189,6 +190,54 @@ function openLocate(mac: string): void {
   locateModal.open = true;
 }
 
+// MAC 优先认领绑定列：bound 显示认领接口，conflict 显示冲突原因与登记位置
+function bindingEvidenceObject(entry: SnmpMac): Record<string, unknown> | null {
+  const evidence = entry.binding_evidence;
+  if (typeof evidence !== "object" || evidence === null || Array.isArray(evidence)) {
+    return null;
+  }
+  return evidence as Record<string, unknown>;
+}
+
+function evidenceStr(evidence: Record<string, unknown> | null, key: string): string {
+  const value = evidence?.[key];
+  return typeof value === "string" ? value : "";
+}
+
+function bindingStateText(entry: SnmpMac): string {
+  if (entry.binding_state === "bound") {
+    return t("device.mac_binding_bound");
+  }
+  if (entry.binding_state === "conflict") {
+    return t("device.mac_binding_conflict");
+  }
+  return "-";
+}
+
+function bindingEvidenceText(entry: SnmpMac): string {
+  if (entry.binding_state === "bound") {
+    return evidenceStr(bindingEvidenceObject(entry), "interface") || "-";
+  }
+  if (entry.binding_state === "conflict") {
+    const evidence = bindingEvidenceObject(entry);
+    const reason = evidenceStr(evidence, "reason");
+    const reasonLabel = macClaimReasonLabel(reason);
+    const registered = evidenceStr(evidence, "registered_interface");
+    if (registered) {
+      return `${reasonLabel} (${registered})`;
+    }
+    const candidates = evidence?.candidates;
+    if (Array.isArray(candidates)) {
+      const names = candidates.filter((c): c is string => typeof c === "string").join(", ");
+      if (names) {
+        return `${reasonLabel} (${names})`;
+      }
+    }
+    return reasonLabel || "-";
+  }
+  return "-";
+}
+
 loadData();
 </script>
 
@@ -273,6 +322,11 @@ loadData();
                       <th>{{ t("device.ip_address") }}</th>
                       <th>{{ t("device.mac_address") }}</th>
                       <th>VLAN ID</th>
+                      <th>{{ t("device.mac_learn_interface") }}</th>
+                      <th>{{ t("device.mac_learn_source") }}</th>
+                      <th>{{ t("device.mac_port_count") }}</th>
+                      <th>{{ t("device.mac_binding") }}</th>
+                      <th>{{ t("device.mac_binding_evidence") }}</th>
                       <th>{{ t("device.locate.title") }}</th>
                     </tr>
                   </thead>
@@ -281,6 +335,11 @@ loadData();
                       <td>{{ entry.ip_address }}</td>
                       <td>{{ entry.mac_address }}</td>
                       <td>{{ entry.vlan_id != null ? String(entry.vlan_id) : "-" }}</td>
+                      <td>{{ entry.local_interface_name ?? "-" }}</td>
+                      <td>{{ entry.local_source.toUpperCase() }}</td>
+                      <td>{{ entry.local_port_count > 0 ? String(entry.local_port_count) : "-" }}</td>
+                      <td>{{ bindingStateText(entry) }}</td>
+                      <td>{{ bindingEvidenceText(entry) }}</td>
                       <td>
                         <button type="button" class="btn btn-secondary btn-sm" @click="openLocate(entry.mac_address)">
                           {{ t("device.locate.entry") }}
@@ -315,6 +374,11 @@ loadData();
                       <th>{{ t("device.ip_address") }}</th>
                       <th>{{ t("device.mac_address") }}</th>
                       <th>VLAN ID</th>
+                      <th>{{ t("device.mac_learn_interface") }}</th>
+                      <th>{{ t("device.mac_learn_source") }}</th>
+                      <th>{{ t("device.mac_port_count") }}</th>
+                      <th>{{ t("device.mac_binding") }}</th>
+                      <th>{{ t("device.mac_binding_evidence") }}</th>
                       <th>{{ t("device.locate.title") }}</th>
                     </tr>
                   </thead>
@@ -323,6 +387,11 @@ loadData();
                       <td>{{ entry.ip_address }}</td>
                       <td>{{ entry.mac_address }}</td>
                       <td>{{ entry.vlan_id != null ? String(entry.vlan_id) : "-" }}</td>
+                      <td>{{ entry.local_interface_name ?? "-" }}</td>
+                      <td>{{ entry.local_source.toUpperCase() }}</td>
+                      <td>{{ entry.local_port_count > 0 ? String(entry.local_port_count) : "-" }}</td>
+                      <td>{{ bindingStateText(entry) }}</td>
+                      <td>{{ bindingEvidenceText(entry) }}</td>
                       <td>
                         <button type="button" class="btn btn-secondary btn-sm" @click="openLocate(entry.mac_address)">
                           {{ t("device.locate.entry") }}

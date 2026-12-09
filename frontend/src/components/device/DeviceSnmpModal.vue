@@ -18,6 +18,9 @@ import VlanLedgerModal from "./VlanLedgerModal.vue";
 import CdpModal from "./CdpModal.vue";
 import LagModal from "./LagModal.vue";
 import PoeModal from "./PoeModal.vue";
+import StpModal from "./StpModal.vue";
+import QualityModal from "./QualityModal.vue";
+import SnmpHealthModal from "./SnmpHealthModal.vue";
 import SnmpEventsModal from "./SnmpEventsModal.vue";
 
 const props = defineProps<{ deviceId: string; deviceName?: string }>();
@@ -36,6 +39,9 @@ const TABS = [
   { id: "cdp", labelKey: "device.cdp.menu" },
   { id: "lag", labelKey: "device.lag.menu" },
   { id: "poe", labelKey: "device.poe.menu" },
+  { id: "stp", labelKey: "device.stp.menu" },
+  { id: "quality", labelKey: "device.quality.menu" },
+  { id: "health", labelKey: "device.snmp_health.menu" },
   { id: "events", labelKey: "device.snmp_events.title" }
 ] as const;
 
@@ -78,6 +84,9 @@ const activeTab = ref<TabId>("ports");
     <CdpModal v-else-if="activeTab === 'cdp'" embedded :device-id="props.deviceId" />
     <LagModal v-else-if="activeTab === 'lag'" embedded :device-id="props.deviceId" />
     <PoeModal v-else-if="activeTab === 'poe'" embedded :device-id="props.deviceId" />
+    <StpModal v-else-if="activeTab === 'stp'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
+    <QualityModal v-else-if="activeTab === 'quality'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
+    <SnmpHealthModal v-else-if="activeTab === 'health'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
     <SnmpEventsModal v-else-if="activeTab === 'events'" embedded :device-id="props.deviceId" />
   </ModalShell>
 </template>
