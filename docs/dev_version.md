@@ -1095,3 +1095,11 @@ SNMP 审计报告实施后独立复核与回归修复（普通缺陷修复，z �
 6. 清理 C4/C5/C6 存量配置：5 处列表字面量 probe 改等价 regex；删除 epson-scanner ASCII 编码 OID、netgear 拼接前缀、apc-epdu enterprise 0 前缀。
 7. 审计报告状态按 v0.120-v0.129 实施结果更新；按 RFC 4188 纠正 STP 桥组标量 OID（Priority=17.2.2.0，TimeSince/TopChanges/Root=17.2.3..7.0），新增 §15 记录 R1-R7 与未接线边界；删除本文件重复的 v0.129.0 条目。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test --workspace 全绿、gen-ts-types 无新增漂移、npm run typecheck/build、oxlint（383 文件 0 警告 0 错误）通过；未连接真机，厂商 OID 差异仍需现场验收。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、受影响 crate 与 frontend/package.json 均不联动。
+
+v0.129.2
+2026121017455001
+修复全新部署初始化向导建表失败「系统初始化失败」（普通缺陷修复，z 段 +1，仅后端）：
+1. 根因：uq_topology_connections_physical 唯一索引的端口换向表达式用裸 CASE WHEN…END 作索引键元素，PostgreSQL 索引键/ON CONFLICT 推断只接受列名、函数调用或括号包裹的表达式，解析报 42601「语法错误 在 CASE 或附近」；全新建库 create_tables 在此中断（报错行号 1241 为 sqlx 对 PG 错误字段的无害透传，定位以 position=233 为准），初始化向导第 3/4 步均 500。
+2. 修复三处同一模式：foims-init schema/tables/topology.rs 索引 DDL 两个 CASE 各包一层括号；upgrade/1.0/audit-remediation.sql 第 5 节同款裸 CASE 同步加括号（存量库执行该脚本同样会失败）；foims-data-management import/resolve.rs 的 topology_connections physical 分支 ON CONFLICT 冲突推断列同步加括号（导入路径此前同样 42601）。
+3. 临时复现验证（已清理）：测试库上调用真实 create_tables，修复前复现 42601/position 233，修复后 create_tables + validate_table_columns + check_required_tables_exist 全部通过；PG16 psql 验证带括号 CASE 的唯一索引与 ON CONFLICT 推断均合法；check.rs 期望索引定义（CURRENT_PHYSICAL_INDEX_DEF 与片段标记）本就含括号形态，无需变更；check_has_data 对缺 users 表安全返回 false，上次失败残留的半套空表可被重建路径正常处理。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、foims-init/foims-data-management 测试全绿（29+64）；重编译部署 /usr/bin/foims 并重启，/api/auth/init-status 与 /api/init/check-pgsql 正常，服务处于初始化模式待向导重试。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。

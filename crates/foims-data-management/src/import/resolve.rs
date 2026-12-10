@@ -1301,10 +1301,10 @@ fn conflict_target(spec: &TableSpec, values: &ResolvedValues) -> DataResult<Stri
             "logical" => Ok(format!("{pair}) WHERE connection_type = 'logical'")),
             "physical" => Ok(format!(
                 "{pair}, \
-                 CASE WHEN source_device_id <= target_device_id \
-                      THEN source_device_port_id ELSE target_device_port_id END, \
-                 CASE WHEN source_device_id <= target_device_id \
-                      THEN target_device_port_id ELSE source_device_port_id END) \
+                 (CASE WHEN source_device_id <= target_device_id \
+                       THEN source_device_port_id ELSE target_device_port_id END), \
+                 (CASE WHEN source_device_id <= target_device_id \
+                       THEN target_device_port_id ELSE source_device_port_id END)) \
                  WHERE connection_type = 'physical'"
             )),
             other => Err(DataError::Validation(

@@ -79,10 +79,10 @@ CREATE UNIQUE INDEX uq_topology_connections_physical
     ON topology_connections (
         LEAST(source_device_id, target_device_id),
         GREATEST(source_device_id, target_device_id),
-        CASE WHEN source_device_id <= target_device_id
-             THEN source_device_port_id ELSE target_device_port_id END,
-        CASE WHEN source_device_id <= target_device_id
-             THEN target_device_port_id ELSE source_device_port_id END
+        (CASE WHEN source_device_id <= target_device_id
+              THEN source_device_port_id ELSE target_device_port_id END),
+        (CASE WHEN source_device_id <= target_device_id
+              THEN target_device_port_id ELSE source_device_port_id END)
     )
     NULLS NOT DISTINCT
     WHERE connection_type = 'physical';
