@@ -5,7 +5,7 @@
 //! 两条调用路径共用本解释器：
 //! - 秒级实时（live/collector.rs）：探测期一次全量发现（walk），候选与行索引
 //!   缓存进 [`IndexCache`]，此后每轮按缓存定向 GET；缓存失效自动重新发现；
-//! - 5 分钟趋势（foims-agent-service snmp_poll）：每轮全新缓存，一遍走完。
+//! - 5 分钟趋势（foims-collect-service snmp_poll）：每轮全新缓存，一遍走完。
 //!
 //! 候选结果五分类（§5.6）：Success / Empty（walk 无数据，试下一候选）/
 //! Invalid（数值无效，试下一候选）/ Unsupported（OID 不支持，试下一候选）/

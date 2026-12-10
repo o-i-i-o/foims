@@ -38,22 +38,22 @@ use crate::system::services::{get_services_status, service_operation};
 use foims_common::AppError;
 use foims_common::AppJson;
 
-/// monitored 端口设置的根 crate 包装：agent-service 不反向依赖 resource，
+/// monitored 端口设置的根 crate 包装：collect-service 不反向依赖 resource，
 /// 在此取得与 SNMP 端口落库相同的设备锁，成功后推进人工写入代次。
 async fn put_monitor_port(
     State(state): State<Arc<AppState>>,
     admin: foims_auth::extractor::AdminOrSecAdminUser,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
-    body: Json<foims_agent_service::agents_api::MonitorPortBody>,
+    body: Json<foims_collect_service::agents_api::MonitorPortBody>,
 ) -> Result<Response, AppError> {
     let pool = state.pool()?.get_conn();
-    let device_id = foims_agent_service::agents_api::load_host_device_id(&pool, id)
+    let device_id = foims_collect_service::agents_api::load_host_device_id(&pool, id)
         .await?
         .ok_or_else(|| {
             AppError::Validation(foims_common::msg("server.agent.monitor_port_agent_source"))
         })?;
     let manual_write = foims_resource::device::lock_manual_interface_write(device_id).await?;
-    let result = foims_agent_service::agents_api::put_monitor_port::<AppState>(
+    let result = foims_collect_service::agents_api::put_monitor_port::<AppState>(
         State(state),
         admin,
         axum::extract::Path(id),
@@ -1028,43 +1028,47 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             Router::<Arc<AppState>>::new()
                 .route(
                     "/",
-                    get(foims_agent_service::agents_api::list_agents::<AppState>),
+                    get(foims_collect_service::agents_api::list_agents::<AppState>),
                 )
                 .route(
                     "/top-metrics",
-                    get(foims_agent_service::agents_api::get_top_metrics::<AppState>),
+                    get(foims_collect_service::agents_api::get_top_metrics::<AppState>),
                 )
                 .route(
                     "/live",
-                    get(foims_agent_service::live_api::list_live::<AppState>),
+                    get(foims_collect_service::live_api::list_live::<AppState>),
                 )
                 .route(
                     "/live/stream",
-                    get(foims_agent_service::live_api::live_stream::<AppState>),
+                    get(foims_collect_service::live_api::live_stream::<AppState>),
                 )
                 .route(
                     "/{id}",
-                    get(foims_agent_service::agents_api::get_agent_detail::<AppState>)
-                        .patch(foims_agent_service::agents_api::patch_agent::<AppState>)
-                        .delete(foims_agent_service::agents_api::delete_agent::<AppState>),
+                    get(foims_collect_service::agents_api::get_agent_detail::<AppState>)
+                        .patch(foims_collect_service::agents_api::patch_agent::<AppState>)
+                        .delete(foims_collect_service::agents_api::delete_agent::<AppState>),
                 )
                 .route(
                     "/{id}/history",
-                    get(foims_agent_service::agents_api::get_agent_history::<AppState>),
+                    get(foims_collect_service::agents_api::get_agent_history::<AppState>),
                 )
                 .route(
                     "/{id}/monitor-port",
-                    get(foims_agent_service::agents_api::get_monitor_port::<AppState>)
+                    get(foims_collect_service::agents_api::get_monitor_port::<AppState>)
                         .put(put_monitor_port),
                 )
                 .route(
                     "/alert-thresholds",
-                    get(foims_agent_service::alerts::get_alert_thresholds::<AppState>)
-                        .put(foims_agent_service::alerts::put_alert_thresholds::<AppState>),
+                    get(foims_collect_service::alerts::get_alert_thresholds::<AppState>)
+                        .put(foims_collect_service::alerts::put_alert_thresholds::<AppState>),
                 )
                 .route(
                     "/config-package",
-                    get(foims_agent_service::api::download_config_package::<AppState>),
+                    get(
+                        foims_collect_service::config_package_api::download_config_package::<
+                            AppState,
+                        >,
+                    ),
                 )
                 .route(
                     "/enrollment-token",
@@ -1079,7 +1083,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .route("/debug/snmp", post(foims_snmp::debug::debug_snmp))
                 .route("/debug/mib", post(foims_snmp::debug::debug_mib))
                 .route_layer(middleware::from_fn(
-                    foims_agent_service::api::agent_admin_guard,
+                    foims_collect_service::config_package_api::agent_admin_guard,
                 )),
         )
         // admin_guard_middleware 先注册（位于 auth_middleware 之内）：

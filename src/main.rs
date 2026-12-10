@@ -24,7 +24,7 @@ use foims::system::task_executors::{
     BackupTaskExecutor, IpStatusSyncTaskExecutor, LogCleanupTaskExecutor, MacSyncTaskExecutor,
     PasswordExpirySyncTaskExecutor, SnmpInventorySyncTaskExecutor, TokenCleanupTaskExecutor,
 };
-use foims_agent_service::tasks::{
+use foims_collect_service::tasks::{
     AGENT_OFFLINE_BASE_INTERVAL_SECS, AgentHistoryCleanupTaskExecutor, AgentIpmiPollTaskExecutor,
     AgentMetricsRollupTaskExecutor, AgentOfflineTaskExecutor, AgentSnmpPollTaskExecutor,
 };
@@ -465,7 +465,7 @@ async fn main() -> std::io::Result<()> {
     // 会让监听器按错误凭据静默失效。
     if let Some(db_pool) = pool.as_ref() {
         let conn = db_pool.get_conn();
-        if let Err(e) = foims_agent_service::config_store::load_into(&mut config, &conn).await {
+        if let Err(e) = foims_collect_service::config_store::load_into(&mut config, &conn).await {
             foims_common::log_error!("system.config_db_load_failed", error = e);
             std::process::exit(1);
         }
@@ -475,7 +475,7 @@ async fn main() -> std::io::Result<()> {
     // 所有写盘端点经 `AppState::store_config` 刷新后唤醒。
     let shared_config: SharedConfig = Arc::new(ArcSwap::from_pointee(config.clone()));
     let config_notifier = Arc::new(ConfigNotifier::new());
-    let reload_status = Arc::new(foims_agent_service::ServiceReloadStatus::new());
+    let reload_status = Arc::new(foims_collect_service::ServiceReloadStatus::new());
 
     record_start_time();
     foims_common::log_info!("system.start_time_initialized");
@@ -494,7 +494,7 @@ async fn main() -> std::io::Result<()> {
     // SNMP Trap/Inform 接收：监督任务常驻（当前未启用也运行），配置页保存
     // 后经变更信号即时开启/关闭/重建监听，无需重启
     if let Some(db_pool) = pool.as_ref() {
-        foims_agent_service::start_trap_receiver(
+        foims_collect_service::start_trap_receiver(
             db_pool.get_conn(),
             shared_config.clone(),
             config_notifier.subscribe(),
@@ -506,12 +506,12 @@ async fn main() -> std::io::Result<()> {
     // SNMP 实时采集：秒级定向 GET 维持内存快照（不落库），供实时展示与
     // Top 榜；趋势仍由 5 分钟全量轮询落库。注册表由 AppState 共享给
     // 实时列表与 SSE 端点
-    let live_registry = Arc::new(foims_agent_service::LiveRegistry::new());
+    let live_registry = Arc::new(foims_collect_service::LiveRegistry::new());
     let live_config = config.snmp.live.clone().filter(|live| live.enabled);
     // 观察订阅表：前端 SSE 按 scope 登记「当前在看哪些设备」，采集 worker
     // 据此在基线/仪表盘/列表/详情档位之间切换。TTL 由配置控制，连接断开
     // 或心跳停止后自动回落基线。
-    let live_interest = Arc::new(foims_agent_service::LiveInterest::new(
+    let live_interest = Arc::new(foims_collect_service::LiveInterest::new(
         std::time::Duration::from_secs(
             config
                 .snmp
@@ -525,23 +525,23 @@ async fn main() -> std::io::Result<()> {
     // IPMI 实时采集：与 SNMP 双路径同构（内存快照，不落库）；秒级读数供实时
     // 展示与 Top 榜，趋势仍由 5 分钟带外轮询落库。注册表按 device_id 与
     // SNMP 同一 SSE/列表载荷中按 source 区分
-    let ipmi_live_registry = Arc::new(foims_agent_service::IpmiLiveRegistry::new());
+    let ipmi_live_registry = Arc::new(foims_collect_service::IpmiLiveRegistry::new());
     let ipmi_live_config = config.ipmi.live.clone().filter(|live| live.enabled);
 
     // Agent 上报实时注册表：无 worker，ingest 入库成功后覆盖（不落库），
     // 与 SNMP/IPMI 快照并入同一 SSE/列表载荷按 source 区分
-    let agent_live_registry = Arc::new(foims_agent_service::AgentLiveRegistry::new());
+    let agent_live_registry = Arc::new(foims_collect_service::AgentLiveRegistry::new());
 
     // 指标降采样聚合器：三来源秒级读数内存分桶 → 5min 桶（granularity=5）
     // 落库（flush 循环见数据库可用分支），1h 桶由定时任务滚降生成
-    let metrics_aggregator = Arc::new(foims_agent_service::MetricsAggregator::new());
+    let metrics_aggregator = Arc::new(foims_collect_service::MetricsAggregator::new());
 
     // 告警 episode 运行时：实时采集、agent 上报、常驻兜底扫描三条路径共用的
     // 单实例（阈值缓存 + 状态机 + 落库与通知）。某来源实时采集开启时该来源
     // 主机的秒级读数归实时路径，兜底扫描不再包含，避免 5 分钟前的
     // 快照把刚恢复的告警拖回待决。
     let alert_runtime = pool.as_ref().map(|db_pool| {
-        Arc::new(foims_agent_service::AlertRuntime::new(
+        Arc::new(foims_collect_service::AlertRuntime::new(
             db_pool.get_conn(),
             live_config.is_some(),
             ipmi_live_config.is_some(),
@@ -562,7 +562,7 @@ async fn main() -> std::io::Result<()> {
         && let Some(db_pool) = pool.as_ref()
         && let Some(runtime) = alert_runtime.clone()
     {
-        foims_agent_service::start_live_poller(
+        foims_collect_service::start_live_poller(
             db_pool.get_conn(),
             live,
             live_registry.clone(),
@@ -577,7 +577,7 @@ async fn main() -> std::io::Result<()> {
         && let Some(db_pool) = pool.as_ref()
         && let Some(runtime) = alert_runtime.clone()
     {
-        foims_agent_service::start_ipmi_live_poller(
+        foims_collect_service::start_ipmi_live_poller(
             db_pool.get_conn(),
             live,
             ipmi_live_registry.clone(),
@@ -848,7 +848,7 @@ async fn main() -> std::io::Result<()> {
     if let Some(db_pool) = pool.as_ref()
         && let Some(runtime) = alert_runtime.clone()
     {
-        foims_agent_service::report_server::spawn_report_server_task(
+        foims_collect_service::report_server::spawn_report_server_task(
             db_pool.get_conn(),
             app_state.config.clone(),
             config_notifier.subscribe(),
@@ -861,7 +861,7 @@ async fn main() -> std::io::Result<()> {
 
         // 5min 桶降采样聚合器落库循环：30s 节拍冲刷到期桶，关闭信号到达时
         // 先冲刷一次再退出
-        tokio::spawn(foims_agent_service::run_metrics_flush_loop(
+        tokio::spawn(foims_collect_service::run_metrics_flush_loop(
             metrics_aggregator,
             db_pool.get_conn(),
             shutdown.subscribe(),

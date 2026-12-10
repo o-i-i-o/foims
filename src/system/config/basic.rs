@@ -78,7 +78,7 @@ fn mask_secrets(config: &mut Config) {
     config.database.password = "***".to_string();
     config.jwt.secret = "***".to_string();
     config.agent.enrollment_token = "***".to_string();
-    foims_agent_service::config_store::mask_trap_secrets(config);
+    foims_collect_service::config_store::mask_trap_secrets(config);
 }
 
 /// GET /api/system/config：返回共享槽最新配置快照（写盘端点成功后已刷新，
@@ -197,10 +197,11 @@ pub async fn update_system_config(
             // save_trap 返回掩码还原后的明文配置：共享槽必须使用该值，
             // 否则运行中的监听器会按 "***" 重建认证凭据
             new_config.snmp.trap =
-                foims_agent_service::config_store::save_trap(&conn, &new_config.snmp.trap).await?;
+                foims_collect_service::config_store::save_trap(&conn, &new_config.snmp.trap)
+                    .await?;
         }
         if agent_updated {
-            foims_agent_service::config_store::save_agent(&conn, &new_config.agent).await?;
+            foims_collect_service::config_store::save_agent(&conn, &new_config.agent).await?;
         }
     }
 
@@ -323,8 +324,8 @@ pub async fn restore_config(
     if let Some(db_pool) = state.pool.as_ref() {
         let conn = db_pool.get_conn();
         new_config.snmp.trap =
-            foims_agent_service::config_store::save_trap(&conn, &new_config.snmp.trap).await?;
-        foims_agent_service::config_store::save_agent(&conn, &new_config.agent).await?;
+            foims_collect_service::config_store::save_trap(&conn, &new_config.snmp.trap).await?;
+        foims_collect_service::config_store::save_agent(&conn, &new_config.agent).await?;
     }
 
     save_config_to_file(&new_config).await.map_err(|e| {

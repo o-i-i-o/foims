@@ -1103,3 +1103,12 @@ v0.129.2
 2. 修复三处同一模式：foims-init schema/tables/topology.rs 索引 DDL 两个 CASE 各包一层括号；upgrade/1.0/audit-remediation.sql 第 5 节同款裸 CASE 同步加括号（存量库执行该脚本同样会失败）；foims-data-management import/resolve.rs 的 topology_connections physical 分支 ON CONFLICT 冲突推断列同步加括号（导入路径此前同样 42601）。
 3. 临时复现验证（已清理）：测试库上调用真实 create_tables，修复前复现 42601/position 233，修复后 create_tables + validate_table_columns + check_required_tables_exist 全部通过；PG16 psql 验证带括号 CASE 的唯一索引与 ON CONFLICT 推断均合法；check.rs 期望索引定义（CURRENT_PHYSICAL_INDEX_DEF 与片段标记）本就含括号形态，无需变更；check_has_data 对缺 users 表安全返回 false，上次失败残留的半套空表可被重建路径正常处理。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、foims-init/foims-data-management 测试全绿（29+64）；重编译部署 /usr/bin/foims 并重启，/api/auth/init-status 与 /api/init/check-pgsql 正常，服务处于初始化模式待向导重试。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。
+
+v0.129.3
+2026121022240701
+代码组织命名对齐（纯结构性改名，无行为变化，z 段 +1，仅后端）：
+1. foims-init 建表文件 tables/ips.rs → tables/interface_ips.rs，对齐同目录「文件名=表名」惯例（devices.rs→devices 等）；mod.rs 声明/调用与 check.rs 注释同步。
+2. foims-collect-service（原 foims-agent-service）模块 api.rs → config_package_api.rs：该文件实际仅为「Agent 配置包下载 API」，与 agents_api.rs/live_api.rs 并列时名字过于泛化；lib.rs 模块声明保持字母序，routes/mod.rs 引用同步。
+3. crate 改名 foims-agent-service → foims-collect-service：crate 实际承载 Agent 接收 + SNMP/IPMI 采集 + Trap 接收 + 实时快照 + 降采样聚合（lib.rs 自述「数据采集服务」已超出 agent-service 之名），改为名实相符；目录 git mv、crate Cargo.toml name、根 Cargo.toml members/workspace 依赖/注释、6 个主程序源文件 use 路径、其余 crate 现行注释（foims-snmp/foims-ipmi/foims-notify/foims-x509-management）、docs/document.md 同步。
+4. 有意保留：system_configs 的 agent_service 配置键与 packaging.rs 的 foims-agent.service systemd 单元名（运行时/DB 值，改名会破坏存量部署）；dev_version 历史条目不回写。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test -p foims-init（64）/ -p foims-collect-service（117）全绿；无 DB 结构与载荷类型变更。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。

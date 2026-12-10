@@ -3,7 +3,7 @@
 //!
 //! 依赖方向约束：仅依赖 foims-common / foims-models / foims-auth（鉴权提取
 //! 器）/ foims-notify（通知渠道），不得依赖 foims-resource 与
-//! foims-agent-service（二者反向依赖本 crate）。
+//! foims-collect-service（二者反向依赖本 crate）。
 
 // 测试代码允许 unwrap/expect（AGENTS.md「测试代码除外」）；生产代码仍由
 // workspace lints + CI `-D warnings` 强制禁止。cfg(test) 仅作用于测试构建。

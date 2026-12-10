@@ -1,5 +1,5 @@
 [package]
-name = "foims-agent-service"
+name = "foims-collect-service"
 version = "0.1.50"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]

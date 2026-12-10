@@ -1376,7 +1376,7 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
             "topology_connection_members",
             true,
         ),
-        // IP 地址全域唯一（ips.rs 建表 CONSTRAINT ... UNIQUE(ip_address)，
+        // IP 地址全域唯一（interface_ips.rs 建表 CONSTRAINT ... UNIQUE(ip_address)，
         // PostgreSQL 自动创建同名唯一索引）：单条创建与批量导入的并发
         // 去重均依赖该唯一索引兜底
         ("uq_interface_ips_ip_address", "interface_ips", true),

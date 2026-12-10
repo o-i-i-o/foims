@@ -2,7 +2,7 @@
 //! （通用/钉钉/企业微信）、订阅范围过滤与双渠道外发门面。
 //!
 //! 依赖方向约束：仅依赖 foims-common，不得依赖任何业务域 crate
-//! （foims-auth / foims-snmp / foims-resource / foims-agent-service 反向依赖
+//! （foims-auth / foims-snmp / foims-resource / foims-collect-service 反向依赖
 //! 本 crate）。业务事件的文案组装（IP 变更/主机告警/未知设备等）留在各
 //! 生产方 crate，本 crate 只提供渠道能力与订阅模型，避免膨胀为业务杂集。
 

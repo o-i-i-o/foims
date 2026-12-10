@@ -26,7 +26,7 @@ pub enum SnmpGetError {
 /// SNMP 读操作抽象。
 ///
 /// 方法用 RPITIT 而非 `async fn` 声明：显式 `+ Send` 保证返回的 Future
-/// 可跨线程（agent-service 采集任务在多线程 runtime 上调度）。
+/// 可跨线程（collect-service 采集任务在多线程 runtime 上调度）。
 pub trait SnmpReader {
     /// 多 OID 精确 GET：请求/响应等长有序，任一 OID 失败即整体 Err。
     fn get_many(&self, oids: &[Oid]) -> impl Future<Output = Result<Vec<VarBind>, String>> + Send;

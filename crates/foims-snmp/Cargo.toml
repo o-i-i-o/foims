@@ -7,7 +7,7 @@ description = "FOIMS SNMP 域：协议参数构造与鉴权、设备采集（系
 license = "GPL-3.0-or-later"
 
 [dependencies]
-# SNMP 协议客户端（原寄居 foims-resource / foims-agent-service，随域拆分归口本 crate）
+# SNMP 协议客户端（原寄居 foims-resource / foims-collect-service，随域拆分归口本 crate）
 async-snmp = "0.18.1"
 
 # 厂商识别正则（vendor 规则 descr_regexes / probe 值比对）
@@ -46,7 +46,7 @@ tracing = { workspace = true }
 # 厂商采集 profile 配置解析（内置 vendor/profiles/*.toml，现场覆盖 /etc/foims/snmp-profiles.d）
 toml = { workspace = true }
 
-# Workspace crates（依赖方向：foims-resource / foims-agent-service → 本 crate，本 crate 不依赖二者）
+# Workspace crates（依赖方向：foims-resource / foims-collect-service → 本 crate，本 crate 不依赖二者）
 foims-common = { path = "../foims-common" }
 foims-models = { path = "../foims-models" }
 # 鉴权提取器（events API 的 AuthUser）

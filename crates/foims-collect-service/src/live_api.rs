@@ -41,7 +41,7 @@ const SSE_KEEPALIVE_SECS: u64 = 15;
 /// 单次订阅允许登记的设备上限（主机列表当前页通常远小于该值）。
 const MAX_WATCH_DEVICES: usize = 500;
 
-/// 读取实时注册表的 AppState 能力（避免 agent-service 反向依赖主 crate）。
+/// 读取实时注册表的 AppState 能力（避免 collect-service 反向依赖主 crate）。
 pub trait LiveProvider {
     fn live_registry(&self) -> Arc<LiveRegistry>;
 

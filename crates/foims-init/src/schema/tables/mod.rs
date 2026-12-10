@@ -12,7 +12,7 @@ mod devices;
 mod element_layouts;
 mod employees;
 mod indexes;
-mod ips;
+mod interface_ips;
 mod logs;
 mod net_outlets;
 mod network;
@@ -95,7 +95,7 @@ pub async fn create_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     cable_links::create(pool).await?;
 
     // IP（引用 device_interfaces/network_cidrs）
-    ips::create(pool).await?;
+    interface_ips::create(pool).await?;
 
     // 拓扑（引用 devices/device_interfaces）
     topology::create(pool).await?;

@@ -145,7 +145,7 @@ pub(super) fn validate_config_for_save(config: &Config) -> Result<(), AppError> 
     // USM 最小长度（8 字节）。非法配置在监听器重建时只会被静默跳过，表现
     // 为「保存成功但收不到 Trap」，必须在保存时拒绝；`***` 为掩码占位，
     // 实际密码在写库时按用户名还原
-    let mask = foims_agent_service::config_store::SECRET_MASK;
+    let mask = foims_collect_service::config_store::SECRET_MASK;
     for user in &config.snmp.trap.users {
         if user.username.trim().is_empty() {
             return Err(AppError::Validation(
@@ -202,7 +202,7 @@ pub(super) fn validate_config_for_save(config: &Config) -> Result<(), AppError> 
 /// `snmp.trap` / `agent` 与注册令牌。
 pub(super) async fn load_effective_config(state: &AppState) -> Result<Config, AppError> {
     let pool = state.pool.as_ref().map(|pool| pool.get_conn());
-    foims_agent_service::config_store::load_effective(pool.as_ref()).await
+    foims_collect_service::config_store::load_effective(pool.as_ref()).await
 }
 
 /// 序列化配置文件：`[snmp.trap]` 与 `[agent]` 已迁移至数据库，不再写入文件。
@@ -229,7 +229,7 @@ fn serialize_config_file(config: &Config) -> Result<String, AppError> {
 pub(super) fn inject_reload_status(
     root: &mut serde_json::Value,
     path: &[&str],
-    snapshot: foims_agent_service::reload_status::ReloadSnapshot,
+    snapshot: foims_collect_service::reload_status::ReloadSnapshot,
 ) {
     let Some(section) = path.iter().try_fold(root, |value, key| value.get_mut(*key)) else {
         return;

@@ -49,7 +49,7 @@ pub async fn regenerate_enrollment_token(
     let _write_guard = state.config_write_lock.lock().await;
 
     let token =
-        foims_agent_service::config_store::regenerate_enrollment_token(&state.pool()?.get_conn())
+        foims_collect_service::config_store::regenerate_enrollment_token(&state.pool()?.get_conn())
             .await?;
 
     // 以共享槽为基底刷新令牌：令牌不在配置文件中，无需写盘

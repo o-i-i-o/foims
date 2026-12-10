@@ -1504,8 +1504,8 @@ dependencies = [
  "axum-extra",
  "chrono",
  "config",
- "foims-agent-service",
  "foims-auth",
+ "foims-collect-service",
  "foims-common",
  "foims-data-management",
  "foims-init",
@@ -1540,7 +1540,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "foims-agent-service"
+name = "foims-auth"
+version = "0.1.13"
+dependencies = [
+ "axum",
+ "axum-extra",
+ "base64 0.23.1",
+ "bcrypt",
+ "chrono",
+ "dashmap",
+ "foims-common",
+ "foims-models",
+ "foims-notify",
+ "hex",
+ "jsonwebtoken",
+ "ldap3",
+ "openidconnect",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
+ "time",
+ "tokio",
+ "totp-rs",
+ "ts-rs",
+ "uuid",
+ "validator",
+]
+
+[[package]]
+name = "foims-collect-service"
 version = "0.1.50"
 dependencies = [
  "async-snmp",
@@ -1581,36 +1611,6 @@ dependencies = [
  "ts-rs",
  "uuid",
  "zip",
-]
-
-[[package]]
-name = "foims-auth"
-version = "0.1.13"
-dependencies = [
- "axum",
- "axum-extra",
- "base64 0.23.1",
- "bcrypt",
- "chrono",
- "dashmap",
- "foims-common",
- "foims-models",
- "foims-notify",
- "hex",
- "jsonwebtoken",
- "ldap3",
- "openidconnect",
- "rand 0.10.4",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "sqlx",
- "time",
- "tokio",
- "totp-rs",
- "ts-rs",
- "uuid",
- "validator",
 ]
 
 [[package]]

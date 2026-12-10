@@ -108,7 +108,7 @@ FOIMS（F-OIMS，Organization Infrastructure Management System）是基于 Rust 
 - **SNMP Trap/Inform 接收**：常驻 UDP 监听，v1/v2c community 白名单、v3 USM 用户、冷却窗口防风暴，逐管理员写站内通知
 - **SNMP 观测事件**：MAC/ARP 新增、移除、冲突等事件台账与终端定位
 
-对应后端 crate：`foims-agent-service`、`foims-snmp`、`foims-ipmi`。
+对应后端 crate：`foims-collect-service`、`foims-snmp`、`foims-ipmi`。
 
 ## 日志
 
