@@ -65,6 +65,20 @@ impl PgPassFile {
         username: &str,
         password: &str,
     ) -> Result<Self, AppMessage> {
+        // pgpass 是逐行格式，CR/LF 会增加字段或伪造新行；除初始化入口的
+        // 显式校验外，这里对所有调用路径再做一次统一防线。
+        for (field, value) in [
+            ("host", host),
+            ("database", database),
+            ("username", username),
+            ("password", password),
+        ] {
+            if value.contains(['\r', '\n']) {
+                return Err(msg("server.common.invalid_param")
+                    .with("param", format!("database.{field} (CR/LF forbidden)")));
+            }
+        }
+        let host = crate::db::normalize_postgres_host(host);
         let pgpass_path = std::env::temp_dir().join(format!(
             ".pgpass_foims_{}_{}_{}_{}",
             sanitize_component(username),
@@ -188,6 +202,31 @@ mod tests {
 
         drop(pgpass);
         assert!(!path.exists(), "drop 后应自动删除 pgpass 文件");
+    }
+
+    #[test]
+    fn pgpass主机_去除ipv6url方括号() {
+        let pgpass = PgPassFile::create("[::1]", 5432, "foims", "user", "pw")
+            .unwrap_or_else(|e| panic!("创建 IPv6 pgpass 失败: {e}"));
+        let content = std::fs::read_to_string(pgpass.path())
+            .unwrap_or_else(|e| panic!("读取 pgpass 失败: {e}"));
+        assert_eq!(content, "\\:\\:1:5432:foims:user:pw\n");
+    }
+
+    #[test]
+    fn pgpass字段_拒绝回车换行() {
+        for password in ["first\nsecond", "first\rsecond", "first\r\nsecond"] {
+            let error = PgPassFile::create("dbhost", 5432, "foims", "user", password)
+                .err()
+                .unwrap_or_else(|| panic!("含 CR/LF 的口令必须拒绝"));
+            assert_eq!(error.key(), "server.common.invalid_param");
+            assert!(
+                error
+                    .params()
+                    .iter()
+                    .all(|(_, value)| !value.contains("first"))
+            );
+        }
     }
 
     #[test]

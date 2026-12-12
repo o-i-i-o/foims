@@ -91,6 +91,7 @@ pub struct DeviceInterfaceCreate {
         max = 50,
         message = "server.device.validation.interface_name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_interface_path_name"))]
     pub name: String,
     /// 归属网卡；缺省时按端口名前缀自动生成/复用网卡
     pub nic_id: Option<Uuid>,
@@ -135,6 +136,7 @@ pub struct DeviceInterfaceUpdate {
         max = 50,
         message = "server.device.validation.interface_name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_interface_path_name_option"))]
     pub name: Option<String>,
     pub physical_type: Option<String>,
     pub interface_role: Option<String>,

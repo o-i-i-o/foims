@@ -1,6 +1,6 @@
 [package]
 name = "foims-data-management"
-version = "0.2.18"
+version = "0.2.19"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Data Management - module-based CSV import/export and database backup functionality"
@@ -9,6 +9,9 @@ license = "GPL-3.0-or-later"
 [dependencies]
 # Workspace crates
 foims-common = { path = "../foims-common" }
+foims-models = { path = "../foims-models" }
+foims-resource = { path = "../foims-resource" }
+foims-organization = { path = "../foims-organization" }
 
 # Axum
 axum = { workspace = true }

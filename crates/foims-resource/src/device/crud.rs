@@ -284,6 +284,54 @@ fn effective_secret<'a>(
     }
 }
 
+/// CSV 导入的 SNMP 最终配置校验。
+///
+/// 所有密码字段均为数据库密文；None 表示未提供或沿用旧值。
+/// 导出脱敏空值在 upsert 前已被省略，USM 协议、密码长度和配对规则
+/// 继续复用 API 的唯一实现。
+pub struct ImportedSnmpSecrets<'a> {
+    pub auth_password: Option<&'a str>,
+    pub priv_password: Option<&'a str>,
+    pub existing_auth_password: Option<&'a str>,
+    pub existing_priv_password: Option<&'a str>,
+}
+
+pub async fn validate_imported_snmp_config(
+    version: Option<&str>,
+    username: Option<&str>,
+    auth_protocol: Option<&str>,
+    priv_protocol: Option<&str>,
+    secrets: ImportedSnmpSecrets<'_>,
+) -> Result<(), AppError> {
+    let decrypt = |value: Option<&str>| {
+        let value = value.map(str::to_string);
+        async move {
+            match value {
+                Some(encrypted) if !encrypted.trim().is_empty() => {
+                    foims_common::crypto::decrypt_credential_async(Some(encrypted.as_str())).await
+                }
+                _ => Ok(None),
+            }
+        }
+    };
+    // 本次 CSV 非空密码在 resolve_row 中已加密，必须先解密；不能把密文
+    // 当明文做长度/协议校验。未提供的列沿用数据库旧密文。
+    let new_auth = decrypt(secrets.auth_password).await?;
+    let new_priv = decrypt(secrets.priv_password).await?;
+    let old_auth = decrypt(secrets.existing_auth_password).await?;
+    let old_priv = decrypt(secrets.existing_priv_password).await?;
+    let final_auth = new_auth.as_deref().or(old_auth.as_deref());
+    let final_priv = new_priv.as_deref().or(old_priv.as_deref());
+    validate_snmp_effective(
+        version,
+        username,
+        auth_protocol,
+        final_auth,
+        priv_protocol,
+        final_priv,
+    )
+}
+
 /// POST /api/resources/devices：创建设备（事务内校验位置引用与房间一致性，同房间重名返回 409，
 /// 网卡配置必须随请求提交）。
 pub async fn create_device<P: DbProvider>(
@@ -316,6 +364,11 @@ pub async fn create_device<P: DbProvider>(
     }
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    // 网卡配置会校验/写入 IP，统一先取网络 CIDR 锁，再取空间父级，
+    // 避免“父级→网络”与网段/IP 路径的“网络→房间”反转。
+    if req.cards.as_deref().is_some_and(|cards| !cards.is_empty()) {
+        crate::network::acquire_network_cidr_write_lock(&mut tx).await?;
+    }
 
     // 与机位/工位/房间删除使用同一锁序，关闭“占用检查后父资源被删除”的窗口。
     crate::position::lock_device_space_parents(
@@ -635,6 +688,27 @@ pub async fn get_device<P: DbProvider>(
     Ok(foims_common::ok_json(result, "server.device.fetched"))
 }
 
+/// 设备更新依赖的当前行快照。父级锁后必须以 `FOR UPDATE` 重读并比较，
+/// 防止等待期间另一请求已换房、迁移挂载点或修改功率/SNMP 配置。
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct DeviceUpdateSnapshot {
+    workstation_id: Option<Uuid>,
+    position_id: Option<Uuid>,
+    room_id: Uuid,
+    power_watts: Option<i32>,
+    snmp_version: Option<String>,
+    snmp_username: Option<String>,
+    snmp_auth_protocol: Option<String>,
+    snmp_priv_protocol: Option<String>,
+    snmp_auth_password: Option<String>,
+    snmp_priv_password: Option<String>,
+}
+
+const DEVICE_UPDATE_SNAPSHOT_SQL: &str = "SELECT workstation_id, position_id, room_id, power_watts, \
+            snmp_version, snmp_username, snmp_auth_protocol, snmp_priv_protocol, \
+            snmp_auth_password, snmp_priv_password \
+       FROM devices WHERE id = $1";
+
 /// PUT /api/resources/devices/{id}：更新设备（缺省字段保留旧值、null 清空，
 /// 事务内复核位置/功率/房间一致性，重提 cards 整体替换网卡）：工位与机位互斥
 /// 或位置/网段跨房间不一致 400、设备或引用对象不存在 404、重名 409。
@@ -694,26 +768,21 @@ pub async fn update_device<P: DbProvider>(
         }
     }
 
-    let current_row = sqlx::query(
-        "SELECT workstation_id, position_id, room_id, power_watts,
-                snmp_version, snmp_username, snmp_auth_protocol, snmp_priv_protocol,
-                snmp_auth_password, snmp_priv_password
-           FROM devices WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let snapshot: DeviceUpdateSnapshot = sqlx::query_as(DEVICE_UPDATE_SNAPSHOT_SQL)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
 
-    let current_ws_id: Option<Uuid> = current_row.get("workstation_id");
-    let current_pos_id: Option<Uuid> = current_row.get("position_id");
-    let current_room_id: Uuid = current_row.get("room_id");
-    let current_power_watts: Option<i32> = current_row.get("power_watts");
-    let current_snmp_version: Option<String> = current_row.get("snmp_version");
-    let current_snmp_username: Option<String> = current_row.get("snmp_username");
-    let current_snmp_auth: Option<String> = current_row.get("snmp_auth_protocol");
-    let current_snmp_priv: Option<String> = current_row.get("snmp_priv_protocol");
-    let encrypted_auth_password: Option<String> = current_row.get("snmp_auth_password");
-    let encrypted_priv_password: Option<String> = current_row.get("snmp_priv_password");
+    let current_ws_id = snapshot.workstation_id;
+    let current_pos_id = snapshot.position_id;
+    let current_room_id = snapshot.room_id;
+    let current_power_watts = snapshot.power_watts;
+    let current_snmp_version = snapshot.snmp_version.clone();
+    let current_snmp_username = snapshot.snmp_username.clone();
+    let current_snmp_auth = snapshot.snmp_auth_protocol.clone();
+    let current_snmp_priv = snapshot.snmp_priv_protocol.clone();
+    let encrypted_auth_password = snapshot.snmp_auth_password.clone();
+    let encrypted_priv_password = snapshot.snmp_priv_password.clone();
     let effective_version = req
         .snmp_version
         .as_deref()
@@ -759,6 +828,10 @@ pub async fn update_device<P: DbProvider>(
         effective_priv,
         effective_secret(&req.snmp_priv_password, current_priv_password.as_deref()),
     )?;
+
+    if req.cards.is_some() {
+        crate::network::acquire_network_cidr_write_lock(&mut tx).await?;
+    }
 
     let resolved_workstation_id = match &req.workstation_id {
         None => current_ws_id,
@@ -815,6 +888,17 @@ pub async fn update_device<P: DbProvider>(
     )
     .await?;
 
+    let locked_snapshot: DeviceUpdateSnapshot =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new(DEVICE_UPDATE_SNAPSHOT_SQL)
+            .push(" FOR UPDATE")
+            .build_query_as::<DeviceUpdateSnapshot>()
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if locked_snapshot != snapshot {
+        return Err(AppError::Conflict(msg("server.db.conflict")));
+    }
+
     // 房间一致性预检（与 trg_validate_device_room_consistency 同口径，
     // 预检返回 400，触发器仅兜底并发窗口）
     if let Some(ws_id) = resolved_workstation_id {
@@ -859,30 +943,6 @@ pub async fn update_device<P: DbProvider>(
     )
     .await?;
 
-    // 变更房间且未随请求重提网卡配置时，校验存量 IP 均落在新房间绑定的
-    // 子网内（不变量：设备 IP 必须归属其所在房间绑定的子网）
-    if resolved_room_id != current_room_id && req.cards.is_none() {
-        let stale_ip_count: i64 = sqlx::query_scalar(
-            r"SELECT COUNT(*)
-               FROM interface_ips i
-               JOIN device_interfaces di ON di.id = i.device_interface_id
-               WHERE di.device_id = $1
-                 AND NOT EXISTS (
-                    SELECT 1 FROM room_networks rn
-                    WHERE rn.room_id = $2 AND rn.subnet_id = i.subnet_id
-                 )",
-        )
-        .bind(id)
-        .bind(resolved_room_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if stale_ip_count > 0 {
-            return Err(AppError::Validation(
-                msg("server.device.ip_subnet_not_in_new_room").with("count", stale_ip_count),
-            ));
-        }
-    }
-
     let now = Utc::now();
 
     // 双层 Option 文本字段：Some(Some(v)) 设置新值（加密列存密文）、
@@ -905,7 +965,7 @@ pub async fn update_device<P: DbProvider>(
         _ => None,
     };
 
-    sqlx::query(
+    let final_room_id: Uuid = sqlx::query(
         "UPDATE devices SET
          name = COALESCE($1, name),
          hostname = CASE WHEN $2::boolean THEN $3 ELSE hostname END,
@@ -933,7 +993,8 @@ pub async fn update_device<P: DbProvider>(
          power_watts = CASE WHEN $42::boolean THEN $43 ELSE power_watts END,
          description = CASE WHEN $44::boolean THEN $45 ELSE description END,
          updated_at = $46
-         WHERE id = $47",
+         WHERE id = $47
+         RETURNING room_id",
     )
     .bind(&req.name)
     // 所有双层 Option 均为 Some(_) 时 SET（内层 None 绑定 NULL），None 保留旧值
@@ -983,8 +1044,9 @@ pub async fn update_device<P: DbProvider>(
     .bind(req.description.clone().flatten())
     .bind(now)
     .bind(id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
+    .map(|updated_room_row| updated_room_row.get::<Uuid, _>("room_id"))
     .map_err(|e| {
         // 并发同房间同名设备由 uq_devices_room_name 兜底，映射为 409
         if let sqlx::Error::Database(ref db_err) = e
@@ -997,10 +1059,34 @@ pub async fn update_device<P: DbProvider>(
         }
         AppError::from(e)
     })?;
-
     if let Some(cards) = &req.cards {
-        let room_id = req.room_id.unwrap_or(current_room_id);
-        super::nic::apply_network_config(&mut tx, id, room_id, cards, now).await?;
+        super::nic::apply_network_config(&mut tx, id, final_room_id, cards, now).await?;
+    }
+
+    // 必须在网卡差量同步之后检查最终仍存在的全部 IP：cards 只覆盖托管
+    // 网口，非托管 SNMP/端口模态框网口及其 IP 可能原样保留。只要设备
+    // 换房，就不允许这些遗留地址继续挂在未绑定新房的子网上；本次 cards
+    // 已删除或迁移的 IP 不在最终 COUNT 中，不会被误拒。
+    if final_room_id != current_room_id {
+        let stale_ip_count: i64 = sqlx::query_scalar(
+            r"SELECT COUNT(*)
+               FROM interface_ips i
+               JOIN device_interfaces di ON di.id = i.device_interface_id
+               WHERE di.device_id = $1
+                 AND NOT EXISTS (
+                    SELECT 1 FROM room_networks rn
+                    WHERE rn.room_id = $2 AND rn.subnet_id = i.subnet_id
+                 )",
+        )
+        .bind(id)
+        .bind(final_room_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if stale_ip_count > 0 {
+            return Err(AppError::Validation(
+                msg("server.device.ip_subnet_not_in_new_room").with("count", stale_ip_count),
+            ));
+        }
     }
 
     if req.save_as_template == Some(true) {
@@ -1085,15 +1171,21 @@ pub async fn delete_device<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing: Option<Uuid> =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM devices WHERE id = $1")
+    let current: Option<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT room_id, position_id, workstation_id FROM devices WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-
-    if existing.is_none() {
+    let Some((room_id, position_id, workstation_id)) = current else {
         return Err(AppError::NotFound(msg("server.device.not_found")));
-    }
+    };
+    crate::position::lock_device_space_parents(
+        &mut tx,
+        &[room_id],
+        &position_id.into_iter().collect::<Vec<_>>(),
+        &workstation_id.into_iter().collect::<Vec<_>>(),
+    )
+    .await?;
 
     // 预清理引用本设备接口的线路：devices 级联删除 device_interfaces
     // 时会触发 cable_links 的防删触发器，直接 DELETE 会报 500 且设备

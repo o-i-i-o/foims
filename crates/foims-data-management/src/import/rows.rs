@@ -3,12 +3,11 @@
 //! 使用 csv crate 标准解析（RFC 4180，严格模式），逐字段清洗首尾空白
 //! 与换行，不做任何整体正则替换，避免破坏带引号的 CSV 结构。
 
-use crate::spec::{TableSpec, spec_by_header};
+use crate::spec::TableSpec;
 use crate::types::{DataError, DataResult};
 use foims_common::{AppMessage, msg};
 use sqlx::PgConnection;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 清洗后的单行数据：列名 → 值（已去除首尾空白/换行）。
 #[derive(Clone)]
@@ -116,6 +115,19 @@ pub fn parse_csv(data: &[u8]) -> DataResult<(Vec<String>, Vec<CsvRow>)> {
         .iter()
         .map(|h| h.trim().to_string())
         .collect::<Vec<String>>();
+    let mut seen_headers = HashSet::with_capacity(headers.len());
+    for header in &headers {
+        if header.is_empty() {
+            return Err(DataError::Validation(msg(
+                "server.import_export.empty_header",
+            )));
+        }
+        if !seen_headers.insert(header.as_str()) {
+            return Err(DataError::Validation(
+                msg("server.import_export.duplicate_header").with("column", header),
+            ));
+        }
+    }
 
     let mut rows = Vec::new();
     for (idx, record) in reader.records().enumerate() {
@@ -141,21 +153,34 @@ pub fn parse_csv(data: &[u8]) -> DataResult<(Vec<String>, Vec<CsvRow>)> {
     Ok((headers, rows))
 }
 
+/// 比较表头的多重集合：列顺序可任意，但列数和每列出现次数必须完全一致。
+/// parse_csv 已拒绝重复/空表头，这里仍独立校验，避免其他调用方绕过。
+fn headers_match(headers: &[String], spec: &TableSpec) -> bool {
+    if headers.len() != spec.columns.len() {
+        return false;
+    }
+    let mut expected = spec
+        .columns
+        .iter()
+        .map(crate::spec::Col::csv_name)
+        .collect::<Vec<_>>();
+    let mut actual = headers.iter().map(String::as_str).collect::<Vec<_>>();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    expected == actual
+}
+
 /// 按表头集合识别表（单文件导入不比对文件名）。
 pub fn detect_by_header(headers: &[String]) -> DataResult<&'static TableSpec> {
-    spec_by_header(headers)
+    crate::spec::TABLE_SPECS
+        .iter()
+        .find(|spec| headers_match(headers, spec))
         .ok_or_else(|| DataError::Validation(msg("server.import_export.unrecognized_header")))
 }
 
 /// 校验表头与指定规格一致（ZIP 内文件名已确定表）。
 pub fn ensure_header_matches(headers: &[String], spec: &TableSpec) -> DataResult<()> {
-    let expected: std::collections::HashSet<&str> = spec
-        .columns
-        .iter()
-        .map(crate::spec::Col::csv_name)
-        .collect();
-    let got: std::collections::HashSet<&str> = headers.iter().map(String::as_str).collect();
-    if expected == got {
+    if headers_match(headers, spec) {
         Ok(())
     } else {
         Err(DataError::Validation(
@@ -184,8 +209,14 @@ pub fn validate_value(meta: &ColumnMeta, value: &str) -> Result<(), AppMessage> 
             .map_err(|_| msg("server.import_export.field_invalid_integer")),
         "float4" | "float8" | "numeric" => value
             .parse::<f64>()
-            .map(|_| ())
-            .map_err(|_| msg("server.import_export.field_invalid_number")),
+            .map_err(|_| msg("server.import_export.field_invalid_number"))
+            .and_then(|number| {
+                if number.is_finite() {
+                    Ok(())
+                } else {
+                    Err(msg("server.import_export.field_invalid_number"))
+                }
+            }),
         "bool" => match value.to_ascii_lowercase().as_str() {
             "true" | "false" => Ok(()),
             _ => Err(msg("server.import_export.field_invalid_bool")),
@@ -214,6 +245,15 @@ pub fn validate_value(meta: &ColumnMeta, value: &str) -> Result<(), AppMessage> 
         "json" | "jsonb" => serde_json::from_str::<serde_json::Value>(value)
             .map(|_| ())
             .map_err(|_| msg("server.import_export.field_invalid_json")),
+        "date" => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(|_| ())
+            .map_err(|_| msg("server.import_export.field_invalid_date")),
+        "timestamp" | "timestamptz" => chrono::DateTime::parse_from_rfc3339(value)
+            .map(|_| ())
+            .or_else(|_| {
+                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").map(|_| ())
+            })
+            .map_err(|_| msg("server.import_export.field_invalid_datetime")),
         "varchar" | "bpchar" => {
             if let Some(len) = meta.char_len
                 && value.chars().count() > len as usize
@@ -266,6 +306,14 @@ mod tests {
     }
 
     #[test]
+    fn 拒绝重复和空表头() {
+        let duplicate = parse_csv("name,name\nA,B\n".as_bytes());
+        assert!(duplicate.is_err());
+        let empty = parse_csv("name,\nA,B\n".as_bytes());
+        assert!(empty.is_err());
+    }
+
+    #[test]
     fn 剥离bom() {
         let mut data = vec![0xEF, 0xBB, 0xBF];
         data.extend_from_slice("name\n值\n".as_bytes());
@@ -311,6 +359,11 @@ mod tests {
         assert!(validate_value(&meta("varchar", Some(20)), "网络区域").is_ok());
         let too_long = "a".repeat(21);
         assert!(validate_value(&meta("varchar", Some(20)), &too_long).is_err());
+        assert!(validate_value(&meta("date", None), "2026-12-12").is_ok());
+        assert!(validate_value(&meta("date", None), "2026-02-30").is_err());
+        assert!(validate_value(&meta("timestamptz", None), "2026-12-12T10:00:00+08:00").is_ok());
+        assert!(validate_value(&meta("timestamptz", None), "not-a-time").is_err());
+        assert!(validate_value(&meta("float8", None), "NaN").is_err());
     }
 
     #[test]

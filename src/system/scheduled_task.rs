@@ -49,22 +49,12 @@ fn validate_task_type(task_type: &str) -> Result<(), AppError> {
 /// 需要校验 days 配置的任务（与 task_executors.rs 执行期校验口径一致）
 const DAYS_CONFIG_TASK_TYPES: &[&str] = &["log_cleanup", "ip_status_sync"];
 
-/// 天数类任务 days 合法区间（1..=3650）
-const DAYS_CONFIG_RANGE: std::ops::RangeInclusive<i64> = 1..=3650;
-
-/// 创建/更新入口同步校验天数类任务（log_cleanup / ip_status_sync）的 days：
-/// days < 1 会清空全部审计日志（或立即判停全部地址），越界值落库后每次
-/// 执行都会被执行器拒绝，故在写入口直接拦下
+/// 创建/更新入口同步校验天数类任务（log_cleanup / ip_status_sync）的 days。
+/// 严格解析规则由 foims-common 与执行器共用，显式 null/字符串/小数不会
+/// 再被当作“未配置”而静默使用 30 天。
 fn validate_cleanup_days(task_type: &str, config: &serde_json::Value) -> Result<(), AppError> {
-    if !DAYS_CONFIG_TASK_TYPES.contains(&task_type) {
-        return Ok(());
-    }
-    if let Some(days) = config.get("days").and_then(serde_json::Value::as_i64)
-        && !DAYS_CONFIG_RANGE.contains(&days)
-    {
-        return Err(AppError::Validation(
-            msg("server.common.invalid_param").with("param", "days (1-3650)"),
-        ));
+    if DAYS_CONFIG_TASK_TYPES.contains(&task_type) {
+        foims_common::db::parse_task_days_config(config).map_err(AppError::Validation)?;
     }
     Ok(())
 }
@@ -209,26 +199,24 @@ pub async fn update_scheduled_task(
     if let Some(ref task_type) = req.task_type {
         validate_task_type(task_type)?;
     }
-    if let Some(ref config) = req.config {
-        let task_type = req.task_type.as_deref().unwrap_or("");
-        // 类型未在本请求中变更时，需要读取已有类型来判断
-        let effective_type = if task_type.is_empty() {
-            sqlx::query_scalar::<_, String>("SELECT task_type FROM scheduled_tasks WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&state.pool()?.get_conn())
-                .await?
-                .unwrap_or_default()
-        } else {
-            task_type.to_string()
-        };
-        validate_cleanup_days(&effective_type, config)?;
-    }
-
     let now = Utc::now();
     let conn = state.pool()?.get_conn();
     let mut tx = conn.begin().await?;
 
     ensure_not_system_task(&mut tx, id).await?;
+
+    // 每次更新都按“更新后的最终类型 + 最终配置”校验：仅改类型但未提交
+    // config 时检查旧 config，仅改 config 时沿用旧类型，改 cron/启停也
+    // 不会让库中已有的非法 days 继续绕过写入口。
+    let (current_type, current_config) = sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT task_type, config FROM scheduled_tasks WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let effective_type = req.task_type.as_deref().unwrap_or(&current_type);
+    let effective_config = req.config.as_ref().unwrap_or(&current_config);
+    validate_cleanup_days(effective_type, effective_config)?;
 
     let next_run_at = if let Some(ref cron_expr) = req.cron_expression {
         let cron_expr_clone = cron_expr.clone();
@@ -499,4 +487,37 @@ pub async fn get_task_logs(
         paged_response(logs, total, &pagination),
         "server.task.logs_retrieved",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 创建更新校验_days任务仅缺失时默认通过() {
+        for task_type in DAYS_CONFIG_TASK_TYPES {
+            assert!(validate_cleanup_days(task_type, &serde_json::json!({})).is_ok());
+            assert!(validate_cleanup_days(task_type, &serde_json::json!({"days": 1})).is_ok());
+            assert!(validate_cleanup_days(task_type, &serde_json::json!({"days": 3650})).is_ok());
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!("30"),
+                serde_json::json!(30.0),
+                serde_json::json!(0),
+                serde_json::json!(3651),
+            ] {
+                assert!(
+                    validate_cleanup_days(task_type, &serde_json::json!({"days": invalid}))
+                        .is_err(),
+                    "{task_type} 应拒绝 {invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 创建更新校验_其他任务不解释days() {
+        assert!(validate_cleanup_days("backup", &serde_json::json!({"days": null})).is_ok());
+        assert!(validate_cleanup_days("mac_sync", &serde_json::json!([])).is_ok());
+    }
 }

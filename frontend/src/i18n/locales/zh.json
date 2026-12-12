@@ -3257,6 +3257,7 @@
       "connection_duplicate": "已存在相同的连线",
       "position_invalid": "布局坐标无效",
       "workstation_ids_invalid": "包含不属于当前房间的工位",
+      "workstation_room_mismatch": "布局房间与工位实际所属房间不一致",
       "duplicate_element_type": "同一房间每种布局元素只允许一个，请勿重复提交"
     },
     "workstation": {
@@ -3344,11 +3345,15 @@
       "csv_build_failed": "生成 CSV 失败",
       "csv_parse_failed": "CSV 解析失败",
       "duplicate_key": "业务键重复",
+      "duplicate_header": "表头重复：{{column}}",
+      "empty_header": "CSV 存在空表头",
       "duplicate_table": "同一数据表出现多次",
       "credential_too_long": "表 {{table}} 第 {{row}} 行字段 {{column}}：凭据加密后超过 {{max_len}} 列宽上限，请缩短明文长度",
       "field_invalid_array": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效的数组（形如 {'{'}a,b{'}'}）",
       "field_invalid_bool": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」应为 true 或 false",
       "field_invalid_cidr": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效的网段（如 10.0.0.0/24）",
+      "field_invalid_date": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效日期（YYYY-MM-DD）",
+      "field_invalid_datetime": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效日期时间（建议 RFC3339）",
       "field_invalid_integer": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效的整数",
       "field_invalid_ip": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效的 IP 地址",
       "field_invalid_json": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是有效的 JSON",

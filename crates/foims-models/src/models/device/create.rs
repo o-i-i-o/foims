@@ -10,6 +10,7 @@ use crate::models::ip::NetworkCardSyncItem;
 #[ts(export)]
 pub struct DeviceCreate {
     #[validate(length(min = 1, max = 100, message = "server.device.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     #[validate(length(max = 100, message = "server.device.validation.hostname_length"))]
     pub hostname: Option<String>,

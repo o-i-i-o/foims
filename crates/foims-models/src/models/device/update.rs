@@ -10,6 +10,7 @@ use crate::models::ip::NetworkCardSyncItem;
 #[ts(export)]
 pub struct DeviceUpdate {
     #[validate(length(min = 1, max = 100, message = "server.device.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,
     /// 双层 Option：字段缺失不修改、JSON null 清空（SET NULL）、值设置新值
     #[serde(default, deserialize_with = "crate::models::deserialize_some")]

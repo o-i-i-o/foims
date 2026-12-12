@@ -540,7 +540,41 @@ impl Resolver {
                     .await
                     .map_err(|e| contextual_lookup_error(e, table, row_no, own_col, &value))?
                     .ok_or_else(|| miss(&value))?;
-                self.resolve_interface(conn, &device_id, port).await?
+                let interface_id = self
+                    .resolve_interface(conn, &device_id, port)
+                    .await?
+                    .ok_or_else(|| miss(&value))?;
+                // 拓扑主连接的端口必须与同行 source/target 设备一致；
+                // 仅按端口自身路径解析会漏掉 "A 设备 + B 设备端口"。
+                if matches!(table, "topology_connections") {
+                    let expected_col = match own_col {
+                        "source_port" => Some("source_device"),
+                        "target_port" => Some("target_device"),
+                        _ => None,
+                    };
+                    if let Some(expected_col) = expected_col {
+                        let expected_path = cells.get(expected_col).cloned().unwrap_or_default();
+                        let expected_id = self
+                            .resolve_device(conn, &expected_path)
+                            .await
+                            .map_err(|e| {
+                                contextual_lookup_error(
+                                    e,
+                                    table,
+                                    row_no,
+                                    expected_col,
+                                    &expected_path,
+                                )
+                            })?
+                            .ok_or_else(|| miss(&value))?;
+                        if expected_id != device_id
+                            || self.port_devices.get(&interface_id) != Some(&expected_id)
+                        {
+                            return Err(invalid_member(table, row_no, own_col));
+                        }
+                    }
+                }
+                Some(interface_id)
             }
             Target::Endpoint { type_col } => {
                 let kind = cells.get(*type_col).cloned().unwrap_or_default();
@@ -721,6 +755,11 @@ impl Resolver {
         let conn_type = cells.get("connection_type").cloned().unwrap_or_default();
         let source_port = cells.get("source_port").cloned().unwrap_or_default();
         let target_port = cells.get("target_port").cloned().unwrap_or_default();
+        if conn_type != "logical" {
+            // 成员表只承载逻辑链路聚合；物理连接没有成员语义，也不应占用
+            // topology_connection_members.device_port_id 的全局唯一索引。
+            return Err(invalid_member(table, row_no, "connection_type"));
+        }
         let miss = |value: &str, column: &str| {
             ref_error(
                 "server.import_export.ref_not_found",
@@ -1180,7 +1219,8 @@ pub async fn upsert_row(
     }
 
     let target = conflict_target(spec, values)?;
-    let cols: Vec<&str> = values.keys().map(String::as_str).collect();
+    let insert_values = writable_values(spec, values);
+    let cols: Vec<&str> = insert_values.keys().map(String::as_str).collect();
     let placeholders: Vec<String> = cols
         .iter()
         .enumerate()
@@ -1196,7 +1236,7 @@ pub async fn upsert_row(
     );
     let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(sql);
     let mut query = qb.build_query_scalar::<String>().persistent(false);
-    for value in values.values() {
+    for value in insert_values.values() {
         query = query.bind(value.clone());
     }
     if let Some(id) = query
@@ -1224,7 +1264,8 @@ async fn update_by_id(
     existing_id: &str,
 ) -> DataResult<()> {
     let identity = identity_columns(spec, values);
-    let update_cols: Vec<&str> = values
+    let updates = updatable_values(spec, values);
+    let update_cols: Vec<&str> = updates
         .keys()
         .map(String::as_str)
         .filter(|c| !identity.contains(c))
@@ -1247,7 +1288,7 @@ async fn update_by_id(
     let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(sql);
     let mut query = qb.build().persistent(false);
     for col in &update_cols {
-        query = query.bind(values.get(*col).cloned().flatten());
+        query = query.bind(updates.get(*col).cloned().flatten());
     }
     query = query.bind(existing_id);
     let result = query.execute(&mut *conn).await.map_err(DataError::from)?;
@@ -1257,6 +1298,30 @@ async fn update_by_id(
         ));
     }
     Ok(())
+}
+
+/// 设备 SNMP 凭据是敏感字段：CSV 导出固定为空。更新已有行时必须省略
+/// 这些列，不能把脱敏空值当成“清空密码”；插入新行时空值仍为 NULL。
+fn writable_values(spec: &TableSpec, values: &ResolvedValues) -> ResolvedValues {
+    let mut filtered = values.clone();
+    if spec.table == "devices" {
+        for col in crate::spec::DEVICE_SECRET_COLUMNS {
+            if filtered.get(*col).is_some_and(|value| value.is_none()) {
+                filtered.remove(*col);
+            }
+        }
+    }
+    filtered
+}
+
+/// 更新已有行时额外排除的列：`interface_ips.source` 表示本实例的地址来源，
+/// 跨实例新增时随 CSV 保留；同实例再次导入不得用文件中的来源覆盖现态。
+fn updatable_values(spec: &TableSpec, values: &ResolvedValues) -> ResolvedValues {
+    let mut filtered = writable_values(spec, values);
+    if spec.table == "interface_ips" {
+        filtered.remove("source");
+    }
+    filtered
 }
 
 /// 不同连接类型的业务键不同：逻辑连接忽略主端口，物理连接包含端口。
@@ -1339,7 +1404,8 @@ async fn upsert_existing_then_update(
         return Ok((existing_id, true));
     }
 
-    let cols: Vec<&str> = values.keys().map(String::as_str).collect();
+    let insert_values = writable_values(spec, values);
+    let cols: Vec<&str> = insert_values.keys().map(String::as_str).collect();
     let placeholders = cols
         .iter()
         .enumerate()
@@ -1353,7 +1419,7 @@ async fn upsert_existing_then_update(
     );
     let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(sql);
     let mut query = qb.build_query_scalar::<String>().persistent(false);
-    for value in values.values() {
+    for value in insert_values.values() {
         query = query.bind(value.clone());
     }
     let id = query.fetch_one(&mut *conn).await.map_err(DataError::from)?;
@@ -1404,58 +1470,6 @@ async fn find_existing_id(
         .fetch_optional(&mut *conn)
         .await
         .map_err(DataError::from)
-}
-
-/// 接口 → (设备 id, 设备房间 id)。供 IP 网段归属校验使用。
-pub async fn interface_owner(
-    conn: &mut PgConnection,
-    interface_id: &str,
-) -> DataResult<Option<(String, String)>> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        r"SELECT d.id::text, d.room_id::text
-           FROM device_interfaces di JOIN devices d ON d.id = di.device_id
-           WHERE di.id = $1::uuid",
-    )
-    .bind(interface_id)
-    .fetch_optional(conn)
-    .await
-    .map_err(DataError::from)?;
-    Ok(row)
-}
-
-/// 房间名查询（错误信息上下文用，查不到返回空串）。
-/// 查不到返回空串属正常分支；DB 故障留痕（不伪装成"房间不存在"）
-pub async fn room_name_of(conn: &mut PgConnection, room_id: &str) -> String {
-    match sqlx::query_scalar::<_, String>("SELECT name FROM rooms WHERE id = $1::uuid")
-        .bind(room_id)
-        .fetch_optional(conn)
-        .await
-    {
-        Ok(row) => row.unwrap_or_default(),
-        Err(e) => {
-            foims_common::log_warn!("log.import_export.room_name_lookup_failed", error = e);
-            String::new()
-        }
-    }
-}
-
-/// 房间绑定的全部网段文本（ipv4_cidr/ipv6_cidr 交替列表）。
-pub async fn room_cidrs(conn: &mut PgConnection, room_id: &str) -> DataResult<Vec<Option<String>>> {
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        r"SELECT n.ipv4_cidr::text, n.ipv6_cidr::text
-           FROM room_networks rn JOIN network_cidrs n ON n.id = rn.subnet_id
-           WHERE rn.room_id = $1::uuid",
-    )
-    .bind(room_id)
-    .fetch_all(conn)
-    .await
-    .map_err(DataError::from)?;
-    let mut result = Vec::new();
-    for (v4, v6) in rows {
-        result.push(v4);
-        result.push(v6);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -1573,6 +1587,77 @@ mod tests {
             key_tuple(spec, &reversed_devices_same_port_positions)
         );
         assert_eq!(key_tuple(spec, &first), key_tuple(spec, &reversed_ports));
+    }
+
+    #[test]
+    fn lldp业务键包含邻居索引() {
+        let spec = crate::spec::find_spec("device_lldps");
+        let Some(spec) = spec else {
+            panic!("device_lldps 规格应存在");
+        };
+        let first = values(&[
+            ("device_id", Some("dev-a")),
+            ("local_port", Some("Gi1/0/1")),
+            ("rem_index", Some("1")),
+        ]);
+        let second = values(&[
+            ("device_id", Some("dev-a")),
+            ("local_port", Some("Gi1/0/1")),
+            ("rem_index", Some("2")),
+        ]);
+        assert_eq!(spec.key, &["device_id", "local_port", "rem_index"]);
+        assert_ne!(key_tuple(spec, &first), key_tuple(spec, &second));
+    }
+
+    #[test]
+    fn 空设备凭据在写入值中被省略但非空值保留() {
+        let spec = crate::spec::find_spec("devices");
+        let Some(spec) = spec else {
+            panic!("devices 规格应存在");
+        };
+        let mut row = values(&[
+            ("room_id", Some("room-a")),
+            ("name", Some("switch")),
+            ("snmp_community", None),
+            ("snmp_auth_password", None),
+            ("snmp_priv_password", Some("encrypted")),
+        ]);
+        let writable = writable_values(spec, &row);
+        assert!(!writable.contains_key("snmp_community"));
+        assert!(!writable.contains_key("snmp_auth_password"));
+        assert_eq!(
+            writable
+                .get("snmp_priv_password")
+                .and_then(|value| value.as_deref()),
+            Some("encrypted")
+        );
+        row.remove("snmp_priv_password");
+        assert!(!writable_values(spec, &row).contains_key("snmp_priv_password"));
+    }
+
+    #[test]
+    fn ip来源仅新增写入而更新保持现态() {
+        let spec = crate::spec::find_spec("interface_ips");
+        let Some(spec) = spec else {
+            panic!("interface_ips 规格应存在");
+        };
+        let row = values(&[
+            ("ip_address", Some("192.0.2.10")),
+            ("source", Some("manual")),
+            ("status", Some("active")),
+        ]);
+
+        let inserted = writable_values(spec, &row);
+        assert_eq!(
+            inserted.get("source").and_then(|value| value.as_deref()),
+            Some("manual")
+        );
+        let updated = updatable_values(spec, &row);
+        assert!(!updated.contains_key("source"));
+        assert_eq!(
+            updated.get("status").and_then(|value| value.as_deref()),
+            Some("active")
+        );
     }
 
     #[test]

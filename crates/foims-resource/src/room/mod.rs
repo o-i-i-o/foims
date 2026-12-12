@@ -24,6 +24,7 @@ mod sync;
 mod update;
 mod validators;
 
+pub use crate::helpers::{validate_ip_room_binding, validate_workstation_layout_room};
 pub use create::*;
 pub use delete::*;
 pub use dependencies::*;

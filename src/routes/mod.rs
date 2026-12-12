@@ -70,22 +70,82 @@ async fn put_monitor_port(
 
 async fn data_export_csv(
     _sysadmin: foims_auth::extractor::SysAdminUser,
+    meta: foims_auth::meta::RequestMeta,
     State(state): State<Arc<AppState>>,
     type_param: Query<HashMap<String, String>>,
 ) -> Result<Response, AppError> {
-    foims_data_management::export_csv(state.as_ref().clone(), type_param)
+    let export_type = type_param
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "all".to_string());
+    let result = foims_data_management::export_csv(state.as_ref().clone(), type_param)
         .await
-        .map_err(AppError::from)
+        .map_err(AppError::from);
+    audit_data_operation(
+        &state,
+        &meta,
+        "export",
+        "csv",
+        &serde_json::json!({ "type": export_type, "success": result.is_ok() }),
+    )
+    .await;
+    result
 }
 
 async fn data_import_csv(
     _sysadmin: foims_auth::extractor::SysAdminUser,
+    meta: foims_auth::meta::RequestMeta,
     State(state): State<Arc<AppState>>,
     payload: Multipart,
 ) -> Result<Response, AppError> {
-    foims_data_management::import_csv(state.as_ref().clone(), payload)
+    let result = foims_data_management::import_csv(state.as_ref().clone(), payload)
         .await
-        .map_err(AppError::from)
+        .map_err(AppError::from);
+    // 仅记录逐表新增/更新数量，不记录文件内容、名称路径或凭据列。
+    let detail = match &result {
+        Ok((summary, _)) => serde_json::json!({
+            "success": true,
+            "results": summary,
+        }),
+        Err(error) => serde_json::json!({
+            "success": false,
+            "error": error.message().key(),
+        }),
+    };
+    audit_data_operation(&state, &meta, "import", "csv", &detail).await;
+    result.map(|(_, response)| response)
+}
+
+/// 数据导入导出统一审计：审计失败沿用现有 best-effort 约定，不回滚已经
+/// 提交的业务操作，也不向操作者泄露数据库连接信息。
+async fn audit_data_operation(
+    state: &Arc<AppState>,
+    meta: &foims_auth::meta::RequestMeta,
+    action: &str,
+    resource_type: &str,
+    details: &serde_json::Value,
+) {
+    let pool = match state.pool() {
+        Ok(pool) => pool,
+        Err(error) => {
+            tracing::warn!("数据管理审计未写入：数据库不可用: {error}");
+            return;
+        }
+    };
+    let success = details
+        .get("success")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    foims_auth::meta::log_op_result_best_effort(
+        &pool.get_conn(),
+        meta,
+        action,
+        resource_type,
+        None,
+        details,
+        success,
+    )
+    .await;
 }
 
 async fn data_download_template(
@@ -99,11 +159,21 @@ async fn data_download_template(
 
 async fn data_export_database(
     _sysadmin: foims_auth::extractor::SysAdminUser,
+    meta: foims_auth::meta::RequestMeta,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, AppError> {
-    foims_data_management::export_database(state.as_ref().clone())
+    let result = foims_data_management::export_database(state.as_ref().clone())
         .await
-        .map_err(AppError::from)
+        .map_err(AppError::from);
+    audit_data_operation(
+        &state,
+        &meta,
+        "export",
+        "database_sql",
+        &serde_json::json!({ "success": result.is_ok() }),
+    )
+    .await;
+    result
 }
 
 async fn data_clear_logs(

@@ -131,6 +131,7 @@ pub async fn create_employee<P: DbProvider>(
     validate_phone(&phone)?;
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     // 与组织删除锁同一父行：删除事务若先持锁，本插入等待后会看到父行不存在；
     // 本事务先持锁并提交员工后，删除事务的 EXISTS 检查必然能看到该员工。

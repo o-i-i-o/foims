@@ -176,7 +176,7 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
 
         std::process::Command::new("pg_dump")
             .arg("-h")
-            .arg(&config.host)
+            .arg(foims_common::db::normalize_postgres_host(&config.host))
             .arg("-p")
             .arg(config.port.to_string())
             .arg("-U")

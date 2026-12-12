@@ -234,8 +234,11 @@ pub struct NetworkUpdate {
 
 /// CIDR 与网关校验（复用 foims-common 的 net 辅助，与 handler 同口径）：
 /// None 视为未填写放行，Some 则要求格式合法且族别与字段一致——`ipv4_*`
-/// 不接受 v6 值，`ipv6_*` 不接受 v4 值
-fn validate_cidr_fields(
+/// 不接受 v6 值，`ipv6_*` 不接受 v4 值。
+///
+/// 创建、更新请求和 resource 层的最终状态校验共用此定义；返回的
+/// `ValidationError.message` 是可直接转为 `AppError` 的现有消息 key。
+pub fn validate_cidr_fields(
     ipv4_cidr: Option<&str>,
     ipv6_cidr: Option<&str>,
     ipv4_gateway: Option<&str>,

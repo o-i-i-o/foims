@@ -11,7 +11,7 @@ pub mod resolve;
 pub mod rows;
 
 use crate::modules::MODULES;
-use crate::spec::{self, COMPOSITE_NAME_TABLES, Col, DEVICE_SECRET_COLUMNS, TableSpec};
+use crate::spec::{self, COMPOSITE_NAME_TABLES, Col, DEVICE_SECRET_COLUMNS, TableSpec, Target};
 use crate::types::{DataError, DataProvider, DataResult};
 use axum::extract::Multipart;
 use axum::response::Response;
@@ -158,15 +158,62 @@ const ENUM_WHITELISTS: &[(&str, &str, bool, &[&str])] = &[
 pub async fn import_csv<P: DataProvider>(
     provider: P,
     mut payload: Multipart,
-) -> DataResult<Response> {
+) -> DataResult<(Vec<serde_json::Value>, Response)> {
     let (filename, file_data) = read_upload(&mut payload).await?;
     let bundles = parse_bundles(&filename, &file_data)?;
 
     let pool = provider.pool()?;
     let mut conn = pool.acquire().await.map_err(DataError::from)?;
+    let device_write_locks = lock_imported_devices(&mut conn, &bundles).await?;
     let mut tx = conn.begin().await.map_err(DataError::from)?;
+    let touches_templates = bundles
+        .iter()
+        .any(|bundle| matches!(bundle.spec.table, "org_templates" | "organizations"));
+    // 房间组织归属与员工挂靠也使用组织行锁；导入提前取同一把组织路径
+    // 咨询锁，保持与房间更新 API 相同的“组织路径→房间→组织行”顺序。
+    let touches_organization_paths = bundles.iter().any(|bundle| {
+        matches!(
+            bundle.spec.table,
+            "org_templates" | "organizations" | "rooms" | "employees"
+        )
+    });
+    // 固定先组织路径、后网段的全局锁顺序；两类锁均为事务级可重入。
+    if touches_organization_paths {
+        foims_common::db::acquire_organization_path_write_lock(&mut tx)
+            .await
+            .map_err(DataError::from)?;
+    }
+    // 与区域/网段 API 保持相同的“先取全局网络写锁、再写入”顺序。
+    // 该锁是事务级可重入咨询锁，后面的最终状态复核可再次获取。
+    if bundles.iter().any(|bundle| {
+        matches!(
+            bundle.spec.table,
+            "network_regions" | "network_cidrs" | "interface_ips"
+        )
+    }) {
+        foims_resource::network::acquire_network_cidr_write_lock(&mut tx)
+            .await
+            .map_err(DataError::from)?;
+    }
 
     let mut summary: Vec<serde_json::Value> = Vec::new();
+    let mut original_template_levels: HashMap<uuid::Uuid, serde_json::Value> = HashMap::new();
+    if touches_templates {
+        // 即使本批只有 organizations，也可能通过父子继承引用模板。
+        // 在任何模板/组织写入前锁定并保存全部现有模板，阻止并发更新
+        // 在最终兼容复核前提交新 levels。
+        let rows: Vec<(uuid::Uuid, serde_json::Value)> =
+            sqlx::query_as("SELECT id, levels FROM org_templates ORDER BY id FOR UPDATE")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(DataError::from)?;
+        original_template_levels.extend(rows);
+    }
+    lock_imported_rooms(&mut tx, &bundles).await?;
+    let mut imported_region_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut imported_room_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut imported_subnet_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut imported_employee_ids: Vec<uuid::Uuid> = Vec::new();
     // 固定模块顺序：ZIP 内文件顺序不影响导入结果
     for module in MODULES {
         for table in module.tables {
@@ -208,20 +255,50 @@ pub async fn import_csv<P: DataProvider>(
                         })
                         .unwrap_or(0)
                 });
+            } else if *table == "rooms" {
+                // 已存在房间在事务开始时按 UUID 排序预锁；尚不存在的新房间
+                // 无法预锁，统一按名称 INSERT/UPSERT，避免并发批次交叉等待
+                // 唯一索引记录。
+                ordered.sort_by(|left, right| {
+                    left.cells
+                        .get("name")
+                        .cmp(&right.cells.get("name"))
+                        .then_with(|| left.row_no.cmp(&right.row_no))
+                });
+            }
+
+            // 设备行先完成引用解析，并在任何设备 UPSERT 前统一锁住新旧
+            // 空间父级。主循环复用结果，避免重复加密凭据。
+            let mut resolved_devices: HashMap<usize, ResolvedValues> = HashMap::new();
+            if *table == "devices" {
+                for row in &ordered {
+                    let mut values =
+                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    normalize_row_key(table, &mut values);
+                    resolved_devices.insert(row.row_no, values);
+                }
+                lock_imported_device_parents(&mut tx, resolved_devices.values()).await?;
             }
 
             let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
-            let mut room_cidr_cache: HashMap<String, Vec<Option<String>>> = HashMap::new();
-            let mut subnet_cidr_cache: HashMap<String, (Option<String>, Option<String>)> =
-                HashMap::new();
-            let mut interface_room_cache: HashMap<String, String> = HashMap::new();
             let mut imported_device_ids: Vec<String> = Vec::new();
             let mut power_limit_ids: Vec<(String, i32)> = Vec::new();
             let mut location_room_cache: HashMap<String, Option<bool>> = HashMap::new();
             for row in &ordered {
-                let mut values =
-                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
-                normalize_row_key(table, &mut values);
+                let mut values = if *table == "devices" {
+                    resolved_devices.remove(&row.row_no).ok_or_else(|| {
+                        DataError::Internal(
+                            msg("server.import_export.spec_missing")
+                                .with("table", table)
+                                .with("row", row.row_no),
+                        )
+                    })?
+                } else {
+                    let mut values =
+                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    normalize_row_key(table, &mut values);
+                    values
+                };
                 // 组织结构校验（与 API 端口径对齐，防止导入病态数据使
                 // 组织相关接口持续报错）：模板 levels 结构、组织 type_path 可解析性
                 match *table {
@@ -250,17 +327,30 @@ pub async fn import_csv<P: DataProvider>(
                     ));
                 }
                 if *table == "interface_ips" {
-                    validate_ip_in_room(
-                        &mut tx,
-                        &mut room_cidr_cache,
-                        &mut subnet_cidr_cache,
-                        &mut interface_room_cache,
-                        &values,
-                        row,
-                    )
-                    .await?;
+                    validate_ip_in_room(&mut tx, &values, row).await?;
                 }
                 let (row_id, is_update) = upsert_row(&mut tx, spec, &meta, &values).await?;
+                if let Ok(id) = uuid::Uuid::parse_str(&row_id) {
+                    match *table {
+                        "network_regions" => imported_region_ids.push(id),
+                        "rooms" => imported_room_ids.push(id),
+                        "network_cidrs" => imported_subnet_ids.push(id),
+                        "employees" => imported_employee_ids.push(id),
+                        // 只导入子表、不带 rooms 时，也必须复核目标房间的
+                        // 房型和管理人组织；room_id 已由引用解析为 UUID。
+                        "workstations" | "cabinets" => {
+                            if let Some(room_id) = values
+                                .get("room_id")
+                                .and_then(|value| value.as_deref())
+                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                            {
+                                imported_room_ids.push(room_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                validate_import_business_row(&mut tx, spec, &values, &row_id, row).await?;
                 if is_update {
                     updated += 1;
                 } else {
@@ -285,6 +375,8 @@ pub async fn import_csv<P: DataProvider>(
                     _ => {}
                 }
             }
+            // 模板可能在本轮稍后的组织行中继续修正路径，因此存量节点的
+            // 兼容性在所有表写入完成后统一复核。
             match *table {
                 "rooms" => validate_room_power_batch(&mut tx, &power_limit_ids).await?,
                 "cabinets" => validate_cabinet_power_batch(&mut tx, &power_limit_ids).await?,
@@ -301,12 +393,149 @@ pub async fn import_csv<P: DataProvider>(
         }
     }
 
-    tx.commit().await.map_err(DataError::from)?;
+    if !imported_employee_ids.is_empty() {
+        let managed_room_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM workstations \
+             WHERE manager_employee_id = ANY($1::uuid[])",
+        )
+        .bind(&imported_employee_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(DataError::from)?;
+        imported_room_ids.extend(managed_room_ids);
+    }
+    imported_room_ids.sort();
+    imported_room_ids.dedup();
+    imported_subnet_ids.sort();
+    imported_subnet_ids.dedup();
+    imported_region_ids.sort();
+    imported_region_ids.dedup();
+    for room_id in imported_room_ids {
+        foims_resource::room::validate_room_final_state(&mut tx, room_id)
+            .await
+            .map_err(DataError::from)?;
+    }
+    for subnet_id in imported_subnet_ids {
+        foims_resource::network::validate_network_cidr_state(&mut tx, subnet_id)
+            .await
+            .map_err(DataError::from)?;
+    }
+    for region_id in imported_region_ids {
+        foims_resource::network_region::validate_region_networks_state(&mut tx, region_id)
+            .await
+            .map_err(DataError::from)?;
+    }
 
-    Ok(ok_json(
-        json!({"results": summary}),
+    foims_organization::org_template::validate_imported_template_paths(
+        &mut tx,
+        &original_template_levels,
+    )
+    .await
+    .map_err(DataError::from)?;
+
+    tx.commit().await.map_err(DataError::from)?;
+    for lock in &device_write_locks {
+        lock.mark_applied();
+    }
+
+    let response = ok_json(
+        json!({"results": summary.clone()}),
         "server.import_export.import_success",
-    ))
+    );
+    Ok((summary, response))
+}
+
+/// 导入涉及设备表或设备子资源时，锁住对应设备的人工写代次。
+/// 新设备尚不存在，无需等待旧采集批次；已存在设备按路径解析后排序去重，
+/// 避免不同导入请求之间形成锁顺序反转。
+async fn lock_imported_devices(
+    conn: &mut PgConnection,
+    bundles: &[TableBundle],
+) -> DataResult<Vec<foims_resource::device::ManualInterfaceWrite>> {
+    let touches_devices = bundles.iter().any(|bundle| {
+        matches!(
+            bundle.spec.table,
+            "devices"
+                | "device_nics"
+                | "device_interfaces"
+                | "interface_ips"
+                | "topology_connections"
+                | "topology_connection_members"
+        )
+    });
+    if !touches_devices {
+        return Ok(Vec::new());
+    }
+    let paths = collect_imported_device_paths(bundles);
+    let mut ids = Vec::new();
+    for path in paths {
+        let Some((room, name)) = crate::names::split_room_scoped(&path) else {
+            continue;
+        };
+        let id: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT d.id FROM devices d JOIN rooms r ON r.id = d.room_id \
+             WHERE r.name = $1 AND d.name = $2",
+        )
+        .bind(room)
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DataError::from)?;
+        if let Some(id) = id {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    let mut locks = Vec::with_capacity(ids.len());
+    for id in ids {
+        locks.push(
+            foims_resource::device::lock_manual_interface_write(id)
+                .await
+                .map_err(|error| DataError::Validation(error_message(error)))?,
+        );
+    }
+    Ok(locks)
+}
+
+/// 收集会改变接口、IP、拓扑或设备 SNMP 配置的设备路径。
+/// devices 行本身只有分开的 room_name/name，其余设备子表和拓扑行使用
+/// 已编码的 `房间/设备` 引用；成员行的 source/target 仅为导出信息列，
+/// 真正的设备路径在 device 列，需一并覆盖。
+fn device_business_key(row: &CsvRow) -> Option<(String, String)> {
+    let room = row.cells.get("room_name")?;
+    let name = row.cells.get("name")?;
+    (!room.is_empty() && !name.is_empty()).then(|| (room.clone(), name.clone()))
+}
+
+fn imported_device_business_keys(bundles: &[TableBundle]) -> Vec<(String, String)> {
+    bundles
+        .iter()
+        .filter(|bundle| bundle.spec.table == "devices")
+        .flat_map(|bundle| bundle.rows.iter())
+        .filter_map(device_business_key)
+        .collect()
+}
+
+fn collect_imported_device_paths(bundles: &[TableBundle]) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    for bundle in bundles {
+        for row in &bundle.rows {
+            if bundle.spec.table == "devices"
+                && let Some((room, name)) = device_business_key(row)
+            {
+                paths.insert(format!("{room}/{name}"));
+            }
+            for column in ["device", "source_device", "target_device"] {
+                if let Some(value) = row.cells.get(column)
+                    && !value.is_empty()
+                {
+                    paths.insert(value.clone());
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// 读取上传文件字段：返回（原始文件名, 内容），限制 50MB。
@@ -515,7 +744,12 @@ async fn resolve_row<P: DataProvider>(
                     continue;
                 }
                 // 参与复合引用（"/" 路径）的名称列禁止包含分隔符
-                if COMPOSITE_NAME_TABLES.contains(&(spec.table, *db_col)) && raw.contains('/') {
+                let slash_forbidden =
+                    COMPOSITE_NAME_TABLES.contains(&(spec.table, *db_col)) && raw.contains('/');
+                let colon_forbidden = crate::spec::COLON_FORBIDDEN_TABLES
+                    .contains(&(spec.table, *db_col))
+                    && raw.contains(':');
+                if slash_forbidden || colon_forbidden {
                     return Err(DataError::Validation(
                         msg("server.import_export.name_contains_separator")
                             .with("table", spec.table)
@@ -672,126 +906,552 @@ async fn resolve_row<P: DataProvider>(
 /// 专项校验：IP 地址必须属于设备所在房间绑定的网段
 /// （房间未绑定任何网段时不做归属限制；snmp_neighbor_entries 为 SNMP 发现数据，
 /// 可能含外来地址，不做此校验）。
-async fn validate_ip_in_room(
+/// UPSERT 后的逐行业务校验入口。数据库中的最终行已经包含未在 CSV 中
+/// 提供的旧列，因此范围、SNMP 等规则不能只看本次 `values`。
+async fn validate_import_business_row(
     conn: &mut PgConnection,
-    room_cidr_cache: &mut HashMap<String, Vec<Option<String>>>,
-    subnet_cidr_cache: &mut HashMap<String, (Option<String>, Option<String>)>,
-    interface_room_cache: &mut HashMap<String, String>,
+    spec: &crate::spec::TableSpec,
+    values: &ResolvedValues,
+    row_id: &str,
+    row: &CsvRow,
+) -> DataResult<()> {
+    let context = |error: foims_common::AppMessage| {
+        DataError::Validation(error.with("table", spec.table).with("row", row.row_no))
+    };
+    let uuid = uuid::Uuid::parse_str(row_id).map_err(|_| {
+        DataError::Internal(msg("server.import_export.spec_missing").with("column", "id"))
+    })?;
+    let required_i32 = |column: &str| -> Option<i32> {
+        values
+            .get(column)
+            .and_then(|value| value.as_deref())
+            .and_then(|value| value.parse::<i32>().ok())
+    };
+    // 布局坐标在数据库中为 NOT NULL；空 CSV 值表示沿用默认值或旧行。
+    // 校验必须读取最终行，否则只更新 x 的行会把未提供的 width/height
+    // 错当成 0 而拒绝。
+    let final_layout: Option<(i32, i32, i32, i32, i32)> = if matches!(
+        spec.table,
+        "workstation_layouts" | "cabinet_layouts" | "element_layouts"
+    ) {
+        Some(
+            sqlx::query_as(
+                "SELECT x, y, width, height, rotation FROM (
+                        SELECT id, x, y, width, height, rotation FROM workstation_layouts
+                        UNION ALL SELECT id, x, y, width, height, rotation FROM cabinet_layouts
+                        UNION ALL SELECT id, x, y, width, height, rotation FROM element_layouts
+                    ) layout WHERE id = $1",
+            )
+            .bind(uuid)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(DataError::from)?,
+        )
+    } else {
+        None
+    };
+    let check_i32 = |column: &str,
+                     value: i32,
+                     validator: fn(i32) -> Result<(), validator::ValidationError>|
+     -> DataResult<()> {
+        validator(value).map_err(|_| {
+            context(
+                msg("server.common.invalid_param")
+                    .with("param", column)
+                    .with("value", value),
+            )
+        })
+    };
+
+    match spec.table {
+        "cabinets" => {
+            if let Some(capacity) = required_i32("capacity") {
+                check_i32("capacity", capacity, |value| {
+                    if (1..=48).contains(&value) {
+                        Ok(())
+                    } else {
+                        Err(validator::ValidationError::new("capacity"))
+                    }
+                })?;
+            }
+            if let Some(power) = required_i32("total_power_watts") {
+                check_i32(
+                    "total_power_watts",
+                    power,
+                    foims_models::validate_power_watts,
+                )?;
+            }
+        }
+        "rooms" => {
+            if let Some(power) = required_i32("total_power_watts") {
+                check_i32(
+                    "total_power_watts",
+                    power,
+                    foims_models::validate_power_watts,
+                )?;
+            }
+            // 组织/房型与现存子项的兼容在全部工位、机柜行写入后统一复核，
+            // 允许同一批 CSV 先换组织、再修正管理人或调整子项。
+        }
+        "positions" => {
+            let current: Option<(i32, i32)> =
+                sqlx::query_as("SELECT start_u, end_u FROM positions WHERE id = $1")
+                    .bind(uuid)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(DataError::from)?;
+            if let Some((start_u, end_u)) = current {
+                // 范围只检查本次显式提供的列，避免历史旧值阻断无关字段更新。
+                for (column, value) in [("start_u", start_u), ("end_u", end_u)] {
+                    if required_i32(column).is_some() {
+                        check_i32(column, value, |range| {
+                            if (1..=48).contains(&range) {
+                                Ok(())
+                            } else {
+                                Err(validator::ValidationError::new("u_range"))
+                            }
+                        })?;
+                    }
+                }
+                if start_u > end_u {
+                    return Err(context(msg("server.position.validation.u_order_invalid")));
+                }
+            }
+        }
+        "devices" => {
+            if let Some(port) = required_i32("snmp_port")
+                && !(1..=65535).contains(&port)
+            {
+                return Err(context(
+                    msg("server.common.invalid_param")
+                        .with("param", "snmp_port")
+                        .with("value", port),
+                ));
+            }
+            if let Some(power) = required_i32("power_watts") {
+                check_i32("power_watts", power, foims_models::validate_power_watts)?;
+            }
+            validate_imported_device_snmp(conn, uuid, values, row).await?;
+        }
+        "device_interfaces" => {
+            for column in ["vlan_id", "native_vlan_id"] {
+                if let Some(vlan) = required_i32(column) {
+                    check_i32(column, vlan, foims_models::validate_vlan_id_option)?;
+                }
+            }
+        }
+        "employees" => {
+            if let Some(Some(email)) = values.get("email")
+                && !email.is_empty()
+                && !email.contains('@')
+            {
+                return Err(context(msg("server.common.validation.email_format")));
+            }
+            if let Some(Some(phone)) = values.get("phone")
+                && !phone.is_empty()
+                && !foims_models::is_valid_phone(phone)
+            {
+                return Err(context(msg("server.employee.validation.phone_invalid")));
+            }
+        }
+        "network_cidrs" => {
+            // 原始文本必须先满足严格 CIDR 规则；PostgreSQL 会规范化主机位，
+            // 仅读回最终行无法发现 "10.0.0.1/24" 这类非法请求。
+            foims_models::validate_cidr_fields(
+                values.get("ipv4_cidr").and_then(|v| v.as_deref()),
+                values.get("ipv6_cidr").and_then(|v| v.as_deref()),
+                values.get("ipv4_gateway").and_then(|v| v.as_deref()),
+                values.get("ipv6_gateway").and_then(|v| v.as_deref()),
+            )
+            .map_err(|error| {
+                let key = match error.code.as_ref() {
+                    "server.network.validation.gateway_format" => {
+                        "server.network.validation.gateway_format"
+                    }
+                    _ => "server.network.validation.cidr_format",
+                };
+                context(msg(key))
+            })?;
+            // 重叠、区域包含和存量 IP 越界在所有网段/IP 行写入后按最终状态复核。
+        }
+        "network_regions" => {
+            // 区域包含校验延后到 network_cidrs 全部写入后执行，避免同批
+            // 先收缩区域、后修正下辖网段时被中间状态误拒。
+        }
+        "workstation_layouts" | "cabinet_layouts" | "element_layouts" => {
+            let Some((x, y, width, height, rotation)) = final_layout else {
+                return Err(DataError::Internal(
+                    msg("server.import_export.spec_missing").with("column", "layout"),
+                ));
+            };
+            let position = foims_models::Position {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(width),
+                height: f64::from(height),
+                rotation: f64::from(rotation),
+            };
+            foims_models::validate_position_coords(&position)
+                .map_err(|_| context(msg("server.visualization.position_invalid")))?;
+            if spec.table == "workstation_layouts" {
+                let layout: Option<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+                    "SELECT workstation_id, room_id FROM workstation_layouts WHERE id = $1",
+                )
+                .bind(uuid)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(DataError::from)?;
+                if let Some((workstation_id, room_id)) = layout {
+                    foims_resource::room::validate_workstation_layout_room(
+                        conn,
+                        workstation_id,
+                        room_id,
+                    )
+                    .await
+                    .map_err(|error| contextual_data_error(error, spec.table, row.row_no))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 资源域错误转换：用户输入/冲突保留原分类并补充定位；数据库和内部故障
+/// 原样传播，不能伪装成某一行的 400 校验失败。
+fn contextual_data_error(error: foims_common::AppError, table: &str, row_no: usize) -> DataError {
+    let context =
+        |message: foims_common::AppMessage| message.with("table", table).with("row", row_no);
+    match error {
+        foims_common::AppError::Validation(message)
+        | foims_common::AppError::Unauthorized(message)
+        | foims_common::AppError::Forbidden(message)
+        | foims_common::AppError::Snmp(message)
+        | foims_common::AppError::Ipmi(message) => DataError::Validation(context(message)),
+        foims_common::AppError::Conflict(message) => DataError::Conflict(context(message)),
+        foims_common::AppError::NotFound(message) => DataError::NotFound(context(message)),
+        foims_common::AppError::Database(message) => DataError::Database(message),
+        foims_common::AppError::Internal(message) => DataError::Internal(message),
+    }
+}
+
+/// AppError 消息提取，仅供设备锁等已有明确校验语义的路径使用。
+fn error_message(error: foims_common::AppError) -> foims_common::AppMessage {
+    match error {
+        foims_common::AppError::Validation(message)
+        | foims_common::AppError::Conflict(message)
+        | foims_common::AppError::NotFound(message)
+        | foims_common::AppError::Database(message)
+        | foims_common::AppError::Internal(message) => message,
+        foims_common::AppError::Unauthorized(message)
+        | foims_common::AppError::Forbidden(message)
+        | foims_common::AppError::Snmp(message)
+        | foims_common::AppError::Ipmi(message) => message,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CurrentSnmpConfig {
+    snmp_version: Option<String>,
+    snmp_username: Option<String>,
+    snmp_auth_protocol: Option<String>,
+    snmp_auth_password: Option<String>,
+    snmp_priv_protocol: Option<String>,
+    snmp_priv_password: Option<String>,
+}
+
+/// 读取设备最终 SNMP 行并复用资源 API 的 USM 校验。
+async fn validate_imported_device_snmp(
+    conn: &mut PgConnection,
+    device_id: uuid::Uuid,
     values: &ResolvedValues,
     row: &CsvRow,
 ) -> DataResult<()> {
-    let ip_str = values
+    let current: Option<CurrentSnmpConfig> = sqlx::query_as(
+        "SELECT snmp_version, snmp_username, snmp_auth_protocol, \
+                snmp_auth_password, snmp_priv_protocol, snmp_priv_password \
+         FROM devices WHERE id = $1",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(DataError::from)?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let new_auth = values
+        .get("snmp_auth_password")
+        .and_then(|value| value.as_deref());
+    let new_priv = values
+        .get("snmp_priv_password")
+        .and_then(|value| value.as_deref());
+    foims_resource::device::validate_imported_snmp_config(
+        current.snmp_version.as_deref(),
+        current.snmp_username.as_deref(),
+        current.snmp_auth_protocol.as_deref(),
+        current.snmp_priv_protocol.as_deref(),
+        foims_resource::device::ImportedSnmpSecrets {
+            auth_password: new_auth,
+            priv_password: new_priv,
+            existing_auth_password: current.snmp_auth_password.as_deref(),
+            existing_priv_password: current.snmp_priv_password.as_deref(),
+        },
+    )
+    .await
+    .map_err(|error| contextual_data_error(error, "devices", row.row_no))
+}
+
+/// 专项校验：IP 必须属于设备房间已绑定的所选子网，且地址落在该子网 CIDR 内。
+async fn validate_ip_in_room(
+    conn: &mut PgConnection,
+    values: &ResolvedValues,
+    row: &CsvRow,
+) -> DataResult<()> {
+    let read_uuid = |column: &str| -> DataResult<uuid::Uuid> {
+        let text = values.get(column).cloned().flatten().unwrap_or_default();
+        uuid::Uuid::parse_str(&text).map_err(|_| {
+            DataError::Validation(
+                msg("server.import_export.required_field_missing")
+                    .with("table", "interface_ips")
+                    .with("row", row.row_no)
+                    .with("column", column),
+            )
+        })
+    };
+    let interface_id = read_uuid("device_interface_id")?;
+    let subnet_id = read_uuid("subnet_id")?;
+    let ip_address = values
         .get("ip_address")
         .cloned()
         .flatten()
         .unwrap_or_default();
-    let interface_id = values
-        .get("device_interface_id")
-        .cloned()
-        .flatten()
-        .unwrap_or_default();
-    let Some(ip) = crate::names::parse_inet(&ip_str) else {
-        return Err(DataError::Validation(
-            msg("server.import_export.field_invalid_ip")
-                .with("table", "interface_ips")
-                .with("row", row.row_no)
-                .with("column", "ip_address")
-                .with("value", &ip_str),
-        ));
+    foims_resource::room::validate_ip_room_binding(conn, interface_id, subnet_id, &ip_address)
+        .await
+        .map_err(
+            |error| match contextual_data_error(error, "interface_ips", row.row_no) {
+                DataError::Validation(message) => {
+                    DataError::Validation(message.with("ip", &ip_address))
+                }
+                other => other,
+            },
+        )
+}
+
+/// 在任何空间子行、设备或 IP 写入前，按名称收集并锁定本批涉及的房间。
+///
+/// 房间/工位/机柜/机位 API 的固定顺序是“房间→子行”。若先 UPSERT 子行
+/// 再补锁房间，会形成子行→房间的反向等待。此处只依据 CSV 原始引用做
+/// 预锁；解析不到的名称仍交给正式引用解析返回原有校验错误。
+fn collect_imported_room_names(bundles: &[TableBundle]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for bundle in bundles {
+        for row in &bundle.rows {
+            // rooms 自身的业务键列是 name；其余房间外键在下方按 Target
+            // 统一识别，避免手写 CSV 列清单随规格演进漏项。
+            if bundle.spec.table == "rooms"
+                && let Some(name) = row.cells.get("name")
+                && !name.is_empty()
+            {
+                names.insert(name.clone());
+            }
+            for column in bundle.spec.columns {
+                let Col::Ref { csv, target, .. } = column else {
+                    continue;
+                };
+                let Some(value) = row.cells.get(*csv) else {
+                    continue;
+                };
+                let room = match target {
+                    Target::ByName { table: "rooms", .. } => Some(value.as_str()),
+                    // device_nics/device_interfaces/interface_ips 的网卡或
+                    // 接口列是同设备内名称，房间必须取同行 device 路径。
+                    Target::DeviceNic | Target::DeviceInterface => row
+                        .cells
+                        .get("device")
+                        .and_then(|path| path.split_once('/'))
+                        .map(|(room, _)| room),
+                    // 这些引用自身以房间名作为第一段，后续可以是设备、端口、
+                    // 机柜、机位或配线架；此处只取第一段用于房间预锁。
+                    Target::Device
+                    | Target::DevicePort
+                    | Target::RoomScoped { .. }
+                    | Target::Position
+                    | Target::Endpoint { .. } => value.split_once('/').map(|(room, _)| room),
+                    // 组织路径使用 "/" 分隔组织层级，Cidr 是区域/网段，
+                    // 员工由同行 room_name 引用解析，均不能当作房间名。
+                    Target::ByName { .. }
+                    | Target::Cidr
+                    | Target::EmployeeInRoomOrg
+                    | Target::OrgPath
+                    | Target::TopologyConnection => None,
+                };
+                if let Some(room) = room.filter(|room| !room.is_empty()) {
+                    names.insert(room.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+async fn lock_imported_rooms(conn: &mut PgConnection, bundles: &[TableBundle]) -> DataResult<()> {
+    let names = collect_imported_room_names(bundles)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut room_ids: Vec<uuid::Uuid> = if names.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar("SELECT id FROM rooms WHERE name = ANY($1)")
+            .bind(&names)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(DataError::from)?
     };
 
-    // IP 必须落在其子网的同族 CIDR 内（不变量 I4）：CSV 可能把地址与
-    // 网段配错（甚至跨族），落库后 IP 与其子网自相矛盾
-    let subnet_id = values
-        .get("subnet_id")
-        .cloned()
-        .flatten()
-        .unwrap_or_default();
-    if !subnet_id.is_empty() {
-        let cidrs = if let Some(hit) = subnet_cidr_cache.get(&subnet_id) {
-            hit.clone()
-        } else {
-            let hit: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT ipv4_cidr::text, ipv6_cidr::text FROM network_cidrs WHERE id = $1::uuid",
-            )
-            .bind(&subnet_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(DataError::from)?;
-            let Some(cidrs) = hit else {
-                return Err(DataError::Validation(
-                    msg("server.import_export.ref_not_found")
-                        .with("table", "interface_ips")
-                        .with("row", row.row_no)
-                        .with("column", "network_name")
-                        .with("value", &subnet_id),
-                ));
-            };
-            subnet_cidr_cache.insert(subnet_id.clone(), cidrs.clone());
-            cidrs
-        };
-        let contained = [cidrs.0, cidrs.1].into_iter().flatten().any(|cidr| {
-            crate::names::parse_cidr(&cidr)
-                .is_some_and(|(net, prefix)| crate::names::ip_in_cidr(ip, net, prefix))
-        });
-        if !contained {
-            return Err(DataError::Validation(
-                msg("server.ip.not_in_subnet")
-                    .with("table", "interface_ips")
-                    .with("row", row.row_no)
-                    .with("ip", &ip_str),
-            ));
+    let device_keys = imported_device_business_keys(bundles);
+    if !device_keys.is_empty() {
+        let old_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT d.room_id FROM devices d \
+             JOIN rooms r ON r.id = d.room_id \
+             JOIN unnest($1::text[], $2::text[]) AS k(room_name, name) \
+               ON r.name = k.room_name AND d.name = k.name",
+        )
+        .bind(
+            device_keys
+                .iter()
+                .map(|(room, _)| room.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            device_keys
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect::<Vec<_>>(),
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DataError::from)?;
+        room_ids.extend(old_rooms);
+    }
+
+    room_ids.sort();
+    room_ids.dedup();
+    // 统一按 UUID 排序，避免多房间批次之间互相等待；空机位/工位列表
+    // 使该入口只执行房间锁。
+    foims_resource::position::lock_device_space_parents(conn, &room_ids, &[], &[])
+        .await
+        .map_err(DataError::from)
+}
+
+/// 导入设备的旧空间挂载点；用于加锁后确认快照未被并发设备更新改变。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, sqlx::FromRow)]
+struct OldDeviceParent {
+    device_id: uuid::Uuid,
+    room_id: Option<uuid::Uuid>,
+    position_id: Option<uuid::Uuid>,
+    workstation_id: Option<uuid::Uuid>,
+}
+
+/// 在任何设备 UPSERT 前统一锁定新旧空间父级。
+///
+/// 不能先锁目标房间再收集其他房间的机位，否则两个跨房间批次可能形成
+/// 反向等待。这里先做无锁快照，把所有房间交给 resource 统一入口按
+/// UUID 排序加锁，再锁机柜、机位和工位；最后重读旧设备挂载点，若等待
+/// 锁期间发生变化则返回冲突，由整批回滚，而不是持设备后反向补锁。
+async fn lock_imported_device_parents<'a>(
+    conn: &mut PgConnection,
+    values: impl IntoIterator<Item = &'a ResolvedValues>,
+) -> DataResult<()> {
+    let parse_id = |value: &Option<String>| -> DataResult<Option<uuid::Uuid>> {
+        value
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|error| {
+                DataError::Internal(
+                    msg("server.import_export.spec_missing").with("error", error.to_string()),
+                )
+            })
+    };
+    let mut rooms = HashSet::new();
+    let mut positions = HashSet::new();
+    let mut workstations = HashSet::new();
+    let mut keys = Vec::new();
+    for values in values {
+        if let Some(room_id) = parse_id(values.get("room_id").unwrap_or(&None))? {
+            rooms.insert(room_id);
+        }
+        if let Some(position_id) = parse_id(values.get("position_id").unwrap_or(&None))? {
+            positions.insert(position_id);
+        }
+        if let Some(workstation_id) = parse_id(values.get("workstation_id").unwrap_or(&None))? {
+            workstations.insert(workstation_id);
+        }
+        if let (Some(room_id), Some(name)) = (
+            values.get("room_id").and_then(|value| value.as_deref()),
+            values.get("name").and_then(|value| value.as_deref()),
+        ) {
+            keys.push((room_id.to_string(), name.to_string()));
         }
     }
 
-    let room_id = if let Some(room_id) = interface_room_cache.get(&interface_id) {
-        room_id.clone()
-    } else {
-        let Some((_, room_id)) = resolve::interface_owner(conn, &interface_id).await? else {
-            return Err(DataError::Validation(
-                msg("server.import_export.ref_not_found")
-                    .with("table", "interface_ips")
-                    .with("row", row.row_no)
-                    .with("column", "interface_name")
-                    .with(
-                        "value",
-                        row.cells.get("interface_name").cloned().unwrap_or_default(),
-                    ),
-            ));
-        };
-        interface_room_cache.insert(interface_id, room_id.clone());
-        room_id
-    };
-
-    let cidrs = if let Some(hit) = room_cidr_cache.get(&room_id) {
-        hit.clone()
-    } else {
-        let loaded = resolve::room_cidrs(conn, &room_id).await?;
-        room_cidr_cache.insert(room_id.clone(), loaded.clone());
-        loaded
-    };
-    if cidrs.is_empty() {
-        // 房间未绑定网段：无法做房间归属校验，跳过（IP 归属子网本身
-        // 已由 interface_ips.subnet_id NOT NULL 与 CSV network_name 必填保证）
-        return Ok(());
+    let old_parents = load_old_device_parents(conn, &keys).await?;
+    for parent in &old_parents {
+        if let Some(room_id) = parent.room_id {
+            rooms.insert(room_id);
+        }
+        if let Some(position_id) = parent.position_id {
+            positions.insert(position_id);
+        }
+        if let Some(workstation_id) = parent.workstation_id {
+            workstations.insert(workstation_id);
+        }
     }
 
-    let matched = cidrs
-        .iter()
-        .flatten()
-        .filter_map(|c| crate::names::parse_cidr(c))
-        .any(|(net, prefix)| crate::names::ip_in_cidr(ip, net, prefix));
-    if !matched {
-        let room_name = resolve::room_name_of(conn, &room_id).await;
-        return Err(DataError::Validation(
-            msg("server.import_export.ip_not_in_room_subnet")
-                .with("table", "interface_ips")
-                .with("row", row.row_no)
-                .with("ip", &ip_str)
-                .with("room", room_name),
-        ));
+    let rooms = rooms.into_iter().collect::<Vec<_>>();
+    let positions = positions.into_iter().collect::<Vec<_>>();
+    let workstations = workstations.into_iter().collect::<Vec<_>>();
+    foims_resource::position::lock_device_space_parents(conn, &rooms, &positions, &workstations)
+        .await
+        .map_err(DataError::from)?;
+
+    let mut locked_parents = load_old_device_parents(conn, &keys).await?;
+    let mut old_parents = old_parents;
+    locked_parents.sort();
+    old_parents.sort();
+    if locked_parents != old_parents {
+        return Err(DataError::Conflict(msg("server.db.conflict")));
     }
     Ok(())
+}
+
+/// 按 devices 业务键 `(room_id, name)` 读取当前旧挂载点。
+async fn load_old_device_parents(
+    conn: &mut PgConnection,
+    keys: &[(String, String)],
+) -> DataResult<Vec<OldDeviceParent>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as::<_, OldDeviceParent>(
+        "SELECT d.id AS device_id, d.room_id, d.position_id, d.workstation_id FROM devices d \
+         JOIN rooms r ON r.id = d.room_id \
+         JOIN unnest($1::text[], $2::text[]) AS k(room_name, name) \
+           ON r.name = k.room_name AND d.name = k.name",
+    )
+    .bind(
+        keys.iter()
+            .map(|(room, _)| room.clone())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        keys.iter()
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(DataError::from)
 }
 
 /// 专项校验：设备的空间挂载点（不变量 I1/I5）。
@@ -1402,5 +2062,127 @@ mod tests {
             vec!["0.0", "0.1"]
         );
         assert!(allowed_child_paths(&levels, "部门", "0.0").is_empty());
+    }
+
+    fn csv_bundle(table: &str, cells: &[(&str, &str)]) -> TableBundle {
+        let spec = spec::find_spec(table).unwrap_or_else(|| panic!("{table} 规格应存在"));
+        TableBundle {
+            spec,
+            rows: vec![CsvRow {
+                row_no: 1,
+                cells: cells
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn 所有房间引用目标都纳入预锁分类() {
+        for spec in crate::spec::TABLE_SPECS {
+            for column in spec.columns {
+                let Col::Ref { db, target, .. } = column else {
+                    continue;
+                };
+                if *db != "room_id" {
+                    continue;
+                }
+                let covered = match target {
+                    Target::ByName { table: "rooms", .. }
+                    | Target::RoomScoped { .. }
+                    | Target::Device
+                    | Target::DeviceNic
+                    | Target::DeviceInterface
+                    | Target::DevicePort
+                    | Target::Position
+                    | Target::Endpoint { .. } => true,
+                    Target::ByName { .. }
+                    | Target::Cidr
+                    | Target::EmployeeInRoomOrg
+                    | Target::OrgPath
+                    | Target::TopologyConnection => false,
+                };
+                assert!(covered, "{} 的 room_id 引用未纳入房间预锁", spec.table);
+            }
+        }
+    }
+
+    #[test]
+    fn 房间预锁路径覆盖空间设备线路与布局引用() {
+        let bundles = vec![
+            csv_bundle("rooms", &[("name", "机房A"), ("room_type", "OFFICE")]),
+            csv_bundle("workstations", &[("room_name", "机房A"), ("name", "工位1")]),
+            csv_bundle("positions", &[("position", "机房A/机柜1/U1")]),
+            csv_bundle("device_interfaces", &[("device", "机房A/交换机1")]),
+            csv_bundle(
+                "interface_ips",
+                &[
+                    ("device", "机房D/交换机3"),
+                    ("interface_name", "eth0"),
+                    ("network_name", "区域/网段"),
+                    ("ip_address", "192.0.2.10"),
+                ],
+            ),
+            csv_bundle(
+                "topology_connections",
+                &[
+                    ("source_device", "机房A/交换机1"),
+                    ("target_device", "机房B/交换机2"),
+                    ("source_port", "机房A/交换机1:Gi1/0/1"),
+                ],
+            ),
+            csv_bundle(
+                "cable_links",
+                &[
+                    ("a_endpoint", "机房A/交换机1:Gi1/0/1"),
+                    ("b_endpoint", "机房B/机柜1/配线架/1"),
+                ],
+            ),
+            csv_bundle(
+                "workstation_layouts",
+                &[("workstation", "机房C/工位1"), ("room_name", "机房C")],
+            ),
+        ];
+        let names = collect_imported_room_names(&bundles);
+        assert_eq!(
+            names,
+            HashSet::from([
+                "机房A".to_string(),
+                "机房B".to_string(),
+                "机房C".to_string(),
+                "机房D".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn 设备预锁覆盖devices行和所有设备引用列() {
+        let bundles = vec![
+            csv_bundle("devices", &[("room_name", "机房A"), ("name", "交换机1")]),
+            csv_bundle(
+                "device_interfaces",
+                &[("device", "机房A/交换机1"), ("name", "Gi1/0/1")],
+            ),
+            csv_bundle(
+                "topology_connections",
+                &[
+                    ("source_device", "机房A/交换机1"),
+                    ("target_device", "机房B/交换机2"),
+                ],
+            ),
+            csv_bundle(
+                "topology_connection_members",
+                &[
+                    ("device", "机房B/交换机2"),
+                    ("source_device", "机房A/交换机1"),
+                    ("target_device", "机房B/交换机2"),
+                ],
+            ),
+        ];
+        let paths = collect_imported_device_paths(&bundles);
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains("机房A/交换机1"));
+        assert!(paths.contains("机房B/交换机2"));
     }
 }

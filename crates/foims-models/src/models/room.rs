@@ -117,6 +117,7 @@ pub struct PositionBrief {
 pub struct RoomCreate {
     #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.room.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     /// 房间类型白名单（大小写不敏感）：OFFICE/LOBBY/RECEPTION/DATA_CENTER/TELECOM_CLOSET/OTHER
     #[validate(custom(
@@ -142,6 +143,7 @@ pub struct RoomCreate {
 pub struct RoomUpdate {
     #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(min = 1, max = 50, message = "server.room.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,
     /// 房间类型白名单（大小写不敏感）：OFFICE/LOBBY/RECEPTION/DATA_CENTER/TELECOM_CLOSET/OTHER
     #[validate(custom(

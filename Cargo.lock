@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.66"
+version = "0.33.67"
 dependencies = [
  "async-trait",
  "axum",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "foims-auth"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "axum-extra",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "foims-common"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1644,13 +1644,16 @@ dependencies = [
 
 [[package]]
 name = "foims-data-management"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "async-trait",
  "axum",
  "chrono",
  "csv",
  "foims-common",
+ "foims-models",
+ "foims-organization",
+ "foims-resource",
  "futures-core",
  "serde",
  "serde_json",
@@ -1665,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1704,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "foims-models"
-version = "0.2.32"
+version = "0.2.33"
 dependencies = [
  "chrono",
  "foims-common",
@@ -1738,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "foims-organization"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "chrono",
@@ -1753,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "axum",
  "chrono",

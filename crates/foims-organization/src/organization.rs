@@ -456,6 +456,7 @@ pub async fn create_organization<P: DbProvider>(
     let description = blank_to_none(req.description.clone());
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     let (template_id, level_index) = if let Some(parent_id) = req.parent_id {
         // 使用FOR UPDATE锁定父节点，防止并发修改
@@ -671,6 +672,7 @@ pub async fn update_organization<P: DbProvider>(
     req.description = normalize_description_patch(req.description);
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     let existing = sqlx::query_as::<_, Organization>(
         "SELECT id, name, type_path, parent_id, description, template_id, level_index, created_at::TIMESTAMPTZ, updated_at::TIMESTAMPTZ
@@ -792,6 +794,7 @@ pub async fn delete_organization<P: DbProvider>(
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     // 事务开始即锁目标组织行：员工创建及其他挂靠写入须使用同一父行锁，
     // 从而使下方依赖检查与 DELETE 对并发引用具有一致的串行化边界。

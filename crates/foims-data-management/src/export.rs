@@ -300,14 +300,26 @@ async fn load_name_context(conn: &mut PgConnection) -> DataResult<NameContext> {
 }
 
 /// 数据库 JSON 值 → CSV 单元格文本。
-fn value_to_csv(value: &Value) -> String {
+///
+/// `udt` 决定数组的表示：JSONB 必须输出 JSON（如 `[1,2]`），
+/// PostgreSQL 原生数组才输出 `{1,2}`；不能仅凭 `Value::Array` 猜测类型。
+fn value_to_csv(value: &Value, udt: Option<&str>) -> String {
     match value {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
+        // JSONB 字符串必须保留 JSON 引号；裸文本重新导入会被 serde_json
+        // 判定为无效 JSON。数字和布尔的 JSON 文本恰好与普通表示相同。
+        Value::String(s) if udt.is_some_and(|udt| matches!(udt, "json" | "jsonb")) => {
+            value.to_string()
+        }
         Value::String(s) => s.clone(),
+        Value::Array(_) if udt.is_some_and(|udt| matches!(udt, "json" | "jsonb")) => {
+            value.to_string()
+        }
         Value::Array(items) => {
-            // PG 数组字面量 '{e1,e2}'；本项目数组列（cidr[]/inet[]）不含特殊字符
+            // PG 数组字面量 '{e1,e2}'；本项目原生数组列为 cidr[]/inet[]，
+            // 元素不含逗号、引号或反斜杠。
             let elements: Vec<String> = items
                 .iter()
                 .map(|v| match v {
@@ -550,6 +562,7 @@ fn write_csv_row<W: Write>(
     writer: &mut csv::Writer<W>,
     spec: &crate::spec::TableSpec,
     ctx: &NameContext,
+    meta: &crate::import::rows::TableMeta,
     row: &mut Value,
 ) -> DataResult<()> {
     if spec.table == "devices" {
@@ -558,7 +571,10 @@ fn write_csv_row<W: Write>(
     let mut record: Vec<String> = Vec::with_capacity(spec.columns.len());
     for col in spec.columns {
         let value = match col {
-            Col::Plain(db_col) => value_to_csv(row.get(*db_col).unwrap_or(&Value::Null)),
+            Col::Plain(db_col) => value_to_csv(
+                row.get(*db_col).unwrap_or(&Value::Null),
+                meta.columns.get(*db_col).map(|column| column.udt.as_str()),
+            ),
             Col::Ref { csv: _, db, target } => ref_to_csv(ctx, target, row, db)?,
             Col::Info(csv_col) => info_to_csv(ctx, spec.table, csv_col, row)?,
         };
@@ -623,6 +639,7 @@ pub async fn export_csv<P: DataProvider>(
                         msg("server.import_export.spec_missing").with("table", table),
                     )
                 })?;
+                let meta = crate::import::rows::fetch_table_meta(&mut tx, table).await?;
                 zip.start_file(format!("{table}.csv"), options)
                     .map_err(|e| {
                         DataError::Internal(
@@ -653,7 +670,7 @@ pub async fn export_csv<P: DataProvider>(
                         break;
                     };
                     for (_, row) in &mut batch {
-                        write_csv_row(&mut csv, spec, &ctx, row)?;
+                        write_csv_row(&mut csv, spec, &ctx, &meta, row)?;
                     }
                     csv.flush().map_err(|e| {
                         DataError::Internal(
@@ -739,4 +756,26 @@ pub async fn download_template(type_param: Query<HashMap<String, String>>) -> Da
         zip_data,
         format!("foims_import_template_{timestamp}.zip"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_to_csv;
+    use serde_json::json;
+
+    #[test]
+    fn jsonb标量与数组导出为json而原生数组仍为pg字面量() {
+        assert_eq!(value_to_csv(&json!([1, 2]), Some("jsonb")), "[1,2]");
+        assert_eq!(value_to_csv(&json!([]), Some("jsonb")), "[]");
+        assert_eq!(value_to_csv(&json!({}), Some("jsonb")), "{}");
+        assert_eq!(value_to_csv(&json!("a\"b"), Some("jsonb")), "\"a\\\"b\"");
+        assert_eq!(value_to_csv(&json!(42), Some("json")), "42");
+        assert_eq!(value_to_csv(&json!(true), Some("jsonb")), "true");
+        assert_eq!(value_to_csv(&json!("普通文本"), Some("text")), "普通文本");
+        assert_eq!(
+            value_to_csv(&json!(["10.0.0.0/24"]), Some("_cidr")),
+            "{10.0.0.0/24}"
+        );
+        assert_eq!(value_to_csv(&json!(null), Some("jsonb")), "");
+    }
 }

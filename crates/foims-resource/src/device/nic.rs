@@ -170,6 +170,10 @@ pub async fn apply_network_config(
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     validate_cards_not_empty(cards)?;
+    // 设备更新可能已先锁空间父级；网络咨询锁必须在那些父级锁之前获取。
+    // 同事务重入安全，此处统一覆盖直接调用网卡保存的创建路径。
+    crate::network::acquire_network_cidr_write_lock(tx).await?;
+    crate::helpers::lock_device_room_for_ip_write(tx, device_id, room_id).await?;
 
     // 幸存的非托管网口（SNMP/端口模态框来源）与本次提交的托管网口共用
     // (device_id, name) 唯一约束：预检重名返回精确错误，避免 INSERT 撞

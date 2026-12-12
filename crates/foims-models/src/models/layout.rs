@@ -52,7 +52,7 @@ fn validate_rotation(value: f64) -> Result<(), validator::ValidationError> {
 
 /// 校验布局坐标：x/y/width/height 受坐标上限约束、rotation 受旋转角范围约束，
 /// width/height 必须为正（尺寸非正的布局项无渲染意义）。
-fn validate_position_coords(position: &Position) -> Result<(), validator::ValidationError> {
+pub fn validate_position_coords(position: &Position) -> Result<(), validator::ValidationError> {
     for value in [position.x, position.y, position.width, position.height] {
         validate_coord(value)?;
     }

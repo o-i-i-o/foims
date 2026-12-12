@@ -1130,3 +1130,33 @@ v0.129.5
 2. scripts/build-pkgs.sh：deb postinst 与 rpm %post 均改为创建四个证书目录（foims:foims 0750），保证 ReadWritePaths 指向的路径在服务启动前已存在；文件头补打包说明，man FILES 补 foims-ca / foims-import-certs / foims-import-cas 条目，与 purge/erase 已清理四目录的口径一致。
 3. README 与 docs/document.md 措辞由「应自行覆盖」改为「仓库单元已覆盖、安装包已建目录，自定义单元须保留四项」，消除文档与实现不一致。
 验证：bash -n scripts/build-pkgs.sh、systemd-analyze verify deploy/services/foims.service（无警告）、git diff --check 通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。
+
+v0.130.0
+2026121212251701
+数据管理 crate 逻辑缺陷与业务一致性全量整改（功能修复与导入可靠性改进，y 段 +1，前后端混合）：
+1. CSV 往返：LLDP 补 rem_index 并改为 (device_id,local_port,rem_index) 业务键；JSONB 数组按 JSON 导出、原生 inet/cidr 数组仍输出 PG 字面量；设备空 SNMP 凭据更新时保留旧密文，新增设备为空；interface_ips 导出并迁移 source；重复/空表头拒绝，日期时间与非有限数值在入库前校验，SQLSTATE 22007/22008 归为输入错误。
+2. 业务规则：网络/区域、房间组织与房型、IP 房间—子网绑定、工位布局房间、布局坐标、设备 SNMP 最终配置、机柜/机位/VLAN/功率/员工联系方式等统一复用 resource/models 校验；主拓扑端口归属设备、逻辑成员连接类型和在用组织模板 levels 兼容性补齐；区域与模板在同批依赖行写入后按最终状态复核。
+3. 并发与名称：导入涉及的已有设备接入人工接口写锁和提交后写代次；房间、工位、机柜、设备、组织及接口名称的路径分隔符规则与 CSV 编解码对齐。
+4. 备份与调度：PostgreSQL 主机统一 URL/CLI 形式，修复 [::1] 的 pg_dump/pgpass/psql；数据库口令拒绝 CR/LF；pg_dump 增加超时、stderr 排空、kill/wait 和临时文件守卫；定时备份失败仍清理旧文件并传播删除错误；days 仅缺键默认 30，显式 null/字符串/小数/越界值拒绝。
+5. 审计与日志：CSV 导入导出和整库 SQL 导出补操作审计；任务日志纳入统计卡，定时清理结果携带 log_type/days/deleted；用户手册改为单事务全回滚、非缺失行删除、凭据保留及 CSV/SQL 备份边界说明。
+验证：cargo check --workspace --all-targets 通过；foims-data-management 38 项测试、foims-common 172 项、foims-init 66 项、foims-models 345 项、foims-resource 86 项通过；完整 clippy/workspace 测试、前端构建与独立复核结果以最终任务证据为准。真实 PostgreSQL 冲突推断、pg_dump 挂起/取消和恢复演练受环境限制，未伪造运行时结果。
+版本联动：根 Cargo.toml 0.33.66→0.33.67，foims-common 0.3.30→0.3.31，foims-models 0.2.32→0.2.33，foims-resource 0.1.39→0.1.40，foims-organization 0.1.6→0.1.7，foims-auth 0.1.13→0.1.14，foims-init 0.1.38→0.1.39，foims-data-management 0.2.18→0.2.19，frontend/package.json 0.2.19→0.2.20。
+
+v0.130.1
+2026121218494501
+数据管理整改 R1/R2 独立复核问题修复（并发一致性与往返缺陷收尾，普通缺陷修复，z 段 +1，仅后端）：
+1. 补齐 devices 行的 `房间/设备名` 预锁路径；导入首表写入前按 TableSpec 引用统一锁定本批房间（含 rooms.name、旧设备房间与空间/线路端点），rooms 按名称排序；devices UPSERT 前再统一锁定新旧机柜、机位和工位并复核旧挂载点，功率终态 SUM 不再反向补锁；设备删除复用同一父级锁入口。
+2. 组织/模板与房间组织归属、员工创建共用 `foims-common::db` 的组织路径事务级咨询锁；仅导入 organizations 也会在写入前 `FOR UPDATE` 锁定并保存全部模板旧 levels，最终兼容复核覆盖隐式继承模板。
+3. IP 写入在房间锁后锁定设备行并重读房间，覆盖 CSV、单条/批量新增、自动分配和设备网卡整体保存；批量房间按 UUID 排序加锁。房间整体替换网段绑定与 IP 写入因此串行化，设备换房/删除使用相同父级锁序。
+4. 网段/区域导入在首次写入前获取全局网络写锁；`interface_ips.source` 仅 INSERT 保留、同实例 UPDATE 不覆盖；JSON/JSONB 字符串导出保留合法 JSON 引号；SQLSTATE 22007/22008 归入输入格式错误；在线 pg_dump 的 handler 取消会置位信号并 kill/wait 回收子进程。
+验证：cargo fmt、cargo clippy --workspace --all-targets -D warnings 通过；cargo test --workspace --no-fail-fast 全部套件 0 failed，其中 foims-data-management 45 项、foims-common 172 项、foims-resource 86 项、foims-organization 12 项。gen-ts-types、前端 typecheck/build/biome/oxlint 在本轮前端改动后已通过，后端锁修复未改载荷。独立复核已经历 R1-R4，R5 结论以 .trae/specs/data-management-remediation/review.md 为准。无可用 PostgreSQL 与真实 pg_dump，实库并发、HTTP 断连及恢复演练仍未执行，不声称运行时通过。
+版本：仅 dev_version z+1；v0.130.0 已完成的根 Cargo.toml、受影响 crate 与 frontend/package.json 版本不重复联动。
+
+v0.130.2
+2026121221410801
+数据管理整改 R3-R7 并发复核收尾（普通缺陷修复，z 段 +1，仅后端）：
+1. 导入房间预锁改为按 TableSpec 引用统一收集，覆盖 rooms.name、room_id 外键、设备/端口/机柜/机位/线路端点；interface_ips/device_nics/device_interfaces 从同行 device 取房间。rooms 按名称排序，旧设备房间查询修正为 JOIN rooms.name。
+2. IP 写入统一“网络 CIDR→房间→设备行”锁序：CSV、单条/批量 IP、自动分配、网卡保存与 SNMP 自身 IP 均在 CIDR/绑定检查前持网络锁；SNMP 删除全局最长前缀网段兜底，只能落入设备房间已绑定网段。
+3. 设备换房的 IP 检查移到 devices UPDATE 与网卡差量保存之后，对最终仍存在的全部接口 IP 生效，覆盖非托管网口；更新前快照在父级锁后以 FOR UPDATE 重读，并发换房/挂载/功率/SNMP 变更返回 409，UPDATE RETURNING 的实际房间用于后续保存与检查。
+验证：cargo fmt、cargo clippy --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 均通过，data-management 45 项、resource 86 项、common 172 项、organization 12 项；R8 独立复跑全测/clippy 并确认 I-16/I-17 闭合、TR-10.3=4/5。gen-ts-types 与前端检查沿用本轮已通过结果，后端后续修改未改载荷。真实 PostgreSQL 并发交错、CIDR 收缩、HTTP 断连、pg_dump 与恢复演练仍未执行；并发结论来自静态锁序/数据流和独立复核。
+版本：仅 dev_version z+1，不联动 Cargo.toml 或 frontend/package.json。

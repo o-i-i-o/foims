@@ -736,18 +736,27 @@ fn usable_self_ip(raw: &str) -> Option<(String, i16)> {
     usable.then(|| (ip.to_string(), if ip.is_ipv4() { 4 } else { 6 }))
 }
 
-/// 解析 SNMP 发现地址所属网段：设备房间网段优先，全局最长前缀兜底。
+/// 解析 SNMP 发现地址所属网段：只接受设备所在房间已绑定的网段。
+///
+/// 不再使用全局最长前缀兜底，否则会把地址挂到设备房间之外，绕过
+/// 人工 IP 的同一业务不变量。房间行锁与房间整体替换绑定互斥；无匹配
+/// 网段由调用方计数跳过，不影响本轮端口台账保存。
 async fn resolve_interface_subnet(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     device_id: Uuid,
     ip_address: &str,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    let room_subnet: Option<Uuid> = sqlx::query_scalar(
+) -> Result<Option<Uuid>, AppError> {
+    let room_id: Uuid = sqlx::query_scalar("SELECT room_id FROM devices WHERE id = $1")
+        .bind(device_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound(msg("server.device.not_found")))?;
+    crate::helpers::lock_device_room_for_ip_write(tx, device_id, room_id).await?;
+    let subnet = sqlx::query_scalar(
         r"SELECT nc.id
             FROM room_networks rn
             JOIN network_cidrs nc ON rn.subnet_id = nc.id
-            JOIN devices d ON d.room_id = rn.room_id
-           WHERE d.id = $1
+           WHERE rn.room_id = $1
              AND ((nc.ipv4_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv4_cidr::inet)
                OR (nc.ipv6_cidr IS NOT NULL AND CAST($2 AS INET) <<= nc.ipv6_cidr::inet))
            ORDER BY CASE WHEN family(CAST($2 AS INET)) = 4
@@ -755,27 +764,11 @@ async fn resolve_interface_subnet(
                     ELSE COALESCE(masklen(nc.ipv6_cidr), 0) END DESC
            LIMIT 1",
     )
-    .bind(device_id)
+    .bind(room_id)
     .bind(ip_address)
     .fetch_optional(&mut **tx)
     .await?;
-    if room_subnet.is_some() {
-        return Ok(room_subnet);
-    }
-
-    sqlx::query_scalar(
-        r"SELECT id
-            FROM network_cidrs
-           WHERE (ipv4_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv4_cidr::inet)
-              OR (ipv6_cidr IS NOT NULL AND CAST($1 AS INET) <<= ipv6_cidr::inet)
-           ORDER BY CASE WHEN family(CAST($1 AS INET)) = 4
-                    THEN COALESCE(masklen(ipv4_cidr), 0)
-                    ELSE COALESCE(masklen(ipv6_cidr), 0) END DESC
-           LIMIT 1",
-    )
-    .bind(ip_address)
-    .fetch_optional(&mut **tx)
-    .await
+    Ok(subnet)
 }
 
 /// 端口同步计数（手动路由响应组装与系统任务 `snmp_inventory_sync` 摘要共用）。
@@ -863,6 +856,9 @@ pub async fn sync_ports_from_snmp_inner(
             super::sync::lock_fresh_sync(device_id, super::sync::INTERFACE_SYNC_KIND, generation)
                 .await?;
         let mut tx = pool.begin().await?;
+        // 同一事务稍后会写自身 IP；网络锁必须先于端口行锁与房间锁，
+        // 与人工 IP/网段变更保持“网络→房间→设备”的统一顺序。
+        crate::network::acquire_network_cidr_write_lock(&mut tx).await?;
 
         let mut rows: Vec<SyncPortRow> = ports.iter().map(build_sync_port).collect();
         dedupe_batch_macs(&mut rows);

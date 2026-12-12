@@ -12,7 +12,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::config::DatabaseConfig;
-use crate::{log_error, log_info, log_warn};
+use crate::{AppMessage, log_error, log_info, log_warn, msg};
 
 /// 对 PostgreSQL URL 中的用户信息与路径组件做百分号编码。
 pub fn url_encode_component(s: &str) -> String {
@@ -30,28 +30,85 @@ pub fn url_encode_component(s: &str) -> String {
     result
 }
 
+/// 将配置中的 PostgreSQL 主机归一为 CLI 与 pgpass 使用的裸主机形式。
+///
+/// URL 中的 IPv6 主机需要方括号，而 `psql`/`pg_dump -h` 与 pgpass 主机
+/// 字段使用裸地址；`[::1]` 直接传给后两者会导致连接或口令匹配失败。
+#[must_use]
+pub fn normalize_postgres_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| !inner.is_empty())
+        .unwrap_or(host)
+}
+
 /// 基于共享数据库配置构造唯一的 PostgreSQL 连接 URL。
 ///
 /// `database` 允许调用方连接 `postgres` 维护库而非配置中的业务库。
-/// 用户名、密码和库名按 URL 组件编码；裸 IPv6 主机自动补方括号，
-/// 已带方括号的主机保持原样，避免重复包裹。
+/// 用户名、密码和库名按 URL 组件编码；IPv6 主机先去除配置中可能存在的
+/// 方括号，再按 URL 语法统一包裹，避免重复包裹。
 #[must_use]
 pub fn build_postgres_url(config: &DatabaseConfig, database: &str) -> String {
-    let host = if config.host.contains(':')
-        && !(config.host.starts_with('[') && config.host.ends_with(']'))
-    {
-        format!("[{}]", config.host)
+    let host = normalize_postgres_host(&config.host);
+    let url_host = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        config.host.clone()
+        host.to_string()
     };
     format!(
         "postgres://{}:{}@{}:{}/{}",
         url_encode_component(&config.username),
         url_encode_component(&config.password),
-        host,
+        url_host,
         config.port,
         url_encode_component(database)
     )
+}
+
+/// 组织树、在用模板与房间组织归属的全局事务级写锁。
+///
+/// 组织创建原本按“父组织→模板”加行锁，房间更新按“房间→组织”加锁；
+/// CSV 还会批量触碰多棵树。用一把固定咨询锁把这些低频路径统一为
+/// “组织路径锁→行锁”，避免批量导入与 API 形成跨表反向等待。
+pub const ORGANIZATION_PATH_WRITE_LOCK_KEY: i64 = 7_132_341_928_754_111;
+
+/// 获取组织路径/模板写锁；必须在事务内调用，随提交或回滚自动释放。
+pub async fn acquire_organization_path_write_lock(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ORGANIZATION_PATH_WRITE_LOCK_KEY)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// 天数类定时任务（日志清理、IP 状态同步）的默认保留/判停天数。
+pub const DEFAULT_TASK_DAYS: i32 = 30;
+/// 天数类定时任务允许的最小整数天数。
+pub const MIN_TASK_DAYS: i64 = 1;
+/// 天数类定时任务允许的最大整数天数（约 10 年）。
+pub const MAX_TASK_DAYS: i64 = 3650;
+
+/// 严格解析定时任务配置中的 `days`。
+///
+/// 只有键完全缺失时才使用 [`DEFAULT_TASK_DAYS`]；显式 null、字符串、
+/// 布尔、小数和越界整数都必须拒绝，不能静默回落为 30 后误删数据。
+/// 创建、更新与执行器共用此入口，确保落库前和运行时口径一致。
+pub fn parse_task_days_config(config: &serde_json::Value) -> Result<i32, AppMessage> {
+    let invalid = || msg("server.common.invalid_param").with("param", "days (integer in 1..=3650)");
+    // 配置根必须是对象；只有对象中缺少 days 键才允许默认值。
+    let Some(object) = config.as_object() else {
+        return Err(invalid());
+    };
+    let Some(value) = object.get("days") else {
+        return Ok(DEFAULT_TASK_DAYS);
+    };
+    let days = value.as_i64().ok_or_else(invalid)?;
+    if !(MIN_TASK_DAYS..=MAX_TASK_DAYS).contains(&days) {
+        return Err(invalid());
+    }
+    i32::try_from(days).map_err(|_| invalid())
 }
 
 /// 设备探测用 IP：该设备网口的 IP 按 `created_at` 升序取首个（多地址时
@@ -641,17 +698,77 @@ mod tests {
     #[test]
     fn postgres_url_正确处理_ipv6方括号() {
         let mut config = test_database_config();
-        config.host = "2001:db8::1".to_string();
-        assert_eq!(
-            build_postgres_url(&config, "postgres"),
-            "postgres://user:pass@[2001:db8::1]:5432/postgres"
-        );
+        for host in ["2001:db8::1", "[2001:db8::1]", "::1", "[::1]"] {
+            config.host = host.to_string();
+            let expected = if host.contains("2001") {
+                "postgres://user:pass@[2001:db8::1]:5432/postgres"
+            } else {
+                "postgres://user:pass@[::1]:5432/postgres"
+            };
+            assert_eq!(build_postgres_url(&config, "postgres"), expected);
+        }
+    }
 
-        config.host = "[2001:db8::1]".to_string();
+    #[test]
+    fn postgres_cli主机_统一为裸地址() {
+        assert_eq!(normalize_postgres_host("localhost"), "localhost");
+        assert_eq!(normalize_postgres_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(normalize_postgres_host("2001:db8::1"), "2001:db8::1");
+        assert_eq!(normalize_postgres_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(normalize_postgres_host("[::1]"), "::1");
+        // 不完整或空括号不是合法 IPv6 字面量，交给连接层报错，避免改写用户输入。
+        assert_eq!(normalize_postgres_host("["), "[");
+        assert_eq!(normalize_postgres_host("[]"), "[]");
+    }
+
+    #[test]
+    fn 定时任务days_仅缺失时默认30() {
         assert_eq!(
-            build_postgres_url(&config, "postgres"),
-            "postgres://user:pass@[2001:db8::1]:5432/postgres",
-            "已带方括号的主机不应重复包裹"
+            parse_task_days_config(&serde_json::json!({})).map_err(|e| e.key().to_string()),
+            Ok(30)
         );
+        assert_eq!(
+            parse_task_days_config(&serde_json::json!({"other": 1}))
+                .map_err(|e| e.key().to_string()),
+            Ok(30)
+        );
+        for days in [1, 30, 3650] {
+            assert_eq!(
+                parse_task_days_config(&serde_json::json!({"days": days}))
+                    .map_err(|e| e.key().to_string()),
+                Ok(days)
+            );
+        }
+    }
+
+    #[test]
+    fn 定时任务days_配置根必须是对象() {
+        assert!(parse_task_days_config(&serde_json::Value::Null).is_err());
+        assert!(parse_task_days_config(&serde_json::json!(30)).is_err());
+        assert!(parse_task_days_config(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn 定时任务days_显式非法值全部拒绝() {
+        let invalid = [
+            serde_json::Value::Null,
+            serde_json::json!("30"),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(1.5),
+            serde_json::json!(30.0),
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(3651),
+            serde_json::json!(i64::MAX),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ];
+        for value in invalid {
+            assert!(
+                parse_task_days_config(&serde_json::json!({"days": value})).is_err(),
+                "非法 days 必须拒绝：{value}"
+            );
+        }
     }
 }

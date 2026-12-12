@@ -3257,6 +3257,7 @@
       "connection_duplicate": "An identical connection already exists",
       "position_invalid": "Invalid layout coordinates",
       "workstation_ids_invalid": "Contains workstations that do not belong to this room",
+      "workstation_room_mismatch": "Layout room does not match the workstation's actual room",
       "duplicate_element_type": "Only one layout element of each type is allowed per room; do not submit duplicates"
     },
     "workstation": {
@@ -3344,11 +3345,15 @@
       "csv_build_failed": "Failed to build CSV",
       "csv_parse_failed": "Failed to parse CSV",
       "duplicate_key": "Duplicate business key",
+      "duplicate_header": "Duplicate CSV header: {{column}}",
+      "empty_header": "CSV contains an empty header",
       "duplicate_table": "The same table appears multiple times",
       "credential_too_long": "Field {{column}} in table {{table}} row {{row}}: encrypted credential exceeds the {{max_len}}-character column limit; please shorten the plaintext",
       "field_invalid_array": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not a valid array (e.g. {'{'}a,b{'}'})",
       "field_invalid_bool": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: expected true or false",
       "field_invalid_cidr": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not a valid CIDR (e.g. 10.0.0.0/24)",
+      "field_invalid_date": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: expected a date in YYYY-MM-DD format",
+      "field_invalid_datetime": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: expected a valid date/time (RFC3339 recommended)",
       "field_invalid_integer": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not a valid integer",
       "field_invalid_ip": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not a valid IP address",
       "field_invalid_json": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not valid JSON",

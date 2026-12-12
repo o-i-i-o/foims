@@ -15,6 +15,37 @@ pub use foims_common::validation::{
 
 // 验证函数
 
+/// 名称会进入 CSV 复合路径，禁止路径分隔符 "/"。
+pub fn validate_path_name(name: &str) -> Result<(), ValidationError> {
+    if name.contains('/') {
+        Err(ValidationError::new(
+            "server.import_export.name_contains_separator",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// 设备接口名编码为 "房间/设备:接口"，禁止端口分隔符 ":"；
+/// "/" 可保留在末段接口名中（SNMP 端口名常见，如 Gi1/0/1）。
+pub fn validate_interface_path_name(name: &str) -> Result<(), ValidationError> {
+    if name.contains(':') {
+        Err(ValidationError::new(
+            "server.import_export.name_contains_separator",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_path_name_option(name: &&String) -> Result<(), ValidationError> {
+    validate_path_name(name)
+}
+
+pub fn validate_interface_path_name_option(name: &&String) -> Result<(), ValidationError> {
+    validate_interface_path_name(name)
+}
+
 pub fn validate_device_type_string(device_type: &str) -> Result<(), ValidationError> {
     match device_type {
         "desktop" | "laptop" | "printer" | "server" | "network_device" | "switch" | "camera"

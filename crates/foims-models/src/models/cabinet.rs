@@ -50,6 +50,7 @@ pub struct CabinetWithNetworks {
 pub struct CabinetCreate {
     #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     pub room_id: Uuid,
     #[validate(range(
@@ -73,6 +74,7 @@ pub struct CabinetCreate {
 pub struct CabinetUpdate {
     #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,
     pub room_id: Option<Uuid>,
     #[validate(range(

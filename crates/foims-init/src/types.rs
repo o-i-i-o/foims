@@ -114,6 +114,10 @@ pub struct DatabaseSetupRequest {
     #[validate(length(min = 1, max = 63, message = "server.init.dbcfg.username_invalid"))]
     pub username: String,
     #[validate(length(min = 1, max = 256, message = "server.init.dbcfg.password_invalid"))]
+    #[validate(custom(
+        function = "validate_setup_password",
+        message = "server.init.dbcfg.password_invalid"
+    ))]
     pub password: String,
 }
 
@@ -125,6 +129,16 @@ fn validate_setup_db_type(db_type: &str) -> Result<(), validator::ValidationErro
         Ok(())
     } else {
         Err(validator::ValidationError::new("db_type"))
+    }
+}
+
+/// pgpass 按行解析，数据库口令中的 CR/LF 会破坏字段边界或注入额外行。
+/// 错误复用密码字段原有 i18n key，且校验错误不回显口令内容。
+fn validate_setup_password(password: &str) -> Result<(), validator::ValidationError> {
+    if password.contains(['\r', '\n']) {
+        Err(validator::ValidationError::new("password"))
+    } else {
+        Ok(())
     }
 }
 
@@ -170,7 +184,9 @@ impl DatabaseSetupRequest {
         // 此处兜底回退默认端口，避免解析失败路径
         let port = self.port.parse::<u16>().unwrap_or(5432);
         DatabaseConfig {
-            host: self.host,
+            // 配置页允许粘贴 URL 形式的 [IPv6]；落库前统一为 CLI/pgpass
+            // 使用的裸主机，URL 构造时会重新添加方括号。
+            host: foims_common::db::normalize_postgres_host(&self.host).to_string(),
             port,
             database: self.database,
             username: self.username,
@@ -577,6 +593,45 @@ mod tests {
         let mut req = valid_setup_request();
         req.password = "p".repeat(257);
         assert_setup_field_error(&req, "password", "server.init.dbcfg.password_invalid");
+    }
+
+    #[test]
+    fn 配置页请求_数据库口令拒绝回车换行() {
+        for password in ["p\nsecond", "p\rsecond", "p\r\nsecond"] {
+            let mut req = valid_setup_request();
+            req.password = password.to_string();
+            assert_setup_field_error(&req, "password", "server.init.dbcfg.password_invalid");
+        }
+
+        let mut req = valid_setup_request();
+        req.password = r"p:a\ss%@!".to_string();
+        assert!(req.validate().is_ok(), "pgpass 可转义字符不应被误拒");
+    }
+
+    #[test]
+    fn 配置页请求_转换时规范化ipv6主机() {
+        let mut req = valid_setup_request();
+        req.host = "[::1]".to_string();
+        let template = DatabaseConfig {
+            host: "old".to_string(),
+            port: 5432,
+            database: "old".to_string(),
+            username: "old".to_string(),
+            password: "old".to_string(),
+            max_connections: 10,
+            min_connections: 5,
+            acquire_timeout_secs: 15,
+            idle_timeout_secs: 60,
+            max_lifetime_secs: 1800,
+            query_timeout_secs: 30,
+            health_check_interval_secs: 30,
+        };
+        let config = req.into_database_config(&template);
+        assert_eq!(config.host, "::1");
+        assert_eq!(
+            foims_common::db::build_postgres_url(&config, "foims"),
+            "postgres://foims:secret@[::1]:5432/foims"
+        );
     }
 
     #[test]

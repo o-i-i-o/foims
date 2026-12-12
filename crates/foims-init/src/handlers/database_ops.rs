@@ -299,7 +299,9 @@ pub async fn import_database_from_file(
 
         std::process::Command::new("psql")
             .arg("-h")
-            .arg(&db_config_for_task.host)
+            .arg(foims_common::db::normalize_postgres_host(
+                &db_config_for_task.host,
+            ))
             .arg("-p")
             .arg(db_config_for_task.port.to_string())
             .arg("-U")
