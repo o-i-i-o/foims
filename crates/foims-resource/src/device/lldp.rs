@@ -194,7 +194,7 @@ pub async fn sync_lldp_from_snmp_inner(
     // 空采集结果（seen 集为空）时跳过 DELETE 保留存量记录——空结果
     // 视为采集异常而非"邻居全部消失"，与 mac.rs 的 seen_ips 空分支同口径；
     // 清理失败经 ? 向上传播并回滚事务，避免 removed 计数失真与半提交状态；
-    // 清理口径按 (local_port, rem_index) 对：同端口多邻居（E10）逐条保留
+    // 清理口径按 (local_port, rem_index) 对：同端口多邻居逐条保留
     counts.removed = if local_ports.is_empty() {
         0
     } else {

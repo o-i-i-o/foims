@@ -1112,3 +1112,13 @@ v0.129.3
 3. crate 改名 foims-agent-service → foims-collect-service：crate 实际承载 Agent 接收 + SNMP/IPMI 采集 + Trap 接收 + 实时快照 + 降采样聚合（lib.rs 自述「数据采集服务」已超出 agent-service 之名），改为名实相符；目录 git mv、crate Cargo.toml name、根 Cargo.toml members/workspace 依赖/注释、6 个主程序源文件 use 路径、其余 crate 现行注释（foims-snmp/foims-ipmi/foims-notify/foims-x509-management）、docs/document.md 同步。
 4. 有意保留：system_configs 的 agent_service 配置键与 packaging.rs 的 foims-agent.service systemd 单元名（运行时/DB 值，改名会破坏存量部署）；dev_version 历史条目不回写。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test -p foims-init（64）/ -p foims-collect-service（117）全绿；无 DB 结构与载荷类型变更。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。
+
+v0.129.4
+2026121204241301
+注释清理与用户手册完善（文档/注释修改，z 段 +1）：
+1. 清理第一方 Rust/TS/Vue/CSS/Shell 注释：删除名称直译、步骤复述、注释掉的死代码、纯装饰分隔线和旧 HTML/JS 移植出处；修正 SystemPage/DataManagementTab/AgentsPage 等与当前七页签、数据页卡片职责、30s 列表轮询+SSE 实时读数不一致的说明；保留并发、事务、安全边界、协议格式、单位与兼容原因等 why 注释。
+2. 修正失效导航：移除指向已删除 docs/agent-design.md、docs/SNMP模块重构方案.md 的路径与章节号；foims-agent 双副本说明改为独立仓库及 Agent 仓内相对路径；code-style crate 树更新为 foims-collect-service，删除不存在的 foims-portal 依赖树；清理旧 modals/ 样式路径。
+3. README 重写安装/升级/手动部署/配置边界/初始化/快速开始/验证命令： Rust 最低版本按当前依赖修正为 1.94，Node.js 修正为 22.12+（或 20.19+），补充手动部署所需账户/目录/证书、数据库权限、UDP 9100/162、数据库化运行配置及升级备份注意事项；删除仓库不存在的捐赠图片引用。
+4. docs/document.md 从功能清单扩为用户与运维手册：补充角色权限矩阵及后端边界、控制台一次性验证码与初始化回环+Host 限制、首次录入顺序、各资源的保存/删除/功率/房型/网段约束、IP 自动分配真实入口、布局自动保存、Agent 独立安装包+配置包部署、告警抑制、通知订阅、syslog、内置/用户定时任务、CSV/SQL/JSON 备份恢复边界、升级与 FAQ；删除不存在的 FOIMS Portal 描述，补齐运行日志、Webhook、SNMP 新能力和当前 crate 清单。
+5. nginx 两个示例仅修正注释：说明仅追加 allow 不能绕过初始化的 Host 校验，推荐 SSH 本地端口转发；foims-dev.conf 文件头纠正为 HTTP 开发配置并删除与实际文件不符的包安装/TLS 描述，原有监听与代理指令不变；同时在 README/手册注明 ProtectSystem=strict 下证书目录的 ReadWritePaths 检查项——现有 foims.service 仅放行 foims-certs，CA 与导入目录未覆盖，本次不擅自改变服务行为，留待单独修复。
+验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、npm run typecheck、npm run build、biome check frontend（0 警告）、oxlint（388 文件 0 警告 0 错误）、git diff --check、Markdown 本地链接检查通过、可视化 geometry/viewmodel 自检经 npx tsx 执行全部通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。

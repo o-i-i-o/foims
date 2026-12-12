@@ -47,7 +47,7 @@ const INTERFACE_WITH_DEVICE_COLUMNS: &str = "di.id, di.device_id, d.name as devi
                 di.description, di.sort_order, di.port_type, di.status, di.speed, di.native_vlan_id,
                 di.device_managed, di.last_change_at, di.created_at, di.updated_at";
 
-/// ifType → 物理类型映射（E3，纯函数）：虚拟类 ifType（软件环路/propVirtual/
+/// ifType → 物理类型映射（纯函数）：虚拟类 ifType（软件环路/propVirtual/
 /// tunnel/L3VLAN）→ virtual，无线（ieee802dot11）→ wifi；以太网类
 ///（6/62/117）按 ifDescr 关键词区分铜口/光口（SFP/XFP/QSFP/光纤词命中
 /// → sfp，否则 rj45），其余 ifType → other。
@@ -1053,7 +1053,7 @@ pub async fn sync_ports_from_snmp_inner(
             let vlan_id = row.vlan_id.filter(|v| (1..=4094).contains(v));
 
             let query = if let Some(id) = existing_id {
-                // E3：physical_type 仅在「本轮 ifType 判虚拟」或「历史值为
+                // physical_type 仅在「本轮 ifType 判虚拟」或「历史值为
                 // other（未映射过）」时覆盖，人工设置的 rj45/sfp 等不被抢占；
                 // last_change_at 缺测保留原值
                 sqlx::query(

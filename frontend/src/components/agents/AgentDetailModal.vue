@@ -223,7 +223,6 @@ const agent = computed(() => detailQuery.data.value);
 
 const raw = computed<RawMetrics>(() => agent.value?.raw_metrics ?? {});
 
-// ===== 实时快照（秒级 CPU/内存/磁盘/温度/流量）：只读内存注册表，不落库 =====
 // 弹窗自带一条 SSE 订阅：SNMP/IPMI 主机按 device_id 匹配（同设备两路快照
 // 独立，按行来源优先），Agent 主机按 monitored_hosts.id 匹配
 const { devices: liveDevices, connected: liveConnected } = useLiveAgents();
@@ -346,10 +345,10 @@ const displayMemPct = computed(() => liveMemPct.value ?? agent.value?.mem_usage_
 const displayMemUsed = computed(() => liveMemUsed.value ?? raw.value.memory?.used ?? null);
 const displayMemTotal = computed(() => liveMemTotal.value ?? raw.value.memory?.total ?? null);
 
-// ===== IPMI 硬件视图：BMC 无 CPU/内存/磁盘/网络语义，详情改展温度/风扇/电压与电源状态 =====
+// BMC 不提供 CPU/内存/磁盘/网络语义，详情只展示温度、风扇、电压与电源状态
 const isIpmi = computed(() => agent.value?.source === "ipmi");
 
-// ===== 同 IP 双来源切换：主页面去重只保留 rank 最优行（在线优先，同态再按来源），被隐藏侧经此查看 =====
+// 同 IP 的多个采集来源在主列表去重，被隐藏的来源可在此切换查看
 const siblings = computed(() => agent.value?.siblings ?? []);
 
 /** 切换查看同 IP 的另一来源数据（弹窗不关闭，各查询随 viewId 重新拉取） */

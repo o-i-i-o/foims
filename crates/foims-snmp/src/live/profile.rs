@@ -1,6 +1,6 @@
 //! 实时探测：识别（vendor::identify）+ 端口清单 + 行索引缓存初始化。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，探测不再包含任何资源组 OID 知识：
+//! 探测不包含资源组 OID 知识：
 //! 识别返回 [`crate::vendor::Identity`]（含解析后的采集计划与平台能力），
 //! 资源组候选在采集轮由 [`crate::collect::resource::ResourceReader`] 解释，
 //! 首轮 walk 的候选/行索引写入 [`DeviceProfile::cache`] 跨轮复用。
@@ -151,7 +151,7 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                 .filter(|s| !s.is_empty())?
                 .to_string();
             // 速率归一：ifSpeed 饱和值（Gauge32 4294967295）与 0 视为未知，
-            // 与趋势路径共用同一口径（修复方案 P0-A/M3）
+            // 与趋势路径共用同一口径
             let speed_bps = match high_speeds.get(&if_index).and_then(Value::as_u64) {
                 Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(1_000_000)),
                 _ => speeds

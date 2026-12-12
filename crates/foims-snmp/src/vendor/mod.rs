@@ -1,13 +1,13 @@
-//! Profile 注册表域：模型 + 注册表 + 识别纯函数（docs/SNMP模块重构方案.md §5）。
+//! Profile 注册表域：模型 + 注册表 + 识别纯函数。
 //!
 //! 设计约束：
 //! - 本域是「纯数据 + 纯函数」层：无 IO、无 async、不依赖 collect。
 //!   `match.probes` 的 GET 执行在采集层（live 探测入口 / sysinfo）完成，
 //!   本域只声明 probe 清单（[`registry::Registry::probe_oids`]）并消费注入值；
 //! - 注册表冻结于 `static LazyLock<Registry>`（[`registry`]），数据长期存活，
-//!   经其取得的引用即 'static；配置错误 = 启动失败（§5.3）；
+//!   经其取得的引用即 'static；配置错误 = 启动失败；
 //! - 识别（[`identify`]）返回 [`Identity`]，`profile` 直接进采集，
-//!   generic 是常驻兜底 profile，采集层不再有 None 分支（§5.2）。
+//!   generic 是常驻兜底 profile，采集层不再有 None 分支。
 
 pub mod model;
 mod profiles;

@@ -9,15 +9,14 @@
 }
 
 @layer pages {
-  /* ============================================================
+  /*
    FOIMS 系统初始化页样式（独立入口，不加载全局 reset）
    - 依赖 variables.css 的 CSS 变量（颜色/圆角/阴影）
    - 作用域：通用类一律挂 .init- 前缀（.init-btn/.init-form-group 等），
             专属结构走 .init-body / .init-* / .step-* / .status-* 类名，
             避免污染其他页面
    - 说明：由入口模块在挂载前加载，避免 FOUC（无样式内容闪烁）。
-   ============================================================ */
-
+   */
   .init-body {
     min-height: 100vh;
     padding: 32px 20px;
@@ -816,7 +815,7 @@
     animation: spin 0.8s linear infinite;
   }
 
-  /* ============ 响应式：与基础规则同层，置于文件末尾 ============ */
+  /* 响应式：与基础规则同层，置于文件末尾 */
   @media (width <= 768px) {
     .db-config-form {
       grid-template-columns: minmax(0, 1fr);

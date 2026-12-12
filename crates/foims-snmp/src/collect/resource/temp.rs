@@ -1,4 +1,4 @@
-//! 温度族执行器（docs/SNMP模块重构方案.md §5.6）：值列（divisor/multiplier/
+//! 温度族执行器：值列（divisor/multiplier/
 //! unit 换算）与 ENTITY-SENSOR-MIB 标准表（内建吸收）。
 
 use crate::vendor::model;

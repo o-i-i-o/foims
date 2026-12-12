@@ -1,4 +1,4 @@
-//! 未知设备登记（docs/SNMP模块重构方案.md §6.5「未知设备发现」）：
+//! 未知设备登记：
 //! 识别未命中（generic 兜底）时把 sysObjectID + sysDescr upsert 到
 //! `snmp_unknown_devices` 表（首见/末见/次数），替代「跟随上游自动获得
 //! 覆盖」的旧模式——运维定期看这张表决定补哪些品牌 profile。
@@ -76,7 +76,7 @@ pub fn record_if_unknown(
     }
     // 证据键：优先 sysObjectID（稳定标识）；无 objectID 时退化为归一化
     // sysDescr 前缀。避免完整 sysDescr（含版本号/uptime 等易变字段）进入
-    // 唯一键导致持续新增行（§P3-5）。
+    // 唯一键导致持续新增行。
     let evidence_key = if object_id.is_empty() {
         descr.chars().take(EVIDENCE_KEY_MAX).collect::<String>()
     } else {

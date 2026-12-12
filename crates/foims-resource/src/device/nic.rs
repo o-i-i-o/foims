@@ -539,7 +539,7 @@ pub async fn fetch_device_network_config(
         .bind(device_id)
         .fetch_all(pool),
         sqlx::query_as::<_, DeviceInterface>(
-            // F6：24h link_flip 事件数按 (device, 端口名) 联出；仅本查询
+            // 24h link_flip 事件数按 (device, 端口名) 联出；仅本查询
             // 携带 flap_count_24h，其余查询缺列由 #[sqlx(default)] 兜底
             r"SELECT di.*, flap.flap_count_24h
                 FROM device_interfaces di

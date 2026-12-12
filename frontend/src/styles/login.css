@@ -1,16 +1,14 @@
 @layer pages {
-  /* ============================================================
+  /*
    FOIMS 登录页样式
-   - 设计来源: example-files/animatedlogin.html (双栏 + 动画角色)
    - 依赖: variables.css 的 CSS 变量（颜色/层级），不依赖组件库 CSS
    - 作用域: 选择器挂在 .login-body / #login-page / .login-* 前缀类上
             （含 .login-modal 家族与 .login-form-group 等通用名），
             避免与主应用的全局组件类同名冲突
    - 说明: 本页不加载 reset.css，开头的 .login-body 通配重置与 .sr-only
           为就地提供的最小等价集
-   ============================================================ */
-
-  /* ============ 基础样式 ============ */
+   */
+  /* 基础样式 */
   .login-body,
   .login-body *,
   .login-body *::before,
@@ -66,7 +64,7 @@
     outline-offset: 2px;
   }
 
-  /* ============ LOGIN PAGE 双栏布局 ============ */
+  /* LOGIN PAGE 双栏布局 */
   #login-page {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(400px, 480px);
@@ -77,7 +75,7 @@
     padding: 32px clamp(24px, 5vw, 72px);
   }
 
-  /* ---- 左面板 ---- */
+  /* 左面板 */
   .left-panel {
     position: relative;
     display: flex;
@@ -123,7 +121,7 @@
     filter: blur(100px);
   }
 
-  /* ---- 右面板：玻璃登录卡 ---- */
+  /* 右面板：玻璃登录卡 */
   .right-panel {
     display: flex;
     align-items: flex-start;
@@ -250,7 +248,7 @@
     color: var(--color-text-muted);
   }
 
-  /* ============ 登录模式 Tabs（用户名密码 / 邮箱验证码） ============ */
+  /* 登录模式 Tabs（用户名密码 / 邮箱验证码） */
   .login-tabs {
     display: flex;
     flex-wrap: wrap;
@@ -293,7 +291,7 @@
     color: var(--color-text);
   }
 
-  /* ============ 视图切换（登录视图 ↔ 2FA 视图） ============ */
+  /* 视图切换（登录视图 ↔ 2FA 视图） */
   .login-views {
     position: relative;
   }
@@ -333,7 +331,7 @@
     display: block;
   }
 
-  /* ============ 表单字段 ============ */
+  /* 表单字段 */
   .login-form-group {
     margin-bottom: 20px;
   }
@@ -471,7 +469,7 @@
     color: var(--color-text-muted);
   }
 
-  /* ============ 记住我 & 忘记密码 ============ */
+  /* 记住我 & 忘记密码 */
   .form-options {
     display: flex;
     flex-wrap: wrap;
@@ -522,7 +520,7 @@
     opacity: 0.8;
   }
 
-  /* ============ 按钮（主登录按钮 / 邮箱登录按钮） ============ */
+  /* 按钮（主登录按钮 / 邮箱登录按钮） */
 
   /* 主登录按钮：hover 滑动箭头动画（源自示例 .btn-login） */
   .btn-login {
@@ -606,7 +604,7 @@
     color: var(--color-text);
   }
 
-  /* ============ 错误 / 成功消息（同形不同色：形状集中、颜色分列） ============ */
+  /* 错误 / 成功消息（同形不同色：形状集中、颜色分列） */
   .login-error-message,
   .login-success-message {
     display: none;
@@ -634,7 +632,7 @@
     display: block;
   }
 
-  /* ============ 站点根证书下载入口 ============ */
+  /* 站点根证书下载入口 */
   .ca-download-entry {
     display: flex;
     align-items: center;
@@ -665,9 +663,9 @@
     background: color-mix(in srgb, var(--color-accent) 8%, transparent);
   }
 
-  /* ============================================================
+  /*
    动画角色（4 个几何角色，鼠标追踪 / 眨眼 / 输入互动 / 错误摇头）
-   ============================================================ */
+   */
   .characters-scene {
     position: relative;
     width: 480px;
@@ -846,7 +844,7 @@
     top: 88px;
   }
 
-  /* ============ 角色状态类（login.js 状态机挂载，静态几何全部由本节供给） ============
+  /* 角色状态类由 LoginPage.vue 挂载，静态几何全部由本节供给
    状态词直接作组合类挂在 .character 根上（error/look-away/show-pwd/
    face-each-other/typing/blink/peek）；JS 仅在鼠标跟随的自由态/typing 态
    写内联 transform 与眼睛坐标，进入静态态时清除内联残留，保证类规则生效。 */
@@ -1072,7 +1070,7 @@
     animation: shake-head 0.8s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
   }
 
-  /* ============ 忘记密码模态框（.login-modal 家族，独立于全局组件模态） ============ */
+  /* 忘记密码模态框（.login-modal 家族，独立于全局组件模态） */
   .login-modal {
     display: none;
     position: fixed;
@@ -1208,7 +1206,7 @@
     cursor: not-allowed;
   }
 
-  /* ============ 通用动画 ============ */
+  /* 通用动画 */
   @keyframes fade-in-up {
     from {
       opacity: 0;
@@ -1221,7 +1219,7 @@
     }
   }
 
-  /* ============ 图形验证码（连续失败触发） ============ */
+  /* 图形验证码（连续失败触发） */
   .captcha-row {
     display: flex;
     gap: 10px;
@@ -1256,7 +1254,7 @@
     border-color: var(--color-primary);
   }
 
-  /* ============ 响应式：与上方规则同层，置于文件末尾 ============ */
+  /* 响应式：与上方规则同层，置于文件末尾 */
   /* ≤lg(992)：两栏收合为单栏，装饰性左侧角色隐藏（窄屏保可读性优先） */
   @media (width <= 992px) {
     #login-page {

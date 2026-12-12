@@ -142,7 +142,7 @@ pub struct MibEntry {
     pub description: String,
 }
 
-// ── STP 运行态（BRIDGE-MIB，F1）──
+// STP 运行态（BRIDGE-MIB）
 
 /// STP 桥级标量观测（dot1dStp 组标量，未落库）。
 ///
@@ -246,7 +246,7 @@ pub struct DeviceStpView {
     pub ports: Vec<DeviceStpPort>,
 }
 
-// ── EtherLike 链路质量（F2）──
+// ── EtherLike 链路质量──
 
 /// device_interface_quality 表行模型：以太网链路质量快照（EtherLike-MIB
 /// dot3StatsTable 计数器 + 双工状态），唯一键 (device_id, if_index)。
@@ -295,7 +295,7 @@ pub struct EtherlikeSample {
     pub collisions: [u64; 4],
 }
 
-// ── SNMP 轮询健康（F3）──
+// ── SNMP 轮询健康──
 
 /// device_snmp_status 表行模型：设备 SNMP 轮询健康状态（趋势轮询路径维护）。
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
@@ -357,7 +357,7 @@ pub struct NeighborEntry {
 /// LLDP 邻居实时观测原始条目（不落库，供轮询比对与拉取回显）。
 ///
 /// `rem_index` 为 lldpRemTable 的 lldpRemIndex：同一本地端口可挂多个邻居
-/// （共享介质/级联），仅按 local_port 去重会把同端口第二个邻居丢弃（E10）。
+/// （共享介质/级联），仅按 local_port 去重会把同端口第二个邻居丢弃。
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LldpNeighbor {
     pub local_port: String,
@@ -368,7 +368,7 @@ pub struct LldpNeighbor {
     pub neighbor_port_desc: Option<String>,
     pub neighbor_sys_name: Option<String>,
     pub neighbor_sys_desc: Option<String>,
-    /// 邻居管理地址（E8，lldpRemManAddr；优先 IPv4，缺测为 None）
+    /// 邻居管理地址（lldpRemManAddr；优先 IPv4，缺测为 None）
     pub neighbor_mgmt_address: Option<String>,
 }
 
@@ -437,7 +437,7 @@ pub struct SnmpMac {
 
 /// device_lldps 表行模型：LLDP 邻居观测落库（SNMP 轮询同步）。
 ///
-/// 唯一键为 (device_id, local_port, rem_index)：同端口多邻居共存（E10）。
+/// 唯一键为 (device_id, local_port, rem_index)：同端口多邻居共存。
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceLldp {
@@ -451,7 +451,7 @@ pub struct DeviceLldp {
     pub neighbor_port_desc: Option<String>,
     pub neighbor_sys_name: Option<String>,
     pub neighbor_sys_desc: Option<String>,
-    /// 邻居管理地址（E8，lldpRemManAddr，优先 IPv4；未采集为 NULL）
+    /// 邻居管理地址（lldpRemManAddr，优先 IPv4；未采集为 NULL）
     pub neighbor_mgmt_address: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

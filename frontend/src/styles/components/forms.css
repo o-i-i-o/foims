@@ -36,7 +36,7 @@
     font-weight: 700;
   }
 
-  /* ===== 控件基样式：.form-group 内控件 / .form-control 工具类 / 网卡管理 .nc-input 共用 ===== */
+  /* 控件基样式：.form-group 内控件 / .form-control 工具类 / 网卡管理 .nc-input 共用 */
   .form-group input:not([type="checkbox"]),
   .form-group select,
   .form-group textarea,
@@ -148,7 +148,7 @@
     min-width: 72px;
   }
 
-  /* ===== 同行表单变体：label 定宽居中、控件与 label 同行撑满剩余空间 =====
+  /* 同行表单变体：label 定宽居中、控件与 label 同行撑满剩余空间
    模态框（.modal .form-group）与系统配置面板（.system-config-section .form-group）共用；
    基样式见上，响应式纵向堆叠见 modals.css 等组件窄屏媒体查询 */
   .modal .form-group,
@@ -369,7 +369,7 @@
     font-size: 14px;
   }
 
-  /* ===== 功率输入行：数值输入框与单位下拉（瓦/千瓦）并排 ===== */
+  /* 功率输入行：数值输入框与单位下拉（瓦/千瓦）并排 */
   .power-input-row {
     display: flex;
     gap: 8px;

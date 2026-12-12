@@ -1,4 +1,4 @@
-//! 内存族执行器（docs/SNMP模块重构方案.md §5.6）：池角色列（used+free /
+//! 内存族执行器：池角色列（used+free /
 //! total−free / total−used）、实体表（usage×size）、百分比（+total 缓存）、
 //! hrStorage Ram 行兜底。
 
@@ -343,7 +343,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
 }
 
 /// 百分比候选：percent（0-100）+ 可选 total（缓存），多行求和；total 缺失
-/// 时退化为仅百分比口径（修复方案 C2，31 个 profile 的内存链不再整链失效）：
+/// 时退化为仅百分比口径（31 个 profile 的内存链不再整链失效）：
 /// 读数只有 usage_percent（多行取算术平均），used/free/total 为 None，
 /// 消费侧在 total 缺失时只展示百分比、不推算字节。
 async fn exec_percent<R: crate::core::SnmpReader>(
@@ -504,7 +504,7 @@ mod tests {
     }
 
     /// 池角色取值必须与 roles 下标对齐：未声明角色占位 None 也不能让
-    /// 已声明角色错位（P0-1 回归）。
+    /// 已声明角色错位。
     #[test]
     fn 池角色取值_三种形状不错位() {
         let name: Option<Column> = None;

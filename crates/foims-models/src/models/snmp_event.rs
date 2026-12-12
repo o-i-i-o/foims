@@ -29,7 +29,7 @@ pub const SNMP_EVENT_CDP_REMOVED: &str = "cdp_neighbor_removed";
 pub const SNMP_EVENT_MAC_IP_BOUND: &str = "mac_ip_bound";
 /// MAC 优先认领冲突（MAC 命中多网口或与 IP 登记网口不一致，不抢占）
 pub const SNMP_EVENT_MAC_IP_CONFLICT: &str = "mac_ip_conflict";
-/// SNMP Trap/Inform 接收（E15：来源已匹配台账设备时落 snmp_events 并外发）
+/// SNMP Trap/Inform 接收（来源已匹配台账设备时落 snmp_events 并外发）
 pub const SNMP_EVENT_TRAP_RECEIVED: &str = "trap_received";
 
 /// 事件严重级别常量（与 snmp_events.severity CHECK 值域一致）。

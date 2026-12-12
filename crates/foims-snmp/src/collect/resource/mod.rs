@@ -1,4 +1,4 @@
-//! 资源采集解释器（docs/SNMP模块重构方案.md §5.6）：唯一消费
+//! 资源采集解释器：唯一消费
 //! ResolvedCollectPlan 的地方——候选按声明顺序尝试，首个 Success 生效，
 //! 空结果继续下一条，Error 中止该族，抽象不可用跳过。
 //!
@@ -7,7 +7,7 @@
 //!   缓存进 [`IndexCache`]，此后每轮按缓存定向 GET；缓存失效自动重新发现；
 //! - 5 分钟趋势（foims-collect-service snmp_poll）：每轮全新缓存，一遍走完。
 //!
-//! 候选结果五分类（§5.6）：Success / Empty（walk 无数据，试下一候选）/
+//! 候选结果五分类：Success / Empty（walk 无数据，试下一候选）/
 //! Invalid（数值无效，试下一候选）/ Unsupported（OID 不支持，试下一候选）/
 //! Error（超时/不可达，中止该族——防止一次失败把所有候选探一遍）。
 
@@ -30,7 +30,7 @@ pub mod storage;
 pub mod temp;
 pub mod transform;
 
-// ───────────────────────── 读数输出 ─────────────────────────
+// 读数输出
 
 /// CPU 读数。
 #[derive(Debug, Clone)]
@@ -67,7 +67,7 @@ pub struct SensorReading {
     pub value: f64,
 }
 
-// ───────────────────────── 缓存 ─────────────────────────
+// 缓存
 
 /// 行级缓存元数据：定向 GET 后仍需要的换算信息。
 #[derive(Debug, Clone)]
@@ -234,7 +234,7 @@ impl IndexCache {
     }
 }
 
-// ───────────────────────── 解释器入口 ─────────────────────────
+// 解释器入口
 
 /// 解释器入口：绑定 reader、解析后计划与运行上下文。
 /// `prev_cpu` 为上一轮 UCD 计数器（趋势路径传入）。
@@ -467,7 +467,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     }
 
     /// 失败处置：返回 true 表示继续试下一候选。Error（超时/不可达）中止
-    /// 该族，防止一次故障把全部候选探一遍（§5.6）。
+    /// 该族，防止一次故障把全部候选探一遍。
     fn on_failure(
         &self,
         family: Family,
@@ -520,7 +520,7 @@ fn is_hr_processor_candidate(candidate: &Candidate) -> bool {
     matches!(&candidate.kind, CandidateKind::Columns(col) if col.oid == crate::core::oids::hr_processor_load())
 }
 
-/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First）。
+/// pick 行聚合：多索引行 → 单读数（Max/First）。
 fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     match pick {
         Pick::Max => rows
@@ -532,9 +532,9 @@ fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     }
 }
 
-// ───────────────────────── 执行器公共协议 ─────────────────────────
+// 执行器公共协议
 
-/// 候选失败分类（§5.6）。
+/// 候选失败分类。
 #[derive(Debug, PartialEq)]
 pub(super) enum CandidateFailure {
     /// walk 无数据 / 候选行全空
@@ -599,7 +599,7 @@ pub(super) fn numeric_u64(value: &Value) -> Option<u64> {
     value.as_u64()
 }
 
-// ───────────────────────── 共享 IO 原语 ─────────────────────────
+// 共享 IO 原语
 
 /// 单弧索引 walk（容错版）：walk 失败记告警并返回空映射，供辅助列使用
 /// （辅助列缺失只降级对应字段，不中止候选）。
@@ -671,7 +671,7 @@ pub(super) fn index_after(response: &Oid, base: &Oid) -> Option<u32> {
 }
 
 /// 单块隔离 GET：块内任一 OID 触发代理错误状态时二分重试定位并剔除该
-/// OID（修复方案 P0-A/M4：v1 设备单行缺失不再中止整族）；剔除以 debug
+/// OID（v1 设备单行缺失不再中止整族）；剔除以 debug
 /// 留痕。返回（响应 varbind，剔除数）。
 async fn get_many_isolated<R: SnmpReader>(
     reader: &R,
@@ -700,7 +700,7 @@ async fn get_many_isolated<R: SnmpReader>(
 
 /// 批量定向 GET：列（OID + 是否表列）× 行索引 → 实例值表（键为
 /// (列下标, 行索引)）。表列拼子实例 OID；标量列（`indexed = false`）直取
-/// 原始 OID——标量 OID 被拼上行索引会采到不存在的实例（修复方案 C1）。
+/// 原始 OID——标量 OID 被拼上行索引会采到不存在的实例。
 ///
 /// 全部实例都被代理拒绝时返回 Empty（该候选无数据，交后续候选），
 /// 传输失败返回 Error。

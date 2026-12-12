@@ -1,4 +1,4 @@
-//! Agent 服务端证书物料（设计 docs/agent-design.md §3.1）。
+//! Agent 服务端证书物料。
 //!
 //! 站点 CA（/etc/ssl/foims-ca/ca.pem + ca.key）存在时，为 QUIC 监听端签发
 //! server 证书（serverAuth EKU + 本机全部网卡 IP 的 SAN），为 agent 签发共享

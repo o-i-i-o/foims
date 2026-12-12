@@ -46,7 +46,7 @@ pub async fn get_device_poe<P: DbProvider>(
     .fetch_all(&conn)
     .await?;
 
-    // E12：供电预算（每设备一行，未采集为空对象）
+    // 供电预算（每设备一行，未采集为空对象）
     let budget: Option<DevicePoeBudget> = sqlx::query_as::<_, DevicePoeBudget>(
         "SELECT * FROM device_poe_budget WHERE device_id = $1",
     )
@@ -146,7 +146,7 @@ pub async fn sync_poe_from_snmp_inner(
         .execute(&mut *tx)
         .await?;
     }
-    // E12 供电预算：每设备一行覆盖式 upsert；标量缺失时保持空值，不覆盖
+    // 供电预算：每设备一行覆盖式 upsert；标量缺失时保持空值，不覆盖
     // 上一轮有效读数
     sqlx::query(
         r"INSERT INTO device_poe_budget (device_id, capacity_watts, consumed_watts, updated_at)

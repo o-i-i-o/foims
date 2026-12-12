@@ -1,5 +1,4 @@
-//! 流量采集原语（docs/SNMP模块重构方案.md §7：collect/metrics.rs 拆解，
-//! 流量部分平移至此）。
+//! 流量采集原语。
 //!
 //! - 计数器差值速率纯函数 [`iface_rate_bps`]：位宽分道 + 多次回绕不可恢复
 //!   判据 + 清零识别 + 链路速率预算校验（判定逻辑统一在
@@ -38,7 +37,7 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u64 = 24;
 const MAX_TREND_IFACES: usize = 128;
 /// 单网卡收发字节与错误/丢弃计数器快照（差值算速率与本轮错误增量）。
 /// 字节计数器带位宽标记：HC 列命中为 64 位，回落 ifTable 为 32 位；
-/// 位宽跨轮变化时差值不可信（修复方案 P0-A/M1）。
+/// 位宽跨轮变化时差值不可信。
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfaceCounters {
     pub in_octets: u64,
@@ -54,13 +53,13 @@ pub struct IfaceCounters {
     pub out_errors: Option<u64>,
     pub in_discards: Option<u64>,
     pub out_discards: Option<u64>,
-    /// 入向包计数（E9，unicast+multicast+broadcast 合计，Counter32）
+    /// 入向包计数（unicast+multicast+broadcast 合计，Counter32）
     #[serde(default)]
     pub in_pkts: Option<u64>,
-    /// 出向包计数（E9）
+    /// 出向包计数
     #[serde(default)]
     pub out_pkts: Option<u64>,
-    /// 入向未知协议包计数（E9，ifInUnknownProtos）
+    /// 入向未知协议包计数（ifInUnknownProtos）
     #[serde(default)]
     pub unknown_protos: Option<u64>,
 }
@@ -82,13 +81,13 @@ pub struct NetRate {
     pub err_out_delta: Option<u64>,
     pub disc_in_delta: Option<u64>,
     pub disc_out_delta: Option<u64>,
-    /// 入向包速率（E9，包/秒；unicast+multicast+broadcast 差值合计）
+    /// 入向包速率（包/秒；unicast+multicast+broadcast 差值合计）
     pub pkts_in_pps: Option<f64>,
-    /// 出向包速率（E9，包/秒）
+    /// 出向包速率（包/秒）
     pub pkts_out_pps: Option<f64>,
-    /// 入向未知协议包增量（E9，按包计数差值）
+    /// 入向未知协议包增量（按包计数差值）
     pub unknown_protos_delta: Option<u64>,
-    /// 出向队列长度（E9，ifOutQLen Gauge32，当前态非差值）
+    /// 出向队列长度（ifOutQLen Gauge32，当前态非差值）
     pub out_qlen: Option<u64>,
 }
 
@@ -131,7 +130,7 @@ pub(crate) async fn collect_nets(
     let mut out_err: BTreeMap<u32, u64> = BTreeMap::new();
     let mut in_disc: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_disc: BTreeMap<u32, u64> = BTreeMap::new();
-    // E9 包级计数与队列长度
+    // 包级计数与队列长度
     let mut in_ucast: BTreeMap<u32, u64> = BTreeMap::new();
     let mut out_ucast: BTreeMap<u32, u64> = BTreeMap::new();
     let mut in_mcast: BTreeMap<u32, u64> = BTreeMap::new();
@@ -175,7 +174,7 @@ pub(crate) async fn collect_nets(
             7 => num_map(&vb.value, &mut admins, idx),
             8 => num_map(&vb.value, &mut opers, idx),
             10 => num_map(&vb.value, &mut in32, idx),
-            // E9：包级计数（col11/12/15/17/18）与队列长度（col21）
+            // 包级计数（col11/12/15/17/18）与队列长度（col21）
             11 => num_map(&vb.value, &mut in_ucast, idx),
             15 => num_map(&vb.value, &mut unknown_protos, idx),
             17 => num_map(&vb.value, &mut out_ucast, idx),
@@ -201,7 +200,7 @@ pub(crate) async fn collect_nets(
         };
         match col {
             1 => str_map(&vb.value, &mut names, idx),
-            // E9：组播/广播包计数（Counter32，与包合计差值同源）
+            // 组播/广播包计数（Counter32，与包合计差值同源）
             2 => num_map(&vb.value, &mut in_mcast, idx),
             3 => num_map(&vb.value, &mut in_bcast, idx),
             4 => num_map(&vb.value, &mut out_mcast, idx),
@@ -305,7 +304,7 @@ pub(crate) async fn collect_nets(
             _ => (None, None),
         };
         // 错误/丢弃本轮增量：Counter32 包计数，按最小帧包率做物理预算，
-        // 清零/回绕不可恢复/超预算一律不产出增量（修复方案 P0-A/M2）；
+        // 清零/回绕不可恢复/超预算一律不产出增量；
         // 上一轮无该字段时 None
         let prev_c = prev_ifaces.get(&name);
         let err_delta = |prev_v: Option<u64>, cur_v: Option<u64>| -> Option<u64> {
@@ -338,7 +337,7 @@ pub(crate) async fn collect_nets(
             prev_c.and_then(|c| c.out_discards),
             out_disc.get(&idx).copied(),
         );
-        // E9：包合计（unicast+multicast+broadcast，各列缺测按缺失参与求和）
+        // 包合计（unicast+multicast+broadcast，各列缺测按缺失参与求和）
         // 与差值包率；未知协议仅记增量
         let sum3 = |parts: [Option<u64>; 3]| -> Option<u64> {
             match parts {
@@ -431,7 +430,7 @@ pub(crate) async fn collect_nets(
 ///
 /// 32 位计数器在 Gbps 链路 300s 窗口内可回绕多次，单次 2^32 校正会把
 /// 「n 次回绕」截断为偏低增量，budget ≥ 2^32 时整轮判 Ambiguous 不出速率
-///（修复方案 P0-A 高项：无 HC 则不产出该轮速率，而不是产出偏低速率）。
+///（无 HC 则不产出该轮速率，而不是产出偏低速率）。
 pub fn iface_rate_bps(
     prev: u64,
     prev_width: CounterWidth,

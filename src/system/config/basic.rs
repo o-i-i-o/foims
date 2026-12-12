@@ -91,7 +91,7 @@ pub async fn get_system_config(
     let mut config = (*state.config_snapshot()).clone();
     mask_secrets(&mut config);
 
-    // 注入只读生效状态（决策 D-4）：便于前端提示「已生效 / 重载失败」，
+    // 注入只读生效状态：便于前端提示「已生效 / 重载失败」，
     // 不参与写回与持久化
     let mut value = serde_json::to_value(&config).map_err(|e| {
         AppError::Internal(msg("server.system.config_serialize_failed").with("error", e))

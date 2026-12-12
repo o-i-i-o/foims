@@ -187,7 +187,6 @@ const saveMutation = useMutation({
       }
     }
 
-    // 同步机位
     const syncResult = await apiPut<unknown, CabinetPositionsSync>(`/api/resources/cabinets/${cabinetId}/positions`, {
       positions: positions.map((pos) => ({
         id: pos.id,
@@ -201,7 +200,6 @@ const saveMutation = useMutation({
       throw new Error(syncResult.message || t("cabinet.positions_save_failed"));
     }
 
-    // 同步配线架
     const ppResult = await apiPut<unknown, CabinetPatchPanelsSync>(`/api/resources/cabinets/${cabinetId}/patch-panels`, {
       patch_panels: patchPanels.map((panel) => ({
         id: panel.id,

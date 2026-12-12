@@ -102,7 +102,6 @@ function applyCollapsedState(value: boolean) {
 
 const toggleLabel = computed(() => t(collapsed.value ? "nav.expand_sidebar" : "nav.collapse_sidebar"));
 
-/* ---------- 移动端抽屉（≤768px 侧边栏离屏，汉堡按钮唤出） ---------- */
 const mobileOpen = ref(false);
 
 // 抽屉打开期间 Tab 焦点循环约束在侧边栏内（复用弹窗焦点陷阱，随开关启停；桌面端不触发）

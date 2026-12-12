@@ -1,4 +1,4 @@
-//! 端口速率归一（修复方案 P0-A/M3）：ifSpeed/ifHighSpeed 的消费点
+//! 端口速率归一：ifSpeed/ifHighSpeed 的消费点
 //! （端口台账 derive_port_speed、实时画像 discover_ports、趋势流量
 //! collect_nets）共用同一份过滤与格式化，禁止各点另立口径。
 

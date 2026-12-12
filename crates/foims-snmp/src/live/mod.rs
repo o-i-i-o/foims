@@ -1,7 +1,7 @@
 //! 实时采集调度层：探测（profile::probe）→ 单设备采集器（LiveCollector）
 //! → 快照（LiveSnapshot）。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，本层只剩调度与快照，不含 OID 知识：
+//! 本层只负责调度与快照，不含 OID 知识：
 //! 资源组（CPU/内存/温度）解释 [`crate::collect::resource::ResourceReader`]，
 //! 候选选择与行索引缓存在探测期建立的 [`crate::collect::resource::IndexCache`]
 //! 中跨轮复用。SNMP 读操作抽象（[`SnmpReader`]）由 core 提供，

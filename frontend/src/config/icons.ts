@@ -159,14 +159,11 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "rect", x: "3", y: "11", width: "18", height: "11", rx: "2", ry: "2" },
     { tag: "path", d: "M7 11V7a5 5 0 0 1 10 0v4" }
   ),
-  // 查看详情（眼睛）
   eye: icon(
     { tag: "path", d: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" },
     { tag: "circle", cx: "12", cy: "12", r: "3" }
   ),
-  // 编辑（铅笔，组织树/员工/模板行内操作）
   edit: icon({ tag: "path", d: "M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" }),
-  // 删除（垃圾桶）
   trash: icon(
     { tag: "polyline", points: "3 6 5 6 21 6" },
     {

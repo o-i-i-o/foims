@@ -7,7 +7,7 @@ use std::path::Path;
 // 配置文件搜索路径（按优先级）：系统配置目录（服务/安装包部署）、当前目录（仅开发
 // 环境直接运行二进制时使用；systemd 单元不设工作目录，不会命中此项）
 //
-//前端资源落到 /usr/share/foims/web），配置只落在 /etc/foims 或开发工作目录。
+// 前端静态资源由 nginx 托管，配置只落在 /etc/foims 或开发工作目录。
 pub const CONFIG_PATHS: [&str; 2] = ["/etc/foims/config", "config"];
 
 /// 命中的配置路径主干（不含 .toml 后缀，按 [`CONFIG_PATHS`] 优先级）；
@@ -653,7 +653,7 @@ pub struct Config {
     pub agent: AgentConfig,
 }
 
-/// Agent 采集（foims-agent 分发/接收）配置段（docs/agent-design.md）。
+/// Agent 采集服务的监听与注册配置段。
 #[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct AgentConfig {
     /// 注册令牌（64 位十六进制明文，与 jwt.secret 同级敏感）：agent 上报

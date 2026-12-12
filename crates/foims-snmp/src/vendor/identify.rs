@@ -1,4 +1,4 @@
-//! 识别纯函数（docs/SNMP模块重构方案.md §5.4）：双通道聚合
+//! 识别纯函数：双通道聚合
 //!（sysObjectID 前缀 + sysDescr 描述）+ 主动探测裁决 + 平台域吸收
 //!（原 platform.rs 词表/能力推导/版本解析并入本模块）。
 //!
@@ -15,7 +15,7 @@ use regex::Regex;
 use super::model::{CapsKey, OsProfile, Probe, ProbeOp};
 use super::registry::registry;
 
-// ───────────────────────── 平台域（吸收代码） ─────────────────────────
+// 平台域
 
 /// net-snmp 的 IANA 企业号：跨 OS 的 agent 软件，只能证明「装了 net-snmp」，
 /// 不能定位平台，但可证明 UCD/LM-SENSORS 可用（随 agent 提供）。
@@ -26,7 +26,7 @@ const ENTERPRISE_PREFIX_LEN: usize = 7;
 /// sysDescr 命中的 OS 细分质量基线：高于企业根，低于型号级深前缀。
 const DESCR_MATCH_MIN_QUALITY: usize = ENTERPRISE_PREFIX_LEN + 1;
 
-/// 平台采集能力声明（§4.3 吸收：probe/采集按此跳过已知缺失的 MIB 族）。
+/// 平台采集能力声明：probe/采集按此跳过已知缺失的 MIB 族。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformCaps {
     /// UCD-SNMP-MIB 内存标量
@@ -285,7 +285,7 @@ fn descr_has_words(descr: &str, keyword: &str) -> bool {
     })
 }
 
-// ───────────────────────── 识别结果 ─────────────────────────
+// 识别结果
 
 /// 识别结果：`profile` 直接进采集（识别失败 = generic 兜底），
 /// `brand` / `platform` / `os_version` 用于展示与日志，
@@ -433,7 +433,7 @@ pub fn identify(
 }
 
 /// brand 字符串静态化：Registry 冻结于 static（LazyLock），经其取得的
-/// 内部借用即 'static（§5.3 所有权模型），无需任何不安全代码。
+/// 内部借用即 'static，无需任何不安全代码。
 fn brand_of(profile: &'static OsProfile) -> &'static str {
     profile.brand.as_str()
 }
@@ -615,7 +615,7 @@ fn descr_profile_uncached(descr: &str) -> Option<&'static OsProfile> {
 }
 
 /// 探测取值闭包（oid → 响应值文本）：GET 执行在采集层完成，识别层只做
-/// 给定结果后的裁决（§5.1，vendor 无 IO）。
+/// 给定结果后的裁决（vendor 无 IO）。
 type ProbeValues<'a> = &'a dyn Fn(&Oid) -> Option<String>;
 
 /// 探测通道：按注册表顺序逐条评估带探测规则的 profile（多条 AND），

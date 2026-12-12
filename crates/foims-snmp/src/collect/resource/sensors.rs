@@ -263,7 +263,7 @@ async fn exec_column<R: crate::core::SnmpReader>(
 mod tests {
     use super::*;
 
-    /// ENTITY-SENSOR 表基必须是 RFC 3433 `99.1.1.1`（P0-2 回归）：
+    /// ENTITY-SENSOR 表基必须是 RFC 3433 `99.1.1.1`：
     /// Type 列完整 OID = 1.3.6.1.2.1.99.1.1.1.1。
     #[test]
     fn 传感器表基oid_rfc3433() {

@@ -1,8 +1,5 @@
 <script setup lang="ts">
 /**
- * 容器坐标弹窗（移植自 modals/visualization/topology-container-modal.html +
- * TopologyVisualization.openContainerCoordinateModal）。
- *
  * 修改房间/机柜容器左上角原点：组内设备随容器整体平移后自动保存。
  * 输入校验与设备详情一致：空串/非有限值/负值全部拒绝
  * （`Number("") === 0` 会被范围校验放行，必须显式拦截空串）。

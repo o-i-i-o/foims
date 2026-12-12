@@ -1,4 +1,4 @@
-//! Agent 监控闭环调度任务执行器（设计 docs/agent-design.md §5）：由主程序
+//! Agent 监控闭环调度任务执行器：由主程序
 //! TaskRegistry 注册、系统级定时任务驱动的 agent 离线判定、历史指标分层清理、
 //! 1h 桶滚降、SNMP 与 IPMI 设备轮询执行器（采集细节见 [`crate::snmp_poll`]
 //! 与 [`crate::ipmi_poll`]）。

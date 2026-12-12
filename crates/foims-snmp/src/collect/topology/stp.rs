@@ -1,13 +1,13 @@
-//! STP 运行态采集（BRIDGE-MIB dot1dStp 组，修复方案 §9/F1）。
+//! STP 运行态采集（BRIDGE-MIB dot1dStp 组）。
 //!
 //! 采集返回结构化快照（桥标量 + 端口表），落库 SQL 留在资源域调用方。
 //! 非网桥设备（标量读取失败且端口表为空）返回空快照，调用方据此跳过
 //! 落库且不记失败。
 //!
-//! OID 修正说明：审计报告 §5.1 曾将 dot1dStpPriority 标注为
-//! `1.3.6.1.2.1.17.2.1.2.0`，RFC 4188 中 dot1dStp 子树下标量为
-//! `17.2.{2..7}.0`（Priority=2/TimeSinceTopologyChange=3/TopChanges=4/
-//! DesignatedRoot=5/RootCost=6/RootPort=7），本模块按 RFC 口径实现。
+//! OID 按 RFC 4188：dot1dStp 子树下标量为 `17.2.{2..7}.0`
+//!（Priority=2/TimeSinceTopologyChange=3/TopChanges=4/
+//! DesignatedRoot=5/RootCost=6/RootPort=7）；不要把 Priority 写成
+//! 端口表列基 `17.2.1.2`。
 
 use std::collections::HashMap;
 

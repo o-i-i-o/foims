@@ -716,8 +716,6 @@ function submit(): void {
   saveMutation.mutate({ cards, powerWatts });
 }
 
-// 初始化
-
 onMounted(async () => {
   // 模板下拉、组织下拉、房间选项（新增路径）互不依赖，并行加载
   const tasks: Promise<void>[] = [loadTemplateOptions(), loadOrgOptions()];

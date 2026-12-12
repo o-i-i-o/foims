@@ -3,7 +3,7 @@
    外壳 .modal.modal-dialog、标题 h3.modal-title、关闭钮 .modal-close。
    .modal 类保留在外壳上，供「.modal .form-group」等后代规则继续命中。 */
 
-  /* ==================== 入场动画 ==================== */
+  /* 入场动画 */
   @keyframes fade-in {
     from {
       opacity: 0;
@@ -26,7 +26,7 @@
     }
   }
 
-  /* ==================== 遮罩 ==================== */
+  /* 遮罩 */
   .modal-overlay {
     position: fixed;
     z-index: var(--z-modal);
@@ -44,7 +44,7 @@
     overscroll-behavior: contain;
   }
 
-  /* ==================== 外壳 ==================== */
+  /* 外壳 */
   .modal-dialog {
     background-color: var(--glass-surface-strong);
     margin: auto;
@@ -85,7 +85,7 @@
     max-width: 90vw;
   }
 
-  /* ==================== 页头 ==================== */
+  /* 页头 */
   .modal-header {
     padding: 0.85rem 1rem;
     background: var(--glass-card);
@@ -116,7 +116,7 @@
     border-radius: var(--radius-sm);
   }
 
-  /* ==================== 关闭按钮（白色圆形，悬停旋转） ==================== */
+  /* 关闭按钮（白色圆形，悬停旋转） */
   /* 不用 &times; 字符绘制：数学符号的字面中心随字体度量浮动（ASCII 字体
      ascent/descent 不对称时整体下沉 1~3px），无法与圆形背景同心。改用两条
      以按钮中心为原点的伪元素线拼成 ×，跨平台严格居中。 */
@@ -166,7 +166,7 @@
     transform: rotate(90deg);
   }
 
-  /* ==================== 内容区（body 独立滚动，页头页脚常驻） ==================== */
+  /* 内容区（body 独立滚动，页头页脚常驻） */
   .modal-body {
     padding: 1rem;
     flex: 1 1 auto;
@@ -193,7 +193,7 @@
     background: var(--color-text-muted);
   }
 
-  /* ==================== 页脚（上分隔线 + 按钮排布） ==================== */
+  /* 页脚（上分隔线 + 按钮排布） */
   .modal-footer {
     padding: 0.85rem 1rem;
     background: var(--glass-card);
@@ -276,7 +276,7 @@
 
   /* 层叠模态框的层级由 useModalStack 保证只关最上层 */
 
-  /* ==================== 内联模式（ModalShell embedded） ==================== */
+  /* 内联模式（ModalShell embedded） */
   /* 供汇聚弹窗（设备 SNMP 标签弹窗）把子弹窗作为标签页内容内嵌渲染：
      无遮罩/页头/动画。外层 body 为纵向 flex 时本块占满剩余高度，
      内容首元素独立滚动、footer 插槽钉在弹窗底部（不再随内容滚出可视区）。 */

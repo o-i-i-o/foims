@@ -1,5 +1,5 @@
 //! Profile 注册表：加载（内置 include_str! + 现场覆盖）、校验、三级解析、
-//! 冻结（docs/SNMP模块重构方案.md §5.3/§5.5/§6.4）。
+//! 冻结。
 //!
 //! 加载语义（硬规则）：
 //! 1. 不做字段级合并——同 id 整条替换、`enabled=false` 整条删除、新 id 追加；
@@ -24,13 +24,13 @@ use super::profiles::FILES;
 /// （开发环境；口径与 `foims_common::config::CONFIG_PATHS` 一致）。
 const PROFILE_DIRS: [&str; 2] = ["/etc/foims/snmp-profiles.d", "./snmp-profiles.d"];
 
-/// generic 为保留 id：常驻兜底 profile，现场文件不得覆盖/停用（§5.5）。
+/// generic 为保留 id：常驻兜底 profile，现场文件不得覆盖/停用。
 pub const GENERIC_ID: &str = "generic";
 
-/// 单 profile 候选数上限（超过告警，§6.4）。
+/// 单 profile 候选数上限（超过告警）。
 const MAX_CANDIDATES_PER_PROFILE: usize = 16;
 
-// ───────────────────────── 三级解析产物 ─────────────────────────
+// 三级解析产物
 
 /// 解析后的单族候选链：本层在前，父族次之，generic 最后（disable 为空）。
 #[derive(Debug, Default)]
@@ -53,7 +53,7 @@ impl ResolvedCollectPlan {
     }
 }
 
-// ───────────────────────── 注册表 ─────────────────────────
+// 注册表
 
 /// 冻结的全量注册表：profiles 顺序 = 描述通道识别优先级
 ///（内置 FILES 顺序 + 文件内声明顺序；现场覆盖同 id 保持原位、新 id 追加）。
@@ -261,7 +261,7 @@ fn duplicated_prefix_owners<'a>(
     declared
 }
 
-/// 语义校验（§6.4）+ 三级解析（§5.5）。校验失败 panic（配置错误 = 启动失败）。
+/// 语义校验 + 三级解析。校验失败 panic（配置错误 = 启动失败）。
 fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedCollectPlan> {
     // generic 保留 id 校验
     for profile in profiles.iter() {
@@ -385,7 +385,7 @@ fn validate_and_resolve(profiles: &[OsProfile]) -> HashMap<String, ResolvedColle
         }
     }
 
-    // 三级解析：本层 → 父族 → generic（§5.5）
+    // 三级解析：本层 → 父族 → generic
     let mut plans = HashMap::new();
     for profile in profiles.iter() {
         plans.insert(profile.id.clone(), resolve_profile(profile, &groups));

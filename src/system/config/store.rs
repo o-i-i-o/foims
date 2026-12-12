@@ -224,7 +224,7 @@ fn serialize_config_file(config: &Config) -> Result<String, AppError> {
     })
 }
 
-/// 向 GET 配置 JSON 的 `snmp.trap` / `agent` 段注入只读生效状态（决策 D-4）。
+/// 向 GET 配置 JSON 的 `snmp.trap` / `agent` 段注入只读生效状态。
 /// 字段不属于 [`Config`]，不参与写回与持久化。
 pub(super) fn inject_reload_status(
     root: &mut serde_json::Value,

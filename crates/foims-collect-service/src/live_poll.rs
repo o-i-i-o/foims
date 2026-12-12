@@ -602,7 +602,7 @@ async fn connect_live(params: &SnmpParams, timeout: Duration) -> Result<Client<U
         .map_err(|e| format!("创建SNMP实时会话失败: {}", e.message().log_string()))
 }
 
-// ============================ IPMI 实时采集 ============================
+// IPMI 实时采集
 //
 // 与 SNMP 实时路径结构对齐（每设备 worker + 错峰 + 指数退避 + 60s 清单重载），
 // 但采集本体是「采样即建会话、结束后关闭」（`collect_device`），无会话/探测
@@ -974,7 +974,7 @@ async fn run_ipmi_cycle(context: &IpmiWorkerContext) -> bool {
     true
 }
 
-// ============================ Agent 上报实时注册表 ============================
+// Agent 上报实时注册表
 //
 // Agent 主机无轮询 worker：上报到达即有新读数，ingest 入库成功后覆盖本注册表，
 // SSE 下一节拍推送。注册表以 machine_id 为键（而非 host_id）：删除主机后同机

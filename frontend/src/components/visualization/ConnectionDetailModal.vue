@@ -1,8 +1,5 @@
 <script setup lang="ts">
 /**
- * 连线详情弹窗（移植自 modals/visualization/topology-connection-detail-modal.html +
- * TopologyVisualization._openConnectionDetail 的渲染段）。
- *
  * 展示三档连线：手动物理示意 / 逻辑链路聚合 / 线路派生物理连线。
  * 逻辑连线列出两侧成员端口，派生连线列出途经线路并给出只读提示；
  * 仅存储连线（手动）可删除，派生物理连线由线路管理维护。

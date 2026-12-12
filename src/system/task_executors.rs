@@ -418,7 +418,7 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             );
         }
 
-        // 台账同步后刷新 LLDP/CDP 链路候选（E18 闭环）：仅本轮包含
+        // 台账同步后刷新 LLDP/CDP 链路候选：仅本轮包含
         // lldp/cdp 段时执行；候选刷新失败不影响台账同步结果返回（候选
         // 可由拓扑页手动重生成），仅记日志
         let candidates_refreshed = inventory.sections.iter().any(|s| s == "lldp" || s == "cdp");

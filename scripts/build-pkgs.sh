@@ -37,7 +37,7 @@
 #     SupplementaryGroups（drop-in），兼容 www-data / nginx 等差异
 #   - 初始化脚本 init-pgsql.sh 安装到 /usr/share/foims/scripts/（建库移交
 #     脚本后，向导第 2 步依赖它；白名单复制，打包工具自身不进包）
-#   - Agent 二进制不在本包内：由 agent 独立工作空间 foims-agent/ 的 CI 直出
+#   - Agent 二进制不在本包内：由独立仓库 foims-agent 的 CI 直出
 #     各操作系统安装包发布到 Release 页；服务端 web 页仅现场打包配置包
 #     （agent.toml + 证书），不再打包二进制
 

@@ -5,7 +5,7 @@
         nc-ip-item > [ip-level-bar, nc-fields, nc-fields]
    注意：使用 nc- 前缀避免与 visualization.css 的 .port-item 冲突 */
 
-  /* ===== 层级容器 ===== */
+  /* 层级容器 */
   .network-card-item {
     background: var(--color-bg);
     border: 1px solid var(--color-border-light);
@@ -43,7 +43,7 @@
     border-left: 2px solid var(--color-border-light);
   }
 
-  /* ===== 层级标签栏 ===== */
+  /* 层级标签栏 */
   .card-level-bar,
   .port-level-bar,
   .ip-level-bar,
@@ -101,7 +101,7 @@
     flex-shrink: 0;
   }
 
-  /* ===== 字段网格容器 ===== */
+  /* 字段网格容器 */
   .nc-fields {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -113,7 +113,7 @@
     margin-bottom: 0;
   }
 
-  /* ===== 字段单项 ===== */
+  /* 字段单项 */
   .nc-field {
     display: block;
     min-width: 0;
@@ -139,9 +139,9 @@
     margin-bottom: 0;
   }
 
-  /* ===== 输入控件：.nc-input 基样式统一由 components/forms.css 提供 ===== */
+  /* 输入控件：.nc-input 基样式统一由 components/forms.css 提供 */
 
-  /* ===== 响应式 ===== */
+  /* 响应式 */
   @media (width <= 768px) {
     .nc-fields {
       grid-template-columns: 1fr;

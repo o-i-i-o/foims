@@ -34,7 +34,7 @@ import { useAuthStore } from "../stores/auth";
 import { getHiddenSections } from "../utils/roleCapabilities";
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
 
-// 自动刷新周期与每页条数
+// 列表结构与状态每 30s 轮询；实时读数另由 SSE 推送
 const REFRESH_INTERVAL_MS = 30000;
 const DEFAULT_PAGE_SIZE = 20;
 

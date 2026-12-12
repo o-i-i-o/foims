@@ -1,4 +1,4 @@
-//! SNMP 读操作抽象：探测/采集链路的唯一 IO 出口（docs/SNMP模块重构方案.md §5.6）。
+//! SNMP 读操作抽象：探测/采集链路的唯一 IO 出口。
 //!
 //! 生产实现为 async_snmp UDP 客户端；测试实现为内存 OID 快照，
 //! 探测与资源解释全链路可离线验证。置于 core 使 collect 与 live 两个
@@ -12,7 +12,7 @@ use async_snmp::{Client, Oid, Value, VarBind, transport::UdpHandle};
 use crate::core::format_snmp_error;
 use crate::live::MAX_OIDS_PER_REQUEST;
 
-/// 批量 GET 错误分类（修复方案 P0-A/M4）：决定定向采样失败后的处理方式——
+/// 批量 GET 错误分类：决定定向采样失败后的处理方式——
 /// 传输级整块放弃（重试无意义且昂贵），协议级逐块二分隔离被拒绝的 OID
 /// （v1 代理对 PDU 中任一不支持 OID 整包拒绝，响应快、可定位）。
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub trait SnmpReader {
 
     /// 分类版批量 GET：传输级错误与协议级错误（代理错误状态，v1 代理对
     /// PDU 中任一不支持 OID 整包拒绝）分道，供定向采样隔离被拒绝的单 OID
-    /// （修复方案 P0-A/M4）。
+    /// 。
     fn get_many_classified(
         &self,
         oids: &[Oid],
@@ -101,7 +101,7 @@ pub async fn get_many_tolerant<R: SnmpReader>(reader: &R, oids: &[Oid]) -> Vec<V
 
 /// 预取识别探测 OID 值（分块容忍 GET，响应文本化 → OID 键表）。
 ///
-/// 探测通道（§5.4）的 GET 执行在采集层完成：静态证据全未命中时由调用方
+/// 探测通道的 GET 执行在采集层完成：静态证据全未命中时由调用方
 /// 取 [`crate::vendor::registry().probe_oids()`] 预取后注入 `identify()`。
 /// 实时探测（live/profile.rs）与趋势轮询共用本函数。
 pub async fn probe_oid_values<R: SnmpReader>(reader: &R, oids: &[Oid]) -> HashMap<Oid, String> {

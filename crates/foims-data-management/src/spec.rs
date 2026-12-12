@@ -448,7 +448,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         ],
         key: &["ip_address"],
     },
-    // SNMP 台账/观测数据（E19 补齐）：仅引用设备，均无 UUID 导出列；
+    // SNMP 台账/观测数据（补齐）：仅引用设备，均无 UUID 导出列；
     // 时间戳列（created_at/updated_at）不导出，观测值列原样导出导入
     TableSpec {
         table: "device_entities",

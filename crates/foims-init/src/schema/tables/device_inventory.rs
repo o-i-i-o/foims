@@ -140,7 +140,7 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    // PoE 供电预算（E12，pethMainPseTable 标量，每设备一行覆盖式更新）
+    // PoE 供电预算（pethMainPseTable 标量，每设备一行覆盖式更新）
     sqlx::query(
         r"CREATE TABLE IF NOT EXISTS device_poe_budget (
             device_id UUID PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,

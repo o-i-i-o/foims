@@ -1,4 +1,4 @@
-//! EtherLike-MIB 链路质量采集（dot3StatsTable，修复方案 §9/F2）。
+//! EtherLike-MIB 链路质量采集（dot3StatsTable）。
 //!
 //! 供趋势轮询路径（snmp_poll）在既有会话上追加 walk：设备不支持
 //! EtherLike-MIB 时 walk 失败返回空集，整组跳过（不记失败）。
