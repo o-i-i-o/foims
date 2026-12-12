@@ -126,6 +126,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # Cron scheduler
 tokio-cron-scheduler = "0.15.1"
 toml = "1.2.1"
+toml_edit = "0.22.27"
 totp-rs = { version = "6.0.0", features = ["qr", "gen_secret"] }
 tower-http = { version = "0.7.1", features = ["cors", "compression-full", "trace", "set-header", "limit"] }
 

@@ -1119,13 +1119,35 @@ pub async fn validate_table_columns(pool: &sqlx::PgPool) -> Result<(), foims_com
     Ok(())
 }
 
-/// 检查系统是否已有业务数据（以 users 表是否非空为准）。
+/// 判断目标库是否存在需要备份的应用结构或数据。
 ///
-/// 空库（表尚未创建）是部署脚本建库后的合法初始状态：users 表
-/// 不存在时必然无业务数据，直接判定无数据；表存在时按行数判断。
-/// 查询错误向上传播（fail-fast）：本函数的结论决定
-/// `backup_and_drop_for_rebuild` 是否跳过备份直接删库，
-/// 把数据库故障误判为"无数据"会销毁存量业务数据。
+/// 不能用 `COUNT(users)>0` 代替：users 为空但设备/IP/日志等表仍有数据，
+/// 或 users 表缺失而其他业务表存在时，重建/清库同样必须先备份。查询覆盖
+/// 所有用户 schema，忽略系统目录与临时 schema，宁可多备份也不漏掉非 public
+/// 业务对象。
+pub async fn has_application_data(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+              AND n.nspname NOT LIKE 'pg_toast%'
+              AND n.nspname NOT LIKE 'pg_temp_%'
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        )
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// 检查是否已有初始管理员（以 users 表是否非空为准）。
+///
+/// 该结果只表达初始化状态，不能用于判断删库前是否需要备份；后者使用
+/// [`has_application_data`]，避免空 users 掩盖其他业务数据。
 pub async fn check_has_data(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
     let users_table_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users')",

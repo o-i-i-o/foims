@@ -103,7 +103,7 @@ sudo chmod 0640 /etc/foims/config.toml
 
 随后：
 
-1. 修改 `/etc/foims/config.toml` 中的 `[jwt].secret`，可用 `openssl rand -base64 48` 生成。
+1. 保留 `[jwt].secret` 的示例占位符即可：首次启动会为当前部署生成随机密钥并写回配置；也可通过 `FOIMS_JWT_SECRET` 显式提供。已有自定义密钥不会自动轮换。
 2. 准备 PostgreSQL 数据库与账号，并确认 `[server.listen]` 的 UDS 路径和属组。
 3. 对照 [deploy/services/foims.service](deploy/services/foims.service) 检查运行用户、路径与安全限制；文末命令会复制并注册该单元。
 4. 参考 [deploy/nginx/foims.conf](deploy/nginx/foims.conf) 配置 nginx、TLS 与 UDS；手动准备证书，或先使用 `openssl` 生成临时自签名证书。
@@ -124,10 +124,10 @@ sudo nginx -t && sudo systemctl reload nginx
 数据库需要预先存在。可使用辅助脚本创建用户和数据库：
 
 ```bash
-sudo PG_PASSWORD='替换为强密码' ./scripts/init-pgsql.sh
+sudo PG_PASSWORD='替换为强密码' bash /usr/share/foims/scripts/init-pgsql.sh
 ```
 
-可选环境变量：`PG_USER`（默认 `foims`）、`PG_DATABASE`（默认 `foims`）、`PG_HOST`（默认 `localhost`）、`PG_PORT`（默认 `5432`）。本机模式下脚本通过 `postgres` 系统账号执行建库，并授予库主权限与 `CREATEDB`；远程模式只给出提示，需由 DBA 预先建库授权。
+可选环境变量：`PG_USER`（默认 `foims`）、`PG_DATABASE`（默认 `foims`）、`PG_HOST`（默认 `localhost`）、`PG_PORT`（默认 `5432`）。角色名和库名仅允许字母、数字、下划线；密码不会回显或写入配置。本机模式下脚本通过 `postgres` 系统账号执行建库并授予库主权限与 `CREATEDB`；远程模式只给出提示，需由 DBA 预先建库授权。脚本不修改 `config.toml`，随后在初始化向导第 2 步输入连接信息，连接测试通过后由服务统一、原子写回。
 
 也可手动执行等效 SQL：
 

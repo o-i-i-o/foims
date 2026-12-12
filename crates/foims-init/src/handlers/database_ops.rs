@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::acquire_database_operation_lock;
-use crate::check::{check_has_data, validate_table_columns};
+use crate::check::{has_application_data, validate_table_columns};
 use crate::connection::ensure_database_and_schema;
 use crate::context::InitContext;
 use crate::error::InitError;
@@ -35,7 +35,7 @@ async fn backup_and_drop_for_rebuild(ctx: &InitContext) -> Result<Option<String>
     };
 
     // fail-fast：查询异常必须中止而非当作"无数据"跳过备份直接删库
-    let has_data = check_has_data(&pool).await?;
+    let has_data = has_application_data(&pool).await?;
 
     if has_data {
         foims_common::log_info!("log.init.db.not_empty_backing_up");
@@ -392,7 +392,7 @@ pub async fn clear_database(
     // 与其他重建路径（backup_and_drop_for_rebuild）口径一致：
     // 已有业务数据时先自动备份再清空，且查询失败必须中止而非当作
     // "无数据"跳过备份；备份失败同样中止，保留可恢复手段
-    let has_data = check_has_data(&pool).await?;
+    let has_data = has_application_data(&pool).await?;
     if has_data {
         foims_common::log_info!("log.init.db.not_empty_backing_up");
         if let Err(e) = backup_database(&db_config).await {

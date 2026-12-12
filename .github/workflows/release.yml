@@ -59,6 +59,7 @@ jobs:
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
 
   frontend:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +111,7 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -197,6 +198,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: foims-release-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             target/foims_*.deb
             target/foims-*.rpm
@@ -206,7 +208,7 @@ jobs:
   # 发布物来自主程序构建任务的 artifact（deb/rpm/zip），本任务不重复构建；
   # tag 取 prepare 任务自动推导结果
   release:
-    needs: [prepare, build]
+    needs: [prepare, frontend, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

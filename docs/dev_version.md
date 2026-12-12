@@ -1160,3 +1160,16 @@ v0.130.2
 3. 设备换房的 IP 检查移到 devices UPDATE 与网卡差量保存之后，对最终仍存在的全部接口 IP 生效，覆盖非托管网口；更新前快照在父级锁后以 FOR UPDATE 重读，并发换房/挂载/功率/SNMP 变更返回 409，UPDATE RETURNING 的实际房间用于后续保存与检查。
 验证：cargo fmt、cargo clippy --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 均通过，data-management 45 项、resource 86 项、common 172 项、organization 12 项；R8 独立复跑全测/clippy 并确认 I-16/I-17 闭合、TR-10.3=4/5。gen-ts-types 与前端检查沿用本轮已通过结果，后端后续修改未改载荷。真实 PostgreSQL 并发交错、CIDR 收缩、HTTP 断连、pg_dump 与恢复演练仍未执行；并发结论来自静态锁序/数据流和独立复核。
 版本：仅 dev_version z+1，不联动 Cargo.toml 或 frontend/package.json。
+
+v0.130.3
+2026121222222501
+CI/CD、打包脚本与初始化模块审计修复（普通缺陷修复，z 段 +1）：
+1. 发布门禁：ci/release 的 Release 均等待 frontend+build，手动 Release 的 frontend 等待 prepare；build 权限收敛为 contents:read，artifact 缺文件即失败；release_check 补齐 workspace 测试、TS 漂移、可视化自检与 shell 语法检查。
+2. 安装安全：删除 build-pkgs.sh 构建期为所有安装包生成同一 JWT 密钥的逻辑，改为首次启动仅对公开占位符生成本机随机密钥并原子写回，FOIMS_JWT_SECRET 优先且不回写，写盘失败拒绝启动；init-pgsql.sh 改为标识符白名单、Base64 psql 变量和 format(%I/%L) 安全 SQL，不再回显密码、打印 PGPASSWORD 命令或用 sed 修改 TOML，连接配置统一由向导测试通过后写入。
+3. 初始化可靠性：update_config_enabled/database 改用 toml_edit 原地保留注释，缺 [init]/[database] 或目标键时失败而非假成功；删除重复临时文件实现，统一 foims_common::write_atomic（0600 创建、继承权限、fsync、失败清理）；管理员已提交但 init 开关落盘失败时按本次 user_id 补偿删除，失败记录含用户 ID 的中英文日志。
+4. 数据保护：删库/清库前备份判断由 users 行数改为 has_application_data（普通/分区表、视图、物化视图、外部表），避免 users 为空但其他业务对象存在时无备份删库；check_has_data 仅表达初始管理员状态。
+5. 部署一致性：DEB/RPM/pak.sh 的 uds_group 与 SupplementaryGroups 统一使用 nginx worker 主组；pak.sh 覆盖配置前备份并生成 drop-in；DEB GLIBC 依赖按实际二进制符号生成，补 openssl/PostgreSQL 客户端依赖并修正仓库 URL。
+6. 文档：新增 docs/CI-CD与打包初始化审计报告-2026-12-12.md，README 中英文、运维手册和 config.toml.example 同步。
+验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、cargo test --release --workspace --no-fail-fast 全部通过（foims-init 67 项、foims-common 配置新增 3 项）；TS 生成物无漂移、npm run typecheck/build 通过；工作流 YAML、shell 语法、DEB 维护脚本 sh -n、UDS 主组模拟和 init-pgsql 隔离 mock 通过。RPM 构建/安装、真实 PostgreSQL provisioning、systemd 实机升级与故障注入未执行；当前 Node 未启用 Amaro，可视化自检报 ERR_NO_TYPESCRIPT，未声称通过。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.67、frontend/package.json 0.2.20 不联动；foims-common 0.3.31→0.3.32、foims-init 0.1.39→0.1.40。
+独立复核 R1 追加修复：旧包 A1a!+28 位共享 JWT 精确识别并轮换；修复单段相对配置路径 rename 后父目录 fsync 误报；配置写后重读与管理员补偿前磁盘 true 二次确认，无法确认时不删除管理员；init-pgsql 对既有库补 CONNECT/TEMPORARY/CREATE 并校验 owner/superuser；备份对象探测扩展到非系统全部 schema。复跑全量 clippy 与 workspace release 测试通过。测试副作用：复核代理违规连接本机 PostgreSQL，foims 角色密码被改且未找到可恢复配置，详见审计报告“测试执行意外与数据库待恢复事项”，需用户提供原密码或授权重置并同步开发配置。

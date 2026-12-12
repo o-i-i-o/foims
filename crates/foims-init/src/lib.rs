@@ -30,7 +30,7 @@ pub use config::{BACKUP_DIR, get_backup_dir, update_config_database, update_conf
 
 pub use check::{
     check_has_data, check_required_tables_exist, get_required_tables, get_table_columns,
-    validate_table_columns,
+    has_application_data, validate_table_columns,
 };
 
 pub use connection::ensure_database_and_schema;

@@ -39,15 +39,27 @@ sudo cp -f deploy/nginx/foims-dev.conf /etc/nginx/conf.d/foims-dev.conf
 
 echo 拷贝配置文件到 /etc/foims/config.toml
 sudo mkdir -p /etc/foims
-sudo cp -f config.toml /etc/foims/config.toml
+# 开发配置可能含本机数据库凭据；覆盖前保留一份带时间戳的现场副本，
+# 避免部署脚本一次执行即不可恢复地覆盖运维配置。
+if sudo test -f /etc/foims/config.toml; then
+    BACKUP="/etc/foims/config.toml.bak.$(date +%Y%m%d%H%M%S)"
+    sudo cp -p /etc/foims/config.toml "$BACKUP"
+    echo "原配置已备份到 $BACKUP"
+fi
+sudo install -m 640 -o foims -g foims config.toml /etc/foims/config.toml
 
-echo 修改配置文件中sock用户归属和nginx运行用户一致
-# 1) 从 nginx.conf 提取 user 的值（去掉分号、空白）
-NGINX_USER=$(sudo sed -n 's/^[[:space:]]*user[[:space:]]\+\([^;]*\);.*/\1/p' /etc/nginx/nginx.conf | head -n1 | xargs)
+echo 修改配置文件中 socket 属组与 nginx worker 用户主组一致
+# 从 nginx.conf 提取 user 指令的第一个字段；缺省回退 Debian 的 www-data。
+NGINX_USER=$(sudo sed -n 's/^[[:space:]]*user[[:space:]]\+\([^[:space:];]\+\).*/\1/p' /etc/nginx/nginx.conf | head -n1)
+if [ -z "$NGINX_USER" ] || ! getent passwd "$NGINX_USER" >/dev/null 2>&1; then
+    NGINX_USER=www-data
+fi
+NGINX_GROUP=$(id -gn "$NGINX_USER")
 
-# 2) 用该值替换 config.toml 中 uds_group 的双引号内内容
-sudo sed -i -E "s/^([[:space:]]*uds_group[[:space:]]*=[[:space:]]*\")[^\"]*(\".*)$/\1${NGINX_USER}\2/" /etc/foims/config.toml
-
+# 只替换 [server.listen] 段中的 uds_group，避免误改其他同名键。
+sudo sed -i "/^\[server\.listen\]/,/^\[/ s|^uds_group[[:space:]]*=.*|uds_group = \"$NGINX_GROUP\"|" /etc/foims/config.toml
+sudo install -d -m 755 /etc/systemd/system/foims.service.d
+printf '[Service]\nSupplementaryGroups=%s\n' "$NGINX_GROUP" | sudo tee /etc/systemd/system/foims.service.d/uds-group.conf >/dev/null
 
 echo 更新foims服务文件
 sudo rm -f /etc/systemd/system/foims.service
