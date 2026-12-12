@@ -107,7 +107,7 @@ sudo chmod 0640 /etc/foims/config.toml
 2. 准备 PostgreSQL 数据库与账号，并确认 `[server.listen]` 的 UDS 路径和属组。
 3. 对照 [deploy/services/foims.service](deploy/services/foims.service) 检查运行用户、路径与安全限制；文末命令会复制并注册该单元。
 4. 参考 [deploy/nginx/foims.conf](deploy/nginx/foims.conf) 配置 nginx、TLS 与 UDS；手动准备证书，或先使用 `openssl` 生成临时自签名证书。
-5. 校准 `foims.service` 中的 `User`、`Group`、`SupplementaryGroups` 和 `ReadWritePaths`，确保服务账户能读取配置/证书、写日志与备份。启用 `ProtectSystem=strict` 时，`ReadWritePaths` 还应覆盖 `/etc/ssl/foims-ca`、`/etc/ssl/foims-certs`、`/etc/ssl/foims-import-certs`、`/etc/ssl/foims-import-cas`，否则 CA 生成或证书导入会因只读文件系统失败。
+5. 校准 `foims.service` 中的 `User`、`Group`、`SupplementaryGroups` 和 `ReadWritePaths`，确保服务账户能读取配置/证书、写日志与备份。仓库内单元已启用 `ProtectSystem=strict`，并在 `ReadWritePaths` 中放行 `/etc/ssl/foims-ca`、`/etc/ssl/foims-certs`、`/etc/ssl/foims-import-certs`、`/etc/ssl/foims-import-cas`；自行改写时须保留这四项，且确认四个目录都已按上文创建，否则服务会因挂载命名空间初始化失败而无法启动。
 6. 执行 `nginx -t`，然后启动服务：
 
 ```bash

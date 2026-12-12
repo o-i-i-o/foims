@@ -470,7 +470,7 @@ CSV 导入也应遵循“基础数据先于引用数据”的顺序，例如组�
 - 可生成或导入站点根 CA、签发服务器/Agent 证书、导入外部证书、查看清单和应用 Nginx TLS 证书。
 - 私钥不会通过 CA 公开下载端点下发；下载的 CA 证书仅为公开物料。
 - 删除或应用系统物料前确认用途。`agent mTLS` 等自动维护证书有删除保护。
-- 若 systemd 启用了 `ProtectSystem=strict`，应确认 `ReadWritePaths` 同时包含 `/etc/ssl/foims-ca`、`/etc/ssl/foims-certs`、`/etc/ssl/foims-import-certs`、`/etc/ssl/foims-import-cas`。只放行生成证书目录时，生成/导入 CA 或导入证书可能报只读文件系统；调整后执行 `systemctl daemon-reload` 并重启服务。
+- 仓库自带的 `foims.service` 已启用 `ProtectSystem=strict`，并在 `ReadWritePaths` 中放行 `/etc/ssl/foims-ca`、`/etc/ssl/foims-certs`、`/etc/ssl/foims-import-certs`、`/etc/ssl/foims-import-cas`；安装包会自动创建这四个目录。若自定义服务单元，请保留这四项并确认目录存在，否则生成/导入 CA 或导入证书会报只读文件系统，目录缺失还会导致服务无法启动；调整后执行 `systemctl daemon-reload` 并重启服务。
 - 更换 TLS 证书后，应检查 nginx 配置与服务状态，并验证浏览器和 Agent 两条链路。
 
 **服务管理**：

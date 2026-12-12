@@ -1122,3 +1122,11 @@ v0.129.4
 4. docs/document.md 从功能清单扩为用户与运维手册：补充角色权限矩阵及后端边界、控制台一次性验证码与初始化回环+Host 限制、首次录入顺序、各资源的保存/删除/功率/房型/网段约束、IP 自动分配真实入口、布局自动保存、Agent 独立安装包+配置包部署、告警抑制、通知订阅、syslog、内置/用户定时任务、CSV/SQL/JSON 备份恢复边界、升级与 FAQ；删除不存在的 FOIMS Portal 描述，补齐运行日志、Webhook、SNMP 新能力和当前 crate 清单。
 5. nginx 两个示例仅修正注释：说明仅追加 allow 不能绕过初始化的 Host 校验，推荐 SSH 本地端口转发；foims-dev.conf 文件头纠正为 HTTP 开发配置并删除与实际文件不符的包安装/TLS 描述，原有监听与代理指令不变；同时在 README/手册注明 ProtectSystem=strict 下证书目录的 ReadWritePaths 检查项——现有 foims.service 仅放行 foims-certs，CA 与导入目录未覆盖，本次不擅自改变服务行为，留待单独修复。
 验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、npm run typecheck、npm run build、biome check frontend（0 警告）、oxlint（388 文件 0 警告 0 错误）、git diff --check、Markdown 本地链接检查通过、可视化 geometry/viewmodel 自检经 npx tsx 执行全部通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。
+
+v0.129.5
+2026121210070501
+修复部署风险：systemd 证书目录未全部放行（部署配置修复，z 段 +1）
+1. deploy/services/foims.service：ReadWritePaths 由仅放行 /etc/ssl/foims-certs 扩为 /etc/ssl/foims-ca、/etc/ssl/foims-certs、/etc/ssl/foims-import-certs、/etc/ssl/foims-import-cas 四项。此前 ProtectSystem=strict 下根 CA 生成/轮换与外部证书、外部 CA 导入均写只读文件系统失败；注释同步说明各目录用途与「目录须预先存在」的启动约束。
+2. scripts/build-pkgs.sh：deb postinst 与 rpm %post 均改为创建四个证书目录（foims:foims 0750），保证 ReadWritePaths 指向的路径在服务启动前已存在；文件头补打包说明，man FILES 补 foims-ca / foims-import-certs / foims-import-cas 条目，与 purge/erase 已清理四目录的口径一致。
+3. README 与 docs/document.md 措辞由「应自行覆盖」改为「仓库单元已覆盖、安装包已建目录，自定义单元须保留四项」，消除文档与实现不一致。
+验证：bash -n scripts/build-pkgs.sh、systemd-analyze verify deploy/services/foims.service（无警告）、git diff --check 通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。
