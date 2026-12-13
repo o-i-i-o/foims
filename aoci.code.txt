@@ -481,6 +481,7 @@ dev_version.md[SV7L]: F:定义 x/y/z 版本判级、开发版本与 Cargo.toml�
 dev_version_achived_20261030.md[SV3L]: F:保存截至 2026-10-30 的历史版本规则与变更记录 | R:code:docs/dev_version.md | A:- | S:已明确归档并标注智能体勿检索，当前版本判断应以 dev_version.md 为准。
 document.md[SB7L]: F:面向管理员、网络运维和审计人员说明角色权限、初始化、资源录入、监控告警、数据管理、备份升级及代码导航 | R:code:README.md,code:docs/code-style.md | A:- | S:操作规则以当前后端校验为准；房间至少绑定一个子网，删除员工会解绑工位管理人，设备模板仅预填可覆盖；房间模块含 room_networks，整体替换保存须提交完整集合。
 kes_poc_checklist.md[SQ4S]: F:列出 KingbaseES 兼容性验证的环境、驱动、初始化 DDL、SQL 方言、业务回归、升级链和并发稳定性检查项 | R:code:crates/foims-common/src/db.rs,code:crates/foims-init/src/check.rs,code:da-scripts/pak.sh | A:- | S:这是待执行清单而非兼容结论；通过标准要求干净库初始化、方言项、全量回归、迁移共用结论和稳定性验证全部满足
+前端渲染性能优化方案-2026-12-13.md[SP6M]: F:分析画布、实时列表、运行日志、玻璃效果与启动包的渲染热点，给出分阶段改造、回归和性能验收方案 | R:code:frontend/src/components/visualization/TopologyCanvas.vue,code:frontend/src/composables/useLiveAgents.ts,code:frontend/src/pages/LogsPage.vue | A:- | S:仅为静态分析，未取得低配主机 trace 或稳定 FPS，玻璃计算值为 none 的原因未确认；先缩小更新范围，勿给普通分页表格盲目加虚拟滚动。
 
 ===/<repository>/frontend/src/api/===
 agents.ts[IB3T]: F:封装 Agent 注册令牌查询、重新生成和配置包下载的前端 API 请求 | R:code:frontend/src/api/client.ts,code:frontend/src/types/api/generated/EnrollmentTokenResponse.ts | A:getEnrollmentToken;regenerateEnrollmentToken;downloadAgentConfigPackage | S:只组装请求并返回 ApiResult，不处理提示或状态；重新生成会使旧令牌失效
@@ -495,6 +496,7 @@ visualization.ts[IU6M]: F:封装机房布局、拓扑节点连线、自动发现
 
 ===/<repository>/frontend/src/components/===
 AppToast.vue[EU4T]: F:渲染全局 toast 队列及进出场动画，点击通知即可关闭。 | R:code:frontend/src/composables/useToast.ts | A:toastState、dismissToast | S:-
+AppearanceModal.vue[EU5L]: F:提供玻璃/简约界面风格、浅色/深色模式和壁纸开关的即时设置弹窗 | R:code:frontend/src/composables/useTheme.ts,code:frontend/src/components/ModalShell.vue | A:STYLE_OPTIONS,MODE_OPTIONS | S:选择直接持久化到当前浏览器，无保存按钮和后端请求；复用 ModalShell 的 Esc、焦点陷阱与遮罩关闭，窄屏风格卡片改单列。
 ChangePasswordModal.vue[EU5S]: F:提供旧密码、新密码和确认密码表单并处理改密提交。 | R:code:frontend/src/api/client.ts,code:frontend/src/composables/useModalStack.ts | A:handleSubmit | S:改密成功后服务端吊销全部令牌，前端延迟跳转登录页；提交中禁止重复请求。
 ConfirmModal.vue[EU4T]: F:提供通用确认、取消和危险操作样式的确认弹窗。 | R:code:frontend/src/composables/useModalStack.ts | A:confirm、cancel | S:Esc 通过弹窗栈只取消最上层弹窗，避免连带关闭嵌套父弹窗。
 DeleteBlockedModal.vue[EU5S]: F:展示删除预检得到的多层依赖树和抽样提示，仅允许关闭。 | R:code:frontend/src/types/api/generated/DependencyNode.ts | A:nodes、kindLabel | S:存在关联资源时不提供必败的确认按钮；明细数小于总数时明确提示仅为抽样。
@@ -564,7 +566,7 @@ snmp-逻辑缺陷审计-2026-12-08.md[SQ4L]: F:记录 SNMP 计数器、资源缓
 index.html[EU3T]: F:提供登录页 HTML 外壳、内容安全策略、站点图标、首屏主题脚本和 login 模块入口 | R:code:frontend/src/entries/login.ts,code:frontend/public/theme-bootstrap.js | A:- | S:CSP 限制脚本仅同源且禁止对象与外部连接；主题脚本须在首屏前同步执行，页面挂载点为 #app
 init_index.html[EU3T]: F:提供初始化向导 HTML 外壳、内容安全策略、首屏主题脚本和 init 模块入口 | R:code:frontend/src/entries/init.ts,code:frontend/public/theme-bootstrap.js | A:- | S:仅承载初始化前端，不执行初始化鉴权；访问限制由后端与 nginx 实施，CSP 与其他两个入口一致
 main.html[EU3T]: F:提供登录后主应用 HTML 外壳、内容安全策略、首屏主题脚本和 main 模块入口 | R:code:frontend/src/entries/main.ts,code:frontend/public/theme-bootstrap.js | A:- | S:hash 路由由主模块接管；主题与壁纸在挂载前写入根元素
-package.json[FV3T]: F:声明 Vue 3、Vite、Pinia、Vue Query、vue-i18n 与 TypeScript 依赖，以及类型检查、构建和可视化自检脚本 | R:code:frontend/vite.config.ts | A:- | S:build 先类型检查；自检不参与 vue-tsc，锁文件顶层版本应同步。
+package.json[FV3T]: F:声明 Vue 3、Vite、Pinia、Vue Query、vue-i18n 与 TypeScript 依赖，以及类型检查、构建和可视化自检脚本 | R:code:frontend/vite.config.js | A:- | S:build 先类型检查；自检不参与 vue-tsc，锁文件顶层版本应同步；当前版本 0.3.0。
 tsconfig.json[FV3T]: F:配置前端 TypeScript 严格检查、未检查索引、未使用代码和 ES2024 模块解析。 | R:code:frontend/package.json | A:compilerOptions | S:noEmit 只检查不产出；包含 src，排除依赖与 dist。
 vite.config.js[FV4T]: F:配置 Vue 插件、开发 API 代理及登录、初始化、主应用三入口构建。 | R:code:frontend/package.json | A:defineConfig、rollupOptions.input | S:/api 经本机 80 端口 nginx 转发；构建产物直接铺开，不增加 static 目录层。
 
@@ -572,7 +574,7 @@ vite.config.js[FV4T]: F:配置 Vue 插件、开发 API 代理及登录、初始�
 LICENSE[SL1T]: F:收录 Lucide 图标 ISC 许可及衍生自 Feather 的指定图标 MIT 许可和版权声明 | R:- | A:- | S:再分发图标时必须保留对应版权与许可文本；两类图标适用的许可不同，不能只保留其中一段
 
 ===/<repository>/frontend/public/===
-theme-bootstrap.js[EU3T]: F:在首屏前从 localStorage 恢复明暗主题和壁纸开关，存储不可用时回退系统外观并写入根元素数据属性 | R:code:frontend/index.html,code:frontend/main.html | A:- | S:无依赖且兼容 CSP；仅接受 light/dark，壁纸仅显式 0 时关闭
+theme-bootstrap.js[EU3T]: F:在首屏前从 localStorage 恢复明暗主题、玻璃/简约风格和壁纸开关，并写入根元素数据属性 | R:code:frontend/index.html,code:frontend/init_index.html,code:frontend/main.html | A:- | S:无依赖且兼容 CSP；仅接受合法主题与风格值，壁纸显式 0 才关闭。
 
 ===/<repository>/frontend/scripts/===
 ts-resolve-hook.mjs[TQ3T]: F:为 Node 原生 TypeScript 自检注册 ESM 解析钩子，对无扩展名的相对导入尝试补 .ts 后重试 | R:code:frontend/package.json | A:registerHooks | S:仅为无扩展名的相对导入补 .ts；失败交回默认解析，不影响 Vite 构建
@@ -637,7 +639,7 @@ usePagedList.ts[CU6M]: F:封装分页查询、筛选与排序键、页码越界�
 usePinchZoom.ts[CU5S]: F:为 SVG 画布提供双指捏合缩放，按起始指距、视野和锚点围绕双指中心更新视口 | R:code:frontend/src/composables/useCanvasViewport.ts | A:usePinchZoom;onPointerDown;isPinching | S:onPointerDown 必须先于单指处理调用；任一手指抬起即结束捏合，剩余手指不会转为拖拽，视口越界或指距过小的更新被忽略
 useSubTabs.ts[AU6S]: F:统一分区页签的本地记忆、路由 query 深链、前进后退、侧栏登记及跨页切换请求 | R:code:frontend/src/config/subNavigation.ts | A:useSubTabs;switchTab;requestSectionSubTab;consumeSectionSubTab;activeSectionTabs | S:合法 query 优先于本地记忆；跨页请求在 setup 消费时不触发 onSwitch，首次加载由页面挂载负责；可视化默认不同步 query
 useSyncTimer.ts[CU5T]: F:包装异步同步任务，维护防重入状态和逐秒耗时，并生成带秒数的按钮文案 | R:- | A:useSyncTimer;run;stop;label | S:重复调用 run 直接返回；任务异常在停止计时后继续向上抛出，组件卸载时清理计时器
-useTheme.ts[CU6T]: F:共享明暗主题与壁纸可见状态，持久化用户选择并同步根元素和正文样式 | R:code:frontend/public/theme-bootstrap.js | A:initTheme;useTheme;setTheme;toggleTheme;toggleWallpaper | S:未手动选择主题时跟随系统深浅色变化；存储不可用仅保留当前文档状态，首屏恢复还依赖同步引导脚本
+useTheme.ts[CU6S]: F:共享明暗主题、玻璃/简约风格与壁纸可见状态，持久化选择并同步根元素和正文样式 | R:code:frontend/public/theme-bootstrap.js | A:initTheme;useTheme;setTheme;setAppearanceStyle;setWallpaperVisible | S:未手动选择主题时跟随系统深浅色变化；存储不可用仅保留当前文档状态，首屏恢复还依赖同步引导脚本。
 useToast.ts[CG7T]: F:维护全站通知队列、自动消失与手动关闭，并提供后端错误详情的统一拼接 | R:code:frontend/src/components/AppToast.vue,code:frontend/src/i18n/index.ts | A:showToast;dismissToast;showErrorWithDetail;toastState | S:消息须先翻译；通知默认 3 秒消失，空白错误详情不追加，详情连接标点由 common.detail_join 决定
 useTooltip.ts[CU4S]: F:通过事件委托为 data-tooltip 元素提供悬浮和键盘焦点提示，并将浮层挂载到正文 | R:- | A:initTooltip;showTooltip;hideTooltip | S:初始化幂等；展开侧栏的普通导航项不显示提示，滚动或失焦即隐藏，画布自有浮窗未在此让位
 
@@ -669,7 +671,7 @@ InitWizard.vue[EU7L]: F:引导初始化模式确认、PostgreSQL 检查、数据
 IpPage.vue[EU5S]: F:分页展示设备 IP 的位置、类型、网段、MAC、接口、自动状态和最后在线时间，支持列排序、防抖过滤和 MAC 拉取 | R:code:frontend/src/components/ip/PullMacModal.vue | A:locationText;networkText;onPullSaved | S:状态无人工编辑入口；默认按 updated_at 倒序且每页 100，四个搜索条件防抖 300 毫秒，拉取成功仅使 IP 查询失效
 LoginPage.vue[EU7L]: F:提供密码、邮箱验证码、LDAP、SSO 登录及图形验证码、本地与 LDAP 两步验证、忘记密码、会话探测和 CA 下载 | R:code:frontend/src/api/auth.ts,code:frontend/src/components/ForgotPasswordModal.vue | A:handleSubmit;submitPasswordLogin;submitLdapLogin;handleTwoFactorSubmit;finishLogin;setupAuthMethods | S:本地与 LDAP 的 2FA 重试载荷不同；认证方式接口失败保留默认页签，初始化模式优先跳向导；临时凭据仅存内存
 LogsPage.vue[EU6L]: F:提供操作、登录、运行和通知四类日志页签，支持排序搜索、详情、实时文件尾部、级别过滤及通知已读 | R:code:frontend/src/composables/useLiveLogs.ts,code:frontend/src/api/logs.ts | A:parseLogLine;visibleLogs;markReadMutation;markAllMutation | S:非活动页签查询不启用；运行日志由 SSE 通知刷新而非分页，TRACE 归入 DEBUG，无级别续行在各级别下保留
-MainShell.vue[EU7M]: F:构建账户顶栏、RBAC 分组侧栏、面包屑和路由内容区，处理主题语言、改密、空闲看护、会话复核及移动抽屉 | R:code:frontend/src/router/index.ts,code:frontend/src/composables/useSubTabs.ts | A:openChild;applyCollapsedState;verifySession;visibleNavItems | S:桌面收起态与移动抽屉由不同 body 类控制；收起侧栏点一级图标先展开而不跳转；可视化子页通过非 query 请求切换
+MainShell.vue[EU7M]: F:构建账户顶栏、RBAC 分组侧栏、面包屑和路由内容区，处理主题、个性化、语言、改密、空闲看护、会话复核及移动抽屉 | R:code:frontend/src/router/index.ts,code:frontend/src/components/AppearanceModal.vue,code:frontend/src/composables/useSubTabs.ts | A:openChild;applyCollapsedState;verifySession;visibleNavItems | S:桌面收起态与移动抽屉由不同 body 类控制；收起侧栏点一级图标先展开而不跳转；可视化子页通过非 query 请求切换。
 OrganizationPage.vue[EU6M]: F:提供组织树搜索、展开、选中、节点增删改、模板管理及员工和房间详情，并处理删除依赖阻断 | R:code:frontend/src/components/org/OrgTreeNode.vue,code:frontend/src/components/org/OrgDetailPanel.vue | A:searchState;selectedNode;resolveIcon;provide;deleteMutation | S:搜索仅显示命中节点及祖先并强制展开祖先；选中按 ID 跨刷新跟随，清空搜索或树更新会重挂载树以还原展开态
 ResourcesPage.vue[EU8L]: F:承载区域、网络、机房、机柜、设备、线缆六类资源的分页查询、增改、删除预检、SNMP 与标签打印。 | R:code:frontend/src/composables/usePagedList.ts,code:frontend/src/api/resources.ts | A:activeTab、networks、devices、requestDelete、confirmDelete | S:页签由查询参数、本地记忆和默认值决定；删除前展示依赖树，异步分块加载失败会提示刷新，设备写入后统一失效相关查询。
 SystemPage.vue[EU5T]: F:按系统页签组装概览、配置、用户、通知、定时任务、安全和数据管理模块。 | R:code:frontend/src/composables/useSubTabs.ts,code:frontend/src/config/subNavigation.ts | A:activeTab | S:页签状态由 useSubTabs 统一持久化，各业务卡片自行处理权限和数据请求。
@@ -690,21 +692,21 @@ device-modals.css[SU6M]: F:组织设备编辑详情中的分区、网格、接�
 device-ports.css[SU6M]: F:定义设备端口面板、端口网格、状态灯、连接高亮和端口详情交互外观。 | R:code:frontend/src/components/device/DevicePortsPanel.vue | A:port-grid、port-item、port-status | S:端口状态类与业务状态映射配套，修改颜色时需同步检查接口连接和选中态的可辨识度。
 dynamic-lists.css[SU5S]: F:统一可增删动态行、键值字段、排序手柄和行内错误的列表布局。 | R:code:frontend/src/components/DynamicList.vue | A:dynamic-list、dynamic-row、dynamic-actions | S:动态行可能用于设备、模板等多个表单，选择器保持通用前缀以共享布局。
 forms.css[SU5S]: F:定义表单组、标签、输入框、选择器、文本域、提示和校验错误的通用外观。 | R:code:frontend/src/styles/components/buttons.css | A:form-group、form-label、form-input、form-error | S:输入控件同时覆盖普通表单和弹窗，校验错误与禁用状态使用统一变量。
-modals.css[SU6M]: F:定义弹窗遮罩、容器尺寸、头部、正文、底部、关闭按钮和过渡动画。 | R:code:frontend/src/components/ModalShell.vue | A:modal-overlay、modal、modal-header、modal-body、modal-footer | S:多层弹窗的层级和滚动锁定依赖这些基础类，embedded 模式不使用整套遮罩结构。
+modals.css[SU6M]: F:定义弹窗遮罩、容器尺寸、头部、正文、底部、关闭按钮和过渡动画 | R:code:frontend/src/components/ModalShell.vue,code:frontend/src/styles/variables.css | A:modal-overlay、modal、modal-header、modal-body、modal-footer | S:多层弹窗的层级和滚动依赖这些基础类，embedded 模式不用整套遮罩；遮罩模糊由 --modal-overlay-blur 控制，简约主题可关闭。
 network-card.css[SU5S]: F:定义网络卡片的标题、地址、利用率、成员列表和操作区样式。 | R:code:frontend/src/components/network/NetworkCard.vue | A:network-card、network-card-header、subnet-usage | S:利用率进度与地址信息共用卡片布局，窄屏换行由卡片内部规则处理。
 tables.css[SU6M]: F:提供数据表、表头排序、搜索、选中、操作列、空状态和响应式滚动样式。 | R:code:frontend/src/components/Pagination.vue,code:frontend/src/components/ThSearch.vue | A:data-table、th-sortable、table-actions、empty-state | S:ThSearch 的弹层依赖表头定位和溢出设置；调整表格容器 overflow 可能裁切搜索层。
 tooltip.css[SU4T]: F:定义悬浮提示气泡、箭头、显示状态和最大宽度。 | R:code:frontend/src/directives/tooltip.ts | A:tooltip、tooltip-visible | S:提示层通常挂载到 body，不能依赖具体页面容器的 scoped 属性。
 
 ===/<repository>/frontend/src/styles/===
-init.css[SU5S]: F:为初始化和安装流程提供独立布局、步骤状态、表单和结果页样式。 | R:code:frontend/init_index.html | A:init-container、init-step、init-form | S:初始化入口不加载完整主应用样式，本文件需自足，不能假设登录后组件样式存在。
-login.css[SU7L]: F:提供登录页双栏布局、角色装饰、玻璃登录卡、认证表单和响应式规则。 | R:code:frontend/login.html | A:login-body、login-page、left-panel、right-panel | S:登录入口未加载完整 reset，文件内自带最小重置和 sr-only；角色固定色不随明暗主题翻转。
-reset.css[FU5S]: F:统一盒模型、正文与链接、表单继承、列表、图片和屏幕阅读器样式，并提供键盘焦点及减少动态、透明偏好的无障碍降级 | R:code:frontend/src/styles/variables.css | A:- | S:全局去除鼠标点击轮廓但保留 :focus-visible 焦点环；减少动态与透明的 !important 规则是无障碍覆盖，不能按普通样式禁令删除。
+init.css[SU5L]: F:为初始化和安装流程提供独立布局、步骤状态、表单、结果页及简约主题适配样式 | R:code:frontend/init_index.html,code:frontend/src/styles/variables.css | A:init-container、init-step、init-form | S:初始化入口不加载完整主应用样式，本文件需自足；简约模式取消固定背景并使用 --wallpaper-hidden-color。
+login.css[SU7L]: F:提供登录页双栏布局、角色装饰、玻璃登录卡、认证表单、响应式及简约主题样式 | R:code:frontend/index.html,code:frontend/src/styles/variables.css | A:login-body、login-page、left-panel、right-panel | S:登录入口未加载完整 reset，文件内自带最小重置和 sr-only；角色固定色不随明暗翻转，装饰光斑透明度由 --auth-glow-opacity 控制，简约模式关闭固定背景。
+reset.css[FU5S]: F:统一盒模型、正文与链接、表单继承、列表、图片和屏幕阅读器样式，并提供键盘焦点及减少动态、透明偏好的无障碍降级 | R:code:frontend/src/styles/variables.css | A:- | S:全局去除鼠标点击轮廓但保留 :focus-visible；隐藏壁纸使用独立底色和背景图 token，简约模式取消固定背景；无障碍 !important 不能按普通禁令删除。
 toasts.css[FU4T]: F:定义右上角 Toast 容器、四类状态左边色、滑入滑出过渡及减少动态偏好 | R:code:frontend/src/composables/useToast.ts | A:- | S:过渡由 AppToast 的 TransitionGroup 驱动且不依赖外部关键帧；减少动态时取消位移，仅保留淡入淡出。
-variables.css[FC7M]: F:声明全局 @layer 顺序及明暗主题的品牌、状态、表面、控件、间距、字体、端口、图表、壁纸和 z-index 设计变量 | R:code:docs/CSS-style.md | A:- | S:层序固定为 variables、reset、components、modals、layouts、pages、responsive；粗指针增大点击区域，减少透明偏好会移除毛玻璃和高光。
+variables.css[FC7M]: F:声明全局 @layer 顺序及明暗、玻璃/简约主题的品牌、状态、表面、控件、间距、字体、端口、图表、壁纸和 z-index 变量 | R:code:docs/CSS-style.md | A:- | S:层序固定为 variables、reset、components、modals、layouts、pages、responsive；简约主题用实色、清晰边框和弱阴影并关闭模糊，隐藏壁纸底色与背景图分开；减少透明偏好移除毛玻璃和高光。
 
 ===/<repository>/frontend/src/styles/layouts/===
 main-content.css[SU5S]: F:定义主内容区、页头、页面主体、滚动容器和操作区布局。 | R:code:frontend/src/styles/layouts/shell.css | A:main-content、page-header、page-body、page-actions | S:工作区固定于顶栏下方，页面内部滚动与外层 overflow:hidden 的分工不可随意交换。
-shell.css[SU6M]: F:定义固定顶栏、品牌与用户区、工作区、应用外壳和侧栏折叠时的整体布局。 | R:code:frontend/src/styles/layouts/main-content.css,code:frontend/src/styles/layouts/sidebar.css | A:app-header、workspace、app-shell、header-user | S:顶栏 z-index 与弹窗、语言菜单层级共同工作；workspace 从 header-height 之后开始，避免内容被固定顶栏遮挡。
+shell.css[SU6M]: F:定义固定顶栏、品牌与用户区、工作区、应用外壳和侧栏折叠时的整体布局 | R:code:frontend/src/styles/layouts/main-content.css,code:frontend/src/styles/layouts/sidebar.css,code:frontend/src/styles/variables.css | A:app-header、workspace、app-shell、header-user | S:顶栏背景使用 --header-background 以区分玻璃与简约主题；z-index 与弹窗、语言菜单层级共同工作，workspace 从 header-height 之后开始。
 sidebar.css[SU6L]: F:定义侧栏菜单、父子导航、激活态、展开动画、折叠宽度和移动端显示。 | R:code:frontend/src/styles/layouts/shell.css | A:sidebar、nav-link、nav-child-link、body.sidebar-collapsed | S:折叠状态挂在 body 类上，会同时改变宽度、隐藏子菜单和居中图标；移动端规则与桌面折叠态不是同一交互。
 
 ===/<repository>/frontend/src/styles/pages/===
@@ -715,7 +717,7 @@ visualization.css[FB6L]: F:定义可视化页签、画布滚动与固定视口�
 
 ===/<repository>/frontend/src/config/===
 deviceOptions.ts[FU4T]: F:集中维护设备类型、网卡形态、物理接口类型和接口角色的提交值及国际化键 | R:- | A:DEVICE_TYPE_OPTIONS;CARD_TYPES;PHYSICAL_TYPES;INTERFACE_ROLES;getDeviceTypeName | S:选项 value 是后端枚举，不可改为展示文案；未知设备类型原样回显，只有类型名称提供专门格式化函数
-icons.ts[FU4M]: F:以结构化 SVG 形状描述维护导航、操作和字母徽标图标，供 NavIcon 等组件安全渲染 | R:code:frontend/src/components/NavIcon.vue | A:ICONS;IconShape;listBadgeIcon | S:形状对象不能直接替换为 v-html 字符串；字母图标通过 children 文本渲染，新增图标须同时确认调用方使用的键名
+icons.ts[FU4M]: F:以结构化 SVG 形状描述维护导航、操作、主题和字母徽标图标，供 NavIcon 等组件安全渲染 | R:code:frontend/src/components/NavIcon.vue | A:ICONS;IconShape;listBadgeIcon | S:形状对象不能直接替换为 v-html 字符串；字母图标通过 children 文本渲染，新增图标须同时确认调用方使用的键名。
 orgConfig.ts[FU5M]: F:定义组织图标、语义配色、图标分组与默认关键词映射，并解析类型标签、唯一根和层级路径 | R:code:frontend/src/i18n/index.ts | A:ORG_ICONS;ORG_ICON_GROUPS;resolveOrgIcon;getOrgTypeLabel;findRootType;getLevelPaths | S:图标优先级为模板、接口、关键词、默认；levels 必须只有一个未被任何子级引用的根，否则路径返回空数组
 subNavigation.ts[FU4T]: F:集中声明资源、可视化、日志和系统分区的二级页签顺序、标识及标题键 | R:code:frontend/src/composables/useSubTabs.ts | A:RESOURCE_TABS;VISUALIZATION_TABS;LOG_TABS;SYSTEM_TABS;SECTION_SUB_TABS | S:页签 id 同时用于 query、本地记忆和侧栏高亮；新增页签必须同步对应页面的条件加载与渲染，不能只改清单
 
@@ -728,8 +730,8 @@ main.ts[EU5T]: F:按层序装载主应用样式，注册 Pinia、路由、国际
 index.ts[FL6T]: F:创建中英双语 vue-i18n 实例，按存储和浏览器语言初始化，切换语言并同步文档语言 | R:code:frontend/src/i18n/locales/zh.json,code:frontend/src/i18n/locales/en.json | A:i18n;changeLanguage;normalizeLeaf;detectInitialLanguage | S:历史 {{name}} 会转为 {name}，@、|、$ 会转义为字面量；回退语言为中文，存储失败不阻断界面
 
 ===/<repository>/frontend/src/i18n/locales/===
-en.json[FL6L]: F:提供英文界面文案，覆盖设备、房间、网络、组织、监控、日志、系统、初始化和服务端消息等顶层语言域 | R:code:frontend/src/i18n/locales/zh.json | A:- | S:键结构须与中文包同步；占位符会在 i18n 初始化时统一转换，服务端错误文案也从 server 等域取词。
-zh.json[FL6L]: F:提供简体中文界面文案，覆盖设备、房间、网络、组织、监控、日志、系统、初始化和服务端消息等顶层语言域 | R:code:frontend/src/i18n/locales/en.json | A:- | S:键结构须与英文包同步；作为缺词回退语言，新增键应同时补齐英文，动态组织类型优先查 organization.types。
+en.json[FL6L]: F:提供英文界面文案，覆盖个性化、设备、房间、网络、组织、监控、日志、系统、初始化和服务端消息等顶层语言域 | R:code:frontend/src/i18n/locales/zh.json | A:- | S:键结构须与中文包同步；占位符会在 i18n 初始化时统一转换，服务端错误文案也从 server 等域取词。
+zh.json[FL6L]: F:提供简体中文界面文案，覆盖个性化、设备、房间、网络、组织、监控、日志、系统、初始化和服务端消息等顶层语言域 | R:code:frontend/src/i18n/locales/en.json | A:- | S:键结构须与英文包同步；作为缺词回退语言，新增键应同时补齐英文，动态组织类型优先查 organization.types。
 
 ===/<repository>/frontend/src/types/api/===
 contracts.ts[CI3T]: F:维护 ts-rs 未生成的手写 API 契约，当前定义房间详情及其组织、网段、工位、机柜和信息点摘要 | R:code:frontend/src/types/api/generated/Room.ts | A:RoomBrief | S:仅用于后端动态 JSON 或跨表响应，修改必须对照 handler；通用响应信封不放在此文件。

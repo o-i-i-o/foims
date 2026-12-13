@@ -5,6 +5,22 @@
     "refresh_or_contact": "Please refresh the page or contact the administrator.",
     "refresh_page": "Refresh Page"
   },
+  "appearance": {
+    "button": "Personalize",
+    "title": "Personalization",
+    "description": "Change the interface style, color mode, and wallpaper. Changes apply immediately.",
+    "style": "Interface style",
+    "glass": "Glass",
+    "glass_description": "Translucent surfaces, background blur, and soft shadows",
+    "simple": "Simple",
+    "simple_description": "Solid surfaces with less blur, decoration, and shadow",
+    "mode": "Color mode",
+    "light": "Light",
+    "dark": "Dark",
+    "wallpaper": "Show wallpaper",
+    "wallpaper_description": "Use a clean solid background when off",
+    "stored_locally": "Preferences are stored only in this browser and are not synced to other devices."
+  },
   "nav": {
     "home": "Home",
     "breadcrumb": "Breadcrumb",

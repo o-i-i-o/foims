@@ -5,6 +5,22 @@
     "refresh_or_contact": "请刷新页面重试，或联系管理员。",
     "refresh_page": "刷新页面"
   },
+  "appearance": {
+    "button": "个性化",
+    "title": "个性化设置",
+    "description": "调整界面风格、明暗模式和壁纸，设置立即生效。",
+    "style": "界面风格",
+    "glass": "玻璃质感",
+    "glass_description": "半透明表面、背景模糊与柔和阴影",
+    "simple": "简约纯色",
+    "simple_description": "实色表面，减少模糊、装饰与阴影",
+    "mode": "明暗模式",
+    "light": "浅色",
+    "dark": "深色",
+    "wallpaper": "显示壁纸",
+    "wallpaper_description": "关闭后使用简洁的纯色背景",
+    "stored_locally": "偏好仅保存在当前浏览器，不会同步到其他设备。"
+  },
   "nav": {
     "home": "首页",
     "breadcrumb": "面包屑导航",

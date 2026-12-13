@@ -35,6 +35,14 @@
     background-image: none;
   }
 
+  [data-appearance="simple"] .init-body {
+    background-attachment: scroll;
+  }
+
+  [data-appearance="simple"] .init-body.no-wallpaper {
+    background-color: var(--wallpaper-hidden-color);
+  }
+
   .init-body button:focus-visible,
   .init-body select:focus-visible,
   .init-body input:focus-visible {

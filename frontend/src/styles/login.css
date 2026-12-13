@@ -44,6 +44,14 @@
     background-image: none;
   }
 
+  [data-appearance="simple"] .login-body {
+    background-attachment: scroll;
+  }
+
+  [data-appearance="simple"] .login-body.no-wallpaper {
+    background-color: var(--wallpaper-hidden-color);
+  }
+
   /* 无障碍：屏幕阅读器可见，视觉隐藏（本页不加载 reset.css，就地提供） */
   .login-body .sr-only {
     position: absolute;
@@ -107,6 +115,7 @@
     background: rgb(192 235 117 / 18%);
     border-radius: 50%;
     filter: blur(80px);
+    opacity: var(--auth-glow-opacity);
   }
 
   .left-panel::before {
@@ -119,6 +128,7 @@
     background: rgb(169 227 75 / 12%);
     border-radius: 50%;
     filter: blur(100px);
+    opacity: var(--auth-glow-opacity);
   }
 
   /* 右面板：玻璃登录卡 */

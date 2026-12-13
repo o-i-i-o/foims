@@ -214,6 +214,12 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "circle", cx: "8.5", cy: "8.5", r: "1.5" },
     { tag: "polyline", points: "21 15 16 10 5 21" }
   ),
+  appearance: icon(
+    { tag: "path", d: "M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 0-3H12a1.5 1.5 0 0 1 0-3h3a6 6 0 0 0 6-6c0-3.3-4-6-9-6z" },
+    { tag: "circle", cx: "7.5", cy: "10.5", r: "1" },
+    { tag: "circle", cx: "12", cy: "7.5", r: "1" },
+    { tag: "circle", cx: "16.5", cy: "10.5", r: "1" }
+  ),
   // 刷新（使用情况弹窗刷新按钮）
   refresh: icon(
     { tag: "polyline", points: "23 4 23 10 17 10" },

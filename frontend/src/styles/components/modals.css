@@ -35,7 +35,7 @@
     height: 100dvh;
     overflow: auto;
     background-color: rgb(0 0 0 / 60%);
-    backdrop-filter: blur(4px);
+    backdrop-filter: var(--modal-overlay-blur);
     animation: fade-in var(--transition-slow);
     display: flex;
     justify-content: center;

@@ -86,7 +86,16 @@
       var(--glass-highlight);
     --glass-blur: blur(28px) saturate(155%);
     --glass-blur-small: blur(12px) saturate(140%);
+    --modal-overlay-blur: blur(4px);
     --sidebar-bg: var(--glass-surface);
+    --header-background: linear-gradient(
+      180deg,
+      rgb(30 40 16 / 82%),
+      rgb(24 33 13 / 70%)
+    );
+    --auth-glow-opacity: 1;
+    --wallpaper-hidden: linear-gradient(135deg, #f2f9e2, #cfe5aa);
+    --wallpaper-hidden-color: #f2f9e2;
     --shadow-modal: 0 24px 70px rgb(30 40 14 / 28%);
 
     /* Controls */
@@ -279,6 +288,13 @@
     --glass-shadow:
       0 20px 55px rgb(0 0 0 / 28%), 0 2px 8px rgb(0 0 0 / 16%),
       var(--glass-highlight);
+    --header-background: linear-gradient(
+      180deg,
+      rgb(20 29 15 / 94%),
+      rgb(16 23 12 / 88%)
+    );
+    --wallpaper-hidden: linear-gradient(135deg, #1b2612, #0c1207);
+    --wallpaper-hidden-color: #121a0c;
     --shadow-modal: 0 24px 70px rgb(0 0 0 / 55%);
     --control-shadow: 0 0 0 3px rgb(169 227 75 / 26%);
     --shadow-sm: 0 2px 8px rgb(0 0 0 / 20%);
@@ -324,6 +340,70 @@
     --chart-link: #93a88a;
     --color-accent: #a9e34b;
     --wallpaper-current: var(--wallpaper-dark);
+  }
+
+  /* 简约风格：保留品牌色与信息层级，以实色表面、清晰边框和弱阴影替代玻璃叠加。
+     只覆盖外观 token，不改变布局、字号、状态色和业务组件结构。 */
+  [data-appearance="simple"]:root {
+    --color-bg: #f2f5ee;
+    --color-bg-white: #fff;
+    --color-background-hover: #edf3e7;
+    --color-background-dark: #edf2e7;
+    --color-background-darker: #e1e9da;
+    --color-border: #d8e0d0;
+    --color-border-light: #e6ebe1;
+    --color-border-dark: #c5d0bb;
+
+    --glass-surface: #f8fbf5;
+    --glass-surface-strong: #fff;
+    --glass-surface-soft: #f3f7ef;
+    --glass-card: #fff;
+    --glass-table: #fff;
+    --glass-control: #fff;
+    --glass-hover: #edf4e6;
+    --glass-active: #e9fac8;
+    --glass-border: #d7dfcf;
+    --glass-highlight: none;
+    --glass-shadow: 0 1px 2px rgb(46 60 22 / 6%);
+    --glass-blur: none;
+    --glass-blur-small: none;
+    --modal-overlay-blur: none;
+    --header-background: #26331d;
+    --auth-glow-opacity: 0;
+    --wallpaper-hidden: none;
+    --wallpaper-hidden-color: #eef3e8;
+    --shadow-modal: 0 12px 32px rgb(30 40 14 / 14%);
+    --shadow-sm: 0 1px 2px rgb(46 60 22 / 6%);
+    --shadow-md: 0 2px 8px rgb(46 60 22 / 8%);
+  }
+
+  [data-appearance="simple"][data-theme="dark"] {
+    --color-bg: #11170f;
+    --color-bg-white: #1b2318;
+    --color-background-hover: #263120;
+    --color-background-dark: #1e281a;
+    --color-background-darker: #2b3824;
+    --color-border: #35422d;
+    --color-border-light: #293423;
+    --color-border-dark: #46573b;
+
+    --glass-surface: #182015;
+    --glass-surface-strong: #1d2619;
+    --glass-surface-soft: #141b11;
+    --glass-card: #1b2317;
+    --glass-table: #1b2317;
+    --glass-control: #222c1d;
+    --glass-hover: #273221;
+    --glass-active: #2c3a22;
+    --glass-border: #35422d;
+    --glass-highlight: none;
+    --glass-shadow: none;
+    --header-background: #11170f;
+    --wallpaper-hidden: none;
+    --wallpaper-hidden-color: #11170f;
+    --shadow-modal: 0 16px 40px rgb(0 0 0 / 36%);
+    --shadow-sm: none;
+    --shadow-md: 0 2px 8px rgb(0 0 0 / 20%);
   }
 
   @media (pointer: coarse) {
