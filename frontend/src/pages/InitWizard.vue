@@ -11,6 +11,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { apiGet, apiPost } from "../api/client";
+import { getInitStatus } from "../api/auth";
 import { changeLanguage, i18n } from "../i18n/index";
 import { showToast } from "../composables/useToast";
 import { useTheme } from "../composables/useTheme";
@@ -83,13 +84,16 @@ watch(currentLanguage, (lang) => {
   }
 });
 
-// 第 1 步：PostgreSQL 检查
-// loading | success | error（loading 时容器内渲染检查中转圈）
-const pgCheck = ref("loading");
+// 第 1 步：先确认初始化模式，再决定是否执行 PostgreSQL 环境检测。
+// inactive/status-error 表示检测未执行，不能归类为 PostgreSQL 故障。
+type PgCheckState = "loading" | "success" | "error" | "inactive" | "status-error";
+const pgCheck = ref<PgCheckState>("loading");
 const pgMessage = ref("");
 const pgError = ref("");
 const pgInstalled = ref(false);
 const pgRunning = ref(false);
+const pgProbed = ref(false);
+let pgCheckGeneration = 0;
 
 // /api/init/check-pgsql 顶层响应结构（非统一 ApiResult 信封，按旧契约收窄）
 interface PgCheckResponse {
@@ -100,21 +104,73 @@ interface PgCheckResponse {
 }
 
 async function checkPostgreSQL() {
+  const generation = ++pgCheckGeneration;
   showLoading();
   pgCheck.value = "loading";
-  const result = await apiGet<unknown>("/api/init/check-pgsql");
-  hideLoading();
-  // 该端点返回顶层结构而非统一信封，按字段形状收窄
-  const envelope = result as PgCheckResponse;
-  if (envelope.installed && envelope.running) {
-    pgCheck.value = "success";
-    pgMessage.value = envelope.message || t("init.pg_connected");
-  } else {
-    pgCheck.value = "error";
-    pgInstalled.value = Boolean(envelope.installed);
-    pgRunning.value = Boolean(envelope.running);
-    pgError.value = translateErrorField(envelope.error);
+  pgMessage.value = "";
+  pgError.value = "";
+  pgInstalled.value = false;
+  pgRunning.value = false;
+  pgProbed.value = false;
+
+  try {
+    const initStatus = await getInitStatus();
+    if (generation !== pgCheckGeneration) {
+      return;
+    }
+    if (
+      !initStatus.success ||
+      !initStatus.data ||
+      typeof initStatus.data.init_enabled !== "boolean"
+    ) {
+      pgCheck.value = "status-error";
+      pgError.value = initStatus.success
+        ? t("init.empty_response")
+        : initStatus.message || t("init.init_status_check_failed_desc");
+      return;
+    }
+    if (!initStatus.data.init_enabled) {
+      pgCheck.value = "inactive";
+      pgMessage.value = t("init.pg_init_disabled_desc");
+      return;
+    }
+
+    const result = await apiGet<PgCheckResponse>("/api/init/check-pgsql");
+    if (generation !== pgCheckGeneration) {
+      return;
+    }
+    // 兼容端点当前的顶层响应与标准 ApiResult 包裹；HTTP 失败时 success=false。
+    const response = result as ApiResult<PgCheckResponse> & PgCheckResponse;
+    if (response.success === false) {
+      pgCheck.value = "error";
+      pgError.value = response.message || t("init.pg_check_request_failed");
+      return;
+    }
+
+    const envelope = response.data ?? response;
+    if (typeof envelope.installed !== "boolean" || typeof envelope.running !== "boolean") {
+      pgCheck.value = "error";
+      pgError.value = t("init.pg_check_invalid_response");
+      return;
+    }
+
+    pgProbed.value = true;
+    pgInstalled.value = envelope.installed;
+    pgRunning.value = envelope.running;
+    if (envelope.installed && envelope.running) {
+      pgCheck.value = "success";
+      pgMessage.value = envelope.message || t("init.pg_connected");
+    } else {
+      pgCheck.value = "error";
+      pgError.value = translateErrorField(envelope.error);
+    }
+  } finally {
+    hideLoading();
   }
+}
+
+function goToLogin(): void {
+  window.location.assign("/index.html");
 }
 
 // 第 2 步：数据库配置
@@ -431,7 +487,11 @@ onMounted(() => {
           <h2>{{ t("init.step_pg_check") }}</h2>
           <div
             class="status-container"
-            :class="pgCheck === 'success' ? 'status-success' : pgCheck === 'error' ? 'status-error' : ''"
+            :class="{
+              'status-success': pgCheck === 'success',
+              'status-error': pgCheck === 'error' || pgCheck === 'status-error',
+              'status-warning': pgCheck === 'inactive'
+            }"
           >
             <template v-if="pgCheck === 'loading'">
               <div class="status-loading">
@@ -444,26 +504,55 @@ onMounted(() => {
               <h3>{{ t("init.pg_running") }}</h3>
               <p>{{ pgMessage }}</p>
             </template>
+            <template v-else-if="pgCheck === 'inactive'">
+              <div class="status-warning">⚠</div>
+              <h3>{{ t("init.pg_init_disabled_title") }}</h3>
+              <p>{{ pgMessage }}</p>
+              <p>{{ t("init.pg_init_disabled_hint") }}</p>
+            </template>
+            <template v-else-if="pgCheck === 'status-error'">
+              <div class="status-error">✗</div>
+              <h3>{{ t("init.init_status_check_failed_title") }}</h3>
+              <p>{{ pgError }}</p>
+              <p>{{ t("init.init_status_check_failed_hint") }}</p>
+            </template>
             <template v-else>
               <div class="status-error">✗</div>
               <h3>{{ t("init.pg_check_failed") }}</h3>
               <p>{{ pgError }}</p>
               <div class="error-guide">
                 <h4>{{ t("init.pg_suggestion") }}</h4>
-                <ul>
+                <ul v-if="pgProbed">
                   <li v-if="!pgInstalled">{{ t("init.pg_install_hint") }}</li>
                   <li v-if="pgInstalled && !pgRunning">{{ t("init.pg_start_hint") }}</li>
                   <li>{{ t("init.pg_config_hint") }}</li>
                   <li>{{ t("init.pg_network_hint") }}</li>
                 </ul>
+                <ul v-else>
+                  <li>{{ t("init.pg_check_api_hint") }}</li>
+                </ul>
               </div>
             </template>
           </div>
           <div class="form-actions">
-            <button type="button" class="init-btn init-btn-primary" @click="checkPostgreSQL">
+            <button
+              type="button"
+              class="init-btn"
+              :class="pgCheck === 'inactive' ? 'init-btn-secondary' : 'init-btn-primary'"
+              @click="checkPostgreSQL"
+            >
               {{ t("init.pg_recheck") }}
             </button>
             <button
+              v-if="pgCheck === 'inactive'"
+              type="button"
+              class="init-btn init-btn-success"
+              @click="goToLogin"
+            >
+              {{ t("init.back_to_login") }}
+            </button>
+            <button
+              v-else
               type="button"
               class="init-btn init-btn-success"
               :disabled="pgCheck !== 'success'"

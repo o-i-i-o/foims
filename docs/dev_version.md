@@ -1186,3 +1186,12 @@ v0.131.0
 升级：新增 upgrade/1.0/org-subnet-room-and-employee-delete.sql；先列出存量无子网房间并中止，人工补绑后重跑，不自动猜测网段；脚本幂等重建员工外键与房间触发器。详见 docs/存档/组织子网设备模型审计报告-2026-12-13.md。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 全部通过（models 348、resource 86、organization 12、data-management 46，模块顺序测试为版本收尾时补充）；gen-ts-types 无漂移，npm typecheck/build 通过，Biome 2.6.8 与 Oxlint 1.94.0 均 0 警告。可视化自检因 Node v24.19.0 无内置 TS 支持报 ERR_NO_TYPESCRIPT，未声称通过；未连接真实 PostgreSQL，未执行升级脚本、并发/HTTP/浏览器实机验收或 pak.sh。
 版本：y 段 +1，根 Cargo.toml 0.33.67→0.33.68、frontend/package.json 0.2.20→0.2.21；foims-common 0.3.32→0.3.33、foims-models 0.2.33→0.2.34、foims-organization 0.1.7→0.1.8、foims-resource 0.1.40→0.1.41、foims-init 0.1.40→0.1.41、foims-data-management 0.2.19→0.2.20，Cargo.lock 与 frontend/package-lock.json 顶层版本同步（后者原停留 0.2.8，仅校正版本字段，不动依赖解析）。
+
+v0.131.1
+2026121318160101
+初始化页第一步区分“未处于初始化模式”与 PostgreSQL 检测失败（普通缺陷修复，z 段 +1，仅前端）：
+1. 进入页面及重新检查时先请求公开的 /api/auth/init-status；init_enabled=false 时显示警告态“系统未处于初始化模式”，明确本次未执行 PostgreSQL 检测，并提供返回登录页入口，不再把 /api/init/check-pgsql 的 404 或其他初始化路由不可用误报为数据库安装/运行故障。
+2. 模式状态查询失败时单独显示“无法确认初始化模式”；确认处于初始化模式后才调用 /api/init/check-pgsql，并兼容其顶层响应与统一 API 信封。检测请求失败、响应结构异常与已执行探测后的未安装/未运行分别提示，避免未知错误及不适用的安装建议。
+3. 中英文案同步，增加请求代次保护，防止语言切换或连续点击时旧响应覆盖新状态。
+验证：npm run typecheck、npm run build、Biome（24 个 CSS/格式文件 0 警告 0 错误）与 Oxlint（388 文件 0 警告 0 错误）通过；fpak.sh 部署后经真实浏览器验证：init_enabled=false 时仅请求 /api/auth/init-status，显示“系统未处于初始化模式”和返回登录页按钮，不调用 check-pgsql，跳转登录页成功；恢复 init_enabled=true 后显示 PostgreSQL 已安装并运行且可进入下一步，控制台无错误、无横向溢出。测试期间仅临时切换并恢复 init.enabled，配置逐字节还原，未操作数据库结构或业务数据。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.68、frontend/package.json 0.2.21 不联动。
