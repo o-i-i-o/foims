@@ -85,10 +85,10 @@ async fn exec_column<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     col: &Column,
 ) -> ExecOutput<super::CpuReading> {
-    let to_pct = |index: u32, value: Value| -> Option<super::CpuReading> {
+    let to_pct = |index: super::RowIndex, value: Value| -> Option<super::CpuReading> {
         let pct = transform::cpu_pct_value(&value, col.precision.unwrap_or(1))?;
         Some(super::CpuReading {
-            index: index.to_string(),
+            index: super::row_index_text(&index),
             usage_pct: pct,
         })
     };

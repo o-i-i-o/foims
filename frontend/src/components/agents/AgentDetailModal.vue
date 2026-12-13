@@ -105,6 +105,8 @@ interface RawMetrics {
     label?: string | null;
     kind?: string | null;
     value?: number | string | null;
+    /** SNMP 新数据携带 rpm/%/℃；旧记录缺失时按类型使用默认单位 */
+    unit?: string | null;
   }> | null;
   /** IPMI 主机专用：BMC 传感器与电源状态（SNMP/Agent 行无此键） */
   _ipmi_state?: IpmiState | null;
@@ -247,6 +249,11 @@ const liveSeenAt = ref(0);
 const nowTick = useNowTick();
 
 const live = computed(() => {
+  // SNMP 详情流本身携带完整 summary；优先使用它，避免共享列表订阅未覆盖
+  // 当前设备（如同 IP 的隐藏来源）时，详情已有数据却被判为不新鲜。
+  if (agent.value?.source === "snmp" && snmpDetail.value) {
+    return snmpDetail.value.summary;
+  }
   const deviceId = agent.value?.device_id;
   if (deviceId) {
     // 同设备可能存在 SNMP 与 IPMI 两路快照（各自独立采集），按行来源优先匹配
@@ -576,22 +583,34 @@ function sensorText(sensor: NonNullable<RawMetrics["sensors"]>[number]): {
     kindLabel = t("agents.sensor_fan");
   }
   let value: string;
+  const unit = String(sensor.unit || "").trim();
   if (sensor.value == null) {
     value = "-";
   } else if (kind === "temp") {
-    value = `${Number(sensor.value).toFixed(1)} ℃`;
+    value = `${Number(sensor.value).toFixed(1)} ${unit || "℃"}`;
   } else if (kind === "fan") {
-    value = `${Math.round(Number(sensor.value))} RPM`;
+    const displayUnit = unit || "RPM";
+    const numeric = Number(sensor.value);
+    const text = /%/.test(displayUnit)
+      ? numeric.toFixed(1)
+      : String(Math.round(numeric));
+    value = `${text} ${displayUnit}`;
   } else {
-    value = String(sensor.value);
+    value = `${String(sensor.value)}${unit ? ` ${unit}` : ""}`;
   }
   return { kindLabel, value };
 }
 
-/** 风扇转速文案：RPM 取整 */
-function formatFanRpm(value: number): string {
-  const rpm = Number(value);
-  return Number.isFinite(rpm) ? `${Math.round(rpm)} RPM` : "-";
+/** 实时风扇文案：RPM 取整，转速百分比保留一位小数 */
+function formatFanValue(fan: { value: number; unit: string }): string {
+  const value = Number(fan.value);
+  if (!Number.isFinite(value)) {
+    return "-";
+  }
+  if (fan.unit === "%") {
+    return `${value.toFixed(1)} %`;
+  }
+  return `${Math.round(value)} ${fan.unit || "RPM"}`;
 }
 
 /** 曲线 min/max 标注数值：整数去小数，其余保留一位 */
@@ -820,7 +839,7 @@ function formatUnit(unit: string): (value: number) => string {
             <div v-for="(fan, index) in liveFanRows" :key="`lf-${index}`" class="agent-sensor-row">
               <span class="agent-sensor-label">{{ fan.name || t("agents.sensor_fan") }}</span>
               <span class="agent-sensor-kind">{{ t("agents.live_realtime") }}</span>
-              <span class="agent-sensor-value">{{ formatFanRpm(fan.value) }}</span>
+              <span class="agent-sensor-value">{{ formatFanValue(fan) }}</span>
             </div>
             <p v-if="fanFault" class="agent-detail-empty agent-fan-fault">
               {{ t("agents.sensor_fan_fault") }}

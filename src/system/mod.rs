@@ -4,4 +4,5 @@ pub mod certificate;
 pub mod config;
 pub mod scheduled_task;
 pub mod services;
+pub mod task_catalog;
 pub mod task_executors;

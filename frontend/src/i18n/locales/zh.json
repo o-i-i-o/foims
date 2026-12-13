@@ -1329,24 +1329,7 @@
     "duplicate_username": "USM 用户名重复：{username}",
     "priv_requires_auth": "用户 {username} 配置了加密协议，必须同时配置认证协议",
     "password_required": "用户 {username} 配置了协议但未配置密码",
-    "password_too_short": "用户 {username} 的密码至少需要 8 个字符（RFC 3414 要求）",
-    "inventory_title": "台账自动同步",
-    "inventory_hint": "按周期自动同步设备端口/自身 IP/VLAN/LAG/PoE/CDP/LLDP/实体台账，与设备页手动「同步」共用同一落库实现",
-    "inventory_enabled": "启用自动同步",
-    "inventory_interval": "同步周期（秒）",
-    "inventory_jitter": "启动抖动上限（秒）",
-    "inventory_concurrency": "单轮并发设备数",
-    "inventory_sections": "同步段",
-    "section_ports": "端口+自身IP",
-    "section_vlans": "VLAN",
-    "section_lag": "聚合口",
-    "section_poe": "PoE",
-    "section_cdp": "CDP",
-    "section_lldp": "LLDP",
-    "section_entities": "实体/传感器",
-    "invalid_interval": "同步周期不合法：须为 60 的倍数且在 300-3600 之间",
-    "invalid_jitter": "启动抖动不合法：不得为负且不得超过同步周期",
-    "invalid_concurrency": "单轮并发设备数不合法：须为 1-64"
+    "password_too_short": "用户 {username} 的密码至少需要 8 个字符（RFC 3414 要求）"
   },
   "agents": {
     "detail_title": "主机详情",
@@ -1945,9 +1928,6 @@
   },
   "scheduled_tasks": {
     "create": "创建任务",
-    "builtin": "内置任务",
-    "builtin_title": "内置任务",
-    "builtin_hint": "以下任务由服务启动时按代码与配置生成，仅支持立即执行与查看日志。",
     "create_task": "创建定时任务",
     "edit_task": "编辑定时任务",
     "name": "任务名称",
@@ -1958,7 +1938,8 @@
       "hour": "时",
       "day": "日",
       "month": "月",
-      "weekday": "星期"
+      "weekday": "星期",
+      "second": "秒"
     },
     "cron_preview": "表达式预览",
     "enabled": "启用",
@@ -1970,7 +1951,6 @@
     "last_result": "执行结果",
     "run_now": "立即执行",
     "system_badge": "系统内置",
-    "system_readonly_tip": "系统内置任务由服务启动时按代码与配置生成，不支持修改、删除或启停",
     "no_tasks": "暂无定时任务",
     "load_failed": "加载定时任务失败",
     "required_fields": "请填写所有必填字段",
@@ -1990,20 +1970,36 @@
       "backup": "数据库备份",
       "log_cleanup": "日志清理",
       "ip_status_sync": "IP状态同步",
-      "snmp_inventory_sync": "SNMP台账自动同步"
+      "snmp_inventory_sync": "SNMP台账自动同步",
+      "password_expiry_sync": "密码有效期同步",
+      "agent_offline": "Agent离线判定",
+      "agent_history_cleanup": "Agent历史指标清理",
+      "agent_snmp_poll": "SNMP设备轮询",
+      "agent_ipmi_poll": "IPMI设备轮询",
+      "agent_metrics_rollup": "主机指标小时滚降"
     },
     "config_fields": {
       "device": "设备",
       "network": "子网",
       "all_networks": "全部子网",
-      "keep_days": "保留天数",
-      "stale_days": "判停天数",
-      "stale_days_invalid": "判停天数必须大于等于 1"
+      "keep_days": "保留天数（1-3650）",
+      "stale_days": "判停天数（1-3650）",
+      "stale_days_invalid": "判停天数必须为 1-3650 的整数",
+      "days_invalid": "天数必须为 1-3650 的整数",
+      "interval_secs": "判定/采集间隔（秒）",
+      "interval_hint": "须为 60-86400 的整数；同时用于计算连续两轮失败后的离线阈值。",
+      "interval_invalid": "间隔必须为 60-86400 的整数",
+      "jitter": "启动抖动上限（秒，0-3600）",
+      "concurrency": "单轮并发设备数（1-64）",
+      "jitter_invalid": "抖动必须为 0-3600 的整数",
+      "concurrency_invalid": "并发数必须为 1-64 的整数",
+      "sections": "同步段（全不选则本轮跳过）",
+      "no_parameters": "该任务没有额外参数，使用空配置即可。"
     },
     "cron_hint_link": "查看 Cron 表达式示例",
     "cron_examples": {
       "title": "Cron 表达式示例",
-      "format_note": "字段顺序：分 时 日 月 星期（周日为 0）。支持数值、逗号列表、区间（a-b）与步进（*/s、a-b/s）；日字段另支持 L（当月最后一天）。",
+      "format_note": "用户任务使用五段：分 时 日 月 星期；内置任务使用六段：秒 分 时 日 月 星期（周日为 0）。支持数值、逗号列表、区间（a-b）与步进（*/s、a-b/s）；日字段另支持 L（当月最后一天）。",
       "expression": "表达式",
       "description": "描述",
       "every_1_minute": "每1分钟执行一次",
@@ -2020,8 +2016,23 @@
     "execution_time": "执行时间",
     "duration": "耗时(ms)",
     "details": "详情",
-    "cron_invalid": "Cron 表达式格式不正确：请按 分 时 日 月 星期 五段填写各字段（示例：*/10 * * * *）；日字段支持 L 表示当月最后一天",
-    "delete_failed": "删除定时任务失败"
+    "cron_invalid": "Cron 格式不正确：内置任务按“秒 分 时 日 月 星期”六段填写，用户任务按“分 时 日 月 星期”五段填写；日字段支持 L 表示当月最后一天",
+    "delete_failed": "删除定时任务失败",
+    "system_badge_tip": "系统内置任务：可编辑调度与参数、立即执行和查看日志，不可删除或改变名称/类型",
+    "system_identity_locked": "内置任务的名称和执行器类型由程序定义，不可修改；下方 Cron、启停和参数可编辑。",
+    "system_delete_forbidden": "内置任务不可删除，但可以停用或修改调度",
+    "next_run_at": "下次执行：{time}",
+    "mac_devices_required": "请至少选择一台 SNMP 设备",
+    "inventory_sections": {
+      "ports": "端口+自身IP",
+      "vlans": "VLAN",
+      "lag": "聚合口",
+      "poe": "PoE",
+      "cdp": "CDP",
+      "lldp": "LLDP",
+      "entities": "实体/传感器",
+      "stp": "STP"
+    }
   },
   "viz": {
     "no_room_layout_data": "数据库中没有房间布局数据",
@@ -3207,14 +3218,19 @@
       "agent_metrics_rollup_completed": "主机指标滚降完成：滚降 {{count}} 个小时桶",
       "agent_metrics_rollup_failed": "主机指标滚降失败: {{error}}",
       "type_unknown": "未知的任务类型: {{task_type}}",
-      "system_readonly": "系统内置任务由服务启动时按代码与配置生成，不支持修改、删除或启停",
+      "system_readonly": "内置任务的名称、类型和删除受限；Cron、启停和参数可编辑",
       "updated": "更新定时任务成功",
       "validation": {
         "cron_length": "cron表达式长度必须在1到100个字符之间",
         "name_length": "任务名称长度必须在1到100个字符之间",
         "type_length": "任务类型长度必须在1到50个字符之间"
       },
-      "snmp_event_retention_invalid": "SNMP 事件保留天数配置非法（应在 1-3650），已回落缺省 30 天"
+      "snmp_event_retention_invalid": "SNMP 事件保留天数配置非法（应在 1-3650），已回落缺省 30 天",
+      "types_retrieved": "获取任务类型成功",
+      "name_reserved": "任务名称不能以 system_ 开头",
+      "system_identity_locked": "内置任务的名称和类型不可修改",
+      "system_delete_forbidden": "内置任务不可删除，但可以停用或修改调度",
+      "name_required": "任务名称不能为空"
     },
     "user": {
       "created": "用户创建成功",

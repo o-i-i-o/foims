@@ -47,7 +47,7 @@ use crate::ipmi_poll::{
     IpmiDeviceRow, collect_device, ensure_ipmi_host_present, ipmi_machine_id, load_ipmi_devices,
     load_ipmi_host_id,
 };
-use crate::live_interest::{LiveDemand, LiveInterest};
+use crate::live_interest::{LiveCadence, LiveDemand, LiveInterest};
 use crate::metrics_aggregator::MetricsAggregator;
 use crate::snmp_poll::{
     SnmpDeviceRow, ensure_snmp_host_present, load_snmp_devices, load_snmp_host_id, snmp_machine_id,
@@ -440,22 +440,21 @@ async fn run_device_worker(context: WorkerContext) {
 
 /// 档位 → 采样间隔。
 fn live_interval(config: &SnmpLiveConfig, demand: LiveDemand) -> Duration {
-    let secs = match demand {
-        LiveDemand::Baseline => config.baseline_interval_secs,
-        LiveDemand::Overview => config.overview_interval_secs,
-        LiveDemand::Watch => config.watch_interval_secs,
-        LiveDemand::Detail => config.detail_interval_secs,
+    let secs = match demand.cadence {
+        LiveCadence::Baseline => config.baseline_interval_secs,
+        LiveCadence::Overview => config.overview_interval_secs,
+        LiveCadence::Watch => config.watch_interval_secs,
+        LiveCadence::Detail => config.detail_interval_secs,
     };
     Duration::from_secs(secs.max(1))
 }
 
-/// 档位 → 采样范围。
+/// 合并后的采集范围：任一观察面需要的数据都不能被另一档位关掉。
 fn live_spec(demand: LiveDemand) -> LiveSampleSpec {
-    match demand {
-        LiveDemand::Baseline => LiveSampleSpec::BASELINE,
-        LiveDemand::Overview => LiveSampleSpec::OVERVIEW,
-        LiveDemand::Watch => LiveSampleSpec::WATCH,
-        LiveDemand::Detail => LiveSampleSpec::DETAIL,
+    LiveSampleSpec {
+        ports: demand.ports,
+        traffic: demand.traffic,
+        sensors: demand.sensors,
     }
 }
 
@@ -491,14 +490,22 @@ async fn run_cycle(context: &WorkerContext, state: &mut WorkerState, spec: LiveS
         match probe(client).await {
             Ok(profile) => {
                 tracing::debug!(
-                    "SNMP 实时 profile 探测完成: 设备 {}（{}）: 品牌 {}, 端口 {}, HC={}",
+                    "SNMP 实时 profile 探测完成: 设备 {}（{}）: 品牌 {}, 端口 {}",
                     context.device_name,
                     context.device_id,
                     profile.identity.profile.brand,
-                    profile.ports.len(),
-                    profile.use_hc
+                    profile.ports.len()
                 );
-                state.collector = Some(LiveCollector::new(profile, context.monitor_if.as_deref()));
+                let mut collector = LiveCollector::new(profile, context.monitor_if.as_deref());
+                collector.detect_counter_width(client).await;
+                tracing::debug!(
+                    "SNMP 实时采集口确定: 设备 {}（{}）: {:?}, HC={}",
+                    context.device_name,
+                    context.device_id,
+                    collector.monitor_if(),
+                    collector.profile().use_hc
+                );
+                state.collector = Some(collector);
                 state.last_probe = Some(Instant::now());
             }
             Err(e) => {

@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use async_snmp::Value;
 
 use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_one_checked,
-    get_rows, numeric_u64, transform, varbind_text, varbind_value, walk_single_arc,
-    walk_single_arc_checked,
+    CandidateFailure, ExecArgs, ExecOutput, RowIndex, RowMeta, SelectionRows, get_one,
+    get_one_checked, get_rows, numeric_u64, transform, varbind_text, varbind_value,
+    walk_indexed_column, walk_indexed_column_checked,
 };
 use model::{CandidateKind, Column, EntityFields, PercentFields, PoolFields, StorageType};
 
@@ -55,8 +55,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     // 定向采样：对已选行 GET 值列（表列取子实例，标量列直取）
     // values 与 roles 等长对齐，未声明角色占位 None（compute_pool 按角色下标取值）
     if let Some(selection) = args.selection {
-        let index = selection.rows.keys().copied().next();
-        let Some(index) = index else {
+        let Some(index) = selection.rows.keys().next() else {
             return Err(CandidateFailure::Empty);
         };
         // 角色列一次批量 GET（≤4 个 OID），避免逐角色串行 RTT
@@ -120,7 +119,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
             None => Err(CandidateFailure::Invalid),
         };
     }
-    let mut maps: Vec<(&str, BTreeMap<u32, Value>)> = Vec::new();
+    let mut maps: Vec<(&str, BTreeMap<RowIndex, Value>)> = Vec::new();
     let mut scalars: Vec<(&str, Value)> = Vec::new();
     let mut any_indexed = false;
     for (role, col) in roles
@@ -131,9 +130,9 @@ async fn exec_pool<R: crate::core::SnmpReader>(
             // 主值列失败是采集错误，不能按空列继续拼出别的池或回退候选；
             // 仅 name 属于辅助列，允许缺失降级。
             let rows = if role == "name" {
-                walk_single_arc(args.reader, &col.oid).await
+                walk_indexed_column(args.reader, &col.oid).await
             } else {
-                walk_single_arc_checked(args.reader, &col.oid).await?
+                walk_indexed_column_checked(args.reader, &col.oid).await?
             };
             any_indexed = any_indexed || !rows.is_empty();
             maps.push((role, rows));
@@ -149,14 +148,14 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         return Err(CandidateFailure::Empty);
     }
     // 行索引并集
-    let mut indexes: Vec<u32> = Vec::new();
+    let mut indexes: Vec<RowIndex> = Vec::new();
     for (_, rows) in &maps {
-        indexes.extend(rows.keys().copied());
+        indexes.extend(rows.keys().cloned());
     }
     indexes.sort_unstable();
     indexes.dedup();
 
-    let mut chosen: Option<(u32, super::MemReading)> = None;
+    let mut chosen: Option<(RowIndex, super::MemReading)> = None;
     for index in indexes {
         // values 与 roles 等长对齐，未声明角色占位 None
         let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
@@ -201,7 +200,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         {
             return Ok((
                 vec![reading],
-                Some(SelectionRows::from([(index, RowMeta::Plain)])),
+                Some(SelectionRows::from([(index.clone(), RowMeta::Plain)])),
             ));
         }
         if chosen.is_none() {
@@ -211,7 +210,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     match chosen {
         Some((index, reading)) => Ok((
             vec![reading],
-            Some(SelectionRows::from([(index, RowMeta::Plain)])),
+            Some(SelectionRows::from([(index.clone(), RowMeta::Plain)])),
         )),
         None => Err(CandidateFailure::Invalid),
     }
@@ -266,7 +265,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
         let values = get_rows(
             args.reader,
             &[(fields.usage.oid.clone(), fields.usage.indexed)],
-            selection.rows.keys().copied(),
+            selection.rows.keys().cloned(),
         )
         .await?;
         let mut total = 0u64;
@@ -290,11 +289,11 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     // 全量发现：walk usage + size 列，join 后过滤。usage 为标量列时
     // 直接 GET 并以索引 0 落表（与 size/percent 的标量处理一致）
     let usage_rows = if fields.usage.indexed {
-        walk_single_arc_checked(args.reader, &fields.usage.oid).await?
+        walk_indexed_column_checked(args.reader, &fields.usage.oid).await?
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &fields.usage.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -307,11 +306,11 @@ async fn exec_entity<R: crate::core::SnmpReader>(
         (None, None) => return Err(CandidateFailure::Unsupported),
     };
     let sizes = if size_col.indexed {
-        walk_single_arc(args.reader, &size_col.oid).await
+        walk_indexed_column(args.reader, &size_col.oid).await
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &size_col.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -332,7 +331,7 @@ async fn exec_entity<R: crate::core::SnmpReader>(
         if bytes == 0 {
             continue;
         }
-        cached.insert(index, RowMeta::Total(bytes));
+        cached.insert(index.clone(), RowMeta::Total(bytes));
         total += bytes;
         used += (pct / 100.0 * bytes as f64) as u64;
     }
@@ -356,7 +355,7 @@ async fn exec_percent<R: crate::core::SnmpReader>(
         let values = get_rows(
             args.reader,
             &[(fields.percent.oid.clone(), fields.percent.indexed)],
-            selection.rows.keys().copied(),
+            selection.rows.keys().cloned(),
         )
         .await?;
         let mut total = 0u64;
@@ -386,11 +385,11 @@ async fn exec_percent<R: crate::core::SnmpReader>(
 
     // 全量发现：walk percent 列 + 可选 total 列（表列 walk、标量 GET 共用索引 0）
     let percent_rows = if fields.percent.indexed {
-        walk_single_arc_checked(args.reader, &fields.percent.oid).await?
+        walk_indexed_column_checked(args.reader, &fields.percent.oid).await?
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &fields.percent.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -398,11 +397,13 @@ async fn exec_percent<R: crate::core::SnmpReader>(
         return Err(CandidateFailure::Empty);
     }
     let totals = match fields.total.as_ref() {
-        Some(total_col) if total_col.indexed => walk_single_arc(args.reader, &total_col.oid).await,
+        Some(total_col) if total_col.indexed => {
+            walk_indexed_column(args.reader, &total_col.oid).await
+        }
         Some(total_col) => {
             let mut map = BTreeMap::new();
             if let Some(value) = get_one(args.reader, &total_col.oid).await {
-                map.insert(0u32, value);
+                map.insert(vec![0], value);
             }
             map
         }
@@ -429,12 +430,12 @@ async fn exec_percent<R: crate::core::SnmpReader>(
                 if bytes == 0 {
                     continue;
                 }
-                cached.insert(index, RowMeta::Total(bytes));
+                cached.insert(index.clone(), RowMeta::Total(bytes));
                 sum_total += bytes;
                 sum_used += (pct / 100.0 * bytes as f64) as u64;
             }
             None => {
-                cached.insert(index, RowMeta::Plain);
+                cached.insert(index.clone(), RowMeta::Plain);
                 pcts.push(pct);
             }
         }

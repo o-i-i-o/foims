@@ -1471,6 +1471,8 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         ("uq_users_lower_email", "users", true),
         ("idx_task_logs_start_time", "task_logs", false),
         ("idx_task_logs_name_start_time", "task_logs", false),
+        // 统一到期派发按 enabled + next_run_at 扫描，部分索引只包含启用任务。
+        ("idx_scheduled_tasks_due", "scheduled_tasks", false),
         (
             "idx_snmp_neighbor_entries_device_time",
             "snmp_neighbor_entries",

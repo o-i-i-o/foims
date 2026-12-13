@@ -14,7 +14,7 @@ use foims_common::db::DbPool;
 use foims_common::rate_limit::RateLimiter;
 use foims_common::{AppError, DbProvider, msg};
 use foims_data_management::{DataError, DataProvider, DataResult};
-use foims_scheduler::TaskRegistry;
+use foims_scheduler::{RunningScheduler, TaskRegistry};
 use sqlx::PgPool;
 
 use crate::shutdown::ShutdownSignal;
@@ -35,6 +35,9 @@ pub struct AppState {
     pub pool: Option<DbPool>,
     pub jwt_utils: JwtUtils,
     pub task_registry: Arc<TaskRegistry>,
+    /// 已启动的调度器句柄；初始化模式或调度器启动失败时为 None。
+    /// 句柄只负责唤醒，不持有后台任务的所有权。
+    pub scheduler: Option<Arc<RunningScheduler>>,
     /// SNMP 实时快照注册表（只驻内存；实时列表与 SSE 端点读取，
     /// 写入方为 collect-service 的实时采集 worker）。
     pub live_registry: Arc<foims_collect_service::LiveRegistry>,
@@ -72,6 +75,7 @@ impl AppState {
         reload_status: Arc<foims_collect_service::ServiceReloadStatus>,
         pool: Option<DbPool>,
         task_registry: Arc<TaskRegistry>,
+        scheduler: Option<Arc<RunningScheduler>>,
         live_registry: Arc<foims_collect_service::LiveRegistry>,
         ipmi_live_registry: Arc<foims_collect_service::IpmiLiveRegistry>,
         agent_live_registry: Arc<foims_collect_service::AgentLiveRegistry>,
@@ -89,6 +93,7 @@ impl AppState {
             pool,
             jwt_utils,
             task_registry,
+            scheduler,
             live_registry,
             ipmi_live_registry,
             agent_live_registry,

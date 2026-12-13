@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use foims_common::config::{INVENTORY_SECTIONS, SharedConfig};
+use foims_common::config::SharedConfig;
+
+use super::task_catalog::INVENTORY_SECTIONS;
 use foims_scheduler::{SchedulerError, SchedulerResult, TaskContext, TaskExecutor};
 use rand::RngExt;
 use tokio::sync::Semaphore;
@@ -181,32 +183,12 @@ impl TaskExecutor for MacSyncTaskExecutor {
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
         // 设备集合：任务自身 config 持久化的 device_ids 数组（1..=100），
-        // 依次同步、后设备观测覆盖先设备写入；子网缺省同步全部子网
-        let device_ids: Vec<Uuid> = ctx
-            .config
-            .get("device_ids")
-            .cloned()
-            .map(serde_json::from_value::<Vec<Uuid>>)
-            .transpose()
-            .map_err(|e| {
-                SchedulerError::Validation(
-                    msg("server.task.mac_sync_invalid_config").with("error", e),
-                )
-            })?
-            .unwrap_or_default();
-        if device_ids.is_empty() {
-            return Err(SchedulerError::Validation(msg(
-                "server.task.mac_sync_missing_config",
-            )));
-        }
-        let subnet_id = ctx
-            .config
-            .get("subnet_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
+        // 依次同步、后设备观测覆盖先设备写入；子网缺省同步全部子网。
+        let config = super::task_catalog::parse_mac_sync_config(&ctx.config)
+            .map_err(SchedulerError::Validation)?;
 
-        for device_id in &device_ids {
-            foims_resource::ip::pull_ip_details_internal(&ctx.pool, *device_id, subnet_id)
+        for device_id in &config.device_ids {
+            foims_resource::ip::pull_ip_details_internal(&ctx.pool, *device_id, config.subnet_id)
                 .await
                 .map_err(|e| SchedulerError::Execution(foims_common::AppMessage::new(e)))?;
         }
@@ -347,12 +329,13 @@ async fn sync_one_device_inventory(
     summary
 }
 
-/// SNMP 台账自动同步任务执行器：按 `[snmp.inventory]` 配置周期同步
-/// 端口(+自身 IP)/VLAN/LAG/PoE/CDP/LLDP/实体台账。设备间小并发
+/// SNMP 台账自动同步任务执行器：按任务 cron 周期同步
+/// 端口(+自身 IP)/VLAN/LAG/PoE/CDP/LLDP/实体/STP 台账。设备间小并发
 /// （max_concurrency）、启动抖动（jitter_secs）；单设备单段失败隔离。
 ///
 /// 职责边界：本任务只写设备台账，不做邻居→IP 认领（mac_sync 负责）。
 pub struct SnmpInventorySyncTaskExecutor {
+    /// 仅读取 LLDP 探测超时等 SNMP 基础参数；台账调度参数来自 ctx.config。
     config: SharedConfig,
 }
 
@@ -369,9 +352,10 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        let inventory = self.config.load().snmp.inventory.clone();
-        // 关闭开关（或显式配置为空段集）时任务 no-op，不产生任何采集与写库
-        if !inventory.enabled || inventory.sections.is_empty() {
+        let inventory = super::task_catalog::parse_inventory_config(&ctx.config)
+            .map_err(SchedulerError::Validation)?;
+        // 显式空段集表示本轮不采集；任务是否启用由 scheduled_tasks.enabled 控制。
+        if inventory.sections.is_empty() {
             log_debug!("log.task.inventory_sync_disabled");
             return Ok(msg("server.task.inventory_sync_disabled"));
         }
@@ -394,6 +378,7 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             SchedulerError::Execution(msg("server.task.inventory_sync_failed").with("error", e))
         })?;
 
+        // LLDP 单次探测超时仍属于 SNMP 基础参数，不属于任务调度配置。
         let lldp_timeout_secs = self.config.load().snmp.lldp_timeout_secs;
         let semaphore = Arc::new(Semaphore::new(inventory.max_concurrency));
         let mut handles: Vec<

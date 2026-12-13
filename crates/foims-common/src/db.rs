@@ -111,6 +111,38 @@ pub fn parse_task_days_config(config: &serde_json::Value) -> Result<i32, AppMess
     i32::try_from(days).map_err(|_| invalid())
 }
 
+/// 采集/离线判定类任务的间隔下限（秒），与任务类型目录保持一致。
+pub const MIN_TASK_INTERVAL_SECS: u64 = 60;
+/// 采集/离线判定类任务的间隔上限（秒，一天）。
+pub const MAX_TASK_INTERVAL_SECS: u64 = 86_400;
+
+/// 严格读取任务自身的 `interval_secs`；缺失时使用代码默认值。
+///
+/// 与旧的“非法值静默回退”不同，已持久化的非法配置必须让本轮失败并提示
+/// 管理员修复，避免页面和离线判定/采集阈值实际行为不一致。
+pub fn parse_task_interval_secs(
+    config: &serde_json::Value,
+    default: u64,
+) -> Result<u64, AppMessage> {
+    let invalid = || {
+        msg("server.common.invalid_param").with(
+            "param",
+            format!(
+                "interval_secs (integer in {MIN_TASK_INTERVAL_SECS}..={MAX_TASK_INTERVAL_SECS})"
+            ),
+        )
+    };
+    let object = config.as_object().ok_or_else(invalid)?;
+    let Some(value) = object.get("interval_secs") else {
+        return Ok(default);
+    };
+    let interval = value.as_u64().ok_or_else(invalid)?;
+    if !(MIN_TASK_INTERVAL_SECS..=MAX_TASK_INTERVAL_SECS).contains(&interval) {
+        return Err(invalid());
+    }
+    Ok(interval)
+}
+
 /// 设备探测用 IP：该设备网口的 IP 按 `created_at` 升序取首个（多地址时
 /// 口径固定为最早登记的一条，`id` 作确定性 tiebreaker），未登记返回 None。
 ///

@@ -38,7 +38,7 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
                             }
                         )
                     })
-                    .map(|(index, meta)| (*index, meta.clone()))
+                    .map(|(index, meta)| (index.clone(), meta.clone()))
                     .collect();
                 (sensors, Some(rows))
             } else {
@@ -66,11 +66,11 @@ async fn exec_column<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     col: &Column,
 ) -> ExecOutput<super::TempReading> {
-    let to_c = |index: u32, value: Value| -> Option<super::TempReading> {
+    let to_c = |index: super::RowIndex, value: Value| -> Option<super::TempReading> {
         let raw = numeric(&value)?;
         let celsius = transform::to_celsius(raw, col.unit, col.divisor, col.multiplier)?;
         Some(super::TempReading {
-            index: index.to_string(),
+            index: super::row_index_text(&index),
             name: None,
             celsius,
         })

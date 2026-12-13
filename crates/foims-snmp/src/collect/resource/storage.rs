@@ -8,7 +8,7 @@ use async_snmp::{Oid, Value};
 
 use super::{
     CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows, numeric_u64,
-    varbind_text, walk_single_arc, walk_single_arc_checked,
+    row_index_text, varbind_text, walk_indexed_column, walk_indexed_column_checked,
 };
 use model::{CandidateKind, StorageType};
 
@@ -46,18 +46,18 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
     // 定向采样：缓存行索引（Units 元数据）→ GET size/used
     if let Some(selection) = args.selection {
         let cols = [(col_oid(COL_SIZE), true), (col_oid(COL_USED), true)];
-        let values = get_rows(args.reader, &cols, selection.rows.keys().copied()).await?;
+        let values = get_rows(args.reader, &cols, selection.rows.keys().cloned()).await?;
         let mut readings = Vec::new();
         for (index, meta) in selection.rows.iter() {
             let RowMeta::Units(units) = meta else {
                 continue;
             };
             let size = values
-                .get(&(0, *index))
+                .get(&(0, index.clone()))
                 .and_then(numeric_u64)
                 .map(|v| v.saturating_mul(*units));
             let used = values
-                .get(&(1, *index))
+                .get(&(1, index.clone()))
                 .and_then(numeric_u64)
                 .map(|v| v.saturating_mul(*units));
             if let (Some(total), Some(used)) = (size, used)
@@ -65,7 +65,7 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
             {
                 let used = used.min(total);
                 readings.push(super::MemReading {
-                    index: index.to_string(),
+                    index: row_index_text(index),
                     name: None,
                     used: Some(used),
                     free: Some(total.saturating_sub(used)),
@@ -83,14 +83,14 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
     // 全量发现：walk 五列（type/descr/units/size/used），按索引 join
     // 主列（Type/Units/Size/Used）用校验版，采集失败中止该族；Descr 仅
     // 行名，失败只降级名称
-    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
+    let types = walk_indexed_column_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
-    let descrs = walk_single_arc(args.reader, &col_oid(COL_DESCR)).await;
-    let units = walk_single_arc_checked(args.reader, &col_oid(COL_UNITS)).await?;
-    let sizes = walk_single_arc_checked(args.reader, &col_oid(COL_SIZE)).await?;
-    let useds = walk_single_arc_checked(args.reader, &col_oid(COL_USED)).await?;
+    let descrs = walk_indexed_column(args.reader, &col_oid(COL_DESCR)).await;
+    let units = walk_indexed_column_checked(args.reader, &col_oid(COL_UNITS)).await?;
+    let sizes = walk_indexed_column_checked(args.reader, &col_oid(COL_SIZE)).await?;
+    let useds = walk_indexed_column_checked(args.reader, &col_oid(COL_USED)).await?;
 
     let mut cached = SelectionRows::new();
     let mut readings = Vec::new();
@@ -125,9 +125,9 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
         if total == 0 {
             continue;
         }
-        cached.insert(index, RowMeta::Units(units));
+        cached.insert(index.clone(), RowMeta::Units(units));
         readings.push(super::MemReading {
-            index: index.to_string(),
+            index: row_index_text(&index),
             name,
             used: Some(used),
             free: Some(total.saturating_sub(used)),

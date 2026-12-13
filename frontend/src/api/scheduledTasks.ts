@@ -6,6 +6,7 @@
 import { apiDelete, apiGet, apiPost, apiPut } from "./client";
 import type { ApiResult, Paged } from "../types/api";
 import type { ScheduledTask } from "../types/api/generated/ScheduledTask";
+import type { TaskTypeInfo } from "../types/api/generated/TaskTypeInfo";
 import type { ScheduledTaskCreate } from "../types/api/generated/ScheduledTaskCreate";
 import type { TaskLog } from "../types/api/generated/TaskLog";
 
@@ -18,6 +19,11 @@ export interface TaskMessagePayload {
 /** 任务立即执行响应载荷（后端 json! 动态构造，未生成 ts-rs 类型） */
 export interface TaskRunResponse {
   result?: { ok?: TaskMessagePayload; err?: TaskMessagePayload } | null;
+}
+
+/** 全部任务类型及表单默认值（登录用户可读） */
+export function getTaskTypes(): Promise<ApiResult<TaskTypeInfo[]>> {
+  return apiGet<TaskTypeInfo[]>("/api/system/task-types");
 }
 
 /** 任务列表地址（无分页，仅服务端排序） */

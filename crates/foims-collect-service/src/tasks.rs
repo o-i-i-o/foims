@@ -27,13 +27,9 @@ const DEFAULT_IPMI_POLL_INTERVAL_SECS: u64 = 300;
 /// 单轮滚降处理的小时桶数上限：每小时例行运行，积压断点顺延至下一轮
 const ROLLUP_HOURS_PER_RUN: i64 = 500;
 
-/// 从任务配置读取正整数参数（缺失、类型不符或 ≤0 时回落默认值）。
-fn config_u64(config: &Value, key: &str, default: u64) -> u64 {
-    config
-        .get(key)
-        .and_then(Value::as_u64)
-        .filter(|v| *v > 0)
-        .unwrap_or(default)
+/// 读取采集/离线判定间隔；非法配置返回校验错误，不静默改变判定阈值。
+fn task_interval(config: &Value, default: u64) -> SchedulerResult<u64> {
+    foims_common::db::parse_task_interval_secs(config, default).map_err(SchedulerError::Validation)
 }
 
 /// Agent 离线判定任务执行器：last_seen 超过 判定间隔 × 倍数 的
@@ -79,7 +75,7 @@ impl TaskExecutor for AgentOfflineTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        let interval_secs = config_u64(&ctx.config, "interval_secs", self.default_interval_secs);
+        let interval_secs = task_interval(&ctx.config, self.default_interval_secs)?;
         let factor = u64::from(self.config.load().agent.offline_factor);
         let seconds = interval_secs.saturating_mul(factor);
 
@@ -269,11 +265,7 @@ impl TaskExecutor for AgentSnmpPollTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        let interval_secs = config_u64(
-            &ctx.config,
-            "interval_secs",
-            DEFAULT_SNMP_POLL_INTERVAL_SECS,
-        );
+        let interval_secs = task_interval(&ctx.config, DEFAULT_SNMP_POLL_INTERVAL_SECS)?;
         let (ok, fail) = snmp_poll::poll_all(&ctx.pool, interval_secs, self.metrics.clone()).await;
         log_debug!("log.task.agent_snmp_poll_completed", ok = ok, fail = fail);
         Ok(msg("server.task.agent_snmp_poll_completed")
@@ -309,11 +301,7 @@ impl TaskExecutor for AgentIpmiPollTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        let interval_secs = config_u64(
-            &ctx.config,
-            "interval_secs",
-            DEFAULT_IPMI_POLL_INTERVAL_SECS,
-        );
+        let interval_secs = task_interval(&ctx.config, DEFAULT_IPMI_POLL_INTERVAL_SECS)?;
         let (ok, fail) = ipmi_poll::poll_all(&ctx.pool, interval_secs, self.metrics.clone()).await;
         log_debug!("log.task.agent_ipmi_poll_completed", ok = ok, fail = fail);
         Ok(msg("server.task.agent_ipmi_poll_completed")
@@ -564,16 +552,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 读取正整数否则回落默认() {
-        let cfg = serde_json::json!({"interval_secs": 60, "zero": 0, "neg": -1, "text": "x"});
-        assert_eq!(config_u64(&cfg, "interval_secs", 300), 60);
-        // 缺失键 → 默认
-        assert_eq!(config_u64(&cfg, "missing", 300), 300);
-        // 0 被过滤 → 默认
-        assert_eq!(config_u64(&cfg, "zero", 300), 300);
-        // 负数/非数字（as_u64 返回 None）→ 默认
-        assert_eq!(config_u64(&cfg, "neg", 300), 300);
-        assert_eq!(config_u64(&cfg, "text", 300), 300);
+    fn 读取采集间隔_缺失默认且非法拒绝() {
+        assert_eq!(
+            task_interval(&json!({}), 300).unwrap_or_else(|e| panic!("{e}")),
+            300
+        );
+        assert_eq!(
+            task_interval(&json!({"interval_secs": 60}), 300).unwrap_or_else(|e| panic!("{e}")),
+            60
+        );
+        for invalid in [
+            json!({"interval_secs": 0}),
+            json!({"interval_secs": 30}),
+            json!({"interval_secs": 86401}),
+            json!({"interval_secs": "300"}),
+            json!({"interval_secs": -1}),
+        ] {
+            assert!(task_interval(&invalid, 300).is_err(), "{invalid}");
+        }
     }
 
     #[test]

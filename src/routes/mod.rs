@@ -32,7 +32,8 @@ use crate::system::config::{
 };
 use crate::system::scheduled_task::{
     create_scheduled_task, delete_scheduled_task, get_scheduled_task, get_scheduled_tasks,
-    get_task_logs, run_scheduled_task_now, toggle_scheduled_task, update_scheduled_task,
+    get_task_logs, get_task_types, run_scheduled_task_now, toggle_scheduled_task,
+    update_scheduled_task,
 };
 use crate::system::services::{get_services_status, service_operation};
 use foims_common::AppError;
@@ -1054,6 +1055,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/system/logs/forwarding/test",
             post(crate::log::forwarding::test_forwarding),
         )
+        .route("/api/system/task-types", get(get_task_types))
         .route(
             "/api/system/scheduled-tasks",
             get(get_scheduled_tasks).post(create_scheduled_task),

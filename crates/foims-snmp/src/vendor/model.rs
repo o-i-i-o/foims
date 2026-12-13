@@ -375,7 +375,7 @@ impl StorageType {
 }
 
 /// 传感器类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SensorKind {
     Temperature,
     Voltage,
@@ -417,6 +417,21 @@ impl SensorKind {
             SensorKind::Load => "load",
         }
     }
+
+    /// 未由候选显式声明单位时的展示单位。厂商风扇表可能上报百分比，
+    /// 此时必须由 Column.unit = "percent" 覆盖，不能一律按 RPM。
+    pub fn default_unit(self) -> &'static str {
+        match self {
+            SensorKind::Temperature => "℃",
+            SensorKind::Voltage => "V",
+            SensorKind::Current => "A",
+            SensorKind::Power => "W",
+            SensorKind::Fan => "rpm",
+            SensorKind::Percent | SensorKind::Load => "%",
+            SensorKind::Frequency => "Hz",
+            SensorKind::Status => "",
+        }
+    }
 }
 
 /// 数值单位换算（transform 原语内部统一换算到基准单位：字节/摄氏度）。
@@ -430,9 +445,31 @@ pub enum Unit {
     Milli,
     Micro,
     Fahrenheit,
+    /// 风扇转速占全速的百分比（展示单位，不做数值换算）。
+    Percent,
+    /// 每分钟转数（展示单位，不做数值换算）。
+    Rpm,
+}
+
+impl Column {
+    /// 读数展示单位：候选显式 percent/rpm 优先，否则按传感器类型取默认值。
+    pub fn display_unit(&self, kind: SensorKind) -> &'static str {
+        self.unit
+            .and_then(Unit::display)
+            .unwrap_or_else(|| kind.default_unit())
+    }
 }
 
 impl Unit {
+    /// 仅展示、无需数值换算的单位；其他单位由数值变换处理。
+    pub fn display(self) -> Option<&'static str> {
+        match self {
+            Self::Percent => Some("%"),
+            Self::Rpm => Some("rpm"),
+            _ => None,
+        }
+    }
+
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "bytes" => Self::Bytes,
@@ -443,6 +480,8 @@ impl Unit {
             "milli" => Self::Milli,
             "micro" => Self::Micro,
             "fahrenheit" => Self::Fahrenheit,
+            "percent" => Self::Percent,
+            "rpm" => Self::Rpm,
             _ => return None,
         })
     }

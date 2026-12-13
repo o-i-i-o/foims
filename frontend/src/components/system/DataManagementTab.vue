@@ -2,6 +2,7 @@
 /**
  * 数据管理页签：
  * Agent 服务 / SNMP Trap / CSV 导入导出 / 配置备份恢复 / 日志管理卡片。
+ * 台账自动同步入口位于「定时任务」页签的 SNMP 台账同步任务中。
  */
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";

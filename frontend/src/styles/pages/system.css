@@ -573,10 +573,14 @@
 
   .cron-field-row {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: var(--space-sm);
     width: 100%;
     margin-top: var(--space-xs);
+  }
+
+  .cron-field-row.cron-six-fields {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
   }
 
   .modal .form-group.cron-field-group .cron-field {
@@ -826,7 +830,7 @@
     background: var(--glass-control);
   }
 
-  /* SNMP 卡片台账同步段复选：横向换行排列（7 个固定短标签，无需滚动列表） */
+  /* 任务弹窗台账同步段复选：横向换行排列（8 个固定短标签，无需滚动列表） */
   .snmp-inventory-sections {
     display: flex;
     flex-wrap: wrap;

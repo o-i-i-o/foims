@@ -1329,24 +1329,7 @@
     "duplicate_username": "Duplicate USM username: {username}",
     "priv_requires_auth": "User {username} has a privacy protocol; an auth protocol is required too",
     "password_required": "User {username} has a protocol configured but no password",
-    "password_too_short": "Password for user {username} must be at least 8 characters (RFC 3414)",
-    "inventory_title": "Inventory Auto Sync",
-    "inventory_hint": "Periodically syncs device ports/self IPs/VLANs/LAGs/PoE/CDP/LLDP/entities, sharing the same persistence path as the manual sync actions on the device page",
-    "inventory_enabled": "Enable auto sync",
-    "inventory_interval": "Interval (seconds)",
-    "inventory_jitter": "Startup jitter cap (seconds)",
-    "inventory_concurrency": "Devices per round",
-    "inventory_sections": "Sections",
-    "section_ports": "Ports + self IPs",
-    "section_vlans": "VLANs",
-    "section_lag": "LAGs",
-    "section_poe": "PoE",
-    "section_cdp": "CDP",
-    "section_lldp": "LLDP",
-    "section_entities": "Entities/Sensors",
-    "invalid_interval": "Invalid interval: must be a multiple of 60 within 300-3600",
-    "invalid_jitter": "Invalid jitter: must be non-negative and not exceed the interval",
-    "invalid_concurrency": "Invalid concurrency: must be 1-64"
+    "password_too_short": "Password for user {username} must be at least 8 characters (RFC 3414)"
   },
   "agents": {
     "detail_title": "Host Details",
@@ -1945,9 +1928,6 @@
   },
   "scheduled_tasks": {
     "create": "Create Task",
-    "builtin": "Built-in Tasks",
-    "builtin_title": "Built-in Tasks",
-    "builtin_hint": "These tasks are generated from code and configuration at startup; only run-now and log viewing are supported.",
     "create_task": "Create Scheduled Task",
     "edit_task": "Edit Scheduled Task",
     "name": "Task Name",
@@ -1958,7 +1938,8 @@
       "hour": "Hour",
       "day": "Day",
       "month": "Mon",
-      "weekday": "Weekday"
+      "weekday": "Weekday",
+      "second": "Sec"
     },
     "cron_preview": "Expression preview",
     "enabled": "Enabled",
@@ -1970,7 +1951,6 @@
     "last_result": "Result",
     "run_now": "Run Now",
     "system_badge": "Built-in",
-    "system_readonly_tip": "Built-in system tasks are generated from code and configuration at startup; editing, deleting or toggling them is not supported",
     "no_tasks": "No scheduled tasks",
     "load_failed": "Failed to load scheduled tasks",
     "required_fields": "Please fill in all required fields",
@@ -1990,20 +1970,36 @@
       "backup": "Database Backup",
       "log_cleanup": "Log Cleanup",
       "ip_status_sync": "IP Status Sync",
-      "snmp_inventory_sync": "SNMP Inventory Sync"
+      "snmp_inventory_sync": "SNMP Inventory Sync",
+      "password_expiry_sync": "Password Expiry Sync",
+      "agent_offline": "Agent Offline Detection",
+      "agent_history_cleanup": "Agent Metrics History Cleanup",
+      "agent_snmp_poll": "SNMP Device Poll",
+      "agent_ipmi_poll": "IPMI Device Poll",
+      "agent_metrics_rollup": "Host Metrics Hourly Rollup"
     },
     "config_fields": {
-      "device": "Device",
+      "device": "Devices",
       "network": "Subnet",
-      "all_networks": "All Subnets",
-      "keep_days": "Keep Days",
-      "stale_days": "Stale Days",
-      "stale_days_invalid": "Stale days must be >= 1"
+      "all_networks": "All subnets",
+      "keep_days": "Retention days (1-3650)",
+      "stale_days": "Stale threshold days (1-3650)",
+      "stale_days_invalid": "Stale days must be an integer from 1 to 3650",
+      "days_invalid": "Days must be an integer from 1 to 3650",
+      "interval_secs": "Detection/poll interval (seconds)",
+      "interval_hint": "Integer from 60 to 86400; also used for the offline threshold after two missed rounds.",
+      "interval_invalid": "Interval must be an integer from 60 to 86400",
+      "jitter": "Startup jitter cap (seconds, 0-3600)",
+      "concurrency": "Devices per round (1-64)",
+      "jitter_invalid": "Jitter must be an integer from 0 to 3600",
+      "concurrency_invalid": "Concurrency must be an integer from 1 to 64",
+      "sections": "Sync sections (select none to skip this round)",
+      "no_parameters": "This task has no additional parameters; an empty config is used."
     },
     "cron_hint_link": "View cron expression examples",
     "cron_examples": {
       "title": "Cron Expression Examples",
-      "format_note": "Field order: minute hour day month weekday (Sunday = 0). Supports values, comma lists, ranges (a-b) and steps (*/s, a-b/s); the day field also supports L (last day of month).",
+      "format_note": "User tasks use five fields: minute hour day month weekday. Built-in tasks use six: second minute hour day month weekday (Sunday = 0). Supports values, comma lists, ranges (a-b) and steps (*/s, a-b/s); the day field also supports L (last day of month).",
       "expression": "Expression",
       "description": "Description",
       "every_1_minute": "Every 1 minute",
@@ -2020,8 +2016,23 @@
     "execution_time": "Execution Time",
     "duration": "Duration(ms)",
     "details": "Details",
-    "cron_invalid": "Invalid cron expression: fill in each of the 5 fields (minute hour day month weekday), e.g. */10 * * * *; the day field supports L for the last day of month",
-    "delete_failed": "Failed to delete scheduled task"
+    "cron_invalid": "Invalid cron: built-in tasks use six fields (second minute hour day month weekday); user tasks use five fields (minute hour day month weekday). The day field supports L for the last day of a month.",
+    "delete_failed": "Failed to delete scheduled task",
+    "system_badge_tip": "Built-in task: schedule and parameters are editable; run-now and logs are available. Name/type and deletion are locked.",
+    "system_identity_locked": "The name and executor type of a built-in task are defined by the program. Cron, enabled state and parameters below are editable.",
+    "system_delete_forbidden": "Built-in tasks cannot be deleted, but can be disabled or rescheduled",
+    "next_run_at": "Next run: {time}",
+    "mac_devices_required": "Select at least one SNMP device",
+    "inventory_sections": {
+      "ports": "Ports + self IPs",
+      "vlans": "VLANs",
+      "lag": "LAGs",
+      "poe": "PoE",
+      "cdp": "CDP",
+      "lldp": "LLDP",
+      "entities": "Entities/Sensors",
+      "stp": "STP"
+    }
   },
   "viz": {
     "no_room_layout_data": "No room layout data in the database",
@@ -3207,14 +3218,19 @@
       "agent_metrics_rollup_completed": "Host metrics rollup completed: {{count}} hour bucket(s) rolled up",
       "agent_metrics_rollup_failed": "Host metrics rollup failed: {{error}}",
       "type_unknown": "Unknown task type: {{task_type}}",
-      "system_readonly": "Built-in system tasks are generated from code and configuration at startup; editing, deleting or toggling them is not supported",
+      "system_readonly": "Built-in task name/type changes and deletion are restricted; cron, enabled state and parameters are editable",
       "updated": "Scheduled task updated",
       "validation": {
         "cron_length": "Cron expression must be 1 to 100 characters",
         "name_length": "Task name must be 1 to 100 characters",
         "type_length": "Task type must be 1 to 50 characters"
       },
-      "snmp_event_retention_invalid": "Invalid SNMP event retention days (should be 1-3650), fell back to default 30"
+      "snmp_event_retention_invalid": "Invalid SNMP event retention days (should be 1-3650), fell back to default 30",
+      "types_retrieved": "Task types retrieved",
+      "name_reserved": "Task names must not start with system_",
+      "system_identity_locked": "The name and type of a built-in task cannot be changed",
+      "system_delete_forbidden": "Built-in tasks cannot be deleted, but can be disabled or rescheduled",
+      "name_required": "Task name is required"
     },
     "user": {
       "created": "User created",

@@ -1209,3 +1209,24 @@ v0.132.0
 3. variables.css 新增简约风格的亮色/暗色表面、边框、阴影、模糊和背景 token，保留品牌色、状态色、布局与业务组件结构；主内容、侧栏、卡片、表格、弹窗和提示统一收敛，登录/初始化页同步关闭装饰光斑与固定背景。修正暗色侧栏背景和隐藏壁纸底色变量。
 验证：npm run build（含 vue-tsc）通过；Biome 2.6.8 检查本次 6 个全局样式文件、Oxlint 1.94.0 检查本次 4 个 TS/Vue 文件均 0 警告 0 错误；真实浏览器验证玻璃/简约 × 浅色/深色、壁纸开关、Esc/焦点返回、刷新持久化、英文文案、390px 窄屏、登录页继承及资源页表格。未执行 pak.sh 部署，生产环境复测待发布后进行。
 版本：y 段 +1，frontend/package.json 0.2.21→0.3.0 并同步 package-lock 顶层版本；根 Cargo.toml 0.33.68 不联动。
+
+v0.133.0
+2026121403271901
+台账同步迁入定时任务并开放全部内置任务编辑（功能优化，y 段 +1，前后端混合）：
+1. 新增任务类型目录与 GET /api/system/task-types，统一 12 类执行器的创建权限、默认 Cron/config、表单形态和参数校验。用户仍只能创建原五类任务；内置任务的名称、类型锁定且禁止删除，Cron、启停和参数可编辑，普通任务不能改成内置执行器。名称 trim 后非空且不得占用 system_ 前缀。
+2. 调度器移除内置任务固定内存 Job，用户与内置任务统一按数据库 next_run_at 到期认领，沿用条件 UPDATE、PostgreSQL 会话咨询锁、立即执行互斥、任务日志和运行状态回写；保存/启停/创建后 Notify 唤醒，15 秒兜底扫描、5 分钟补齐空 next_run_at。启动播种改为 ON CONFLICT DO NOTHING，不再覆盖管理员配置；停用后重新启用从当前时刻计算，不补跑错过轮次；执行中修改 Cron 不会被旧调度结果覆盖。关闭时等待派发循环。
+3. SNMP 台账参数从 [snmp.inventory] 迁入 snmp_inventory_sync 的任务 config（jitter_secs/max_concurrency/sections），Cron 成为唯一周期来源；执行器从 ctx.config 读取参数，LLDP 超时仍取 SNMP 基础配置。数据管理 SNMP 卡片删除台账区块，定时任务列表合并内置任务，弹窗按类型显示 days/MAC/interval/inventory 表单，补齐 STP 第八段和六段 Cron 编辑。旧 TOML 段不再生效；一次性启动迁移补旧空 config，并将旧版实际由 TOML 总开关控制的台账任务停用，避免升级后意外采集。
+4. agent_offline、agent_snmp_poll、agent_ipmi_poll 的 interval_secs 改严格校验 60-86400，非法配置不再静默回退；无参数任务拒绝未知字段。scheduled_tasks 新增启用任务的 next_run_at 部分索引，foims-init 建表/check.rs 与 upgrade/1.0/editable-builtin-tasks.sql 同步；本机 foims 库已实际执行该幂等索引 SQL。
+5. 用户手册更新内置任务可编辑范围、六段 Cron、轮询间隔与离线阈值关系及升级注意。TS 新增 TaskTypeInfo/TaskConfigForm，ScheduledTask 注释同步；zh/en 补齐 12 类任务和参数文案，删除旧 SNMP 台账区块文案。
+验证：cargo fmt、release workspace clippy --all-targets -D warnings 通过；foims task_catalog 8 项、scheduled_task 目录测试、scheduler 31 项、common 175 项、init 67 项、collect-service tasks 相关测试通过；workspace 全量测试仅 foims-x509-management 的 3 个既有导入用例失败（server.certificate.read_failed），其余套件通过，未将其记为全绿。npm typecheck/build、相关 Biome/Oxlint、中英键集合一致性和 git diff --check 通过。未重启正在运行的旧服务，未做新旧进程并存的 HTTP/实调度验证；真实 PostgreSQL 仅执行并确认了新索引，未修改业务数据。
+版本：y 段 +1，根 Cargo.toml 0.33.68→0.33.69，foims-common 0.3.33→0.3.34、foims-models 0.2.34→0.2.35、foims-scheduler 0.1.5→0.1.6、foims-collect-service 0.1.50→0.1.51、foims-init 0.1.41→0.1.42；frontend/package.json 0.3.0→0.4.0 并同步 package-lock 顶层版本。
+
+v0.134.0
+2026121403520001
+修复 SNMP 接口流量观察需求互相覆盖、默认采集口选择及华为/智选风扇采集（功能修复，y 段 +1，前后端混合）：
+1. 实时订阅由单一档位改为「节奏 + 数据范围」合并：主机列表的 1 秒 Watch 不再覆盖仪表盘 Overview 的流量需求，Detail 同时保留流量、全端口状态与传感器；档位变化提前唤醒逻辑继续按合并需求比较。
+2. 实时探测读取 ifOperStatus，未显式配置 monitor_if 时优先选择首个 link-up 物理/聚合口，全部 down/未知时才回落首口；HC 计数器验证改在最终采集口上执行，避免首口不支持 Counter64 时误降级，增加实际采集口与 HC 类型调试日志。
+3. 资源行索引由单 u32 改为完整索引后缀，支持华为 hwFanStatusTable 的「槽位.风扇序号」复合索引，发现、缓存、批量定向 GET 与其他单索引表共用同一实现；缓存键改为（族，候选），sensors 按类型合并，厂商 fan 成功后仍采集 ENTITY-SENSOR 的电压等其他类型，且通用 fan 不重复追加。
+4. 华为/智选 profile 增加 56813/2011 镜像的 hwEntityFanSpeed（.10.1.5）候选；依据 V200R/V600R MIB 文档按全速百分比展示，不再把所有 SNMP 风扇硬编码为 RPM。实时与趋势 sensors JSON 增加 unit，旧趋势记录缺 unit 时仍按 RPM/℃ 默认口径展示；详情 SNMP summary 优先使用详情 SSE 自身数据，避免同 IP 隐藏来源或共享列表未覆盖时误判不新鲜。
+验证：foims-snmp 162 项、foims-collect-service 117 项单测通过，含复合索引两轮 walk/GET、风扇与电压并存、fan 类型去重、默认 up 口及观察需求合并；release workspace clippy --all-targets -D warnings、npm typecheck/build、相关 Oxlint、git diff --check 通过，TS 生成类型无本次漂移。当前开发机位于 192.168.0.0/24，无法访问 192.168.10.1/.10 现场设备，未完成真实交换机端到端复测；未执行 pak.sh，未改数据库结构。
+版本：y 段 +1，根 Cargo.toml 0.33.69→0.33.70，foims-snmp 0.1.38→0.1.39、foims-collect-service 0.1.51→0.1.52；frontend/package.json 0.4.0→0.5.0 并同步 package-lock 顶层版本。

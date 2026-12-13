@@ -42,7 +42,7 @@ enum ReadKind {
 /// 单设备实时采集器：持有设备画像、采集端口与上一轮计数器状态。
 pub struct LiveCollector {
     profile: DeviceProfile,
-    /// 流量采集端口：配置端口未命中时回落探测结果首端口
+    /// 流量采集端口：配置端口未命中时选择首个 up 口，再回落首端口
     target: Option<PortMeta>,
     prev: Option<LiveCounters>,
 }
@@ -73,6 +73,26 @@ impl LiveCollector {
 
     pub fn profile(&self) -> &DeviceProfile {
         &self.profile
+    }
+
+    pub fn monitor_if(&self) -> Option<&str> {
+        self.target.as_ref().map(|port| port.name.as_str())
+    }
+
+    /// 按最终选中的流量口验证 HC 计数器。不能用任意首端口代替：堆叠或
+    /// 不同接口板的能力可能不同，误判会让高速口退回不可恢复的 32 位差值。
+    pub async fn detect_counter_width(&mut self, client: &Client<UdpHandle>) {
+        let Some(index) = self.target.as_ref().map(|port| port.if_index) else {
+            return;
+        };
+        let oid = crate::core::oids::if_hc_in_octets().child(index);
+        self.profile.use_hc = match client.get_many(std::slice::from_ref(&oid)).await {
+            Ok(response) => response
+                .varbinds
+                .first()
+                .is_some_and(|vb| !vb.value.is_exception()),
+            Err(_) => false,
+        };
     }
 
     /// 采集一轮：按 `spec` 选择端口状态/流量，资源组（CPU/内存/温度）
@@ -241,6 +261,7 @@ impl LiveCollector {
                     name: s.name.unwrap_or(s.index),
                     kind: s.kind.key().to_string(),
                     value: s.value,
+                    unit: s.unit.to_string(),
                 })
                 .collect()
         } else {
@@ -385,10 +406,10 @@ async fn fetch(
     (values, responded, failed)
 }
 
-/// 解析采集端口：精确名 → 忽略大小写 → 去分隔符归一；均未命中回落首端口。
+/// 解析采集端口：精确名 → 忽略大小写 → 去分隔符归一；均未命中回落默认端口。
 fn resolve_target(ports: &[PortMeta], monitor_if: Option<&str>) -> Option<PortMeta> {
     let Some(name) = monitor_if.map(str::trim).filter(|name| !name.is_empty()) else {
-        return ports.first().cloned();
+        return default_target(ports);
     };
     if let Some(hit) = ports.iter().find(|port| port.name == name) {
         return Some(hit.clone());
@@ -406,8 +427,18 @@ fn resolve_target(ports: &[PortMeta], monitor_if: Option<&str>) -> Option<PortMe
     {
         return Some(hit.clone());
     }
-    tracing::debug!("SNMP 实时采集端口 {name} 未在探测结果中命中，回落首端口");
-    ports.first().cloned()
+    tracing::debug!("SNMP 实时采集端口 {name} 未在探测结果中命中，回落默认端口");
+    default_target(ports)
+}
+
+/// 未显式配置时优先选择 link-up 的端口，避免默认取到空位/down 口后
+/// 长期只显示 0 速率；全部 down 或状态未知时仍取首个物理口。
+fn default_target(ports: &[PortMeta]) -> Option<PortMeta> {
+    ports
+        .iter()
+        .find(|port| port.oper_up)
+        .or_else(|| ports.first())
+        .cloned()
 }
 
 /// 端口名归一：仅保留字母数字并转小写（"Gi0/1" 与 "gi0-1" 等价）。
@@ -429,11 +460,13 @@ mod tests {
                 if_index: 1,
                 name: "Gi0/1".to_string(),
                 speed_bps: None,
+                oper_up: false,
             },
             PortMeta {
                 if_index: 2,
                 name: "Gi0/2".to_string(),
                 speed_bps: None,
+                oper_up: true,
             },
         ];
         assert_eq!(
@@ -445,10 +478,15 @@ mod tests {
             resolve_target(&ports, Some("Gi0-1")).map(|port| port.if_index),
             Some(1)
         );
-        // 未命中回落首端口；空清单无目标
+        assert_eq!(
+            resolve_target(&ports, None).map(|port| port.if_index),
+            Some(2),
+            "未配置时应选择首个 up 口"
+        );
+        // 未命中回落默认端口；空清单无目标
         assert_eq!(
             resolve_target(&ports, Some("不存在")).map(|port| port.if_index),
-            Some(1)
+            Some(2)
         );
         assert!(resolve_target(&[], Some("Gi0/1")).is_none());
     }

@@ -95,6 +95,8 @@ pub struct SensorRow {
     /// ingest/前端按该值筛温度；其余取解释器类型键 voltage/current/…）
     pub kind: String,
     pub value: f64,
+    /// 展示单位（rpm/%/℃等），不参与指标聚合。
+    pub unit: &'static str,
 }
 
 /// 单轮 SNMP 指标采集结果：上报 JSON 明细 + 热列输入 + 写回状态
@@ -207,6 +209,7 @@ pub async fn read_resources<R: SnmpReader>(
             label: s.name.clone().unwrap_or_else(|| s.index.clone()),
             kind: sensor_kind_key(s.kind),
             value: s.value,
+            unit: s.unit,
         })
         .collect();
     // 趋势温度：多数 profile 仅声明 temp 族（无 sensors），须单独读取并合并；
@@ -223,6 +226,7 @@ pub async fn read_resources<R: SnmpReader>(
                 label,
                 kind: SENSOR_KIND_TEMP.to_string(),
                 value: t.celsius,
+                unit: "℃",
             });
         }
     }
@@ -728,6 +732,7 @@ pub fn build_report_json(
             "label": s.label,
             "kind": s.kind,
             "value": s.value,
+            "unit": s.unit,
         })).collect::<Vec<Value>>(),
         "_snmp_state": snap.state,
     })
@@ -794,17 +799,20 @@ mod tests {
                 label: "a".into(),
                 kind: "temp".into(),
                 value: 45.0,
+                unit: "℃",
             },
             SensorRow {
                 label: "b".into(),
                 kind: "temp".into(),
                 value: 62.5,
+                unit: "℃",
             },
             // 非温度类型不参与 max_temp 温度口径
             SensorRow {
                 label: "c".into(),
                 kind: "voltage".into(),
                 value: 120.0,
+                unit: "V",
             },
         ];
         assert_eq!(max_temp(&sensors), Some(62.5));
@@ -850,6 +858,7 @@ mod tests {
                 label: "coretemp".into(),
                 kind: "temp".into(),
                 value: 54.0,
+                unit: "℃",
             }],
             nets: vec![NetRate {
                 iface: "eth0".into(),

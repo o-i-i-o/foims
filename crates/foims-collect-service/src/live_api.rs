@@ -181,7 +181,7 @@ fn summary_row(device: &LiveDeviceSnapshot) -> LiveSummaryRow {
             .map(|s| LiveSensorRow {
                 name: s.name.clone(),
                 value: s.value,
-                unit: "rpm".to_string(),
+                unit: s.unit.clone(),
             })
             .collect(),
         fans_required: snapshot.fans_required,
@@ -603,11 +603,13 @@ mod tests {
                 name: "FAN1".to_string(),
                 kind: "fan".to_string(),
                 value: 4200.0,
+                unit: "rpm".to_string(),
             },
             LiveSensorSnapshot {
                 name: "V1".to_string(),
                 kind: "voltage".to_string(),
                 value: 12.0,
+                unit: "V".to_string(),
             },
         ];
         let row = summary_row(&device);
