@@ -1,8 +1,9 @@
 //! 机柜领域模型：机柜行模型、创建/更新请求，及聚合机位、配线架与功耗
 //! 统计的详情响应。
 
-use super::room::{PositionBrief, deserialize_trimmed_name, deserialize_trimmed_name_option};
+use super::room::PositionBrief;
 use super::workstation::PatchPanelBrief;
+use crate::models::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;

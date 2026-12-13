@@ -196,14 +196,31 @@ async function submit() {
           </select>
         </div>
       </div>
+      <div class="form-group form-group-block">
+        <span id="network-cidr-required-hint" class="form-hint">
+          <span>{{ t("network.cidr_required_hint") }}</span><span class="required">*</span>
+        </span>
+      </div>
       <div class="form-row">
         <div class="form-group">
           <label for="network-ipv4-cidr">{{ t("network.ipv4_cidr") }}</label>
-          <input id="network-ipv4-cidr" v-model="form.ipv4Cidr" type="text" placeholder="e.g., 192.168.1.0/24">
+          <input
+            id="network-ipv4-cidr"
+            v-model="form.ipv4Cidr"
+            type="text"
+            placeholder="e.g., 192.168.1.0/24"
+            aria-describedby="network-cidr-required-hint"
+          >
         </div>
         <div class="form-group">
           <label for="network-ipv6-cidr">{{ t("network.ipv6_cidr") }}</label>
-          <input id="network-ipv6-cidr" v-model="form.ipv6Cidr" type="text" placeholder="e.g., 2001:db8::/32">
+          <input
+            id="network-ipv6-cidr"
+            v-model="form.ipv6Cidr"
+            type="text"
+            placeholder="e.g., 2001:db8::/32"
+            aria-describedby="network-cidr-required-hint"
+          >
         </div>
       </div>
       <div class="form-row">

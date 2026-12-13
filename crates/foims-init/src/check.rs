@@ -955,7 +955,57 @@ pub async fn check_required_tables_exist(pool: &sqlx::PgPool) -> bool {
         }
     }
 
-    check_required_views_exist(pool).await
+    check_required_relationship_rules(pool).await && check_required_views_exist(pool).await
+}
+
+/// 检查无法由列/唯一索引清单表达的跨表删除与提交约束。
+async fn check_required_relationship_rules(pool: &sqlx::PgPool) -> bool {
+    let manager_delete_rule: Option<String> = sqlx::query_scalar(
+        "SELECT rc.delete_rule FROM information_schema.referential_constraints rc \
+         JOIN information_schema.table_constraints tc \
+           ON tc.constraint_catalog = rc.constraint_catalog \
+          AND tc.constraint_schema = rc.constraint_schema \
+          AND tc.constraint_name = rc.constraint_name \
+         JOIN information_schema.key_column_usage kcu \
+           ON kcu.constraint_catalog = tc.constraint_catalog \
+          AND kcu.constraint_schema = tc.constraint_schema \
+          AND kcu.constraint_name = tc.constraint_name \
+         WHERE tc.table_schema = 'public' AND tc.table_name = 'workstations' \
+           AND tc.constraint_type = 'FOREIGN KEY' \
+           AND kcu.column_name = 'manager_employee_id'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_default();
+    if manager_delete_rule.as_deref() != Some("SET NULL") {
+        tracing::warn!("工位管理人外键不是 ON DELETE SET NULL，数据库结构校验未通过");
+        return false;
+    }
+
+    for trigger in [
+        "trg_rooms_require_network",
+        "trg_room_networks_require_room_network",
+    ] {
+        let deferrable: Option<bool> = sqlx::query_scalar(
+            "SELECT t.tgdeferrable AND t.tginitdeferred FROM pg_trigger t \
+             JOIN pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND t.tgname = $1 AND NOT t.tgisinternal",
+        )
+        .bind(trigger)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or_default();
+        if deferrable != Some(true) {
+            tracing::warn!(
+                trigger,
+                "必需的房间子网初始延迟触发器缺失或定义不符，数据库结构校验未通过"
+            );
+            return false;
+        }
+    }
+
+    true
 }
 
 /// 必需视图清单（与 `schema/tables/views.rs` 一致）。

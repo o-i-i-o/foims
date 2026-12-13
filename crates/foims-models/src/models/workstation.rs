@@ -2,7 +2,7 @@
 //! 以及房间/机柜下子资源（工位、机位、信息点、配线架）的整体同步请求。
 
 use super::ip::IpDetail;
-use super::room::{deserialize_trimmed_name, deserialize_trimmed_name_option};
+use crate::models::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -119,6 +119,7 @@ pub struct CabinetSyncItem {
 #[ts(export)]
 pub struct NetOutletSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,
@@ -205,6 +206,7 @@ pub struct CabinetPositionsSync {
 #[ts(export)]
 pub struct PatchPanelSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,

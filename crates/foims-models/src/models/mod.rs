@@ -362,6 +362,24 @@ fn validate_length_str(
 
 // Serde 辅助函数
 
+/// 必填业务名称：反序列化时先去除首尾空白，再进入长度与非空校验。
+pub fn deserialize_trimmed_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    Ok(name.trim().to_string())
+}
+
+/// 可选业务名称：字段缺失/null 保持 None，有值则去除首尾空白。
+pub fn deserialize_trimmed_name_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = Option::<String>::deserialize(deserializer)?;
+    Ok(name.map(|value| value.trim().to_string()))
+}
+
 /// 反序列化 Option<Option<T>>，区分三种状态：
 /// - 字段缺失 → None（不修改）
 /// - JSON null → Some(None)（清除值）

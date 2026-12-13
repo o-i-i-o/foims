@@ -41,6 +41,9 @@ pub fn classify_db_error(err: &SqlxError) -> DbErrorKind {
                 DbErrorKind::Database(msg("server.db.connection_error"))
             }
             Some("57014") => DbErrorKind::Database(msg("server.db.timeout")),
+            // 房间至少一个子网的延迟约束触发器；独立 SQLSTATE 避免把中文
+            // 异常文本当作跨语言契约。
+            Some("P0402") => DbErrorKind::Validation(msg("server.room.network_required")),
             _ => {
                 let err_str = err.to_string();
                 if err_str.contains("invalid cidr") {
@@ -170,6 +173,16 @@ mod tests {
             assert_eq!(kind, "validation", "SQLSTATE {code}");
             assert_eq!(m.key(), key);
         }
+    }
+
+    #[test]
+    fn 房间缺少子网_归为_validation() {
+        let (kind, message) = kind_info(&classify_db_error(&db_err(
+            Some("P0402"),
+            "room has no network",
+        )));
+        assert_eq!(kind, "validation");
+        assert_eq!(message.key(), "server.room.network_required");
     }
 
     #[test]

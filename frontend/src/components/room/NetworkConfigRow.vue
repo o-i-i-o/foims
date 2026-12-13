@@ -2,8 +2,8 @@
 /**
  * 房间网段配置行：
  * 区域下拉联动网段下拉（options 端点按 region_id 过滤，TanStack 缓存），
- * 行间 excludeIds 去重防重复选同一网段；两个 select 均 required，
- * 未选择时由 dynamic-lists.css 的 :invalid 规则显示必填星号。
+ * 行间 excludeIds 去重防重复选同一网段；两个 select 均 required 并以
+ * aria-label 标识，必填星号由父组件可见的“区域/子网”列标题统一展示。
  */
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
@@ -76,7 +76,12 @@ function onRegionChange(): void {
   <div class="network-config-item dyn-list-item">
     <div class="form-row">
       <div class="form-group">
-        <select v-model="model.regionId" required @change="onRegionChange">
+        <select
+          v-model="model.regionId"
+          required
+          :aria-label="t('network.region')"
+          @change="onRegionChange"
+        >
           <option value="">{{ t("network.select_region") }}</option>
           <option v-for="option in regionOptions" :key="option.id" :value="option.id">
             {{ option.name }}
@@ -84,7 +89,12 @@ function onRegionChange(): void {
         </select>
       </div>
       <div class="form-group">
-        <select v-model="model.networkId" required :disabled="!model.regionId">
+        <select
+          v-model="model.networkId"
+          required
+          :aria-label="t('network.subnet')"
+          :disabled="!model.regionId"
+        >
           <option value="">{{ t("network.select_segment") }}</option>
           <option v-for="option in networkOptions" :key="option.id" :value="option.id">
             {{ option.name }}

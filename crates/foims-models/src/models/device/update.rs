@@ -9,6 +9,10 @@ use crate::models::ip::NetworkCardSyncItem;
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceUpdate {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::deserialize_trimmed_name_option"
+    )]
     #[validate(length(min = 1, max = 100, message = "server.device.validation.name_length"))]
     #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,

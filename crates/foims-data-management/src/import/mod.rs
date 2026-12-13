@@ -334,6 +334,15 @@ pub async fn import_csv<P: DataProvider>(
                     match *table {
                         "network_regions" => imported_region_ids.push(id),
                         "rooms" => imported_room_ids.push(id),
+                        "room_networks" => {
+                            if let Some(room_id) = values
+                                .get("room_id")
+                                .and_then(|value| value.as_deref())
+                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                            {
+                                imported_room_ids.push(room_id);
+                            }
+                        }
                         "network_cidrs" => imported_subnet_ids.push(id),
                         "employees" => imported_employee_ids.push(id),
                         // 只导入子表、不带 rooms 时，也必须复核目标房间的

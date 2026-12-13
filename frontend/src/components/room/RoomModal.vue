@@ -514,8 +514,8 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("network.region") }}</span>
-            <span>{{ t("network.subnet") }}</span>
+            <span>{{ t("network.region") }}<span class="required">*</span></span>
+            <span>{{ t("network.subnet") }}<span class="required">*</span></span>
             <span class="dyn-columns-actions" />
           </div>
           <NetworkConfigRow
@@ -545,7 +545,7 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("workstation.name") }}</span>
+            <span>{{ t("workstation.name") }}<span class="required">*</span></span>
             <span>{{ t("workstation.manager") }}</span>
             <span class="dyn-columns-actions" />
           </div>
@@ -560,11 +560,17 @@ function submit(): void {
                     v-model="ws.name"
                     type="text"
                     :placeholder="t('workstation.name')"
+                    :aria-label="t('workstation.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group">
-                  <select v-model="ws.managerEmployeeId" autocomplete="off">
+                  <select
+                    v-model="ws.managerEmployeeId"
+                    autocomplete="off"
+                    :aria-label="t('workstation.manager')"
+                  >
                     <option value="">{{ t("workstation.manager_unset") }}</option>
                     <option v-for="emp in employeeOptions" :key="emp.id" :value="emp.id">
                       {{ emp.name }}
@@ -603,8 +609,8 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("cabinet.name") }}</span>
-            <span>{{ t("cabinet.capacity") }}</span>
+            <span>{{ t("cabinet.name") }}<span class="required">*</span></span>
+            <span>{{ t("cabinet.capacity") }}<span class="required">*</span></span>
             <span class="dyn-columns-actions" />
           </div>
           <div v-if="childCabinets.length === 0" class="text-center hint-text">
@@ -618,7 +624,9 @@ function submit(): void {
                     v-model="cab.name"
                     type="text"
                     :placeholder="t('cabinet.name')"
+                    :aria-label="t('cabinet.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group">
@@ -628,6 +636,8 @@ function submit(): void {
                     min="1"
                     max="48"
                     :placeholder="t('cabinet.capacity')"
+                    :aria-label="t('cabinet.capacity')"
+                    required
                   >
                 </div>
                 <div class="form-group room-children-actions">
@@ -662,6 +672,10 @@ function submit(): void {
           </button>
         </div>
         <div class="dyn-list">
+          <div v-if="netOutlets.length > 0" class="dyn-columns-header" aria-hidden="true">
+            <span>{{ t("net_outlet.name") }}<span class="required">*</span></span>
+            <span class="dyn-columns-actions" />
+          </div>
           <div v-if="netOutlets.length === 0" class="text-center hint-text">
             {{ t("common.no_data") }}
           </div>
@@ -673,7 +687,9 @@ function submit(): void {
                     v-model="outlet.name"
                     type="text"
                     :placeholder="t('net_outlet.name')"
+                    :aria-label="t('net_outlet.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group room-net-outlets-actions">

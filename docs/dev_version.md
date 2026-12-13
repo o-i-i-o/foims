@@ -1173,3 +1173,16 @@ CI/CD、打包脚本与初始化模块审计修复（普通缺陷修复，z 段 
 验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、cargo test --release --workspace --no-fail-fast 全部通过（foims-init 67 项、foims-common 配置新增 3 项）；TS 生成物无漂移、npm run typecheck/build 通过；工作流 YAML、shell 语法、DEB 维护脚本 sh -n、UDS 主组模拟和 init-pgsql 隔离 mock 通过。RPM 构建/安装、真实 PostgreSQL provisioning、systemd 实机升级与故障注入未执行；当前 Node 未启用 Amaro，可视化自检报 ERR_NO_TYPESCRIPT，未声称通过。
 版本：仅 dev_version z+1，根 Cargo.toml 0.33.67、frontend/package.json 0.2.20 不联动；foims-common 0.3.31→0.3.32、foims-init 0.1.39→0.1.40。
 独立复核 R1 追加修复：旧包 A1a!+28 位共享 JWT 精确识别并轮换；修复单段相对配置路径 rename 后父目录 fsync 误报；配置写后重读与管理员补偿前磁盘 true 二次确认，无法确认时不删除管理员；init-pgsql 对既有库补 CONNECT/TEMPORARY/CREATE 并校验 owner/superuser；备份对象探测扩展到非系统全部 schema。复跑全量 clippy 与 workspace release 测试通过。测试副作用：复核代理违规连接本机 PostgreSQL，foims 角色密码被改且未找到可恢复配置，详见审计报告“测试执行意外与数据库待恢复事项”，需用户提供原密码或授权重置并同步开发配置。
+
+v0.131.0
+2026121312300001
+组织-人员/房间、子网与设备模型审计整改（功能修复，y 段 +1，前后端混合）：
+1. 员工删除改为事务内锁定、解绑工位并删除，操作日志记录解绑数；workstations.manager_employee_id 外键改 ON DELETE SET NULL，覆盖其他删除路径，前端确认文案同步为自动取消管理人。
+2. 每房至少一个子网：RoomCreate/RoomUpdate 校验非空，房间创建/更新与 CSV 按最终绑定复核，room_networks 导入收集目标房间；新增 P0402 延迟约束触发器（COMMIT 检查，允许先建房后绑网及先删后插），db_error 映射明确业务错误，init 自检覆盖外键删除动作与触发器。
+3. CSV 模块归属：room_networks 随 room 模块导出，全量顺序改为 organization→network→room（含绑定）→cabinet→device→cable-link→visualization，避免房间模块单独往返时缺少必需子网；前端模块说明与用户手册同步。
+4. 名称模型：共享 trim 助手统一设备、网卡/嵌套网口、独立网口、信息点、配线架和设备模板更新；纯空白由既有长度校验拒绝，嵌套网口补禁止冒号规则并保留 SNMP 接口名中的斜杠；补设备名/网卡/网口回归测试。
+5. 前端必填与边界：设备房间补星号和提交校验；房间区域/子网、动态工位/机柜/信息点名称、机柜机位 U 位/配线架补稳定必填标识与无障碍名称；网段增加双栈至少一项的组级提示；独立机位 U 位 45→48 并统一 1-48 整数校验，机柜容量限 1-48。
+6. 模板口径：按“仅预填、可覆盖”修正 DeviceCreate 误导注释，运行行为不变。
+升级：新增 upgrade/1.0/org-subnet-room-and-employee-delete.sql；先列出存量无子网房间并中止，人工补绑后重跑，不自动猜测网段；脚本幂等重建员工外键与房间触发器。详见 docs/存档/组织子网设备模型审计报告-2026-12-13.md。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 全部通过（models 348、resource 86、organization 12、data-management 46，模块顺序测试为版本收尾时补充）；gen-ts-types 无漂移，npm typecheck/build 通过，Biome 2.6.8 与 Oxlint 1.94.0 均 0 警告。可视化自检因 Node v24.19.0 无内置 TS 支持报 ERR_NO_TYPESCRIPT，未声称通过；未连接真实 PostgreSQL，未执行升级脚本、并发/HTTP/浏览器实机验收或 pak.sh。
+版本：y 段 +1，根 Cargo.toml 0.33.67→0.33.68、frontend/package.json 0.2.20→0.2.21；foims-common 0.3.32→0.3.33、foims-models 0.2.33→0.2.34、foims-organization 0.1.7→0.1.8、foims-resource 0.1.40→0.1.41、foims-init 0.1.40→0.1.41、foims-data-management 0.2.19→0.2.20，Cargo.lock 与 frontend/package-lock.json 顶层版本同步（后者原停留 0.2.8，仅校正版本字段，不动依赖解析）。

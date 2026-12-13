@@ -9,13 +9,14 @@ use crate::models::ip::NetworkCardSyncItem;
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceCreate {
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 100, message = "server.device.validation.name_length"))]
     #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     #[validate(length(max = 100, message = "server.device.validation.hostname_length"))]
     pub hostname: Option<String>,
     /// 白名单 desktop/laptop/printer/server/network_device/switch/camera/phone/other；
-    /// template_id 命中时以模板的类型/品牌/型号为准
+    /// template_id 仅提供类型/品牌/型号默认值，请求显式提交的值优先
     #[validate(custom(
         function = "crate::models::validate_device_type_option",
         message = "server.device.validation.type_invalid"

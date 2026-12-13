@@ -281,5 +281,69 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // 房间必须至少绑定一个网段。约束延迟到 COMMIT，允许房间先 INSERT 再补
+    // room_networks，也允许更新时先删旧绑定再插新绑定；房间自身被删除时跳过。
+    sqlx::query(
+        r"
+        CREATE OR REPLACE FUNCTION validate_room_has_network() RETURNS TRIGGER AS $$
+        DECLARE
+          target_room_ids UUID[];
+          target_room_id UUID;
+          network_count BIGINT;
+        BEGIN
+          IF TG_TABLE_NAME = 'rooms' THEN
+            target_room_ids := ARRAY[NEW.id];
+          ELSIF TG_OP = 'DELETE' THEN
+            target_room_ids := ARRAY[OLD.room_id];
+          ELSIF TG_OP = 'UPDATE' AND OLD.room_id IS DISTINCT FROM NEW.room_id THEN
+            target_room_ids := ARRAY[OLD.room_id, NEW.room_id];
+          ELSE
+            target_room_ids := ARRAY[NEW.room_id];
+          END IF;
+
+          FOREACH target_room_id IN ARRAY target_room_ids LOOP
+            IF target_room_id IS NULL OR NOT EXISTS (SELECT 1 FROM rooms WHERE id = target_room_id) THEN
+              CONTINUE;
+            END IF;
+            SELECT COUNT(*) INTO network_count FROM room_networks WHERE room_id = target_room_id;
+            IF network_count = 0 THEN
+              RAISE EXCEPTION '房间 % 至少需要绑定一个子网', target_room_id USING ERRCODE = 'P0402';
+            END IF;
+          END LOOP;
+          RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        ",
+    )
+    .execute(pool)
+    .await?;
+
+    for (table, trigger_name, events) in [
+        ("rooms", "trg_rooms_require_network", "INSERT OR UPDATE"),
+        (
+            "room_networks",
+            "trg_room_networks_require_room_network",
+            "INSERT OR UPDATE OF room_id OR DELETE",
+        ),
+    ] {
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TRIGGER IF EXISTS ")
+            .push(trigger_name)
+            .push(" ON ")
+            .push(table)
+            .build()
+            .execute(pool)
+            .await?;
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE CONSTRAINT TRIGGER ")
+            .push(trigger_name)
+            .push(" AFTER ")
+            .push(events)
+            .push(" ON ")
+            .push(table)
+            .push(" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION validate_room_has_network()")
+            .build()
+            .execute(pool)
+            .await?;
+    }
+
     Ok(())
 }

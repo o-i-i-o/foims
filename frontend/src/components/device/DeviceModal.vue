@@ -697,6 +697,10 @@ function submit(): void {
     showToast(t("device.name_required"), "warning");
     return;
   }
+  if (!form.roomId) {
+    showToast(t("device.room_required"), "warning");
+    return;
+  }
   if (form.workstationId && form.positionId) {
     showToast(t("device.position_mutual_exclusive"), "warning");
     return;
@@ -853,8 +857,10 @@ onMounted(async () => {
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label for="device-room-id">{{ t("device.room") }}</label>
-          <select id="device-room-id" v-model="form.roomId" @change="onRoomChange">
+          <label for="device-room-id">
+            <span>{{ t("device.room") }}</span><span class="required">*</span>
+          </label>
+          <select id="device-room-id" v-model="form.roomId" required @change="onRoomChange">
             <option value="">{{ t("room.select_room") }}</option>
             <option v-for="room in roomOptions" :key="room.id" :value="room.id">
               {{ room.name }}

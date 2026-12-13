@@ -86,6 +86,7 @@ pub struct DeviceInterfaceWithDevice {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceInterfaceCreate {
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
@@ -131,6 +132,10 @@ pub struct DeviceInterfaceCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceInterfaceUpdate {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::deserialize_trimmed_name_option"
+    )]
     #[validate(length(
         min = 1,
         max = 50,

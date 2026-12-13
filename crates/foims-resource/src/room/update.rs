@@ -34,6 +34,15 @@ pub async fn validate_room_final_state(
         return Err(AppError::Validation(msg("server.room.not_found")));
     };
 
+    let subnet_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM room_networks WHERE room_id = $1")
+            .bind(room_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if subnet_count == 0 {
+        return Err(AppError::Validation(msg("server.room.network_required")));
+    }
+
     let cross_org_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM workstations w \
          LEFT JOIN employees e ON e.id = w.manager_employee_id \
@@ -203,12 +212,6 @@ pub async fn update_room<P: DbProvider>(
         AppError::from(e)
     })?;
 
-    // 组织或房型实际变化时，按 UPDATE 后的最终状态统一复核；
-    // 房间行锁仍在持有，检查与后续提交处于同一事务。
-    if org_changed || room_type_changed {
-        validate_room_final_state(&mut tx, id).await?;
-    }
-
     if let Some(subnet_ids) = &req.subnet_ids {
         // 解绑子网前校验：本房间存量设备的 IP 若仍落在将被移除的子网上，
         // 拒绝变更（不变量：设备 IP 必须归属其所在房间绑定的子网）。
@@ -251,6 +254,11 @@ pub async fn update_room<P: DbProvider>(
             .execute(&mut *tx)
             .await?;
         }
+    }
+
+    // 子网集合可能先删后插，必须等替换完成后再按最终状态复核。
+    if org_changed || room_type_changed || req.subnet_ids.is_some() {
+        validate_room_final_state(&mut tx, id).await?;
     }
 
     tx.commit().await?;
