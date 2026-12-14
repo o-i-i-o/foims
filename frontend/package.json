@@ -16,7 +16,7 @@
     "@tanstack/vue-query": "latest",
     "pinia": "latest",
     "vue": "latest",
-    "vue-i18n": "latest",
+    "vue-i18n": "^11.5.0",
     "vue-router": "latest"
   },
   "devDependencies": {
