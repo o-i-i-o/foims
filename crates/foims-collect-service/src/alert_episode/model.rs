@@ -8,6 +8,22 @@ use crate::alerts::{self, AlertThresholds, MetricValues};
 
 use super::state::{Episode, EpisodeStatus};
 
+/// SNMP 告警读数来源：实时路径已覆盖 cpu/内存/温度，兜底扫描只保留磁盘；
+/// 未覆盖时仍由五分钟轮询快照评估全部指标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnmpAlertCoverage {
+    LiveMetrics,
+    PollingSnapshot,
+}
+
+/// IPMI 告警读数来源：实时路径已覆盖温度时，兜底扫描排除整个 IPMI 来源；
+/// 未覆盖时仍纳入带外轮询快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpmiAlertCoverage {
+    LiveMetrics,
+    PollingSnapshot,
+}
+
 /// 被评估主机的标识（通知文案与日志用）。
 #[derive(Debug, Clone)]
 pub struct HostRef {
@@ -67,11 +83,11 @@ impl SweepHost {
         }
     }
 
-    pub(super) fn values(&self, live_covers_snmp: bool) -> MetricValues {
+    pub(super) fn values(&self, snmp_coverage: SnmpAlertCoverage) -> MetricValues {
         // SNMP 实时路径负责 cpu/mem/temp，但实时快照不采集磁盘；开启实时
         // 覆盖后，兜底行只把 disk_pct 交给状态机，其余置 None，避免 5 分钟
         // 旧快照覆盖实时判定。IPMI 不做此投影：其开关仍决定是否整行纳入。
-        let disk_only = live_covers_snmp && self.source == "snmp";
+        let disk_only = snmp_coverage == SnmpAlertCoverage::LiveMetrics && self.source == "snmp";
         MetricValues {
             cpu_pct: if disk_only { None } else { self.cpu_pct },
             mem_pct: if disk_only { None } else { self.mem_pct },

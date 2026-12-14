@@ -26,6 +26,13 @@ use foims_snmp::events::record_events;
 /// snmp_neighbor_entries.interface 列宽（VARCHAR(50)，与建表契约一致）
 const INTERFACE_MAX_CHARS: usize = 50;
 
+/// 无 FDB 学习口证据时的三层邻居发现来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NeighborDiscoverySource {
+    Arp,
+    Ndp,
+}
+
 /// 邻居本机学习口归属决策结果。
 pub(crate) struct LocalAttribution {
     /// 主归属接口 ifIndex（None = 未解析出本机接口）
@@ -47,7 +54,7 @@ pub(crate) fn decide_local_attribution(
     lldp_if_index: Option<i32>,
     fdb_candidates: &[i32],
     arp_if_index: Option<i32>,
-    via_ndp: bool,
+    discovery_source: NeighborDiscoverySource,
 ) -> LocalAttribution {
     if let Some(if_index) = lldp_if_index {
         return LocalAttribution {
@@ -65,7 +72,10 @@ pub(crate) fn decide_local_attribution(
     }
     LocalAttribution {
         local_if_index: arp_if_index,
-        local_source: if via_ndp { "ndp" } else { "arp" },
+        local_source: match discovery_source {
+            NeighborDiscoverySource::Arp => "arp",
+            NeighborDiscoverySource::Ndp => "ndp",
+        },
         local_port_count: 0,
     }
 }
@@ -216,7 +226,11 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .bind(device_id)
     .fetch_all(&conn)
     .await?;
-    let baseline = old_rows.is_empty();
+    let diff_mode = if old_rows.is_empty() {
+        foims_snmp::collect::topology::neighbor_table::NeighborDiffMode::InitialBaseline
+    } else {
+        foims_snmp::collect::topology::neighbor_table::NeighborDiffMode::Incremental
+    };
     let known_macs: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT mac_address FROM device_interfaces WHERE mac_address IS NOT NULL AND mac_address <> ''",
     )
@@ -225,7 +239,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .into_iter()
     .map(|mac| normalize_mac(&mac))
     .collect();
-    let obs_events = diff_neighbor_entries(&old_rows, &entries, &known_macs, baseline);
+    let obs_events = diff_neighbor_entries(&old_rows, &entries, &known_macs, diff_mode);
 
     let now = Utc::now();
     let mut upserted_count = 0usize;
@@ -285,7 +299,11 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
             lldp_if_by_mac.get(&mac_norm).copied(),
             &candidates,
             entry.if_index,
-            entry.ip_address.contains(':'),
+            if entry.ip_address.contains(':') {
+                NeighborDiscoverySource::Ndp
+            } else {
+                NeighborDiscoverySource::Arp
+            },
         );
         let local_interface_id = attribution
             .local_if_index
@@ -471,7 +489,12 @@ mod tests {
 
     #[test]
     fn 归属_lldp_证据优先于_fdb() {
-        let result = decide_local_attribution(Some(5), &[3, 7], Some(100), false);
+        let result = decide_local_attribution(
+            Some(5),
+            &[3, 7],
+            Some(100),
+            NeighborDiscoverySource::Arp,
+        );
         assert_eq!(result.local_if_index, Some(5));
         assert_eq!(result.local_source, "lldp");
         assert_eq!(result.local_port_count, 0);
@@ -479,7 +502,12 @@ mod tests {
 
     #[test]
     fn 归属_fdb_主端口取_ifindex_最小() {
-        let result = decide_local_attribution(None, &[7, 3, 5], Some(100), false);
+        let result = decide_local_attribution(
+            None,
+            &[7, 3, 5],
+            Some(100),
+            NeighborDiscoverySource::Arp,
+        );
         assert_eq!(result.local_if_index, Some(3));
         assert_eq!(result.local_source, "fdb");
         assert_eq!(result.local_port_count, 3);
@@ -487,11 +515,12 @@ mod tests {
 
     #[test]
     fn 归属_无证据时降级_arp() {
-        let result = decide_local_attribution(None, &[], Some(100), false);
+        let result =
+            decide_local_attribution(None, &[], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(100));
         assert_eq!(result.local_source, "arp");
 
-        let ndp = decide_local_attribution(None, &[], Some(101), true);
+        let ndp = decide_local_attribution(None, &[], Some(101), NeighborDiscoverySource::Ndp);
         assert_eq!(ndp.local_source, "ndp");
     }
 

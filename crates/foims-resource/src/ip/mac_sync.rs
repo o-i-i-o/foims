@@ -94,7 +94,12 @@ pub(super) async fn sync_switch_macs(
     // MAC 优先认领（D3）：按 MAC 反查网口先于 IP 锚逻辑，命中网口的观测 IP
     // 记入 mac_ip_bindings（同 MAC 换 IP 自动归位），冲突记冲突态不抢占。
     // 纯派生数据，不写 interface_ips，人工 IP 优先级不变。
-    let claim_outcome = apply_mac_claims(&mut tx, device_id, subnet_id.is_none()).await?;
+    let observation_scope = if subnet_id.is_none() {
+        ObservationScope::AllSubnets
+    } else {
+        ObservationScope::SubnetOnly
+    };
+    let claim_outcome = apply_mac_claims(&mut tx, device_id, observation_scope).await?;
 
     // 不把“本机未观测到”解释为“全网离线”：下面只刷新 observed 中实际
     // 命中的 IP。未命中行保留原 status 与 last_seen，等待陈旧度任务处理。
@@ -405,6 +410,21 @@ async fn apply_interface_mac(
     }
 }
 
+/// 本轮邻居观测覆盖范围，决定是否清理范围外的派生 MAC 绑定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservationScope {
+    /// 全部子网：本轮未认领的绑定已失效，可以清理。
+    AllSubnets,
+    /// 仅指定子网：范围外绑定不在本次观测内，必须保留。
+    SubnetOnly,
+}
+
+impl ObservationScope {
+    fn clears_unclaimed_bindings(self) -> bool {
+        self == Self::AllSubnets
+    }
+}
+
 /// MAC 优先认领单轮结果：绑定/冲突计数 + 待落库事件（事务提交后旁路写入）。
 struct MacClaimOutcome {
     bound_count: usize,
@@ -610,13 +630,13 @@ fn claim_event_detail(ip: &str, row: &ClaimRow) -> serde_json::Value {
 /// `mac_ip_bindings`（唯一键 device_id + ip_address）。
 ///
 /// - 证据与事件只在绑定「新建或发生变化」时产出，稳态轮次零事件零计数；
-/// - 全量拉取（`cleanup_stale = true`）时清理本轮未认领的绑定（解绑跟随
+/// - [`ObservationScope::AllSubnets`] 时清理本轮未认领的绑定（解绑跟随
 ///   MAC 注销）；子网拉取为部分快照，跳过清理避免误删范围外绑定；
 /// - 绑定为纯派生数据，不写 interface_ips、不改人工 IP 优先级。
 async fn apply_mac_claims(
     tx: &mut sqlx::PgConnection,
     device_id: Uuid,
-    cleanup_stale: bool,
+    scope: ObservationScope,
 ) -> Result<MacClaimOutcome, sqlx::Error> {
     let observations: Vec<(String, String)> = sqlx::query_as(
         r"SELECT DISTINCT host(ip_address), mac_address
@@ -632,7 +652,7 @@ async fn apply_mac_claims(
     .await?;
 
     if observations.is_empty() {
-        if cleanup_stale {
+        if scope.clears_unclaimed_bindings() {
             sqlx::query("DELETE FROM mac_ip_bindings WHERE device_id = $1")
                 .bind(device_id)
                 .execute(&mut *tx)
@@ -803,7 +823,7 @@ async fn apply_mac_claims(
 
     // 解绑清理：全量拉取时本轮未认领的绑定即失效（MAC 注销/IP 消失）；
     // 与邻居表清理同口径——观测为空时数组为空，NOT IN 恒真 → 全量清理
-    if cleanup_stale {
+    if scope.clears_unclaimed_bindings() {
         let claimed_ips: Vec<&str> = rows.iter().map(|r| r.ip.as_str()).collect();
         sqlx::query(
             r"DELETE FROM mac_ip_bindings

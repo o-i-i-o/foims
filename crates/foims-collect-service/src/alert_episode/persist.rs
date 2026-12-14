@@ -134,7 +134,7 @@ impl AlertRuntime {
             for host in &hosts {
                 self.evaluate_with_policy(
                     &host.reference(),
-                    host.values(self.live_covers_snmp),
+                    host.values(self.snmp_coverage),
                     &policy,
                 )
                 .await;
@@ -151,7 +151,7 @@ impl AlertRuntime {
         // 磁盘指标，开启实时路径后仍整来源排除。source 均为固定字面量。
         let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(SWEEP_SQL_PREFIX);
         qb.push("'agent', 'snmp'");
-        if !self.live_covers_ipmi {
+        if self.ipmi_coverage == super::IpmiAlertCoverage::PollingSnapshot {
             qb.push(", 'ipmi'");
         }
         qb.push(")");

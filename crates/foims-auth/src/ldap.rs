@@ -16,8 +16,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use validator::Validate;
 
-use crate::login::{ExternalUser, build_login_response, find_or_create_external_user, log_login};
-use crate::meta::RequestMeta;
+use crate::jwt::RememberMe;
+use crate::login::{
+    ExternalUser, TwoFactorStatus, build_login_response, find_or_create_external_user, log_login,
+};
+use crate::meta::{AuditOutcome, RequestMeta};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
@@ -109,14 +112,15 @@ pub async fn save_ldap_config_to_db(pool: &PgPool, config: &LdapConfig) -> Resul
             AppError::Internal(msg("server.ldap.password_encrypt_failed").with("error", e))
         })?;
 
+    let enabled = config.enabled.to_string();
     let entries = [
-        ("enabled", config.enabled.to_string()),
-        ("url", config.url.clone()),
-        ("bind_dn", config.bind_dn.clone()),
-        ("bind_password", encrypted),
-        ("base_dn", config.base_dn.clone()),
-        ("user_filter", config.user_filter.clone()),
-        ("default_role", config.default_role.clone()),
+        ("enabled", enabled.as_str()),
+        ("url", config.url.as_str()),
+        ("bind_dn", config.bind_dn.as_str()),
+        ("bind_password", encrypted.as_str()),
+        ("base_dn", config.base_dn.as_str()),
+        ("user_filter", config.user_filter.as_str()),
+        ("default_role", config.default_role.as_str()),
     ];
 
     for (key, value) in entries {
@@ -335,7 +339,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                     &username,
                     &meta.ip_address,
                     &meta.user_agent,
-                    false,
+                    AuditOutcome::Failure,
                     Some("server.login_log.ldap_auth_failed"),
                 )
                 .await
@@ -375,7 +379,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
     //   未携带动态码 → 返回 requires_two_factor 响应（字段形态与本地一致，
     //   前端弹出动态码输入后携带 code 重试本端点）；
     //   携带动态码 → 校验 TOTP（复用本地 claim/verify 逻辑，含已用码占用）通过后才签发
-    let mut totp_verified = false;
+    let mut two_factor = TwoFactorStatus::Pending;
     if external.two_factor_enabled {
         match req.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             None => {
@@ -396,7 +400,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                         &username,
                         &meta.ip_address,
                         &meta.user_agent,
-                        false,
+                        AuditOutcome::Failure,
                         Some("server.login_log.invalid_2fa_code"),
                     )
                     .await
@@ -405,7 +409,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                     }
                     return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
                 }
-                totp_verified = true;
+                two_factor = TwoFactorStatus::Verified;
             }
         }
     }
@@ -414,8 +418,8 @@ pub async fn login_with_ldap<P: AuthProvider>(
         state,
         meta,
         external,
-        req.base.remember_me.unwrap_or(false),
-        totp_verified,
+        RememberMe::from_request(req.base.remember_me),
+        two_factor,
     )
     .await
 }
@@ -425,15 +429,15 @@ pub(crate) async fn complete_external_login<P: AuthProvider>(
     state: Arc<P>,
     meta: RequestMeta,
     external: ExternalUser,
-    remember_me: bool,
-    totp_verified: bool,
+    remember_me: RememberMe,
+    two_factor: TwoFactorStatus,
 ) -> Result<Response, AppError> {
     let login_tokens = crate::login::issue_external_login_tokens(
         &state,
         &meta,
         &external,
         remember_me,
-        totp_verified,
+        two_factor,
     )
     .await?;
 
@@ -452,7 +456,7 @@ pub(crate) async fn complete_external_login<P: AuthProvider>(
         updated_at: external.updated_at,
     };
 
-    build_login_response(user, login_tokens, meta.is_secure)
+    build_login_response(user, login_tokens, meta.cookie_security())
 }
 
 // 配置管理接口

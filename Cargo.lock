@@ -1497,7 +1497,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.71"
+version = "0.33.72"
 dependencies = [
  "async-trait",
  "axum",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "foims-auth"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "axum",
  "axum-extra",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "foims-collect-service"
-version = "0.1.53"
+version = "0.1.54"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "foims-common"
-version = "0.3.35"
+version = "0.3.36"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "foims-data-management"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "async-trait",
  "axum",
@@ -1658,6 +1658,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "ts-rs",
  "uuid",
  "validator",
@@ -1666,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1688,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "foims-ipmi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "chrono",
@@ -1720,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "foims-notify"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1739,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "foims-organization"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "chrono",
@@ -1754,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "axum",
  "chrono",
@@ -1777,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "foims-scheduler"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1793,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "foims-services"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "foims-common",
@@ -1804,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-snmp",
  "axum",
@@ -1829,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "foims-visualization"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "axum",
  "chrono",
@@ -1846,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "foims-x509-management"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "foims-common",
@@ -5047,7 +5048,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

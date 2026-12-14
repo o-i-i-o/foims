@@ -155,13 +155,8 @@ impl RateLimiter {
     /// 用户维度不在此处理：此时 JWT 尚未验签，`sub` 客户端可控，采信它既能被
     /// 用来填满受害者的限流桶，也能靠轮换伪造绕开用户维度限流。已认证请求
     /// 由鉴权中间件之后的 [`RateLimiter::charge_user`] 补记。
-    pub fn check_rate_limit(
-        &self,
-        ip: &str,
-        is_login: bool,
-        is_email: bool,
-    ) -> Result<(), RateLimitError> {
-        if is_email {
+    pub fn check_rate_limit(&self, ip: &str, route: LimitRoute) -> Result<(), RateLimitError> {
+        if route.charges_email_bucket() {
             let email_key = format!("email:{ip}");
             self.check_and_increment_with_window(
                 &self.email_limits,
@@ -171,15 +166,13 @@ impl RateLimiter {
             )?;
         }
 
-        let ip_key = if is_login {
-            format!("login:{ip}")
-        } else {
-            format!("ip:{ip}")
+        let ip_key = match route.ip_bucket() {
+            IpBucket::Login => format!("login:{ip}"),
+            IpBucket::General => format!("ip:{ip}"),
         };
-        let ip_limit = if is_login {
-            self.login_limit
-        } else {
-            self.ip_limit
+        let ip_limit = match route.ip_bucket() {
+            IpBucket::Login => self.login_limit,
+            IpBucket::General => self.ip_limit,
         };
         self.check_and_increment(&self.ip_limits, &ip_key, ip_limit)?;
 
@@ -266,18 +259,70 @@ impl RateLimiter {
     }
 }
 
-/// 限流中间件状态：限流器实例 + 总开关（`enabled` 为 false 时中间件直接放行，
-/// 桶与限额仍按启动时配置构造，关闭期间不计数）
+/// 预鉴权请求需要计入的限流桶组合。
+///
+/// 登录、验码、改密等严格入口消耗登录桶；发码与找回密码类请求还会
+/// 额外消耗独立邮箱桶。保留邮箱桶与普通 IP 桶的组合，供未归入严格
+/// 登录路径的直接调用方使用；HTTP 中间件的发码路径使用
+/// [`Self::EmailAndLogin`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitRoute {
+    General,
+    Login,
+    EmailAndGeneralIp,
+    EmailAndLogin,
+}
+
+impl LimitRoute {
+    fn charges_email_bucket(self) -> bool {
+        matches!(self, Self::EmailAndGeneralIp | Self::EmailAndLogin)
+    }
+
+    fn ip_bucket(self) -> IpBucket {
+        match self {
+            Self::General | Self::EmailAndGeneralIp => IpBucket::General,
+            Self::Login | Self::EmailAndLogin => IpBucket::Login,
+        }
+    }
+
+    /// 日志仍使用既有 `is_strict` 参数名，保持中英文模板兼容。
+    fn is_strict(self) -> bool {
+        matches!(self, Self::Login | Self::EmailAndLogin)
+    }
+
+    /// 日志仍使用既有 `is_email` 参数名，保持中英文模板兼容。
+    fn is_email(self) -> bool {
+        self.charges_email_bucket()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpBucket {
+    General,
+    Login,
+}
+
+/// 限流中间件对请求执行的处置方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitMode {
+    Enforce,
+    Bypass,
+}
+
+/// 限流中间件状态：限流器实例与执行模式。
+///
+/// [`RateLimitMode::Bypass`] 时直接放行，桶与限额仍按启动配置构造，
+/// 关闭期间不计数。
 #[derive(Clone)]
 pub struct RateLimitState {
     pub limiter: RateLimiter,
-    pub enabled: bool,
+    pub mode: RateLimitMode,
 }
 
 impl RateLimitState {
     #[must_use]
-    pub const fn new(limiter: RateLimiter, enabled: bool) -> Self {
-        Self { limiter, enabled }
+    pub const fn new(limiter: RateLimiter, mode: RateLimitMode) -> Self {
+        Self { limiter, mode }
     }
 }
 
@@ -316,7 +361,7 @@ pub async fn rate_limit_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if !state.enabled {
+    if state.mode == RateLimitMode::Bypass {
         return next.run(req).await;
     }
 
@@ -324,22 +369,27 @@ pub async fn rate_limit_middleware(
     let path = parts.uri.path().to_string();
     let method = parts.method.clone();
 
-    let is_strict = is_strict_path(&path);
-    let is_email = is_email_path(&path);
+    let route = if is_email_path(&path) {
+        LimitRoute::EmailAndLogin
+    } else if is_strict_path(&path) {
+        LimitRoute::Login
+    } else {
+        LimitRoute::General
+    };
 
     let direct_ip = get_real_ip_from_parts(&parts);
 
     let ip = normalize_ipv4_address(&direct_ip);
 
-    if let Err(e) = state.limiter.check_rate_limit(&ip, is_strict, is_email) {
+    if let Err(e) = state.limiter.check_rate_limit(&ip, route) {
         log_warn!(
             "log.rate_limit.blocked",
             method = method,
             path = path,
             ip = ip,
             user_id = "-",
-            is_strict = is_strict,
-            is_email = is_email,
+            is_strict = route.is_strict(),
+            is_email = route.is_email(),
             retry_after = e.retry_after
         );
         return e.into_response();
@@ -479,11 +529,13 @@ mod tests {
         let limiter = RateLimiter::new(3, 100, 100, 60);
         for round in 1..=3 {
             assert!(
-                limiter.check_rate_limit("1.1.1.1", false, false).is_ok(),
+                limiter
+                    .check_rate_limit("1.1.1.1", LimitRoute::General)
+                    .is_ok(),
                 "第 {round} 次请求应通过"
             );
         }
-        let Err(err) = limiter.check_rate_limit("1.1.1.1", false, false) else {
+        let Err(err) = limiter.check_rate_limit("1.1.1.1", LimitRoute::General) else {
             panic!("达到 IP 限制后应被拒绝");
         };
         assert_eq!(err.message.key(), "server.common.rate_limited");
@@ -505,7 +557,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                limiter.check_rate_limit("concurrent-first", false, false)
+                limiter.check_rate_limit("concurrent-first", LimitRoute::General)
             }));
         }
 
@@ -528,9 +580,21 @@ mod tests {
     fn test_check_rate_limit_distinct_ips_isolated() {
         // 不同 IP 计数相互隔离
         let limiter = RateLimiter::new(2, 100, 100, 60);
-        assert!(limiter.check_rate_limit("1.1.1.1", false, false).is_ok());
-        assert!(limiter.check_rate_limit("1.1.1.1", false, false).is_ok());
-        assert!(limiter.check_rate_limit("2.2.2.2", false, false).is_ok());
+        assert!(
+            limiter
+                .check_rate_limit("1.1.1.1", LimitRoute::General)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_rate_limit("1.1.1.1", LimitRoute::General)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_rate_limit("2.2.2.2", LimitRoute::General)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -538,11 +602,23 @@ mod tests {
         // 登录路径使用独立键与独立限额：login_limit=1 时第 2 次拒绝，
         // 且不影响普通路径的计数
         let limiter = RateLimiter::new(100, 100, 1, 60);
-        assert!(limiter.check_rate_limit("3.3.3.3", true, false).is_ok());
-        assert!(limiter.check_rate_limit("3.3.3.3", true, false).is_err());
+        assert!(
+            limiter
+                .check_rate_limit("3.3.3.3", LimitRoute::Login)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_rate_limit("3.3.3.3", LimitRoute::Login)
+                .is_err()
+        );
 
         // 普通路径未受限
-        assert!(limiter.check_rate_limit("3.3.3.3", false, false).is_ok());
+        assert!(
+            limiter
+                .check_rate_limit("3.3.3.3", LimitRoute::General)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -562,8 +638,12 @@ mod tests {
     fn test_check_rate_limit_email_limit() {
         // 邮箱验证码路径使用独立邮箱限额（默认窗口 3600 秒）
         let limiter = RateLimiter::new(100, 100, 100, 60).with_email_limit(1, 3600);
-        assert!(limiter.check_rate_limit("5.5.5.5", false, true).is_ok());
-        let Err(err) = limiter.check_rate_limit("5.5.5.5", false, true) else {
+        assert!(
+            limiter
+                .check_rate_limit("5.5.5.5", LimitRoute::EmailAndLogin)
+                .is_ok()
+        );
+        let Err(err) = limiter.check_rate_limit("5.5.5.5", LimitRoute::EmailAndLogin) else {
             panic!("超过邮箱发送限制后应被拒绝");
         };
         assert!(err.retry_after >= 1);
@@ -628,17 +708,17 @@ mod tests {
     #[test]
     fn test_rate_limit_state_new() {
         let limiter = RateLimiter::new(10, 20, 5, 60);
-        let state = RateLimitState::new(limiter, true);
-        assert!(state.enabled);
+        let state = RateLimitState::new(limiter, RateLimitMode::Enforce);
+        assert_eq!(state.mode, RateLimitMode::Enforce);
         assert!(
             state
                 .limiter
-                .check_rate_limit("6.6.6.6", false, false)
+                .check_rate_limit("6.6.6.6", LimitRoute::General)
                 .is_ok()
         );
 
-        let disabled = RateLimitState::new(RateLimiter::new(1, 1, 1, 1), false);
-        assert!(!disabled.enabled);
+        let disabled = RateLimitState::new(RateLimiter::new(1, 1, 1, 1), RateLimitMode::Bypass);
+        assert_eq!(disabled.mode, RateLimitMode::Bypass);
     }
 
     #[test]

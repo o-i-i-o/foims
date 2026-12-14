@@ -22,8 +22,9 @@ pub use email_code::{EmailCodeLoginRequest, login_with_email_code, send_login_co
 pub use middleware::{auth_middleware, localhost_only_middleware};
 pub use password_reset::{ChangePasswordRequest, change_password, forgot_password, reset_password};
 pub(crate) use token::{
-    ExternalUser, LoginTokens, append_cookie_to_response, build_login_response, create_auth_cookie,
-    find_or_create_external_user, generate_login_tokens, issue_external_login_tokens,
+    ExternalUser, LoginTokens, TwoFactorStatus, append_cookie_to_response, build_login_response,
+    create_auth_cookie, find_or_create_external_user, generate_login_tokens,
+    issue_external_login_tokens,
 };
 pub use token::{get_current_user, logout, refresh_token};
 pub use two_factor::{
@@ -44,7 +45,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::jwt::JwtUtils;
-use crate::meta::RequestMeta;
+use crate::meta::{AuditOutcome, RequestMeta};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
@@ -126,7 +127,7 @@ pub async fn login<P: AuthProvider>(
                 login_identifier,
                 "server.login_log.user_not_found",
             );
-            if let Err(e) = log_login(&conn, login_identifier, &meta.ip_address, &meta.user_agent, false, Some("server.login_log.user_not_found")).await {
+            if let Err(e) = log_login(&conn, login_identifier, &meta.ip_address, &meta.user_agent, AuditOutcome::Failure, Some("server.login_log.user_not_found")).await {
                 foims_common::log_warn!("log.login.record_failed", error = e);
             }
             return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
@@ -170,7 +171,7 @@ pub async fn login<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.account_disabled"),
         )
         .await
@@ -198,7 +199,7 @@ pub async fn login<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.auth.external_account_use_provider_login"),
         )
         .await
@@ -229,7 +230,7 @@ pub async fn login<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.invalid_password"),
         )
         .await
@@ -251,7 +252,7 @@ pub async fn login<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.password_expired"),
         )
         .await
@@ -265,7 +266,7 @@ pub async fn login<P: AuthProvider>(
     let device_fingerprint =
         JwtUtils::generate_device_fingerprint(&meta.user_agent, &meta.ip_address);
 
-    let remember_me = req.remember_me.unwrap_or(false);
+    let remember_me = crate::jwt::RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
         jwt_utils,
         &id,
@@ -296,7 +297,7 @@ pub async fn login<P: AuthProvider>(
         &username,
         &meta.ip_address,
         &meta.user_agent,
-        true,
+        AuditOutcome::Success,
         None,
     )
     .await
@@ -308,7 +309,7 @@ pub async fn login<P: AuthProvider>(
     crate::app_fail2ban::record_login_success(client_ip, &username);
     foims_common::log_info!("log.login.success", username = username);
 
-    build_login_response(user, login_tokens, meta.is_secure)
+    build_login_response(user, login_tokens, meta.cookie_security())
 }
 
 /// 进程级 dummy bcrypt 哈希（首次使用时生成，cost 与真实口令一致）
@@ -384,7 +385,7 @@ pub(crate) async fn record_failed_login(
         audit_username,
         ip_address,
         user_agent,
-        false,
+        AuditOutcome::Failure,
         Some(reason),
     )
     .await
@@ -398,9 +399,10 @@ pub(crate) async fn log_login(
     username: &str,
     ip_address: &str,
     user_agent: &str,
-    success: bool,
+    outcome: AuditOutcome,
     error_message: Option<&str>,
 ) -> Result<(), sqlx::Error> {
+    let success = outcome.as_bool();
     // login_logs.username 列宽 VARCHAR(50)：邮箱验证码登录以完整邮箱作为
     // 标识写入，超长邮箱直写会报错丢日志——按字符截断对齐列宽
     let username = if username.chars().count() > 50 {

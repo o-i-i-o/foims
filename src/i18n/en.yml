@@ -61,6 +61,7 @@ log:
     report_stopped: "Agent report service stopped"
   backup:
     backup_file_remove_failed: "Failed to remove incomplete backup file: {{path}}: {{error}}"
+    pg_dump_cleanup_failed: "Failed to reap the pg_dump child process or stderr reader: {{error}}"
     dir_permission_failed: "Failed to set backup directory permissions for {{path}}: {{error}}"
   certificate:
     ca_material_read_failed: "Failed to read CA material ({{kind}} {{path}}): {{error}}"
@@ -113,6 +114,7 @@ log:
     pool_exhausted: "Pool fully exhausted! All {{total}} connections in use, waiting: {{waiting}}"
     pool_near_exhausted: "Pool nearly exhausted, possible leak! Active: {{active}}/{{total}}, utilization: {{utilization}}%, threshold: {{threshold}}%"
     pool_status: "Pool status - active: {{active}}, idle: {{idle}}, waiting: {{waiting}}, size: {{size}}"
+    pgpass_remove_failed: "Failed to remove the temporary database password file; it may still contain sensitive data: {{path}}: {{error}}"
     system_time_abnormal: "System clock abnormal: {{error}}, using 0 as timestamp"
   debug:
     target_required: "Target address is required"
@@ -188,6 +190,7 @@ log:
     database_detail: "Database error detail: {{detail}}"
     internal_detail: "Internal error detail: {{detail}}"
   fail2ban:
+    auth_log_dir_create_failed: "Failed to create auth log directory {{path}}; will still try to open the log file: {{error}}"
     auth_log_open_failed: "Failed to open auth log file {{path}}: {{error}}"
     auth_log_write_failed: "Failed to write auth log: {{error}}"
     ip_banned: "IP {{ip}} failed login {{count}} times, banned for {{seconds}} seconds"

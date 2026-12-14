@@ -88,6 +88,7 @@ pub async fn get_system_config(
     State(state): State<Arc<AppState>>,
     _user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
+    // 响应与备份需要可脱敏的 owned 副本；共享 Arc 仍由其他读者持有。
     let mut config = (*state.config_snapshot()).clone();
     mask_secrets(&mut config);
 
@@ -129,7 +130,7 @@ pub async fn update_system_config(
     if let Some(database) = req.database {
         let mut db_config = database;
         if db_config.password == "***" {
-            db_config.password = new_config.database.password.clone();
+            db_config.password = std::mem::take(&mut new_config.database.password);
         }
         new_config.database = db_config;
     }
@@ -144,7 +145,7 @@ pub async fn update_system_config(
     if let Some(jwt) = req.jwt {
         let mut jwt_config = jwt;
         if jwt_config.secret == "***" {
-            jwt_config.secret = new_config.jwt.secret.clone();
+            jwt_config.secret = std::mem::take(&mut new_config.jwt.secret);
         }
         new_config.jwt = jwt_config;
     }
@@ -170,7 +171,7 @@ pub async fn update_system_config(
         // 实时采集配置暂未在系统设置页暴露：请求未携带时沿用磁盘值，
         // 避免保存其他 SNMP 设置时被重置为默认值
         if snmp_config.live.is_none() {
-            snmp_config.live = new_config.snmp.live.clone();
+            snmp_config.live = new_config.snmp.live.take();
         }
         new_config.snmp = snmp_config;
     }
@@ -181,7 +182,7 @@ pub async fn update_system_config(
         //（系统页仅展示/重新生成，不回传），serde 缺省为空串，直接落盘
         // 会使所有 agent 上报鉴权失效（掩码还原口径同上数据库密码分支）
         if agent.enrollment_token == "***" || agent.enrollment_token.is_empty() {
-            agent.enrollment_token = new_config.agent.enrollment_token.clone();
+            agent.enrollment_token = std::mem::take(&mut new_config.agent.enrollment_token);
         }
         new_config.agent = agent;
     }
@@ -261,6 +262,7 @@ pub async fn backup_config(
     State(state): State<Arc<AppState>>,
     _user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
+    // 响应与备份需要可脱敏的 owned 副本；共享 Arc 仍由其他读者持有。
     let mut config = (*state.config_snapshot()).clone();
     mask_secrets(&mut config);
     let config_json = serde_json::to_string_pretty(&config).map_err(|e| {
@@ -305,15 +307,16 @@ pub async fn restore_config(
     }
 
     // 掩码还原的来源是 DB/磁盘最新配置而非内存快照，避免写回旧密钥
-    let current_config = load_effective_config(&state).await?;
+    let mut current_config = load_effective_config(&state).await?;
     if new_config.database.password == "***" {
-        new_config.database.password = current_config.database.password.clone();
+        new_config.database.password = std::mem::take(&mut current_config.database.password);
     }
     if new_config.jwt.secret == "***" {
-        new_config.jwt.secret = current_config.jwt.secret.clone();
+        new_config.jwt.secret = std::mem::take(&mut current_config.jwt.secret);
     }
     if new_config.agent.enrollment_token == "***" || new_config.agent.enrollment_token.is_empty() {
-        new_config.agent.enrollment_token = current_config.agent.enrollment_token.clone();
+        new_config.agent.enrollment_token =
+            std::mem::take(&mut current_config.agent.enrollment_token);
     }
     // trap USM 密码掩码由 save_trap 按用户名还原为 DB 现值（唯一还原点）
 

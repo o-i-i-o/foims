@@ -25,6 +25,13 @@ use foims_common::{log_info, log_warn};
 
 use crate::packaging::{self, PackageInputs};
 
+/// 上报主机地址来源：优先公共 URL；未启用时使用覆盖地址或监听地址推导。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportAddressMode {
+    PublicUrl,
+    OverrideOrListener,
+}
+
 /// 配置包下载参数（GET /api/agents/config-package）。
 #[derive(Debug, Deserialize)]
 pub struct ConfigPackageParams {
@@ -102,7 +109,11 @@ pub async fn download_config_package<S: ConfigProvider>(
     let agent = config.agent.clone();
     let public_url = config.server.public_url.clone();
     let server_addr = resolve_report_addr(
-        agent.use_public_url,
+        if agent.use_public_url {
+            ReportAddressMode::PublicUrl
+        } else {
+            ReportAddressMode::OverrideOrListener
+        },
         &agent.report_url_override,
         &public_url,
         &agent.bind_addr,
@@ -217,7 +228,7 @@ fn valid_server_addr(addr: &str) -> bool {
 ///    端口；
 /// 3. 其余：按监听地址推导（通配主机按请求 Host 兜底）。
 fn resolve_report_addr(
-    use_public_url: bool,
+    address_mode: ReportAddressMode,
     report_url_override: &str,
     public_url: &str,
     bind_addr: &str,
@@ -225,7 +236,7 @@ fn resolve_report_addr(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> Result<String, AppError> {
-    if use_public_url {
+    if address_mode == ReportAddressMode::PublicUrl {
         let host = host_from_public_url(public_url)
             .ok_or_else(|| AppError::Validation(msg("server.agent.public_url_missing")))?;
         let addr = format!("{host}:{bind_port}");
@@ -336,8 +347,8 @@ fn host_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        host_from_public_url, read_material, resolve_report_addr, resolve_server_addr,
-        valid_override_host, valid_server_addr,
+        ReportAddressMode, host_from_public_url, read_material, resolve_report_addr,
+        resolve_server_addr, valid_override_host, valid_server_addr,
     };
     use axum::http::{HeaderMap, Uri};
 
@@ -494,7 +505,7 @@ mod tests {
         // 优先级 1：公共URL开关 → 公共URL主机 + 监听端口
         assert_eq!(
             resolve_report_addr(
-                true,
+                ReportAddressMode::PublicUrl,
                 "",
                 "https://foims.example.com:8443/",
                 "[::]",
@@ -506,16 +517,24 @@ mod tests {
             "foims.example.com:9100"
         );
         assert_eq!(
-            resolve_report_addr(true, "", "", "[::]", 9100, &empty_headers, &uri)
-                .unwrap_err()
-                .status_code(),
+            resolve_report_addr(
+                ReportAddressMode::PublicUrl,
+                "",
+                "",
+                "[::]",
+                9100,
+                &empty_headers,
+                &uri
+            )
+            .unwrap_err()
+            .status_code(),
             axum::http::StatusCode::BAD_REQUEST
         );
 
         // 优先级 2：手动覆盖地址仅取主机，端口恒取监听端口
         assert_eq!(
             resolve_report_addr(
-                false,
+                ReportAddressMode::OverrideOrListener,
                 "relay.example.com",
                 "",
                 "[::]",
@@ -529,7 +548,7 @@ mod tests {
         // 覆盖地址携带端口段：拒绝（端口由 agent 监听端口决定，不由覆盖地址决定）
         assert_eq!(
             resolve_report_addr(
-                false,
+                ReportAddressMode::OverrideOrListener,
                 "relay.example.com:9443",
                 "",
                 "[::]",
@@ -543,7 +562,7 @@ mod tests {
         );
         assert_eq!(
             resolve_report_addr(
-                false,
+                ReportAddressMode::OverrideOrListener,
                 "[2001:db8::1]",
                 "",
                 "[::]",
@@ -556,16 +575,24 @@ mod tests {
         );
         // 覆盖地址非法：400
         assert_eq!(
-            resolve_report_addr(false, "2001:db8::1", "", "[::]", 9100, &empty_headers, &uri)
-                .unwrap_err()
-                .status_code(),
+            resolve_report_addr(
+                ReportAddressMode::OverrideOrListener,
+                "2001:db8::1",
+                "",
+                "[::]",
+                9100,
+                &empty_headers,
+                &uri
+            )
+            .unwrap_err()
+            .status_code(),
             axum::http::StatusCode::BAD_REQUEST
         );
 
         // 优先级 3：覆盖为空 → 监听地址推导（可路由主机原样采用）
         assert_eq!(
             resolve_report_addr(
-                false,
+                ReportAddressMode::OverrideOrListener,
                 "",
                 "",
                 "agent.example-com_cn",

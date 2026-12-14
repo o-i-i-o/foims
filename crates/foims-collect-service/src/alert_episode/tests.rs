@@ -302,14 +302,14 @@ fn 实时覆盖snmp时兜底扫描只保留磁盘() {
         temp_c: Some(98.0),
     };
 
-    let projected = host.values(true);
+    let projected = host.values(SnmpAlertCoverage::LiveMetrics);
     assert_eq!(projected.cpu_pct, None);
     assert_eq!(projected.mem_pct, None);
     assert_eq!(projected.disk_pct, Some(97.0));
     assert_eq!(projected.temp_c, None);
 
-    // 实时未覆盖时仍使用完整快照；IPMI 即使误传 true 也不做 SNMP 投影。
-    let full = host.values(false);
+    // 实时未覆盖时仍使用完整快照；IPMI 即使按实时覆盖投影也不做 SNMP 过滤。
+    let full = host.values(SnmpAlertCoverage::PollingSnapshot);
     assert_eq!(full.cpu_pct, Some(95.0));
     assert_eq!(full.mem_pct, Some(96.0));
     assert_eq!(full.disk_pct, Some(97.0));
@@ -317,7 +317,7 @@ fn 实时覆盖snmp时兜底扫描只保留磁盘() {
 
     let mut ipmi = host.clone();
     ipmi.source = "ipmi".to_string();
-    let ipmi_values = ipmi.values(true);
+    let ipmi_values = ipmi.values(SnmpAlertCoverage::LiveMetrics);
     assert_eq!(ipmi_values.temp_c, Some(98.0));
 }
 

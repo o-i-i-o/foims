@@ -4,8 +4,14 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 
 use crate::jwt::{JwtClaims, extract_cookie_from_parts, extract_token_from_parts};
+use crate::meta::CookieSecurity;
 use foims_common::net::is_secure_from_parts;
 use foims_common::{AppError, msg};
+
+/// 守卫返回自有身份字段；claims 仍留在 extensions 中供 RequestMeta 与其他提取器使用。
+fn identity(claims: &JwtClaims) -> (String, String) {
+    (claims.sub.clone(), claims.username.clone())
+}
 
 pub struct AuthUser {
     pub sub: String,
@@ -20,13 +26,16 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) => Ok(AuthUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-                role: c.role.clone(),
-                device_fingerprint: c.device_fingerprint.clone(),
-                ip_address: c.ip_address.clone(),
-            }),
+            Some(c) => {
+                let (sub, username) = identity(c);
+                Ok(AuthUser {
+                    sub,
+                    username,
+                    role: c.role.clone(),
+                    device_fingerprint: c.device_fingerprint.clone(),
+                    ip_address: c.ip_address.clone(),
+                })
+            }
             None => Err(AppError::Unauthorized(msg("server.auth.auth_failed"))),
         }
     }
@@ -45,10 +54,10 @@ impl<S: Send + Sync> FromRequestParts<S> for AdminUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) if c.role == "admin" => Ok(AdminUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-            }),
+            Some(c) if c.role == "admin" => {
+                let (sub, username) = identity(c);
+                Ok(AdminUser { sub, username })
+            }
             Some(_) => Err(AppError::Forbidden(msg("server.auth.admin_required"))),
             None => Err(AppError::Unauthorized(msg("server.auth.auth_failed"))),
         }
@@ -69,10 +78,10 @@ impl<S: Send + Sync> FromRequestParts<S> for SysAdminUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) if c.role == "admin" || c.role == "sysadmin" => Ok(SysAdminUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-            }),
+            Some(c) if c.role == "admin" || c.role == "sysadmin" => {
+                let (sub, username) = identity(c);
+                Ok(SysAdminUser { sub, username })
+            }
             Some(_) => Err(AppError::Forbidden(msg("server.auth.sysadmin_required"))),
             None => Err(AppError::Unauthorized(msg("server.auth.auth_failed"))),
         }
@@ -96,9 +105,10 @@ impl<S: Send + Sync> FromRequestParts<S> for AccountAdminUser {
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
             Some(c) if c.role == "admin" || c.role == "sysadmin" || c.role == "secadmin" => {
+                let (sub, username) = identity(c);
                 Ok(AccountAdminUser {
-                    sub: c.sub.clone(),
-                    username: c.username.clone(),
+                    sub,
+                    username,
                     role: c.role.clone(),
                 })
             }
@@ -124,10 +134,10 @@ impl<S: Send + Sync> FromRequestParts<S> for SecAdminUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) if c.role == "admin" || c.role == "secadmin" => Ok(SecAdminUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-            }),
+            Some(c) if c.role == "admin" || c.role == "secadmin" => {
+                let (sub, username) = identity(c);
+                Ok(SecAdminUser { sub, username })
+            }
             Some(_) => Err(AppError::Forbidden(msg("server.auth.secadmin_required"))),
             None => Err(AppError::Unauthorized(msg("server.auth.auth_failed"))),
         }
@@ -148,10 +158,10 @@ impl<S: Send + Sync> FromRequestParts<S> for AdminOrAuditorUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) if c.role == "admin" || c.role == "auditor" => Ok(AdminOrAuditorUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-            }),
+            Some(c) if c.role == "admin" || c.role == "auditor" => {
+                let (sub, username) = identity(c);
+                Ok(AdminOrAuditorUser { sub, username })
+            }
             Some(_) => Err(AppError::Forbidden(msg(
                 "server.auth.admin_or_auditor_required",
             ))),
@@ -174,10 +184,10 @@ impl<S: Send + Sync> FromRequestParts<S> for AdminOrSecAdminUser {
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         match parts.extensions.get::<JwtClaims>() {
-            Some(c) if c.role == "admin" || c.role == "secadmin" => Ok(AdminOrSecAdminUser {
-                sub: c.sub.clone(),
-                username: c.username.clone(),
-            }),
+            Some(c) if c.role == "admin" || c.role == "secadmin" => {
+                let (sub, username) = identity(c);
+                Ok(AdminOrSecAdminUser { sub, username })
+            }
             Some(_) => Err(AppError::Forbidden(msg(
                 "server.auth.admin_or_secadmin_required",
             ))),
@@ -210,8 +220,22 @@ impl<S: Send + Sync> FromRequestParts<S> for RefreshToken {
     }
 }
 
-/// 提取请求是否为 HTTPS（基于 X-Forwarded-Proto 头）
+/// 提取请求是否为 HTTPS（基于 X-Forwarded-Proto 头）。
+///
+/// 保留原有布尔公共字段；需要构造 Cookie 时用 [`Self::cookie_security`]
+/// 转换为明确的安全策略枚举。
 pub struct SecureFlag(pub bool);
+
+impl SecureFlag {
+    #[must_use]
+    pub const fn cookie_security(&self) -> CookieSecurity {
+        if self.0 {
+            CookieSecurity::HttpsOnly
+        } else {
+            CookieSecurity::Http
+        }
+    }
+}
 
 impl<S: Send + Sync> FromRequestParts<S> for SecureFlag {
     type Rejection = AppError;

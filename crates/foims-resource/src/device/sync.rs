@@ -149,19 +149,15 @@ pub async fn execute_row_isolated<'q>(
     }
 }
 
-/// 纯函数分流唯一冲突：MAC 索引与同设备网口重名使用不同友好消息。
+/// 唯一约束冲突的友好消息：MAC 索引与同设备网口重名使用不同文案。
 fn interface_unique_message(
-    is_unique: bool,
     constraint: Option<&str>,
     mac: Option<&str>,
-) -> Option<foims_common::AppMessage> {
-    if !is_unique {
-        return None;
-    }
+) -> foims_common::AppMessage {
     if constraint == Some(crate::helpers::MAC_UNIQUE_INDEX) {
-        Some(msg("server.device.interface.mac_exists").with("mac", mac.unwrap_or_default()))
+        msg("server.device.interface.mac_exists").with("mac", mac.unwrap_or_default())
     } else {
-        Some(msg("server.device.interface.name_exists"))
+        msg("server.device.interface.name_exists")
     }
 }
 
@@ -170,8 +166,13 @@ pub fn interface_unique_conflict(error: &sqlx::Error, mac: Option<&str>) -> Opti
     let sqlx::Error::Database(db_err) = error else {
         return None;
     };
-    interface_unique_message(db_err.is_unique_violation(), db_err.constraint(), mac)
-        .map(AppError::Conflict)
+    if !db_err.is_unique_violation() {
+        return None;
+    }
+    Some(AppError::Conflict(interface_unique_message(
+        db_err.constraint(),
+        mac,
+    )))
 }
 
 /// 设备详情与更新后回读共用列清单，避免多份 SELECT 漂移。
@@ -270,13 +271,9 @@ mod tests {
     #[test]
     fn interface_unique_messages_are_specific() {
         let mac = interface_unique_message(
-            true,
             Some(crate::helpers::MAC_UNIQUE_INDEX),
             Some("AA:BB:CC:DD:EE:FF"),
         );
-        let Some(mac) = mac else {
-            panic!("MAC 唯一冲突应生成消息");
-        };
         assert_eq!(mac.key(), "server.device.interface.mac_exists");
         assert_eq!(
             mac.params_map()
@@ -284,11 +281,15 @@ mod tests {
             Some("AA:BB:CC:DD:EE:FF".to_string())
         );
 
-        let name = interface_unique_message(true, Some("device_interfaces_name_key"), None);
+        let name = interface_unique_message(Some("device_interfaces_name_key"), None);
         assert_eq!(
-            name.map(|message| message.key().to_string()),
+            Some(name.key().to_string()),
             Some("server.device.interface.name_exists".to_string())
         );
-        assert!(interface_unique_message(false, None, None).is_none());
+        assert!(interface_unique_conflict(
+            &sqlx::Error::Protocol("not a unique violation".to_string()),
+            None
+        )
+        .is_none());
     }
 }

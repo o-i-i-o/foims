@@ -1,470 +1,52 @@
-//! 程序入口：配置加载、服务启动与优雅退出。
+//! 程序入口：配置加载、服务装配与优雅退出。
 
-use std::panic;
-use std::path::Path;
+mod bootstrap;
+
 use std::sync::Arc;
-use tracing::error;
-
-use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, Method, header};
-use axum::middleware::{self, Next};
-use axum::response::Response;
-use axum::routing::{get, post};
-use tower_http::compression::CompressionLayer;
-use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 
 use foims::app_state::AppState;
-use foims::routes::get_init_status;
-use foims::routes::init_routes;
-use foims::shutdown::{ShutdownSignal, wait_for_shutdown_signal};
+use foims::shutdown::ShutdownSignal;
 use foims::system::config::record_start_time;
-use foims::system::task_catalog::{SystemTaskSeed, default_config, system_task_seeds};
-use foims::system::task_executors::{
-    BackupTaskExecutor, IpStatusSyncTaskExecutor, LogCleanupTaskExecutor, MacSyncTaskExecutor,
-    PasswordExpirySyncTaskExecutor, SnmpInventorySyncTaskExecutor, TokenCleanupTaskExecutor,
-};
-use foims_collect_service::tasks::{
-    AGENT_OFFLINE_BASE_INTERVAL_SECS, AgentHistoryCleanupTaskExecutor, AgentIpmiPollTaskExecutor,
-    AgentMetricsRollupTaskExecutor, AgentOfflineTaskExecutor, AgentSnmpPollTaskExecutor,
-};
 use foims_common::config::{ArcSwap, Config, ConfigNotifier, SharedConfig};
 use foims_common::db::DbPool;
-use foims_common::rate_limit::{
-    RateLimitState, RateLimiter, rate_limit_middleware, start_cleanup_task,
+use foims_common::rate_limit::{RateLimitMode, RateLimitState, RateLimiter, start_cleanup_task};
+
+use crate::bootstrap::collect::start_collect_runtime;
+use crate::bootstrap::middleware::setup_panic_handler;
+use crate::bootstrap::server::{
+    bind_uds_with_single_instance_guard, configure_app_services, init_mode, serve_until_shutdown,
+    shutdown_background_services,
 };
-use foims_init::InitContext;
-use foims_scheduler::{RunningScheduler, SchedulerState, TaskRegistry, sync_next_run_at};
-
-/// 安装全局 panic 钩子：位置 + 消息 + 堆栈一次性写入 error 日志，
-/// 避免 tokio 任务 panic 后只剩一条无上下文的 abort 记录
-fn setup_panic_handler() {
-    panic::set_hook(Box::new(|panic_info| {
-        let backtrace = std::backtrace::Backtrace::capture();
-        let msg = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "Unknown panic".to_string()
-        };
-
-        let location = panic_info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown location".to_string());
-
-        error!(
-            "程序发生严重panic!\n\
-             位置: {}\n\
-             消息: {}\n\
-             堆栈追踪:\n{}",
-            location, msg, backtrace
-        );
-    }));
-}
-
-/// 全局安全响应头：点击劫持（CSP + X-Frame-Options）、MIME 嗅探、引用来源
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let mut res = next.run(req).await;
-
-    // frame-ancestors 只能通过 HTTP 头设置，不能通过 <meta> 元素传递
-    res.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
-    );
-    res.headers_mut()
-        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    res.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    res.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
-
-    res
-}
-
-/// 数据库连接池请求指标接线：/api 请求经此写入 `DbPool::metrics`
-/// （总请求数/在途数/失败数/平均 API 耗时），这些指标不表示数据库连接获取等待
-async fn db_pool_metrics_middleware(
-    State(app_state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // 初始化模式无连接池（或非 API 路径）：不计数直接放行
-    let Some(db_pool) = app_state.pool.as_ref() else {
-        return next.run(req).await;
-    };
-    if !req.uri().path().starts_with("/api") {
-        return next.run(req).await;
-    }
-
-    // begin_request 返回守卫：handler panic 展开时经 Drop 兜底回退等待计数
-    let guard = db_pool.metrics.begin_request();
-    let res = next.run(req).await;
-    guard.finish(!res.status().is_server_error());
-    res
-}
-
-/// CORS 白名单：配置项 cors_allowed_origins + 由 public_url 推导的同源地址
-fn build_cors_layer(config: &Config) -> CorsLayer {
-    let mut allowed_origins = config.server.cors_allowed_origins.clone();
-
-    let public_url = config
-        .server
-        .public_url
-        .trim_end_matches('/')
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    allowed_origins.push(format!("http://{}", public_url));
-    allowed_origins.push(format!("https://{}", public_url));
-
-    let allowed_origins = Arc::new(allowed_origins);
-
-    let allow_origin = AllowOrigin::predicate(
-        move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
-            let Some(origin_str) = origin.to_str().ok() else {
-                return false;
-            };
-            // 仅精确匹配（含可选的显式 :80/:443 端口写法）。
-            // 此前用 starts_with 前缀匹配，http://localhost.evil.com:80 这类
-            // 后缀域名可绕过且 allow_credentials(true)（见 security-review A-10）
-            allowed_origins.iter().any(|allowed| {
-                let base = allowed.trim_end_matches('/');
-                if origin_str == allowed || origin_str == base {
-                    return true;
-                }
-                // 允许显式补写默认端口（http→:80 / https→:443）
-                let with_port = if base.starts_with("https://") {
-                    format!("{base}:443")
-                } else {
-                    format!("{base}:80")
-                };
-                origin_str == with_port
-            })
-        },
-    );
-
-    CorsLayer::new()
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::PATCH,
-            Method::OPTIONS,
-        ])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::AUTHORIZATION,
-            header::ACCEPT,
-            header::ACCEPT_LANGUAGE,
-            header::ORIGIN,
-        ])
-        .allow_credentials(true)
-        .max_age(std::time::Duration::from_secs(3600))
-        .allow_origin(allow_origin)
-}
-
-/// UDS 监听器创建失败原因
-enum UdsBindError {
-    /// socket 文件已被占用（含陈旧残留文件导致 bind 失败），
-    /// 由调用方连接探测后决定退出或清理重试
-    AddressInUse,
-    /// 其他 IO 错误
-    Io(std::io::Error),
-}
-
-/// 创建 UDS 监听器
-///
-/// - 自动创建父目录
-/// - 先直接 bind（内核保证独占），不再预删 socket 文件：原「检测存在→删除→
-///   bind」顺序在检测与删除之间存在 TOCTOU 窗口，可能偷删正在服务的 socket；
-///   bind 报 AddrInUse 时由调用方探测区分活跃实例与陈旧残留
-/// - 设置 socket 文件权限 0660 并将属组设为反代进程组（默认 www-data）：
-///   仅允许属主（服务账户）与反代访问。此前为 0666，本机任意进程均可
-///   直连并伪造 X-Real-IP 头，绕过初始化接口的 localhost 限制与限流/
-///   fail2ban（见 security-review I-1/A-1）。非 root 运行无法改属组时
-///   保持 0660 仅属主可用（fail-closed），记录告警由运维调整属组。
-fn create_uds_listener(path: &str, group: &str) -> Result<tokio::net::UnixListener, UdsBindError> {
-    let socket_path = Path::new(path);
-
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).map_err(UdsBindError::Io)?;
-    }
-
-    let listener = match tokio::net::UnixListener::bind(path) {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(UdsBindError::AddressInUse);
-        }
-        Err(e) => return Err(UdsBindError::Io(e)),
-    };
-
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
-    {
-        match lookup_group_gid(group) {
-            Ok(Some(gid)) => {
-                if let Err(e) = std::os::unix::fs::chown(path, None, Some(gid)) {
-                    tracing::warn!(
-                        "设置 UDS socket 属组为 {group} 失败（非 root 运行？），保持仅属主可访问: {e}"
-                    );
-                }
-            }
-            Ok(None) => {
-                tracing::warn!("用户组 {group} 不存在，UDS socket 保持仅属主可访问");
-            }
-            Err(e) => {
-                tracing::warn!("解析用户组 {group} 失败，UDS socket 保持仅属主可访问: {e}");
-            }
-        }
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .map_err(UdsBindError::Io)?;
-
-    Ok(listener)
-}
-
-/// 从 /etc/group 解析组名对应的 GID（避免引入额外 crate）。
-/// /etc/group 字段序为「组名:口令:GID:成员」，GID 是第 3 列。
-/// 返回 Ok(None) 表示组不存在。
-fn lookup_group_gid(group: &str) -> std::io::Result<Option<u32>> {
-    let content = std::fs::read_to_string("/etc/group")?;
-    for line in content.lines() {
-        let mut fields = line.split(':');
-        if fields.next() == Some(group)
-            && let Some(gid) = fields.nth(1) // 跳过口令列，取 GID 列
-            && let Ok(gid) = gid.parse::<u32>()
-        {
-            return Ok(Some(gid));
-        }
-    }
-    Ok(None)
-}
-
-/// 播种内置任务：只插入缺失的稳定定义，绝不覆盖管理员对既有行的
-/// cron、启停或参数修改。旧版空 config 仅在首次升级时补该类型默认值。
-async fn seed_system_tasks(
-    pool: &sqlx::PgPool,
-    seeds: &[SystemTaskSeed<'_>],
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    for seed in seeds {
-        sqlx::query(
-            r"INSERT INTO scheduled_tasks (name, task_type, cron_expression, enabled, config, is_system)
-               VALUES ($1, $2, $3, $4, $5, TRUE)
-               ON CONFLICT (name) DO NOTHING",
-        )
-        .bind(seed.name)
-        .bind(seed.task_type)
-        .bind(seed.cron)
-        .bind(seed.enabled)
-        .bind(&seed.config)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// 旧版本内置任务参数不完整时补一次默认值。
-/// 标记写入 system_configs，后续启动即使管理员把配置改成空对象也不再覆盖。
-async fn migrate_legacy_task_configs(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    const CONFIG_TYPE: &str = "task_migration";
-    const CONFIG_KEY: &str = "editable_builtin_tasks_v1";
-
-    let mut tx = pool.begin().await?;
-    let applied = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM system_configs WHERE config_type = $1 AND key = $2",
-    )
-    .bind(CONFIG_TYPE)
-    .bind(CONFIG_KEY)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if applied.as_deref() == Some("done") {
-        tx.commit().await?;
-        return Ok(());
-    }
-
-    for task_type in [
-        "ip_status_sync",
-        "agent_offline",
-        "agent_snmp_poll",
-        "agent_ipmi_poll",
-        "snmp_inventory_sync",
-    ] {
-        let config = default_config(task_type);
-        sqlx::query(
-            "UPDATE scheduled_tasks SET config = $2, updated_at = NOW()
-             WHERE is_system = TRUE AND task_type = $1 AND config = '{}'::jsonb",
-        )
-        .bind(task_type)
-        .bind(config)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    // 旧版台账任务行始终启用，真正的总开关在 snmp.inventory.enabled（默认 false）。
-    // 首次迁移把该任务行停用并清空 next_run_at，避免统一调度后意外开始采集。
-    sqlx::query(
-        "UPDATE scheduled_tasks SET enabled = FALSE, next_run_at = NULL, updated_at = NOW()
-         WHERE is_system = TRUE AND task_type = 'snmp_inventory_sync'",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "INSERT INTO system_configs (config_type, key, value) VALUES ($1, $2, 'done')
-         ON CONFLICT (config_type, key) DO UPDATE SET value = 'done', updated_at = NOW()",
-    )
-    .bind(CONFIG_TYPE)
-    .bind(CONFIG_KEY)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// 组装 Router：初始化模式只挂 `/api/init*`（限本机），正常模式挂全量 API；
-/// 两种模式共用限流、CORS、指标与安全头等中间件链
-fn configure_app_services(
-    app_state: Arc<AppState>,
-    init_enabled: bool,
-    rate_limit_state: RateLimitState,
-) -> Router {
-    let config = app_state.config_snapshot();
-    let cors_layer = build_cors_layer(&config);
-
-    let router = if init_enabled {
-        let init_context = Arc::new(InitContext::new(
-            config.database.clone(),
-            foims_common::config::get_config_file_path(),
-            config.init.enabled,
-            Arc::new(|| {
-                Box::pin(async move {
-                    // 未注册 systemd 单元：程序并非以服务方式运行，属于
-                    // 生产部署异常，不下发重启，交由前端按错误态提示
-                    if foims_services::ManagedService::Foims
-                        .unit_file()
-                        .await
-                        .is_none()
-                    {
-                        return Ok(foims_init::context::RestartMode::Manual);
-                    }
-                    // 自退出重启：延迟退出后由单元的 Restart=always 拉起新进程。
-                    // 不走 systemctl restart——它受 polkit auth_admin 管控，
-                    // headless 服务器（服务进程无会话）下必然被拒，桌面环境
-                    // 则会在初始化完成时弹出系统认证窗口
-                    tokio::spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        foims_common::log_info!("log.init.restart_self_exit");
-                        std::process::exit(0);
-                    });
-                    Ok(foims_init::context::RestartMode::Systemd)
-                })
-            }),
-        ));
-
-        let init_router = Router::new()
-            .route("/api/init", post(foims_init::init_system))
-            .route("/api/init/db", post(foims_init::init_db))
-            .route("/api/init/db/clear", post(foims_init::clear_database))
-            .route("/api/init/db/create", post(foims_init::create_database_api))
-            // 数据库配置页（第 2 步）：连接测试充当下一步（通过后写盘
-            // 并切换内存连接）；建库/建账号由部署脚本 init-pgsql.sh
-            // 手动完成，向导不提供建库入口
-            .route(
-                "/api/init/db/test-connection",
-                post(foims_init::test_db_connection),
-            )
-            // import（无文件）与 create 共用同一 handler：原 import_database_api
-            //             是 create 的逐行重复且无任何导入动作
-            .route("/api/init/db/import", post(foims_init::create_database_api))
-            .route(
-                "/api/init/db/import-file",
-                post(foims_init::import_database_from_file)
-                    .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
-            )
-            .route("/api/init/restart", post(foims_init::restart_program))
-            .route("/api/init/status", get(foims_init::check_init_status))
-            .route("/api/init/db-status", get(foims_init::check_db_status))
-            .route(
-                "/api/init/verification-code",
-                get(foims_init::get_verification_code),
-            )
-            .route("/api/init/check-pgsql", get(foims_init::check_pgsql))
-            .route_layer(middleware::from_fn(
-                foims_auth::login::localhost_only_middleware::<AppState>,
-            ))
-            .with_state(init_context);
-
-        Router::new().merge(init_router)
-    } else {
-        // API 路由：静态资源由 nginx 托管，axum 仅服务 API
-        let api_router = init_routes(app_state.clone()).with_state(app_state.clone());
-
-        Router::new().merge(api_router)
-    };
-
-    // 登录页需据此判断是否跳转初始化向导，故初始化模式也必须可用
-    let always_on_routes = Router::new()
-        .route("/api/auth/init-status", get(get_init_status))
-        .with_state(app_state.clone());
-
-    router
-        .merge(always_on_routes)
-        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
-        .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
-        .layer(cors_layer)
-        .layer(middleware::from_fn_with_state(
-            rate_limit_state,
-            rate_limit_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            db_pool_metrics_middleware,
-        ))
-        .layer(middleware::from_fn(security_headers_middleware))
-}
+use crate::bootstrap::tasks::{build_task_registry, start_database_tasks};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     setup_panic_handler();
 
-    // 先加载配置：日志系统的语言（log_language / logfiles_i18n_out）依赖配置。
-    // 配置加载失败时尚无订阅器，先以默认英文初始化日志系统，记录错误后退出
+    // 先加载配置：日志语言依赖配置。加载失败时尚无订阅器，先以默认英文
+    // 初始化日志系统，记录错误后退出。
     let mut config = match Config::load() {
-        Ok(cfg) => cfg,
-        Err(e) => {
+        Ok(config) => config,
+        Err(error) => {
             let _ = tokio::task::block_in_place(|| foims::log::setup_logging(None));
-            foims_common::log_error!("system.config_load_failed", error = e);
+            foims_common::log_error!("system.config_load_failed", error = error);
             std::process::exit(1);
         }
     };
 
     // SNMP 超时/重试在启动早期注入进程级参数：周期轮询任务在 AppState
-    // 构造前即可能启动，必须在此之前完成初始化；配置热更新经
-    // `AppState::store_config` 同步刷新
+    // 构造前即可能启动；配置热更新经 AppState::store_config 同步刷新。
     foims_snmp::core::set_snmp_tuning(foims_snmp::core::SnmpTuning::from_config(&config.snmp));
 
-    // 日志系统初始化含同步文件 IO（目录创建/文件打开），与其他同步
-    // 文件操作同口径移出 async 上下文
+    // 日志初始化含目录创建和文件打开，与其他启动期文件操作一样移到
+    // 阻塞线程上下文，避免占用 async worker。
     let log_files = tokio::task::block_in_place(|| foims::log::setup_logging(config.i18n.as_ref()));
 
     foims_common::log_info!("log.output_to", path = log_files.join(", "));
     foims_common::log_info!("system.start");
 
-    // rustls 进程级 CryptoProvider 必须在任何 TLS 配置构建（ServerConfig::builder
-    // / ClientConfig::builder）之前确定：若依赖图同时启用 ring 与 aws-lc-rs 两个
-    // 特性，builder 的自动判定会直接 panic（Agent QUIC mTLS 报告服务曾因此启动
-    // 即崩）。启动早期显式安装 ring 提供者，QUIC mTLS/sqlx/LDAP/reqwest 等全部
-    // TLS 消费方统一走 ring；已被抢先安装时保留既有提供者，不阻断启动
+    // rustls CryptoProvider 必须在任何 TLS 配置构建前确定，避免依赖图同时
+    // 启用 ring 与 aws-lc-rs 时自动判定 panic；已安装时沿用既有提供者。
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()
@@ -474,44 +56,49 @@ async fn main() -> std::io::Result<()> {
 
     foims_common::log_info!("system.config_loaded");
 
-    if let Err(e) = foims_common::crypto::check_key_integrity() {
-        foims_common::log_error!("system.key_integrity_check_failed", error = e);
-        // 密钥不可用（加载/校验失败）时以错误退出：存量密文将无法解密，
-        // 带病运行只会产生不可恢复的数据错误
-        return Err(std::io::Error::other(e));
+    // profile 含现场 TOML 与继承关系；在任何采集任务启动前完成解析，
+    // 避免配置错误延迟到首台设备识别时才暴露。
+    if let Err(error) = tokio::task::block_in_place(foims_snmp::vendor::preflight) {
+        tracing::error!("SNMP profile 启动预检失败: {error}");
+        return Err(std::io::Error::other(error));
+    }
+
+    if let Err(error) = foims_common::crypto::check_key_integrity() {
+        foims_common::log_error!("system.key_integrity_check_failed", error = error);
+        // 密钥不可用时存量密文无法解密，带病运行只会产生不可恢复的数据错误。
+        return Err(std::io::Error::other(error));
     }
 
     let shutdown = ShutdownSignal::new();
+    let pool_mode = init_mode(&config);
 
-    // 初始化模式不建池：此后所有 `pool.as_ref()` 分支（fail2ban、Trap、实时采集、
-    // episode 运行时、调度器）在初始化模式下统一跳过，不再逐处说明
-    let pool = if config.init.enabled {
+    // 初始化模式不建池；此后所有 pool.as_ref() 分支统一跳过。
+    let pool = if pool_mode == foims_init::InitMode::Enabled {
         foims_common::log_info!("system.init_mode_enabled");
         None
     } else {
         match DbPool::new(&config.database).await {
-            // 池创建成功的日志（含全部参数）由 DbPool::new_with_config 统一记录
-            Ok(p) => Some(p),
-            Err(e) => {
-                foims_common::log_error!("system.db_pool_create_failed", error = e);
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                foims_common::log_error!("system.db_pool_create_failed", error = error);
                 std::process::exit(1);
             }
         }
     };
 
-    // Trap/Agent 服务配置以数据库为唯一事实源：启动时把 DB 值合并进配置
-    // （首次启动从 config.toml 一次性导入旧段）。失败即退出——带病运行
-    // 会让监听器按错误凭据静默失效。
-    if let Some(db_pool) = pool.as_ref() {
-        let conn = db_pool.get_conn();
-        if let Err(e) = foims_collect_service::config_store::load_into(&mut config, &conn).await {
-            foims_common::log_error!("system.config_db_load_failed", error = e);
-            std::process::exit(1);
-        }
+    // Trap/Agent 配置以数据库为唯一事实源：启动时把 DB 值合并进配置
+    // （首次启动从 config.toml 一次性导入旧段）。失败即退出，避免监听器
+    // 按错误凭据静默失效。
+    if let Some(db_pool) = pool.as_ref()
+        && let Err(error) =
+            foims_collect_service::config_store::load_into(&mut config, &db_pool.get_conn()).await
+    {
+        foims_common::log_error!("system.config_db_load_failed", error = error);
+        std::process::exit(1);
     }
 
-    // 共享配置槽与变更通知器：Trap/Agent 监督任务按变更信号重建监听器，
-    // 所有写盘端点经 `AppState::store_config` 刷新后唤醒。
+    // 路由模式使用数据库配置合并后的最终快照，与原启动流程一致。
+    let route_mode = init_mode(&config);
     let shared_config: SharedConfig = Arc::new(ArcSwap::from_pointee(config.clone()));
     let config_notifier = Arc::new(ConfigNotifier::new());
     let reload_status = Arc::new(foims_collect_service::ServiceReloadStatus::new());
@@ -519,207 +106,46 @@ async fn main() -> std::io::Result<()> {
     record_start_time();
     foims_common::log_info!("system.start_time_initialized");
 
-    // 审计外发钩子：操作日志的 syslog 外发由 log 模块实现（foims-auth 经钩子调用）
+    // 操作日志 syslog 外发钩子；foims-auth 经此调用主 crate 的日志实现。
     foims_auth::meta::set_forward_hook(|pool, message| {
         foims::log::forwarding::spawn_forward(pool, message);
     });
 
-    // 启动应用层 fail2ban 清理任务（先加载持久化配置）
     if let Some(db_pool) = pool.as_ref() {
         foims_auth::app_fail2ban::start_fail2ban_cleanup_task(db_pool.get_conn());
     }
     foims_common::log_info!("system.fail2ban_cleanup_started");
 
-    // SNMP Trap/Inform 接收：监督任务常驻（当前未启用也运行），配置页保存
-    // 后经变更信号即时开启/关闭/重建监听，无需重启
+    // Trap/Inform 监督任务常驻（未启用也运行），保存配置后经变更信号
+    // 即时开启、关闭或重建监听。
     if let Some(db_pool) = pool.as_ref() {
         foims_collect_service::start_trap_receiver(
             db_pool.get_conn(),
-            shared_config.clone(),
+            Arc::clone(&shared_config),
             config_notifier.subscribe(),
-            reload_status.clone(),
+            Arc::clone(&reload_status),
             shutdown.subscribe(),
         );
     }
 
-    // SNMP 实时采集：秒级定向 GET 维持内存快照（不落库），供实时展示与
-    // Top 榜；趋势仍由 5 分钟全量轮询落库。注册表由 AppState 共享给
-    // 实时列表与 SSE 端点
-    let live_registry = Arc::new(foims_collect_service::LiveRegistry::new());
-    let live_config = config.snmp.live.clone().filter(|live| live.enabled);
-    // 观察订阅表：前端 SSE 按 scope 登记「当前在看哪些设备」，采集 worker
-    // 据此在基线/仪表盘/列表/详情档位之间切换。TTL 由配置控制，连接断开
-    // 或心跳停止后自动回落基线。
-    let live_interest = Arc::new(foims_collect_service::LiveInterest::new(
-        std::time::Duration::from_secs(
-            config
-                .snmp
-                .live
-                .as_ref()
-                .map(|live| live.interest_ttl_secs)
-                .unwrap_or(15),
-        ),
-    ));
+    let collect = start_collect_runtime(&config, pool.as_ref(), &shutdown).await;
 
-    // IPMI 实时采集：与 SNMP 双路径同构（内存快照，不落库）；秒级读数供实时
-    // 展示与 Top 榜，趋势仍由 5 分钟带外轮询落库。注册表按 device_id 与
-    // SNMP 同一 SSE/列表载荷中按 source 区分
-    let ipmi_live_registry = Arc::new(foims_collect_service::IpmiLiveRegistry::new());
-    let ipmi_live_config = config.ipmi.live.clone().filter(|live| live.enabled);
-
-    // Agent 上报实时注册表：无 worker，ingest 入库成功后覆盖（不落库），
-    // 与 SNMP/IPMI 快照并入同一 SSE/列表载荷按 source 区分
-    let agent_live_registry = Arc::new(foims_collect_service::AgentLiveRegistry::new());
-
-    // 指标降采样聚合器：三来源秒级读数内存分桶 → 5min 桶（granularity=5）
-    // 落库（flush 循环见数据库可用分支），1h 桶由定时任务滚降生成
-    let metrics_aggregator = Arc::new(foims_collect_service::MetricsAggregator::new());
-
-    // 告警 episode 运行时：实时采集、agent 上报、常驻兜底扫描三条路径共用的
-    // 单实例（阈值缓存 + 状态机 + 落库与通知）。某来源实时采集开启时该来源
-    // 主机的秒级读数归实时路径，兜底扫描不再包含，避免 5 分钟前的
-    // 快照把刚恢复的告警拖回待决。
-    let alert_runtime = pool.as_ref().map(|db_pool| {
-        Arc::new(foims_collect_service::AlertRuntime::new(
-            db_pool.get_conn(),
-            live_config.is_some(),
-            ipmi_live_config.is_some(),
-        ))
-    });
-    if let Some(runtime) = alert_runtime.as_ref() {
-        // 重启恢复既有 episode：内存清空会把仍在进行的告警重开一次
-        runtime.hydrate().await;
-        // 常驻调度（计数刷盘 + 兜底扫描）：句柄丢弃，随关闭信号自行退出
-        Arc::clone(runtime).start_sweeper(shutdown.subscribe());
-    }
-
-    // 轮询路径喂料口径：趋势存储统一经降采样聚合器，轮询任务始终持有
-    // 喂料口（实时开启时秒级路径与本路径共用同一键集指纹，见 live_poll
-    // 与 snmp_poll 注释）
-
-    if let Some(live) = live_config
-        && let Some(db_pool) = pool.as_ref()
-        && let Some(runtime) = alert_runtime.clone()
-    {
-        foims_collect_service::start_live_poller(
-            db_pool.get_conn(),
-            live,
-            live_registry.clone(),
-            runtime,
-            metrics_aggregator.clone(),
-            live_interest.clone(),
-            shutdown.subscribe(),
-        );
-    }
-
-    if let Some(live) = ipmi_live_config
-        && let Some(db_pool) = pool.as_ref()
-        && let Some(runtime) = alert_runtime.clone()
-    {
-        foims_collect_service::start_ipmi_live_poller(
-            db_pool.get_conn(),
-            live,
-            ipmi_live_registry.clone(),
-            runtime,
-            metrics_aggregator.clone(),
-            shutdown.subscribe(),
-        );
-    }
-
-    let mut running_scheduler: Option<Arc<RunningScheduler>> = None;
-
-    let task_registry = Arc::new({
-        let mut registry = TaskRegistry::new();
-        registry.register(Box::new(BackupTaskExecutor));
-        registry.register(Box::new(TokenCleanupTaskExecutor));
-        registry.register(Box::new(LogCleanupTaskExecutor));
-        registry.register(Box::new(MacSyncTaskExecutor));
-        registry.register(Box::new(IpStatusSyncTaskExecutor));
-        registry.register(Box::new(PasswordExpirySyncTaskExecutor));
-        // SNMP 台账自动同步：周期/启停/并发/抖动/同步段均以任务行为准，
-        // 共享配置只提供 LLDP 超时等基础 SNMP 参数。
-        registry.register(Box::new(SnmpInventorySyncTaskExecutor::new(
-            shared_config.clone(),
-        )));
-        // 离线判定：固定基准间隔；离线倍数每次执行从共享配置读取，
-        // 配置页保存后下一轮即生效（任务行不再承载派生值）
-        registry.register(Box::new(AgentOfflineTaskExecutor::new(
-            shared_config.clone(),
-            AGENT_OFFLINE_BASE_INTERVAL_SECS,
-        )));
-        // 历史清理：保留期每次执行从共享配置读取
-        registry.register(Box::new(AgentHistoryCleanupTaskExecutor::new(
-            shared_config.clone(),
-        )));
-        // 轮询路径喂料口：趋势存储统一经降采样聚合器（实时开启时秒级
-        // 路径与本路径共用同一键集指纹，见 live_poll/snmp_poll 注释）
-        registry.register(Box::new(AgentSnmpPollTaskExecutor::new(
-            metrics_aggregator.clone(),
-        )));
-        registry.register(Box::new(AgentIpmiPollTaskExecutor::new(
-            metrics_aggregator.clone(),
-        )));
-        registry.register(Box::new(AgentMetricsRollupTaskExecutor));
-        registry
-    });
-
-    if let Some(ref db_pool) = pool {
-        let scheduler_db_config = db_pool.db_config.clone();
-
-        match SchedulerState::new(
-            db_pool.get_conn(),
-            scheduler_db_config,
-            task_registry.clone(),
-        )
-        .await
-        {
-            Ok(state) => {
-                let seeds = system_task_seeds();
-                if let Err(e) = seed_system_tasks(&db_pool.get_conn(), &seeds).await {
-                    foims_common::log_error!("system.seed_system_tasks_failed", error = e);
-                    return Err(std::io::Error::other(format!(
-                        "系统任务播种失败，终止启动: {e}"
-                    )));
-                }
-                if let Err(e) = migrate_legacy_task_configs(&db_pool.get_conn()).await {
-                    foims_common::log_error!("system.task_config_migration_failed", error = e);
-                    return Err(std::io::Error::other(format!(
-                        "系统任务配置迁移失败，终止启动: {e}"
-                    )));
-                }
-
-                if let Err(e) = sync_next_run_at(&db_pool.get_conn()).await {
-                    foims_common::log_error!("system.task_next_run_init_failed", error = e);
-                }
-                match state.start().await {
-                    Ok(running) => {
-                        running_scheduler = Some(Arc::new(running));
-                        foims_common::log_info!("system.scheduler_started");
-                    }
-                    Err(e) => {
-                        foims_common::log_error!("system.scheduler_start_failed", error = e);
-                    }
-                }
-            }
-            Err(e) => {
-                foims_common::log_error!("system.scheduler_create_failed", error = e);
-            }
-        }
-
-        let health_interval = config.database.health_check_interval_secs.max(1) as u64;
-        db_pool.start_health_check_task(health_interval, shutdown.subscribe());
-        foims_common::log_info!("system.db_health_check_started", interval = health_interval);
+    let task_registry = build_task_registry(&shared_config, &collect.metrics);
+    let mut running_scheduler = None;
+    if let Some(db_pool) = pool.as_ref() {
+        running_scheduler =
+            start_database_tasks(db_pool, Arc::clone(&task_registry), &shutdown).await?;
     }
 
     let rate_limiter = RateLimiter::new(
-        config.rate_limit.ip_limit,
-        config.rate_limit.user_limit,
-        config.rate_limit.login_limit,
-        config.rate_limit.window_secs,
+config.rate_limit.ip_limit,
+config.rate_limit.user_limit,
+config.rate_limit.login_limit,
+config.rate_limit.window_secs,
     )
     .with_email_limit(
-        config.rate_limit.email_limit,
-        config.rate_limit.email_window_secs,
+config.rate_limit.email_limit,
+config.rate_limit.email_window_secs,
     );
     let rate_limit_enabled = config.rate_limit.enabled;
 
@@ -748,32 +174,28 @@ async fn main() -> std::io::Result<()> {
         );
     }
 
-    let uds_path = config.server.listen.uds_path.clone();
-
-    let init_enabled = config.init.enabled;
-
-    if init_enabled {
+    let uds_listen = config.server.listen.clone();
+    if route_mode == foims_init::InitMode::Enabled {
         foims_common::log_info!("system.init_mode_enabled");
     } else {
         foims_common::log_info!("system.init_mode_disabled");
     }
-
-    foims_common::log_info!("system.listening_uds", path = uds_path);
+    foims_common::log_info!("system.listening_uds", path = uds_listen.uds_path);
 
     let app_state = Arc::new(
         AppState::new(
-            config.clone(),
-            shared_config,
-            config_notifier.clone(),
-            reload_status.clone(),
-            pool.clone(),
-            task_registry.clone(),
+            config,
+            Arc::clone(&shared_config),
+            Arc::clone(&config_notifier),
+            Arc::clone(&reload_status),
+            pool,
+            Arc::clone(&task_registry),
             running_scheduler.clone(),
-            live_registry,
-            ipmi_live_registry,
-            agent_live_registry.clone(),
-            alert_runtime.clone(),
-            live_interest,
+            collect.live_registry,
+            collect.ipmi_live_registry,
+            Arc::clone(&collect.agent_live_registry),
+            collect.alerts,
+            collect.live_interest,
             shutdown.clone(),
             rate_limiter.clone(),
         )
@@ -784,145 +206,49 @@ async fn main() -> std::io::Result<()> {
         .jwt_utils
         .start_cache_cleanup_task(shutdown.subscribe());
 
-    // Agent 监控上报服务（QUIC mTLS，UDP 9100）：数据库可用且配置启用时后台启动；
-    // 证书签发或端口绑定失败仅在任务内记录日志，不阻塞主服务进程。
-    // 传共享配置槽：注册令牌/上报间隔每请求读取，配置页修改即时生效。
-    // 报告路径的告警评估经同一个 episode 运行时（与实时采集、兜底扫描共享状态）
-    if let Some(db_pool) = pool.as_ref()
-        && let Some(runtime) = alert_runtime.clone()
-    {
+    // Agent QUIC mTLS 上报服务：证书或端口失败只在任务内记录，不阻塞主服务。
+    // 上报间隔与注册令牌从共享配置读取，配置页修改后即时生效。
+    if let (Some(db_pool), Some(runtime)) = (app_state.pool.as_ref(), app_state.alerts.as_ref()) {
         foims_collect_service::report_server::spawn_report_server_task(
             db_pool.get_conn(),
-            app_state.config.clone(),
+            Arc::clone(&app_state.config),
             config_notifier.subscribe(),
             reload_status,
-            runtime,
-            agent_live_registry,
-            metrics_aggregator.clone(),
+            Arc::clone(runtime),
+            collect.agent_live_registry,
+            Arc::clone(&collect.metrics),
             shutdown.subscribe(),
         );
 
-        // 5min 桶降采样聚合器落库循环：30s 节拍冲刷到期桶，关闭信号到达时
-        // 先冲刷一次再退出
+        // 5 分钟桶落库：30 秒节拍冲刷到期桶，关闭时先冲刷一次再退出。
         tokio::spawn(foims_collect_service::run_metrics_flush_loop(
-            metrics_aggregator,
+            collect.metrics,
             db_pool.get_conn(),
             shutdown.subscribe(),
         ));
     }
 
-    let rate_limit_state = RateLimitState::new(rate_limiter.clone(), rate_limit_enabled);
-
-    // 单实例保护（bind-first，消除 TOCTOU）：
-    // 1) 先直接 bind，成功即内核级独占；
-    // 2) AddrInUse 时 connect 探测：连得上 → 有活跃实例，拒绝启动退出；
-    //    连不上 → 陈旧 socket 残留（上次异常退出），删除后重 bind 一次。
-    let uds_group = app_state.config_snapshot().server.listen.uds_group.clone();
-    let uds_listener = match tokio::task::block_in_place(|| {
-        create_uds_listener(&uds_path, &uds_group)
-    }) {
-        Ok(listener) => listener,
-        Err(UdsBindError::AddressInUse) => {
-            match tokio::net::UnixStream::connect(&uds_path).await {
-                Ok(_) => {
-                    foims_common::log_error!("system.uds_in_use", path = uds_path);
-                    std::process::exit(1);
-                }
-                Err(_) => {
-                    // 文件存在但无人监听 → 安全清理后重试一次
-                    foims_common::log_info!("system.uds_stale_cleaned", path = uds_path);
-                    tokio::fs::remove_file(&uds_path).await?;
-                    match tokio::task::block_in_place(|| create_uds_listener(&uds_path, &uds_group))
-                    {
-                        Ok(listener) => listener,
-                        // 重试仍被占用（清理与 bind 之间被并发抢占）或 IO 错误：直接失败
-                        Err(UdsBindError::AddressInUse) => {
-                            foims_common::log_error!("system.uds_in_use", path = uds_path);
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::AddrInUse,
-                                format!("UDS {uds_path} 重试绑定仍被占用"),
-                            ));
-                        }
-                        Err(UdsBindError::Io(e)) => return Err(e),
-                    }
-                }
-            }
-        }
-        Err(UdsBindError::Io(e)) => return Err(e),
+    let rate_limit_mode = if rate_limit_enabled {
+        RateLimitMode::Enforce
+    } else {
+        RateLimitMode::Bypass
     };
+    let rate_limit_state = RateLimitState::new(rate_limiter, rate_limit_mode);
+    let uds_listener =
+        bind_uds_with_single_instance_guard(&uds_listen.uds_path, &uds_listen.uds_group).await?;
+    let app = configure_app_services(Arc::clone(&app_state), route_mode, rate_limit_state);
 
-    let app = configure_app_services(app_state.clone(), init_enabled, rate_limit_state);
-
-    foims_common::log_info!("system.uds_server_started", path = uds_path);
+    foims_common::log_info!("system.uds_server_started", path = uds_listen.uds_path);
     foims_common::log_info!("system.ready");
 
-    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
-    let shutdown_for_signal = shutdown.clone();
-    let graceful_shutdown = async move {
-        wait_for_shutdown_signal(&shutdown_for_signal).await;
-        let _ = signal_tx.send(());
-    };
-
-    // axum 0.8 启用 http2 feature 后，serve() 内部使用 auto::Builder 自动检测 HTTP/1 和 h2c
-    let serve = axum::serve(uds_listener, app);
-    let shutdown_for_server = shutdown.clone();
-    let server_task = tokio::spawn(async move {
-        if let Err(e) = serve.with_graceful_shutdown(graceful_shutdown).await {
-            foims_common::log_error!("system.server_run_error", error = e);
-            // serve 失败时主动广播关闭信号：graceful_shutdown（持有 oneshot
-            // 发送端）随 serve 结束被丢弃也会唤醒主流程，此处显式触发保证
-            // 后台任务同样收到关闭通知，进程不空转
-            shutdown_for_server.request_shutdown();
-        }
-    });
-
-    let _ = signal_rx.await;
-
-    // 第二次 Ctrl-C 直接终止进程，不再等待优雅关闭
-    let force_shutdown_handle = tokio::spawn(async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            foims_common::log_warn!("system.force_exit_register_failed", error = e);
-        }
-        foims_common::log_warn!("system.force_exit");
-        std::process::exit(1);
-    });
-
-    foims_common::log_info!("system.shutdown_step_connections");
-    let server_stop_timeout = tokio::time::Duration::from_secs(10);
-    if let Err(e) = tokio::time::timeout(server_stop_timeout, server_task).await {
-        foims_common::log_warn!("system.graceful_shutdown_timeout", error = e);
-    }
-    foims_common::log_info!("system.shutdown_connections_closed");
-
-    foims_common::log_info!("system.shutdown_step_server");
-    foims_common::log_info!("system.shutdown_server_done");
-
-    foims_common::log_info!("system.shutdown_step_background");
-    shutdown.request_shutdown();
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-    foims_common::log_info!("system.shutdown_background_signaled");
-
-    foims_common::log_info!("system.shutdown_step_scheduler");
-    if let Some(scheduler) = running_scheduler
-        && let Err(e) =
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), scheduler.shutdown()).await
-    {
-        foims_common::log_warn!("system.scheduler_shutdown_timeout", error = e);
-    }
-    // 释放 AppState 持有的调度器 Arc；此时已停止接收新的管理请求。
-    drop(app_state);
-
-    foims_common::log_info!("system.shutdown_step_db");
-    if let Some(db_pool) = pool
-        && let Err(e) =
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), db_pool.close()).await
-    {
-        foims_common::log_warn!("system.db_pool_close_timeout", error = e);
-    }
-
-    force_shutdown_handle.abort();
-
-    foims_common::log_info!("system.shutdown_complete");
+    let force_shutdown_handle = serve_until_shutdown(uds_listener, app, &shutdown).await;
+    shutdown_background_services(
+        &shutdown,
+        running_scheduler,
+        app_state,
+        force_shutdown_handle,
+    )
+    .await;
 
     Ok(())
 }

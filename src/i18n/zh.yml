@@ -61,6 +61,7 @@ log:
     report_stopped: "Agent 采集上报服务已停止"
   backup:
     backup_file_remove_failed: "清理写入失败的备份文件失败: {{path}}: {{error}}"
+    pg_dump_cleanup_failed: "回收 pg_dump 子进程或 stderr 读取线程失败: {{error}}"
     dir_permission_failed: "设置备份目录权限失败 {{path}}: {{error}}"
   certificate:
     ca_material_read_failed: "读取 CA 物料失败（{{kind}} {{path}}）: {{error}}"
@@ -113,6 +114,7 @@ log:
     pool_exhausted: "连接池已完全耗尽！所有 {{total}} 个连接都在使用中，等待队列: {{waiting}}"
     pool_near_exhausted: "连接池接近耗尽，可能存在连接泄漏！活跃: {{active}}/{{total}}，利用率: {{utilization}}%，阈值: {{threshold}}%"
     pool_status: "连接池状态 - 活跃: {{active}}，空闲: {{idle}}，等待: {{waiting}}，池大小: {{size}}"
+      pgpass_remove_failed: "清理数据库口令临时文件失败，文件可能仍含敏感信息: {{path}}: {{error}}"
     system_time_abnormal: "系统时间异常: {{error}}，使用0作为时间戳"
   debug:
     target_required: "目标地址不能为空"
@@ -188,6 +190,7 @@ log:
     database_detail: "数据库错误详情: {{detail}}"
     internal_detail: "内部错误详情: {{detail}}"
   fail2ban:
+    auth_log_dir_create_failed: "创建认证日志目录 {{path}} 失败，将继续尝试打开日志文件: {{error}}"
     auth_log_open_failed: "打开认证日志文件 {{path}} 失败: {{error}}"
     auth_log_write_failed: "写入认证日志失败: {{error}}"
     ip_banned: "IP {{ip}} 登录失败 {{count}} 次，已封禁 {{seconds}} 秒"

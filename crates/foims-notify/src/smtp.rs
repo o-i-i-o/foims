@@ -278,7 +278,7 @@ pub async fn load_smtp_servers(pool: &PgPool) -> Vec<SmtpServer> {
                 Err(e) => {
                     log_error!(
                         "log.smtp.server_decrypt_failed",
-                        id = server.id.clone(),
+                        id = server.id.as_str(),
                         error = e
                     );
                     continue;
@@ -318,14 +318,14 @@ pub async fn save_smtp_servers(
                 let existing_password = existing
                     .iter()
                     .find(|s| s.id == upsert.id)
-                    .map(|s| s.password.clone())
+                    .map(|s| s.password.as_str())
                     .unwrap_or_default();
                 if existing_password.is_empty() {
                     return Err(AppError::Validation(msg(
                         "server.smtp.not_configured_password",
                     )));
                 }
-                existing_password
+                existing_password.to_string()
             }
         };
         cipher_servers.push(SmtpServer {
@@ -541,18 +541,18 @@ pub(crate) async fn send_notification_email(
     let mut failed = false;
     for (server_id, lang, user_ids) in groups {
         let server = if server_id.is_empty() {
-            default_server.clone()
+            &default_server
         } else {
             match servers.iter().find(|s| s.id == server_id) {
-                Some(server) => server.clone(),
+                Some(server) => server,
                 None => {
                     log_warn!("log.smtp.selected_server_missing", id = server_id);
-                    default_server.clone()
+                    &default_server
                 }
             }
         };
         if let Err(e) =
-            send_email_to_users(pool, &server, &user_ids, title.pick(lang), body.pick(lang)).await
+            send_email_to_users(pool, server, &user_ids, title.pick(lang), body.pick(lang)).await
         {
             log_error!("log.smtp.group_send_failed", lang = lang.label(), error = e);
             failed = true;

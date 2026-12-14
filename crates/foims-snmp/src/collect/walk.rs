@@ -456,15 +456,21 @@ fn is_bulk_retryable(err: &async_snmp::Error) -> bool {
 /// [`is_bulk_retryable`] 可降级错误。取消请求仅废弃在途报文（async-snmp
 /// 请求注册随 Future 取消清理）。GETNEXT 兜底不启用（None）——兜底档必须
 /// 允许慢响应推进到底，否则降级链尽头变成必然失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkRequest {
+    GetBulk,
+    GetNext,
+}
+
 async fn walk_step(
     client: &Client,
     cursor: &async_snmp::Oid,
-    use_bulk: bool,
+    request: WalkRequest,
     max_repetitions: u32,
     stall: Option<Duration>,
 ) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
     let fut = async {
-        if use_bulk {
+        if request == WalkRequest::GetBulk {
             client
                 .get_bulk(std::slice::from_ref(cursor), 0, max_repetitions)
                 .await
@@ -503,22 +509,23 @@ async fn walk_collect(
     options: WalkOptions,
     stall: Option<Duration>,
 ) -> Result<Vec<VarBind>, Box<async_snmp::Error>> {
-    let use_bulk = match options.method {
-        WalkMethod::GetBulk => true,
-        WalkMethod::GetNext => false,
-        WalkMethod::Auto => client.version() != Version::V1,
+    let request = match options.method {
+        WalkMethod::GetBulk => WalkRequest::GetBulk,
+        WalkMethod::GetNext => WalkRequest::GetNext,
+        WalkMethod::Auto if client.version() == Version::V1 => WalkRequest::GetNext,
+        WalkMethod::Auto => WalkRequest::GetBulk,
     };
 
     let mut cursor = target.clone();
     let mut varbinds = Vec::new();
 
     loop {
-        let batch = match walk_step(client, &cursor, use_bulk, options.max_repetitions, stall).await
+        let batch = match walk_step(client, &cursor, request, options.max_repetitions, stall).await
         {
             Ok(batch) => batch,
             // v1 GETNEXT 表尾：noSuchName 表示无后继实例，按正常结束
             Err(e)
-                if !use_bulk
+                if request == WalkRequest::GetNext
                     && client.version() == Version::V1
                     && matches!(
                         &*e,

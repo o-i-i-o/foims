@@ -389,7 +389,7 @@ pub async fn update_user<P: AuthProvider>(
             .as_deref()
             .is_some_and(|role| !matches!(role, "admin" | "secadmin"));
     let disabling_admin = disabling && matches!(current_role.as_str(), "admin" | "secadmin");
-    if (removing_admin || disabling_admin) && !has_other_admin(&mut tx, id, true).await? {
+    if (removing_admin || disabling_admin) && !has_other_admin(&mut tx, id, AdminPopulation::EnabledAccounts).await? {
         return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
     }
 
@@ -475,19 +475,28 @@ pub async fn update_user<P: AuthProvider>(
     Ok(foims_common::ok_json(user, "server.user.updated"))
 }
 
-/// 末位 admin/secadmin 判定。`enabled_only` 用于禁用/降权保护；
-/// 删除沿用原有“其他管理角色存在即可”口径。调用方持有共享咨询锁与目标行锁。
+/// 末位管理员保护的统计范围：禁用/降权只看启用账户，删除看全部账户。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminPopulation {
+    EnabledAccounts,
+    AllAccounts,
+}
+
+/// 末位 admin/secadmin 判定。调用方持有共享咨询锁与目标行锁。
 async fn has_other_admin(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     target_id: Uuid,
-    enabled_only: bool,
+    population: AdminPopulation,
 ) -> Result<bool, AppError> {
-    let sql = if enabled_only {
-        "SELECT COUNT(*) FROM users \
-         WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1"
-    } else {
-        "SELECT COUNT(*) FROM users \
-         WHERE role IN ('admin', 'secadmin') AND id <> $1"
+    let sql = match population {
+        AdminPopulation::EnabledAccounts => {
+            "SELECT COUNT(*) FROM users \
+             WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1"
+        }
+        AdminPopulation::AllAccounts => {
+            "SELECT COUNT(*) FROM users \
+             WHERE role IN ('admin', 'secadmin') AND id <> $1"
+        }
     };
     let other_admins: i64 = sqlx::query_scalar(sql)
         .bind(target_id)
@@ -549,7 +558,7 @@ pub async fn delete_user<P: AuthProvider>(
             )));
         }
 
-        if !has_other_admin(&mut tx, id, false).await? {
+        if !has_other_admin(&mut tx, id, AdminPopulation::AllAccounts).await? {
             return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
         }
     }

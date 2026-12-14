@@ -27,7 +27,7 @@ fn col_oid(col: usize) -> Oid {
     Oid::new(arcs)
 }
 
-pub(super) async fn exec<R: crate::core::SnmpReader>(
+pub(crate) async fn exec<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::MemReading> {
     match &args.candidate.kind {
@@ -37,7 +37,7 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
 }
 
 /// hrStorage 行采集（mem 族的 Ram 行与 storage 族的 FixedDisk 行共用）。
-pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
+pub(crate) async fn exec_hr_storage<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     storage_type: StorageType,
 ) -> ExecOutput<super::MemReading> {
@@ -45,7 +45,9 @@ pub(super) async fn exec_hr_storage<R: crate::core::SnmpReader>(
 
     // 定向采样：缓存行索引（Units 元数据）→ GET size/used
     if let Some(selection) = args.selection {
-        let cols = [(col_oid(COL_SIZE), true), (col_oid(COL_USED), true)];
+        let size_oid = col_oid(COL_SIZE);
+        let used_oid = col_oid(COL_USED);
+        let cols = [(&size_oid, true), (&used_oid, true)];
         let values = get_rows(args.reader, &cols, selection.rows.keys().cloned()).await?;
         let mut readings = Vec::new();
         for (index, meta) in selection.rows.iter() {

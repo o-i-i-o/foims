@@ -208,8 +208,7 @@ fn create_and_dump_database(
     let Some(stderr) = child.stderr.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_file(&backup_file);
-        return Err(msg("server.init.db.backup_failed").with("error", "stderr pipe unavailable"));
+        return Err(backup_failure(&backup_file, "stderr pipe unavailable"));
     };
     let stderr_reader = std::thread::Builder::new()
         .name("init-pg-dump-stderr".to_string())
@@ -228,8 +227,7 @@ fn create_and_dump_database(
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr_reader.join();
-            let _ = std::fs::remove_file(&backup_file);
-            return Err(msg("server.init.db.backup_failed").with("error", "pg_dump timed out"));
+            return Err(backup_failure(&backup_file, "pg_dump timed out"));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
@@ -239,17 +237,30 @@ fn create_and_dump_database(
         .map_err(|error| msg("server.init.db.backup_failed").with("error", error))?;
 
     if !status.success() {
-        let _ = std::fs::remove_file(&backup_file);
-        return Err(msg("server.init.db.backup_failed")
-            .with("error", String::from_utf8_lossy(&stderr).into_owned()));
+        let error = String::from_utf8_lossy(&stderr).into_owned();
+        return Err(backup_failure(&backup_file, error));
     }
     let metadata = std::fs::metadata(&backup_file)
         .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
     if metadata.len() == 0 {
-        let _ = std::fs::remove_file(&backup_file);
-        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump produced no output"));
+        return Err(backup_failure(&backup_file, "pg_dump produced no output"));
     }
     Ok(backup_file)
+}
+
+/// 构造备份失败结果并删除半成品；清理异常只追加到原有错误详情，
+/// 不覆盖 pg_dump 的失败原因或改变返回的消息 key。调用方经 InitError
+/// 记录完整诊断，因此这里不再重复输出清理警告。
+fn backup_failure(backup_file: &str, error: impl std::fmt::Display) -> AppMessage {
+    let error = error.to_string();
+    let error = match std::fs::remove_file(backup_file) {
+        Ok(()) => error,
+        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
+        Err(cleanup_error) => {
+            format!("{error}; failed to remove incomplete backup {backup_file}: {cleanup_error}")
+        }
+    };
+    msg("server.init.db.backup_failed").with("error", error)
 }
 
 /// 独占创建备份文件，同一毫秒冲突按 _1.._99 重试。
@@ -646,6 +657,33 @@ mod tests {
         assert_eq!(
             classify_pg_connect_error(&sqlx::Error::Io(io_err)),
             ConnectFailureKind::Unreachable
+        );
+    }
+
+    #[test]
+    fn 备份失败诊断_保留主错误并追加清理失败() {
+        let cleanup_target = std::env::temp_dir().join(format!(
+            "foims-backup-cleanup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&cleanup_target).unwrap_or_else(|e| panic!("创建测试目录失败: {e}"));
+
+        let cleanup_target_text = cleanup_target.to_string_lossy().into_owned();
+        let message = backup_failure(&cleanup_target_text, "pg_dump timed out");
+        // 先移除测试目录再断言，确保后续断言失败也不会遗留临时目录。
+        std::fs::remove_dir(&cleanup_target).unwrap_or_else(|e| panic!("删除测试目录失败: {e}"));
+
+        assert_eq!(message.key(), "server.init.db.backup_failed");
+        let error = message
+            .params()
+            .iter()
+            .find(|(name, _)| name == "error")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("备份错误应包含 error 参数"));
+        assert!(error.contains("pg_dump timed out"), "主错误被覆盖: {error}");
+        assert!(
+            error.contains("failed to remove incomplete backup"),
+            "缺少清理失败诊断: {error}"
         );
     }
 

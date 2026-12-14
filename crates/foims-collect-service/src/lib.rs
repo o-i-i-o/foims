@@ -55,7 +55,9 @@ pub mod snmp_poll;
 pub mod tasks;
 pub mod trap;
 
-pub use alert_episode::{AlertProvider, AlertRuntime, HostRef};
+pub use alert_episode::{
+    AlertProvider, AlertRuntime, HostRef, IpmiAlertCoverage, SnmpAlertCoverage,
+};
 pub use live_api::LiveProvider;
 pub use live_interest::{InterestLease, InterestScope, LiveDemand, LiveInterest};
 pub use live_poll::{

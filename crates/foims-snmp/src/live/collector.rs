@@ -1,5 +1,5 @@
 //! 定向 GET 采集器：按探测期缓存的索引逐轮拉取状态/流量，资源组经
-//! [`ResourceReader`] 解释 profile 采集计划，输出 [`LiveSnapshot`]。
+//! [`CpuSeeding`] 与 [`ResourceReader`] 解释 profile 采集计划，输出 [`LiveSnapshot`]。
 //!
 //! 端口/uptime 组单请求按 [`MAX_OIDS_PER_REQUEST`] 分块后并发发送；任一分块
 //! 失败只丢该块数据（`partial`），全部分块失败才把 `responded` 置 false 交给
@@ -16,7 +16,7 @@ use super::{
     DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSensorSnapshot,
     LiveSnapshot, MAX_LIVE_PORTS, MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
-use crate::collect::resource::ResourceReader;
+use crate::collect::resource::{CpuSeeding, ResourceReader};
 use crate::collect::topology::traffic::{
     DEFAULT_SPEED_CAP_BPS, MIN_KNOWN_SPEED_BPS, iface_rate_bps,
 };
@@ -231,7 +231,7 @@ impl LiveCollector {
             identity.plan,
             identity.caps,
             None,
-            false,
+            CpuSeeding::SkipWithoutPrevious,
             &self.profile.cache,
         );
         let cpu_usage_pct = reader

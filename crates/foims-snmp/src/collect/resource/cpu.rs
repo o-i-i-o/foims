@@ -69,7 +69,7 @@ pub fn cpu_usage_pct(prev: CpuCounters, cur: CpuCounters) -> Option<f64> {
     Some((100.0 * (1.0 - idle as f64 / total as f64)).clamp(0.0, 100.0))
 }
 
-pub(super) async fn exec<R: crate::core::SnmpReader>(
+pub(crate) async fn exec<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::CpuReading> {
     match &args.candidate.kind {

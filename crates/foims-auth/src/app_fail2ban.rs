@@ -34,7 +34,7 @@ fn sanitize_identifier(raw: &str) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Fail2banConfig {
     /// 检测时间窗口（秒），默认 600
     pub findtime: u64,
@@ -122,7 +122,7 @@ pub fn start_fail2ban_cleanup_task(pool: sqlx::PgPool) {
 
 fn cleanup_expired_records() {
     let store = app_fail2ban();
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
     let now = Instant::now();
     let findtime_dur = Duration::from_secs(config.findtime);
 
@@ -142,7 +142,7 @@ fn cleanup_expired_records() {
 }
 
 fn is_key_banned(store: &AppFail2ban, key: &str) -> bool {
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
     if !config.enabled {
         return false;
     }
@@ -188,7 +188,7 @@ pub fn get_ban_remaining(ip: &str) -> u64 {
 /// 供登录验证码等按失败次数递进的机制判定触发条件
 pub fn failure_count(ip: &str, username: &str) -> usize {
     let store = app_fail2ban();
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
     if !config.enabled {
         return 0;
     }
@@ -231,13 +231,23 @@ fn user_key(username: &str) -> String {
     format!("user:{}", sanitize_identifier(username))
 }
 
+/// 认证审计日志结果，标记 OS fail2ban 识别的成功/失败行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthLogOutcome {
+    Success,
+    Failure,
+}
+
 /// 写入认证日志（供 OS fail2ban 监控）
 ///
 /// 日志格式：`2026-07-17T12:00:00Z [FAIL] 192.168.1.100 - user: admin - <原因>`
 /// OS fail2ban 可配置 filter 正则：`^\[FAIL\] <HOST> - user:`
-fn write_auth_log(success: bool, ip: &str, username: &str, reason: Option<&str>) {
+fn write_auth_log(outcome: AuthLogOutcome, ip: &str, username: &str, reason: Option<&str>) {
     let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
-    let status = if success { "[OK]" } else { "[FAIL]" };
+    let status = match outcome {
+        AuthLogOutcome::Success => "[OK]",
+        AuthLogOutcome::Failure => "[FAIL]",
+    };
     let reason_str = reason.map(|r| format!(" - {r}")).unwrap_or_default();
     // ip 与 username 均来自外部输入：清洗控制字符防止伪造日志行
     let ip = sanitize_identifier(ip);
@@ -245,11 +255,18 @@ fn write_auth_log(success: bool, ip: &str, username: &str, reason: Option<&str>)
     let log_line = format!("{timestamp} {status} {ip} - user: {username}{reason_str}\n");
 
     // 异步写入日志文件，失败不影响主流程
-    let line = log_line.clone();
+    let line = log_line;
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
-        if let Some(parent) = std::path::Path::new(AUTH_LOG_PATH).parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+        if let Some(parent) = std::path::Path::new(AUTH_LOG_PATH).parent()
+            && let Err(error) = tokio::fs::create_dir_all(parent).await
+        {
+            // 目录准备失败后仍尝试打开既有日志文件；登录主流程不因审计日志不可写而中断。
+            log_warn!(
+                "log.fail2ban.auth_log_dir_create_failed",
+                path = parent.display(),
+                error = error
+            );
         }
         match tokio::fs::OpenOptions::new()
             .create(true)
@@ -276,10 +293,10 @@ fn write_auth_log(success: bool, ip: &str, username: &str, reason: Option<&str>)
 /// 记录一次登录失败（IP 与用户名两个维度分别计数），返回是否因此次失败而被封禁
 pub fn record_login_failure(ip: &str, username: &str, reason: &str) -> bool {
     // 写入日志文件（供 OS fail2ban 监控）
-    write_auth_log(false, ip, username, Some(reason));
+    write_auth_log(AuthLogOutcome::Failure, ip, username, Some(reason));
 
     let store = app_fail2ban();
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
     if !config.enabled {
         return false;
     }
@@ -319,7 +336,7 @@ fn record_key_label(key: &str) -> String {
 /// 记录登录成功，清除该 IP 与该用户名的失败记录
 pub fn record_login_success(ip: &str, username: &str) {
     // 写入日志文件（供 OS fail2ban 监控）
-    write_auth_log(true, ip, username, None);
+    write_auth_log(AuthLogOutcome::Success, ip, username, None);
 
     let store = app_fail2ban();
     if let Ok(mut records) = store.records.lock() {
@@ -494,7 +511,7 @@ pub async fn get_app_fail2ban_status<P: AuthProvider>(
     _user: crate::extractor::AuthUser,
 ) -> Result<Response, AppError> {
     let store = app_fail2ban();
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
 
     let mut banned_ips: Vec<BannedIpInfo> = vec![];
     let mut tracked_ips: Vec<TrackedIpInfo> = vec![];
@@ -572,7 +589,7 @@ pub async fn update_app_fail2ban_config<P: AuthProvider>(
 
     // 先在当前配置副本上叠加变更并持久化，落库成功后才生效到内存，
     // 避免出现「内存已生效、重启即回退」的静默不一致
-    let mut new_config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let mut new_config = store.config.lock().map(|c| *c).unwrap_or_default();
     if let Some(enabled) = req.enabled {
         new_config.enabled = enabled;
     }
@@ -647,7 +664,7 @@ pub async fn app_ban_ip<P: AuthProvider>(
     }
 
     let store = app_fail2ban();
-    let config = store.config.lock().map(|c| c.clone()).unwrap_or_default();
+    let config = store.config.lock().map(|c| *c).unwrap_or_default();
 
     // 停用状态下 is_key_banned 恒为 false：写入 banned_until 不会产生任何
     // 封禁效果，必须显式报错而非假装成功误导管理员

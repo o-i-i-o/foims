@@ -11,12 +11,21 @@
 //!
 //! CA 证书本身是公开数据，私钥绝不允许通过任何接口外发。
 
+mod sync;
+#[cfg(test)]
+mod tests;
+mod validation;
+
+pub(crate) use validation::{
+    build_dn_fields, ensure_key_matches_with_message, validate_ca, validate_dn_fields,
+    validate_generate_ca_request,
+};
+
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use foims_common::msg;
-use rcgen::{BasicConstraints, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CertManagerError;
@@ -156,153 +165,6 @@ pub(crate) async fn read_ca_cert_at(path: &Path) -> Result<Option<Vec<u8>>, Cert
     }
 }
 
-/// 校验证书是 CA（BasicConstraints CA:TRUE）、处于有效期内；
-/// 提供私钥时一并校验与证书公钥匹配（防止导入错配的证书/私钥对）
-fn validate_ca(cert_pem: &[u8], key_pem: Option<&str>) -> Result<(), CertManagerError> {
-    let invalid = || CertManagerError::Validation(msg("server.certificate.ca_invalid"));
-    let unparsable = || CertManagerError::Validation(msg("server.certificate.cert_file_invalid"));
-
-    let der = crate::first_certificate_der(cert_pem).map_err(|_| unparsable())?;
-    let cert = crate::parse_certificate_der(&der).ok_or_else(unparsable)?;
-
-    let is_ca = cert
-        .basic_constraints()
-        .map_err(|_| invalid())?
-        .is_some_and(|ext| ext.value.ca);
-    if !is_ca {
-        return Err(invalid());
-    }
-
-    // 有效期校验：当前时间不在 [not_before, not_after] 内的 CA 视为无效
-    // （过期 CA 导入后签出的全部叶子证书都不可信）
-    let now = chrono::Utc::now().timestamp();
-    let validity = &cert.tbs_certificate.validity;
-    if validity.not_before.timestamp() > now || validity.not_after.timestamp() < now {
-        return Err(invalid());
-    }
-
-    if let Some(key_pem) = key_pem {
-        ensure_key_matches(&cert, key_pem)?;
-    }
-    Ok(())
-}
-
-/// 校验私钥可解析且其公钥与证书公钥匹配（CA 与叶子证书导入共用）
-pub(crate) fn ensure_key_matches(
-    cert: &x509_parser::certificate::X509Certificate<'_>,
-    key_pem: &str,
-) -> Result<(), CertManagerError> {
-    ensure_key_matches_with_message(cert, key_pem, "server.certificate.ca_invalid")
-}
-
-/// 按调用场景返回 CA 或证书文件错误，避免叶子私钥错配被误报为 CA 无效。
-pub(crate) fn ensure_key_matches_with_message(
-    cert: &x509_parser::certificate::X509Certificate<'_>,
-    key_pem: &str,
-    error_key: &'static str,
-) -> Result<(), CertManagerError> {
-    let invalid = || CertManagerError::Validation(msg(error_key));
-    let key_pair = KeyPair::from_pem(key_pem).map_err(|_| invalid())?;
-    let cert_key: &[u8] = cert
-        .tbs_certificate
-        .subject_pki
-        .subject_public_key
-        .data
-        .as_ref();
-    if cert_key != key_pair.public_key_raw() {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// 请求参数校验（等价 Validate 派生：本 crate 未依赖 validator，手写实现）：
-/// common_name trim 后 1..=64 字符、organization/organizational_unit/state/
-/// locality ≤64 字符、country trim 后为 2 字符。
-fn validate_generate_ca_request(req: &GenerateCaRequest) -> Result<(), CertManagerError> {
-    validate_dn_fields(
-        &req.common_name,
-        req.organization.as_deref(),
-        req.organizational_unit.as_deref(),
-        req.country.as_deref(),
-        req.state.as_deref(),
-        req.locality.as_deref(),
-    )
-}
-
-/// DN 字段统一校验（CA 与叶子证书共用同一套口径）：
-/// CN trim 后 1..=64、org/ou/state/locality ≤64、country trim 后必须为 2 字符。
-pub(crate) fn validate_dn_fields(
-    common_name: &str,
-    organization: Option<&str>,
-    organizational_unit: Option<&str>,
-    country: Option<&str>,
-    state: Option<&str>,
-    locality: Option<&str>,
-) -> Result<(), CertManagerError> {
-    let validation = |key: &'static str| CertManagerError::Validation(msg(key));
-
-    let cn_len = common_name.trim().chars().count();
-    if cn_len == 0 {
-        return Err(validation("server.certificate.common_name_required"));
-    }
-    if cn_len > 64 {
-        return Err(validation("server.certificate.common_name_length"));
-    }
-    if let Some(org) = organization
-        && org.trim().chars().count() > 64
-    {
-        return Err(validation("server.certificate.organization_length"));
-    }
-    if let Some(ou) = organizational_unit
-        && ou.trim().chars().count() > 64
-    {
-        return Err(validation("server.certificate.organizational_unit_length"));
-    }
-    if let Some(state) = state
-        && state.trim().chars().count() > 64
-    {
-        return Err(validation("server.certificate.state_length"));
-    }
-    if let Some(locality) = locality
-        && locality.trim().chars().count() > 64
-    {
-        return Err(validation("server.certificate.locality_length"));
-    }
-    if let Some(country) = country
-        && country.trim().len() != 2
-    {
-        return Err(validation("server.certificate.country_invalid"));
-    }
-    Ok(())
-}
-
-/// 六个 DN 字段统一 trim、过滤空白项并按固定顺序写入。
-/// CA 与叶子证书生成共用，避免两侧的字段规范化口径漂移。
-pub(crate) fn build_dn_fields(
-    common_name: &str,
-    organization: Option<&str>,
-    organizational_unit: Option<&str>,
-    country: Option<&str>,
-    state: Option<&str>,
-    locality: Option<&str>,
-) -> DistinguishedName {
-    let mut dn = DistinguishedName::new();
-    let fields = [
-        (DnType::CommonName, Some(common_name)),
-        (DnType::OrganizationName, organization),
-        (DnType::OrganizationalUnitName, organizational_unit),
-        (DnType::CountryName, country),
-        (DnType::StateOrProvinceName, state),
-        (DnType::LocalityName, locality),
-    ];
-    for (dn_type, value) in fields {
-        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
-            dn.push(dn_type, value);
-        }
-    }
-    dn
-}
-
 /// 生成自签名根 CA 并写入 CA 目录，返回证书路径。
 ///
 /// 覆盖保护：ca.pem 或 ca.key 任一已存在即返回 Conflict（站点根 CA 重建属高危
@@ -344,39 +206,7 @@ pub async fn generate_ca(req: GenerateCaRequest) -> Result<PathBuf, CertManagerE
     })?;
 
     let generation = tokio::task::spawn_blocking(move || {
-        let key_pair = KeyPair::generate().map_err(|e| {
-            CertManagerError::Internal(
-                msg("server.certificate.generate_failed").with("error", e.to_string()),
-            )
-        })?;
-
-        let now = time::OffsetDateTime::now_utc();
-        let mut params = rcgen::CertificateParams::default();
-        params.not_before = now;
-        params.not_after = now + time::Duration::days(validity_days);
-        params.distinguished_name = build_dn_fields(
-            &req.common_name,
-            req.organization.as_deref(),
-            req.organizational_unit.as_deref(),
-            req.country.as_deref(),
-            req.state.as_deref(),
-            req.locality.as_deref(),
-        );
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        // 根 CA 的密钥用途：签发证书与吊销列表（RFC 5280 要求 keyCertSign）
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-        ];
-
-        let cert = params.self_signed(&key_pair).map_err(|e| {
-            CertManagerError::Internal(
-                msg("server.certificate.generate_failed").with("error", e.to_string()),
-            )
-        })?;
-
-        Ok::<_, CertManagerError>((cert.pem(), key_pair.serialize_pem()))
+        sync::generate_root_ca(req, validity_days)
     })
     .await
     .map_err(|e| {
@@ -487,7 +317,6 @@ pub(crate) async fn commit_ca_files(
     cert_path: PathBuf,
     key_path: PathBuf,
     cert_pem: Vec<u8>,
-    remove_old_key: bool,
 ) -> Result<(), CertManagerError> {
     let cert_lock = crate::file_lock(&cert_path)?;
     let key_lock = crate::file_lock(&key_path)?;
@@ -523,9 +352,7 @@ pub(crate) async fn commit_ca_files(
     // 全部校验已成功，先移除旧私钥再替换证书：若进程在两步之间崩溃，
     // 至多回到“旧证书且不可签发”的一致状态，不会出现新证书配旧私钥。
     // 删除失败时尚未改动证书，直接返回即可。
-    if remove_old_key {
-        remove_key_if_exists(&key_path).await?;
-    }
+    remove_key_if_exists(&key_path).await?;
 
     // 新 CA 证书是公开物料；common 对不存在的目标默认 0600，这里在
     // 提交后补齐 0644。已有证书仍由 common 继承原权限。
@@ -554,7 +381,7 @@ pub(crate) async fn commit_ca_files(
 async fn set_public_cert_permissions(path: &Path) -> Result<(), CertManagerError> {
     #[cfg(unix)]
     {
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        tokio::fs::set_permissions(path, PermissionsExt::from_mode(0o644))
             .await
             .map_err(|error| {
                 CertManagerError::Internal(
@@ -614,7 +441,7 @@ async fn rollback_ca(
     let key_result = match old_key {
         Some(data) => tokio::task::spawn_blocking({
             let path = key_path.to_path_buf();
-            move || write_private_key_new_sync(&path, &data)
+            move || sync::write_private_key_new_sync(&path, &data)
         })
         .await
         .map_err(|error| {
@@ -665,26 +492,6 @@ fn merge_commit_error(
             .with("original", original)
             .with("rollback", rollback),
     )
-}
-
-/// 回滚私钥必须恢复原内容且保持 0600；已存在的新私钥先原子替换为
-/// 仅属主读写的临时文件，避免再次出现明文权限窗口。
-fn write_private_key_new_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
-        let mut file = options.open(path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
-    }
 }
 
 /// 查询 CA 状态（证书不存在时 available=false；IO 故障向上传播）。
@@ -861,271 +668,4 @@ pub(crate) async fn ca_cert_exists(id: Option<&str>) -> Result<bool, CertManager
         return Ok(false);
     };
     crate::path_exists(&path).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 构造最小 CA 生成请求
-    fn ca_request(cn: &str) -> GenerateCaRequest {
-        GenerateCaRequest {
-            common_name: cn.to_string(),
-            organization: None,
-            organizational_unit: None,
-            country: None,
-            state: None,
-            locality: None,
-            validity_days: Some(30),
-        }
-    }
-
-    #[test]
-    fn ca请求_serde缺省字段为none() {
-        let req: GenerateCaRequest = serde_json::from_str(r#"{"common_name": "FOIMS Root CA"}"#)
-            .unwrap_or_else(|e| panic!("反序列化失败: {e}"));
-        assert_eq!(req.common_name, "FOIMS Root CA");
-        assert!(req.validity_days.is_none());
-    }
-
-    /// CA 属性校验：叶子证书（无 BasicConstraints CA:TRUE）应被拒绝
-    #[test]
-    fn ca校验_非ca证书被拒绝() {
-        let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        let mut params = rcgen::CertificateParams::default();
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "leaf.example.com");
-        params.distinguished_name = dn;
-        let leaf = params
-            .self_signed(&key_pair)
-            .unwrap_or_else(|e| panic!("生成证书失败: {e}"));
-
-        assert!(
-            validate_ca(leaf.pem().as_bytes(), None).is_err(),
-            "叶子证书不应通过 CA 校验"
-        );
-    }
-
-    /// CA 属性校验：显式 CA:TRUE 证书应通过
-    #[test]
-    fn ca校验_ca证书通过() {
-        let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        let mut params = rcgen::CertificateParams::default();
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "Test Root CA");
-        params.distinguished_name = dn;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = params
-            .self_signed(&key_pair)
-            .unwrap_or_else(|e| panic!("生成证书失败: {e}"));
-
-        assert!(validate_ca(ca.pem().as_bytes(), None).is_ok());
-    }
-
-    /// CA 有效期校验：已过期的 CA 应被拒绝
-    #[test]
-    fn ca校验_过期ca被拒绝() {
-        let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        let mut params = rcgen::CertificateParams::default();
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "Expired Root CA");
-        params.distinguished_name = dn;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let now = time::OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::days(10);
-        params.not_after = now - time::Duration::days(1);
-        let ca = params
-            .self_signed(&key_pair)
-            .unwrap_or_else(|e| panic!("生成证书失败: {e}"));
-
-        let err = validate_ca(ca.pem().as_bytes(), None)
-            .err()
-            .unwrap_or_else(|| panic!("过期 CA 应被拒绝"));
-        match err {
-            CertManagerError::Validation(m) => assert_eq!(m.key(), "server.certificate.ca_invalid"),
-            other => panic!("应为校验错误，实际 {other}"),
-        }
-    }
-
-    /// CA 请求校验：CN 长度、组织长度、国家代码 trim 后判长度
-    #[test]
-    fn ca请求校验_长度与国家代码() {
-        let mut req = ca_request("FOIMS Root CA");
-        assert!(validate_generate_ca_request(&req).is_ok());
-
-        req.common_name = "C".repeat(65);
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "超长 CN 应被拒绝"
-        );
-        req.common_name = "C".repeat(64);
-        assert!(validate_generate_ca_request(&req).is_ok());
-
-        req.organization = Some("O".repeat(65));
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "超长组织应被拒绝"
-        );
-        req.organization = Some("O".repeat(64));
-        assert!(validate_generate_ca_request(&req).is_ok());
-
-        // OU / state / locality 同样限 64 字符
-        req.organizational_unit = Some("OU".repeat(33));
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "超长 OU 应被拒绝"
-        );
-        req.organizational_unit = Some("OU".repeat(32));
-        assert!(
-            validate_generate_ca_request(&req).is_ok(),
-            "64 字符 OU 应合法"
-        );
-
-        req.state = Some("S".repeat(65));
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "超长州/省应被拒绝"
-        );
-        req.state = Some("S".repeat(64));
-        assert!(validate_generate_ca_request(&req).is_ok());
-
-        req.locality = Some("L".repeat(65));
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "超长城市应被拒绝"
-        );
-        req.locality = Some("L".repeat(64));
-        assert!(validate_generate_ca_request(&req).is_ok());
-
-        // country 先 trim 再判长度（与 generate.rs 统一口径）
-        req.country = Some(" C ".to_string());
-        assert!(
-            validate_generate_ca_request(&req).is_err(),
-            "trim 后 1 位应被拒绝"
-        );
-        req.country = Some("CN ".to_string());
-        assert!(
-            validate_generate_ca_request(&req).is_ok(),
-            "trim 后 2 位应合法"
-        );
-    }
-
-    /// 私钥与证书公钥匹配校验：另一把钥匙应被拒绝
-    #[test]
-    fn 私钥匹配_错配私钥被拒绝() {
-        let ca_key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        let mut params = rcgen::CertificateParams::default();
-        let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "Match Root CA");
-        params.distinguished_name = dn;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = params
-            .self_signed(&ca_key)
-            .unwrap_or_else(|e| panic!("生成证书失败: {e}"));
-        let ca_pem = ca.pem();
-
-        assert!(validate_ca(ca_pem.as_bytes(), Some(&ca_key.serialize_pem())).is_ok());
-
-        let other_key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        assert!(validate_ca(ca_pem.as_bytes(), Some(&other_key.serialize_pem())).is_err());
-    }
-
-    /// 构造临时 CA 目标与所在目录。
-    fn temp_ca_path(tag: &str) -> (PathBuf, PathBuf) {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "foims_x509_ca_{tag}_{}_{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("建临时 CA 目录失败: {e}"));
-        (dir.join("missing-ca.pem"), dir)
-    }
-
-    #[tokio::test]
-    async fn ca读取_not_found与io错误分类() {
-        let (missing, dir) = temp_ca_path("read-classify");
-        let result = read_ca_cert_at(&missing)
-            .await
-            .unwrap_or_else(|e| panic!("NotFound 应映射为 Ok(None): {e}"));
-        assert!(result.is_none());
-
-        // 路径是目录时读取返回 IsADirectory，属于非 NotFound 的 IO 故障。
-        let io_error = read_ca_cert_at(&dir).await;
-        match io_error {
-            Err(CertManagerError::Internal(message)) => {
-                assert_eq!(message.key(), "server.certificate.read_failed");
-            }
-            other => panic!("IO 错误必须返回 Internal，实际 {other:?}"),
-        }
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("清理目录失败: {e}"));
-    }
-
-    #[tokio::test]
-    async fn ca提交_原子写成功且失败清理临时文件() {
-        let (target, dir) = temp_ca_path("atomic-write");
-        std::fs::write(&target, b"old").unwrap_or_else(|e| panic!("写旧 CA 失败: {e}"));
-        crate::write_atomic_file(
-            target.clone(),
-            b"new".to_vec(),
-            "server.certificate.write_failed",
-        )
-        .await
-        .unwrap_or_else(|e| panic!("原子写成功路径失败: {e}"));
-        assert_eq!(
-            std::fs::read(&target).unwrap_or_else(|e| panic!("重读 CA 失败: {e}")),
-            b"new"
-        );
-
-        // 目标为目录时 rename 必然失败，common 应清理本次临时文件。
-        let failed_target = dir.join("target-is-dir");
-        std::fs::create_dir(&failed_target).unwrap_or_else(|e| panic!("建目录失败: {e}"));
-        let result = crate::write_atomic_file(
-            failed_target,
-            b"payload".to_vec(),
-            "server.certificate.write_failed",
-        )
-        .await;
-        assert!(result.is_err());
-        let temp_files = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("扫描临时目录失败: {e}"))
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
-            .count();
-        assert_eq!(temp_files, 0, "失败后不得残留临时文件");
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("清理目录失败: {e}"));
-    }
-
-    #[test]
-    fn dn组装_六字段trim并过滤空白() {
-        let dn = build_dn_fields(
-            "  CN  ",
-            Some("  Org  "),
-            Some("   "),
-            Some(" CN "),
-            Some(" State "),
-            Some(""),
-        );
-        let values: Vec<(DnType, String)> = dn
-            .iter()
-            .map(|(dn_type, value)| (dn_type.clone(), format!("{value:?}")))
-            .collect();
-        assert_eq!(values.len(), 4, "空白 OU 与 locality 不应写入: {values:?}");
-        assert!(values.iter().any(|(kind, value)| {
-            *kind == DnType::CommonName && value.contains("CN") && !value.contains("  CN")
-        }));
-        assert!(
-            values.iter().any(|(kind, value)| {
-                *kind == DnType::OrganizationName && value.contains("Org")
-            })
-        );
-        assert!(
-            !values
-                .iter()
-                .any(|(kind, _)| *kind == DnType::OrganizationalUnitName)
-        );
-        assert!(!values.iter().any(|(kind, _)| *kind == DnType::LocalityName));
-    }
 }

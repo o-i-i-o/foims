@@ -2,6 +2,7 @@
 
 mod database_ops;
 mod db_config;
+mod import_sync;
 mod init;
 mod status;
 

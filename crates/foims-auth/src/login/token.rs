@@ -4,23 +4,22 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::header::SET_COOKIE;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum_extra::extract::cookie::{Cookie, SameSite};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use jsonwebtoken::errors::ErrorKind;
 use uuid::Uuid;
 
+use super::cookies::{append_cookie_to_response, create_auth_cookie, create_clear_cookie};
+use super::external_user::{ExternalUser, TwoFactorStatus};
 use super::log_login;
 use crate::extractor::{AccessToken, RefreshToken, SecureFlag};
-use crate::jwt::JwtUtils;
-use crate::meta::RequestMeta;
+use crate::jwt::{JwtUtils, RememberMe};
+use crate::meta::{AuditOutcome, CookieSecurity, RequestMeta};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
-use foims_common::crypto::hash_password;
 use foims_common::msg;
-use foims_models::{User, normalize_email, normalize_username};
+use foims_models::User;
 
 /// POST /api/auth/logout：登出（撤销 access/refresh 令牌并清除 Cookie；
 /// 重复登出幂等；任一令牌撤销或 Cookie 写入失败时登出失败，确保客户端
@@ -29,7 +28,7 @@ pub async fn logout<P: AuthProvider>(
     State(state): State<Arc<P>>,
     AccessToken(access_token): AccessToken,
     RefreshToken(refresh_token): RefreshToken,
-    SecureFlag(secure): SecureFlag,
+    secure_flag: SecureFlag,
 ) -> Result<Response, AppError> {
     if let Some(access_token) = access_token
         && let Ok(claims) = state.jwt_utils().validate_token(&access_token)
@@ -80,8 +79,9 @@ pub async fn logout<P: AuthProvider>(
         }
     }
 
-    let access_cookie = create_clear_cookie("access_token", secure);
-    let refresh_cookie = create_clear_cookie("refresh_token", secure);
+    let security = secure_flag.cookie_security();
+    let access_cookie = create_clear_cookie("access_token", security);
+    let refresh_cookie = create_clear_cookie("refresh_token", security);
 
     let mut response = foims_common::ok_json((), "server.common.success");
     append_cookie_to_response(&mut response, &access_cookie)?;
@@ -201,7 +201,7 @@ pub async fn refresh_token<P: AuthProvider>(
     // 保持登录意图读签发时写入的显式 claim；未携带该 claim 的存量令牌
     // 缺省按非持久会话处理（刷新后回落短期会话），不再以 token 时长
     // 反推用户意图——该启发式会把普通会话升级为 7 天持久会话
-    let remember_me = claims.remember_me.unwrap_or(false);
+    let remember_me = RememberMe::from_claim(claims.remember_me);
 
     let access_token = jwt_utils
         .generate_access_token(
@@ -232,22 +232,22 @@ pub async fn refresh_token<P: AuthProvider>(
 
     foims_common::log_debug!("log.login.token_refreshed", username = claims.username);
 
-    let secure = meta.is_secure;
+    let security = meta.cookie_security();
     let access_cookie = create_auth_cookie(
         "access_token",
         &access_token,
         access_token_expiry as i64,
-        secure,
+        security,
     );
     let refresh_cookie = create_auth_cookie(
         "refresh_token",
         &new_refresh_token,
         refresh_token_expiry as i64,
-        secure,
+        security,
     );
 
     let mut response = foims_common::ok_json(
-        serde_json::json!({ "expires_in": access_token_expiry, "remember_me": remember_me }),
+        serde_json::json!({ "expires_in": access_token_expiry, "remember_me": remember_me.as_bool() }),
         "server.common.success",
     );
     append_cookie_to_response(&mut response, &access_cookie)?;
@@ -273,347 +273,22 @@ pub(crate) struct LoginTokens {
     pub(crate) refresh_token_expiry: u64,
 }
 
-pub(crate) struct ExternalUser {
-    pub(crate) id: Uuid,
-    pub(crate) username: String,
-    pub(crate) email: String,
-    pub(crate) phone: Option<String>,
-    pub(crate) role: String,
-    pub(crate) enabled: bool,
-    pub(crate) two_factor_enabled: bool,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
-}
-
-/// 外部认证（LDAP/SSO）用户查找或自动建户：
-/// - 本地账户（auth_provider='local'）不允许外部登录接管；
-/// - 同 provider 已存在 → 复用并同步邮箱；
-/// - 不存在 → 以随机不可用密码哈希建户（仅能通过对应外部方式登录）。
-pub(crate) async fn find_or_create_external_user(
-    conn: &sqlx::PgPool,
-    provider: &str,
-    username: &str,
-    email: Option<&str>,
-    default_role: &str,
-) -> Result<ExternalUser, AppError> {
-    let username = normalize_username(username);
-    if username.len() < 3 || username.len() > 50 {
-        return Err(AppError::Validation(msg(
-            "server.auth.external_username_invalid",
-        )));
-    }
-
-    if let Some(row) = sqlx::query_as::<
-        sqlx::Postgres,
-        (
-            Uuid,
-            String,
-            String,
-            Option<String>,
-            String,
-            bool,
-            bool,
-            String,
-            DateTime<Utc>,
-            DateTime<Utc>,
-        ),
-    >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at
-           FROM users WHERE lower(username) = $1",
-    )
-    .bind(&username)
-    .fetch_optional(conn)
-    .await?
-    {
-        let (id, db_username, mut db_email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at) = row;
-        if auth_provider != provider {
-            return Err(AppError::Conflict(msg("server.auth.provider_mismatch")));
-        }
-        // 同步外部侧邮箱变化（统一 trim+lower；唯一冲突或同步失败保留原值
-        // 并告警，外部账户仍可正常登录，不让邮箱属性阻断认证）
-        if let Some(new_email) = email.map(normalize_email)
-            && new_email != db_email
-        {
-            match sqlx::query("UPDATE users SET email = $2, updated_at = NOW() WHERE id = $1")
-                .bind(id)
-                .bind(&new_email)
-                .execute(conn)
-                .await
-            {
-                Ok(_) => db_email = new_email,
-                Err(e) => {
-                    foims_common::log_warn!("log.auth.external_email_sync_failed", error = e);
-                }
-            }
-        }
-        return Ok(ExternalUser {
-            id,
-            username: db_username,
-            email: db_email,
-            phone,
-            role,
-            enabled,
-            two_factor_enabled,
-            created_at,
-            updated_at,
-        });
-    }
-
-    // 角色合法性兜底（配置更新时已校验，此处防御性重验）
-    let role = if foims_models::validate_role(default_role).is_ok() {
-        default_role.to_string()
-    } else {
-        "user".to_string()
-    };
-
-    // 随机 32 字节口令的哈希：外部账户无本地密码，该哈希永不匹配任何用户输入
-    let random_secret = {
-        use rand::Rng;
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        hex::encode(bytes)
-    };
-    let password_hash = hash_password(&random_secret).await?;
-
-    let email_value = email
-        .filter(|e| e.contains('@'))
-        .map(normalize_email)
-        .unwrap_or_else(|| normalize_email(&format!("{username}@{provider}.invalid")));
-
-    let inserted = sqlx::query_as::<
-        sqlx::Postgres,
-        (
-            Uuid,
-            String,
-            String,
-            String,
-            bool,
-            bool,
-            DateTime<Utc>,
-            DateTime<Utc>,
-        ),
-    >(
-        "INSERT INTO users (username, password_hash, email, role, enabled, auth_provider)
-         VALUES ($1, $2, $3, $4, TRUE, $5)
-         RETURNING id, username, email, role, enabled, two_factor_enabled, created_at, updated_at",
-    )
-    .bind(&username)
-    .bind(&password_hash)
-    .bind(&email_value)
-    .bind(&role)
-    .bind(provider)
-    .fetch_one(conn)
-    .await;
-
-    match inserted {
-        Ok((id, username, email, role, enabled, two_factor_enabled, created_at, updated_at)) => {
-            foims_common::log_info!(
-                "log.auth.external_user_created",
-                username = username,
-                provider = provider
-            );
-            Ok(ExternalUser {
-                id,
-                username,
-                email,
-                // 新建外部账户无手机号
-                phone: None,
-                role,
-                enabled,
-                two_factor_enabled,
-                created_at,
-                updated_at,
-            })
-        }
-        Err(e) => {
-            let Some(db_error) = e.as_database_error() else {
-                return Err(e.into());
-            };
-            if !db_error.is_unique_violation() {
-                return Err(e.into());
-            }
-
-            // 约束名由 PostgreSQL 唯一索引/约束提供，禁止用错误文案猜测。
-            // username 冲突说明并发首登的另一事务已建号，必须重查并复用；
-            // 不能拿相同用户名再次 INSERT。
-            let conflict = classify_external_unique_constraint(db_error.constraint());
-            if conflict == ExternalUniqueConflict::Username {
-                let existing = find_external_user_by_username(conn, &username).await?;
-                if let Some((user, existing_provider)) = existing {
-                    if existing_provider != provider {
-                        return Err(AppError::Conflict(msg("server.auth.provider_mismatch")));
-                    }
-                    return Ok(user);
-                }
-                // 唯一冲突后按相同键仍查不到：可能是并发事务回滚或约束名
-                // 非预期，返回明确冲突而不是盲目重试。
-                return Err(AppError::Conflict(msg("server.user.username_exists")));
-            }
-
-            // 仅 email 冲突才允许使用占位邮箱重试一次；第二次若仍冲突，
-            // 不再假定冲突类型，直接向上返回明确错误。
-            if conflict != ExternalUniqueConflict::Email {
-                return Err(AppError::Conflict(msg("server.db.conflict")));
-            }
-            let placeholder = normalize_email(&format!("{username}@{provider}.invalid"));
-            let second_insert = sqlx::query_as::<
-                sqlx::Postgres,
-                (
-                    Uuid,
-                    String,
-                    String,
-                    String,
-                    bool,
-                    bool,
-                    DateTime<Utc>,
-                    DateTime<Utc>,
-                ),
-            >(
-                "INSERT INTO users (username, password_hash, email, role, enabled, auth_provider)
-                 VALUES ($1, $2, $3, $4, TRUE, $5)
-                 RETURNING id, username, email, role, enabled, two_factor_enabled, created_at, updated_at",
-            )
-            .bind(&username)
-            .bind(&password_hash)
-            .bind(&placeholder)
-            .bind(&role)
-            .bind(provider)
-            .fetch_one(conn)
-            .await;
-
-            match second_insert {
-                Ok((
-                    id,
-                    username,
-                    email,
-                    role,
-                    enabled,
-                    two_factor_enabled,
-                    created_at,
-                    updated_at,
-                )) => {
-                    foims_common::log_warn!(
-                        "log.auth.external_email_conflict",
-                        username = username,
-                        email = placeholder
-                    );
-                    Ok(ExternalUser {
-                        id,
-                        username,
-                        email,
-                        phone: None,
-                        role,
-                        enabled,
-                        two_factor_enabled,
-                        created_at,
-                        updated_at,
-                    })
-                }
-                Err(second_error) => {
-                    if second_error
-                        .as_database_error()
-                        .is_some_and(|err| err.is_unique_violation())
-                    {
-                        foims_common::log_warn!(
-                            "log.auth.external_placeholder_conflict",
-                            username = username,
-                            constraint = second_error
-                                .as_database_error()
-                                .and_then(|err| err.constraint())
-                                .unwrap_or("unknown")
-                        );
-                        let conflict = classify_external_unique_constraint(
-                            second_error
-                                .as_database_error()
-                                .and_then(|err| err.constraint()),
-                        );
-                        let message = match conflict {
-                            ExternalUniqueConflict::Username => msg("server.user.username_exists"),
-                            ExternalUniqueConflict::Email => msg("server.user.email_exists"),
-                            ExternalUniqueConflict::Other => msg("server.db.conflict"),
-                        };
-                        return Err(AppError::Conflict(message));
-                    }
-                    Err(second_error.into())
-                }
-            }
-        }
-    }
-}
-
-/// 唯一约束竞争后重查外部账户；返回账户与其认证方式供调用方校验归属。
-async fn find_external_user_by_username(
-    conn: &sqlx::PgPool,
-    username: &str,
-) -> Result<Option<(ExternalUser, String)>, AppError> {
-    let row = sqlx::query_as::<
-        sqlx::Postgres,
-        (
-            Uuid,
-            String,
-            String,
-            Option<String>,
-            String,
-            bool,
-            bool,
-            String,
-            DateTime<Utc>,
-            DateTime<Utc>,
-        ),
-    >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at \
-         FROM users WHERE lower(username) = $1",
-    )
-    .bind(username)
-    .fetch_optional(conn)
-    .await?;
-    Ok(row.map(
-        |(
-            id,
-            username,
-            email,
-            phone,
-            role,
-            enabled,
-            two_factor_enabled,
-            auth_provider,
-            created_at,
-            updated_at,
-        )| {
-            (
-                ExternalUser {
-                    id,
-                    username,
-                    email,
-                    phone,
-                    role,
-                    enabled,
-                    two_factor_enabled,
-                    created_at,
-                    updated_at,
-                },
-                auth_provider,
-            )
-        },
-    ))
-}
-
 pub(crate) fn build_login_response(
     user: User,
     login_tokens: LoginTokens,
-    secure: bool,
+    security: CookieSecurity,
 ) -> Result<Response, AppError> {
     let access_cookie = create_auth_cookie(
         "access_token",
         &login_tokens.access_token,
         login_tokens.access_token_expiry as i64,
-        secure,
+        security,
     );
     let refresh_cookie = create_auth_cookie(
         "refresh_token",
         &login_tokens.refresh_token,
         login_tokens.refresh_token_expiry as i64,
-        secure,
+        security,
     );
 
     let mut response = (
@@ -633,14 +308,14 @@ pub(crate) fn build_login_response(
 
 /// 外部认证（LDAP/SSO）通过后的通用收尾：状态检查、签发令牌、记录登录日志。
 ///
-/// `totp_verified` 表示该账户的 TOTP 动态码是否已通过校验：启用了 2FA 的
+/// `two_factor` 表示该账户的第二因素是否已通过校验：启用了 2FA 的
 /// 外部账户在未通过校验时拒绝签发（兜底拦截，防止新增外部路径遗漏校验）。
 pub(crate) async fn issue_external_login_tokens<P: AuthProvider>(
     state: &Arc<P>,
     meta: &RequestMeta,
     external: &ExternalUser,
-    remember_me: bool,
-    totp_verified: bool,
+    remember_me: RememberMe,
+    two_factor: TwoFactorStatus,
 ) -> Result<LoginTokens, AppError> {
     let conn = state.pool()?.get_conn();
 
@@ -648,7 +323,7 @@ pub(crate) async fn issue_external_login_tokens<P: AuthProvider>(
         return Err(AppError::Unauthorized(msg("server.auth.login_failed")));
     }
 
-    if external.two_factor_enabled && !totp_verified {
+    if external.two_factor_enabled && two_factor != TwoFactorStatus::Verified {
         return Err(AppError::Unauthorized(msg(
             "server.auth.two_factor_required",
         )));
@@ -671,7 +346,7 @@ pub(crate) async fn issue_external_login_tokens<P: AuthProvider>(
         &external.username,
         &meta.ip_address,
         &meta.user_agent,
-        true,
+        AuditOutcome::Success,
         None,
     )
     .await
@@ -691,7 +366,7 @@ pub(crate) fn generate_login_tokens(
     role: &str,
     device_fingerprint: &str,
     ip_address: &str,
-    remember_me: bool,
+    remember_me: RememberMe,
 ) -> Result<LoginTokens, AppError> {
     let access_token = jwt_utils
         .generate_access_token(
@@ -725,103 +400,4 @@ pub(crate) fn generate_login_tokens(
         access_token_expiry,
         refresh_token_expiry,
     })
-}
-
-pub(crate) fn create_auth_cookie(
-    name: &str,
-    value: &str,
-    max_age: i64,
-    secure: bool,
-) -> Cookie<'static> {
-    let mut cookie = Cookie::build((name.to_string(), value.to_string()))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(time::Duration::seconds(max_age))
-        .build();
-    if secure {
-        cookie.set_secure(true);
-    }
-    cookie
-}
-
-fn create_clear_cookie(name: &str, secure: bool) -> Cookie<'static> {
-    let mut cookie = Cookie::build((name.to_string(), String::new()))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(time::Duration::seconds(0))
-        .build();
-    if secure {
-        cookie.set_secure(true);
-    }
-    cookie
-}
-
-pub(crate) fn append_cookie_to_response(
-    response: &mut Response,
-    cookie: &Cookie,
-) -> Result<(), AppError> {
-    let header_value = HeaderValue::from_str(&cookie.to_string())
-        .map_err(|e| AppError::Internal(msg("server.common.cookie_invalid").with("error", e)))?;
-    response.headers_mut().append(SET_COOKIE, header_value);
-    Ok(())
-}
-
-/// 将 23505 的约束名归类为外部首登冲突；未知约束不得默认按邮箱处理。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExternalUniqueConflict {
-    Username,
-    Email,
-    Other,
-}
-
-pub(crate) fn classify_external_unique_constraint(
-    constraint: Option<&str>,
-) -> ExternalUniqueConflict {
-    match constraint {
-        Some(name) if name.contains("username") => ExternalUniqueConflict::Username,
-        Some(name) if name.contains("email") => ExternalUniqueConflict::Email,
-        _ => ExternalUniqueConflict::Other,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn 外部首登唯一冲突按约束名分类() {
-        assert_eq!(
-            classify_external_unique_constraint(Some("users_username_key")),
-            ExternalUniqueConflict::Username
-        );
-        assert_eq!(
-            classify_external_unique_constraint(Some("users_email_key")),
-            ExternalUniqueConflict::Email
-        );
-        assert_eq!(
-            classify_external_unique_constraint(Some("some_other_key")),
-            ExternalUniqueConflict::Other
-        );
-        assert_eq!(
-            classify_external_unique_constraint(None),
-            ExternalUniqueConflict::Other
-        );
-    }
-
-    #[test]
-    fn 清除cookie_字段与_secure_开关() {
-        let plain = create_clear_cookie("foims_access", false);
-        assert_eq!(plain.name(), "foims_access");
-        assert_eq!(plain.value(), "");
-        assert_eq!(plain.path(), Some("/"));
-        assert!(plain.http_only().unwrap_or(false));
-        assert!(!plain.secure().unwrap_or(false));
-        // 清除型 cookie：max_age 归零使浏览器立即失效
-        assert!(plain.max_age().is_some_and(|d| d.is_zero()));
-
-        let secured = create_clear_cookie("foims_refresh", true);
-        assert!(secured.secure().unwrap_or(false));
-    }
 }

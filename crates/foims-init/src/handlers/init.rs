@@ -12,7 +12,7 @@ use super::acquire_database_operation_lock;
 use crate::check::{check_required_tables_exist, validate_table_columns};
 use crate::config::update_config_enabled;
 use crate::connection::ensure_database_and_schema;
-use crate::context::InitContext;
+use crate::context::{InitContext, InitMode};
 use crate::error::InitError;
 use crate::schema::create_tables;
 use crate::types::InitRequest;
@@ -118,16 +118,14 @@ pub async fn init_system(
         return Err(InitError::Validation(msg("server.init.db.has_user_data")));
     }
 
-    let username = req.username.clone();
-    let email = req.email.clone();
     if let Err(e) = sqlx::query(
         r"INSERT INTO users (id, username, password_hash, email, role, enabled)
                VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(user_id)
-    .bind(&username)
+    .bind(&req.username)
     .bind(&password_hash)
-    .bind(&email)
+    .bind(&req.email)
     .bind(&req.role)
     .bind(true)
     .execute(&mut *tx)
@@ -147,7 +145,7 @@ pub async fn init_system(
 
     // 先落盘配置，再同步翻转内存开关：init 完成到重启之间不再存在
     // 「配置已写 init.enabled=false 但进程仍按 true 服务」的毁库窗口（I-3）
-    if let Err(e) = update_config_enabled(&ctx.config_path, false).await {
+    if let Err(e) = update_config_enabled(&ctx.config_path, InitMode::Disabled).await {
         // 写盘错误可能发生在 rename 成功后的目录 fsync 阶段。补偿删除前
         // 必须重新确认磁盘开关仍为 true；若已经是 false，则配置事实上已
         // 提交，不能删除唯一管理员，按成功完成初始化处理。

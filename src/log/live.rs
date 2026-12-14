@@ -16,8 +16,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -25,6 +24,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderName, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -67,9 +67,12 @@ where
         _event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        // 仅作通知信号，日志内容以文件为准；无订阅者时发送立即失败返回
-        if let Some(tx) = LIVE_LOG_TX.get() {
-            let _ = tx.send(());
+        // 仅作通知信号，日志内容以文件为准。
+        if let Some(tx) = LIVE_LOG_TX.get()
+            && tx.send(()).is_err()
+        {
+            // 当前没有 SSE 订阅者，通知无人消费属于正常状态，无需处置。
+            // 新连接会先读取日志文件尾部，不依赖期间的广播信号，因此不记录故障。
         }
     }
 }
@@ -107,20 +110,20 @@ fn resolve_log_lang(query: &Query<std::collections::HashMap<String, String>>) ->
 /// 读取本轮日志文件的尾部行（最多 [`RUN_LOG_TAIL_BYTES`] 字节，起点对齐
 /// 到行首防止截断出半行）。文件未登记（该语言降级到控制台）或尚未产生
 /// 内容时返回空列表，属正常状态；读错误由调用方转为接口错误。
-fn read_run_log_tail(path: &str) -> std::io::Result<Vec<String>> {
+async fn read_run_log_tail(path: &str) -> std::io::Result<Vec<String>> {
     const RUN_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-    let mut file = match fs::File::open(path) {
+    let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let len = file.metadata()?.len();
+    let len = file.metadata().await?.len();
     let mut bytes = Vec::new();
     if len > RUN_LOG_TAIL_BYTES {
-        file.seek(SeekFrom::Start(len - RUN_LOG_TAIL_BYTES))?;
+        file.seek(SeekFrom::Start(len - RUN_LOG_TAIL_BYTES)).await?;
     }
-    file.read_to_end(&mut bytes)?;
+    file.read_to_end(&mut bytes).await?;
 
     // 从文件中间截断时丢弃首个不完整行（对齐到下一个换行符）
     let start = if len > RUN_LOG_TAIL_BYTES {
@@ -146,7 +149,7 @@ pub async fn get_run_logs(
 ) -> Result<Response, AppError> {
     let lang = resolve_log_lang(&query);
     let lines = match RUN_LOG_FILES.get().and_then(|files| files.get(&lang)) {
-        Some(path) => read_run_log_tail(path).map_err(|e| {
+        Some(path) => read_run_log_tail(path).await.map_err(|e| {
             AppError::Internal(
                 msg("server.error.internal")
                     .with("path", path)
