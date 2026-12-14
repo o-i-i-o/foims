@@ -2,7 +2,7 @@
 set -e
 
 NGINXCONF=/etc/nginx/nginx.conf
-cd /home/oi-io/foims
+cd ~/foims
 
 echo 编译后端
 cargo build --release
