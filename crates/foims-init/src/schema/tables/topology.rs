@@ -2,7 +2,7 @@
 //!
 //! topology_connections 仅存储手动连线（物理示意）与逻辑连线（链路聚合）；
 //! 设备间的真实物理连线由 cable_links 实时派生，不再落库。
-//! topology_link_candidates 存储 LLDP/CDP 自动发现的链路候选（E18）：
+//! topology_link_candidates 存储 LLDP/CDP 自动发现的链路候选：
 //! 仅产候选不自动写线，人工接受后写入 cable_links 进入物理连线派生。
 
 pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {

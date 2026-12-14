@@ -1,6 +1,6 @@
 //! IPMI 实时快照类型：秒级路径的内存工作副本（供 SSE/Top/告警评估消费）。
 //!
-//! 采集循环、错峰与指数退避在 agent-service 侧（`live_poll`），本模块只定义
+//! 采集循环、错峰与指数退避在 collect-service 侧（`live_poll`），本模块只定义
 //! 跨层传递的不可变快照结构；由 [`crate::collect::IpmiReading`] 归一而来。
 
 use chrono::{DateTime, Utc};

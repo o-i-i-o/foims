@@ -591,8 +591,6 @@ function startCountdown(seconds: number): void {
   }, 1000);
 }
 
-// 动画角色（移植自 example-files/animatedlogin.html，命令式实现）
-
 // 角色状态类全集（挂在 .character 根上，静态几何由 login.css 状态类供给）
 const CHAR_STATES = ["error", "look-away", "show-pwd", "face-each-other", "typing"];
 

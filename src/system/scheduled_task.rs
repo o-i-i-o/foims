@@ -17,6 +17,9 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::app_state::AppState;
+use crate::system::task_catalog::{
+    default_config, task_type_infos, validate_task_config, validate_task_type,
+};
 use foims_auth::extractor::{AuthUser, SysAdminUser};
 use foims_common::ApiResponse;
 use foims_common::AppError;
@@ -25,65 +28,45 @@ use foims_common::pagination::{Pagination, paged_response};
 use foims_common::{log_warn, msg};
 use foims_models::{ScheduledTask, ScheduledTaskCreate, ScheduledTaskUpdate, TaskLog};
 
-/// 允许通过 API 创建/更新的任务类型白名单（与 task_executors 中注册的类型保持一致）
-const ALLOWED_TASK_TYPES: &[&str] = &[
-    "backup",
-    "token_cleanup",
-    "log_cleanup",
-    "mac_sync",
-    "ip_status_sync",
-];
+/// 锁定并读取任务；删除内置任务与修改其稳定身份字段均被拒绝。
+async fn lock_task(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<ScheduledTask, AppError> {
+    let task = sqlx::query_as::<_, ScheduledTask>(
+        "SELECT id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at
+         FROM scheduled_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AppError::NotFound(msg("server.task.not_found")))?;
+    Ok(task)
+}
 
-fn validate_task_type(task_type: &str) -> Result<(), AppError> {
-    if ALLOWED_TASK_TYPES.contains(&task_type) {
-        Ok(())
-    } else {
-        Err(AppError::Validation(
-            msg("server.task.type_unsupported")
-                .with("task_type", task_type)
-                .with("allowed", ALLOWED_TASK_TYPES.join(", ")),
-        ))
+/// 通知本进程调度器立即重新扫描到期任务；未装配调度器时由数据库兜底轮询处理。
+fn wake_scheduler(state: &AppState) {
+    if let Some(scheduler) = state.scheduler.as_ref() {
+        scheduler.wake();
     }
 }
 
-/// 需要校验 days 配置的任务（与 task_executors.rs 执行期校验口径一致）
-const DAYS_CONFIG_TASK_TYPES: &[&str] = &["log_cleanup", "ip_status_sync"];
-
-/// 天数类任务 days 合法区间（1..=3650）
-const DAYS_CONFIG_RANGE: std::ops::RangeInclusive<i64> = 1..=3650;
-
-/// 创建/更新入口同步校验天数类任务（log_cleanup / ip_status_sync）的 days：
-/// days < 1 会清空全部审计日志（或立即判停全部地址），越界值落库后每次
-/// 执行都会被执行器拒绝，故在写入口直接拦下
-fn validate_cleanup_days(task_type: &str, config: &serde_json::Value) -> Result<(), AppError> {
-    if !DAYS_CONFIG_TASK_TYPES.contains(&task_type) {
-        return Ok(());
-    }
-    if let Some(days) = config.get("days").and_then(serde_json::Value::as_i64)
-        && !DAYS_CONFIG_RANGE.contains(&days)
-    {
-        return Err(AppError::Validation(
-            msg("server.common.invalid_param").with("param", "days (1-3650)"),
-        ));
-    }
-    Ok(())
+/// GET /api/system/task-types：任务类型与表单默认值，所有登录用户可读。
+pub async fn get_task_types(_user: AuthUser) -> Result<Response, AppError> {
+    Ok(foims_common::ok_json(
+        task_type_infos(),
+        "server.task.types_retrieved",
+    ))
 }
 
-/// 拒绝修改（含启停）/删除系统内置任务（启动播种写入，与代码/配置同源）。
-///
-/// 系统任务的 cron 与 config 由进程启动时按代码/配置重新播种，
-/// 允许手工改会在下一次重启时静默回滚，形成“看起来改了实际没改”的
-/// 双轨假象，故在写入入口直接拒绝。
-async fn ensure_not_system_task(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(), AppError> {
-    let is_system: Option<bool> =
-        sqlx::query_scalar("SELECT is_system FROM scheduled_tasks WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    match is_system {
-        None => Err(AppError::NotFound(msg("server.task.not_found"))),
-        Some(true) => Err(AppError::Validation(msg("server.task.system_readonly"))),
-        Some(false) => Ok(()),
+/// 计算下一次执行时间；所有写入口共用同一 cron 严格校验。
+async fn next_run_for_cron(cron_expr: &str) -> Result<chrono::DateTime<Utc>, AppError> {
+    let cron_expr = cron_expr.to_string();
+    match tokio::task::spawn_blocking(move || calculate_next_run(&cron_expr)).await {
+        Ok(Ok(time)) => Ok(time),
+        Ok(Err(e)) => Err(AppError::Validation(
+            msg("server.task.cron_invalid").with("error", e),
+        )),
+        Err(e) => Err(AppError::Internal(
+            msg("server.task.cron_validate_task_failed").with("error", e),
+        )),
     }
 }
 
@@ -153,35 +136,25 @@ pub async fn create_scheduled_task(
     AppJson(req): AppJson<ScheduledTaskCreate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
-    validate_task_type(&req.task_type)?;
+    validate_task_type(&req.task_type, true).map_err(AppError::Validation)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::Validation(msg("server.task.name_required")));
+    }
+    if name.starts_with("system_") {
+        return Err(AppError::Validation(msg("server.task.name_reserved")));
+    }
     let config = req.config.clone().unwrap_or_else(|| serde_json::json!({}));
-    validate_cleanup_days(&req.task_type, &config)?;
+    let config = validate_task_config(&req.task_type, &config).map_err(AppError::Validation)?;
     let enabled = req.enabled.unwrap_or(true);
-
-    // 校验 cron 表达式，非法时直接拒绝创建（与 update 口径一致），
-    // 不再告警后落库 NULL 导致任务静默永不执行
-    let cron_expr = req.cron_expression.clone();
-    let next_run_at =
-        match tokio::task::spawn_blocking(move || calculate_next_run(&cron_expr)).await {
-            Ok(Ok(time)) => Some(time),
-            Ok(Err(e)) => {
-                return Err(AppError::Validation(
-                    msg("server.task.cron_invalid").with("error", e),
-                ));
-            }
-            Err(e) => {
-                return Err(AppError::Internal(
-                    msg("server.task.cron_validate_task_failed").with("error", e),
-                ));
-            }
-        };
+    let next_run_at = next_run_for_cron(&req.cron_expression).await?;
 
     let task: ScheduledTask = sqlx::query_as(
         r"INSERT INTO scheduled_tasks (name, task_type, cron_expression, enabled, config, next_run_at)
            VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at"
     )
-    .bind(&req.name)
+    .bind(&name)
     .bind(&req.task_type)
     .bind(&req.cron_expression)
     .bind(enabled)
@@ -189,6 +162,7 @@ pub async fn create_scheduled_task(
     .bind(next_run_at)
     .fetch_one(&state.pool()?.get_conn())
     .await?;
+    wake_scheduler(&state);
 
     Ok((
         StatusCode::CREATED,
@@ -197,8 +171,8 @@ pub async fn create_scheduled_task(
         .into_response())
 }
 
-/// PUT /api/system/scheduled-tasks/{id}：更新任务（COALESCE 增量覆盖），
-/// 校验口径与创建一致；系统内置任务拒绝，不存在返回 404。
+/// PUT /api/system/scheduled-tasks/{id}：更新 cron、启停或配置。
+/// 内置任务只允许修改调度与参数，稳定名称和执行器类型不可变更。
 pub async fn update_scheduled_task(
     State(state): State<Arc<AppState>>,
     _sysadmin: SysAdminUser,
@@ -206,83 +180,87 @@ pub async fn update_scheduled_task(
     AppJson(req): AppJson<ScheduledTaskUpdate>,
 ) -> Result<Response, AppError> {
     req.validate()?;
-    if let Some(ref task_type) = req.task_type {
-        validate_task_type(task_type)?;
-    }
-    if let Some(ref config) = req.config {
-        let task_type = req.task_type.as_deref().unwrap_or("");
-        // 类型未在本请求中变更时，需要读取已有类型来判断
-        let effective_type = if task_type.is_empty() {
-            sqlx::query_scalar::<_, String>("SELECT task_type FROM scheduled_tasks WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&state.pool()?.get_conn())
-                .await?
-                .unwrap_or_default()
-        } else {
-            task_type.to_string()
-        };
-        validate_cleanup_days(&effective_type, config)?;
-    }
-
     let now = Utc::now();
     let conn = state.pool()?.get_conn();
     let mut tx = conn.begin().await?;
+    let current = lock_task(&mut tx, id).await?;
 
-    ensure_not_system_task(&mut tx, id).await?;
+    let name_changed = req.name.as_deref().is_some_and(|name| name != current.name);
+    let type_changed = req
+        .task_type
+        .as_deref()
+        .is_some_and(|task_type| task_type != current.task_type);
+    if current.is_system && (name_changed || type_changed) {
+        return Err(AppError::Validation(msg(
+            "server.task.system_identity_locked",
+        )));
+    }
+    if let Some(ref task_type) = req.task_type
+        && (!current.is_system || type_changed)
+    {
+        // 普通任务只能改为用户可创建类型；内置任务的类型已在上方禁止变更。
+        validate_task_type(task_type, true).map_err(AppError::Validation)?;
+    }
+    let requested_name = req.name.as_ref().map(|name| name.trim().to_string());
+    if requested_name.as_deref().is_some_and(str::is_empty) {
+        return Err(AppError::Validation(msg("server.task.name_required")));
+    }
+    if let Some(ref name) = requested_name
+        && name.starts_with("system_")
+        && !current.is_system
+    {
+        return Err(AppError::Validation(msg("server.task.name_reserved")));
+    }
 
-    let next_run_at = if let Some(ref cron_expr) = req.cron_expression {
-        let cron_expr_clone = cron_expr.clone();
-        match tokio::task::spawn_blocking(move || calculate_next_run(&cron_expr_clone)).await {
-            Ok(Ok(next_run)) => Some(next_run),
-            Ok(Err(e)) => {
-                return Err(AppError::Validation(
-                    msg("server.task.cron_invalid").with("error", e),
-                ));
-            }
-            Err(e) => {
-                return Err(AppError::Internal(
-                    msg("server.task.cron_validate_task_failed").with("error", e),
-                ));
-            }
-        }
+    // 类型变化而未携带 config 时，旧类型参数通常不再适用，使用新类型默认值；
+    // 仅修改 cron/启停/名称时仍按当前类型规范化并保留原参数。
+    let effective_type = req.task_type.as_deref().unwrap_or(&current.task_type);
+    let config_for_validation = match req.config.as_ref() {
+        Some(config) => config,
+        None if type_changed => &default_config(effective_type),
+        None => &current.config,
+    };
+    let normalized_config = validate_task_config(effective_type, config_for_validation)
+        .map_err(AppError::Validation)?;
+
+    let effective_cron = req
+        .cron_expression
+        .as_deref()
+        .unwrap_or(&current.cron_expression);
+    // 修改 cron 或重新启用时，从当前时刻计算下一次触发；停用期间错过的轮次不补跑。
+    let reenabled = req.enabled == Some(true) && !current.enabled;
+    let next_run_at = if req.cron_expression.is_some() || reenabled {
+        Some(next_run_for_cron(effective_cron).await?)
     } else {
         None
     };
 
-    let result = sqlx::query(
+    let task = sqlx::query_as::<_, ScheduledTask>(
         r"UPDATE scheduled_tasks SET
            name = COALESCE($1, name),
            task_type = COALESCE($2, task_type),
            cron_expression = COALESCE($3, cron_expression),
            enabled = COALESCE($4, enabled),
-           config = COALESCE($5, config),
+           config = $5,
            next_run_at = COALESCE($6, next_run_at),
-           updated_at = $7
-           WHERE id = $8",
+           updated_at = $9
+           WHERE id = $10
+           RETURNING id, name, task_type, cron_expression, enabled, is_system, config,
+                     last_run_at, next_run_at, last_result, created_at, updated_at",
     )
-    .bind(&req.name)
+    .bind(&requested_name)
     .bind(&req.task_type)
     .bind(&req.cron_expression)
     .bind(req.enabled)
-    .bind(&req.config)
+    .bind(&normalized_config)
     .bind(next_run_at)
     .bind(now)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::NotFound(msg("server.task.not_found")));
-    }
-
-    let task: ScheduledTask = sqlx::query_as(
-        "SELECT id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at FROM scheduled_tasks WHERE id = $1"
-    )
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
+    wake_scheduler(&state);
 
     Ok(foims_common::ok_json(task, "server.task.updated"))
 }
@@ -297,7 +275,12 @@ pub async fn delete_scheduled_task(
     let conn = state.pool()?.get_conn();
     let mut tx = conn.begin().await?;
 
-    ensure_not_system_task(&mut tx, id).await?;
+    let current = lock_task(&mut tx, id).await?;
+    if current.is_system {
+        return Err(AppError::Validation(msg(
+            "server.task.system_delete_forbidden",
+        )));
+    }
 
     sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1")
         .bind(id)
@@ -309,7 +292,7 @@ pub async fn delete_scheduled_task(
     Ok(foims_common::ok_json((), "server.task.deleted"))
 }
 
-/// POST /api/system/scheduled-tasks/{id}/toggle：启用/禁用任务；系统内置任务拒绝。
+/// POST /api/system/scheduled-tasks/{id}/toggle：启用/禁用用户或内置任务。
 pub async fn toggle_scheduled_task(
     State(state): State<Arc<AppState>>,
     _sysadmin: SysAdminUser,
@@ -318,22 +301,28 @@ pub async fn toggle_scheduled_task(
     let conn = state.pool()?.get_conn();
     let mut tx = conn.begin().await?;
 
-    ensure_not_system_task(&mut tx, id).await?;
+    let current = lock_task(&mut tx, id).await?;
+    let now = Utc::now();
+    // 启用过期任务时从当前时刻重新计算，避免停用期间的错过轮次集中补跑。
+    let next_run_at = if !current.enabled {
+        Some(next_run_for_cron(&current.cron_expression).await?)
+    } else {
+        None
+    };
 
-    sqlx::query("UPDATE scheduled_tasks SET enabled = NOT enabled, updated_at = $1 WHERE id = $2")
-        .bind(Utc::now())
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-
-    let task: ScheduledTask = sqlx::query_as(
-        "SELECT id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at FROM scheduled_tasks WHERE id = $1"
+    let task = sqlx::query_as::<_, ScheduledTask>(
+        "UPDATE scheduled_tasks SET enabled = NOT enabled, next_run_at = COALESCE($1, next_run_at), updated_at = $2 WHERE id = $3
+         RETURNING id, name, task_type, cron_expression, enabled, is_system, config,
+                   last_run_at, next_run_at, last_result, created_at, updated_at",
     )
+    .bind(next_run_at)
+    .bind(now)
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
+    wake_scheduler(&state);
 
     Ok(foims_common::ok_json(task, "server.task.toggled"))
 }
@@ -422,7 +411,15 @@ pub async fn run_scheduled_task_now(
         .await?;
 
         sqlx::query(
-            "UPDATE scheduled_tasks SET last_run_at = $1, next_run_at = $2, last_result = $3, updated_at = $1 WHERE id = $4",
+            "UPDATE scheduled_tasks SET
+               last_run_at = $1,
+               last_result = $3,
+               next_run_at = CASE
+                   WHEN cron_expression = $5
+                        AND (next_run_at IS NULL OR next_run_at <= $1) THEN $2
+                   ELSE next_run_at
+               END
+             WHERE id = $4",
         )
         .bind(start_time)
         .bind(effective_next_run)
@@ -430,6 +427,7 @@ pub async fn run_scheduled_task_now(
         // 任务结果消息仅进 task_logs.details 由前端按 key+params 翻译
         .bind(summary.status)
         .bind(id)
+        .bind(&task.cron_expression)
         .execute(&mut *write_tx)
         .await?;
 
@@ -499,4 +497,25 @@ pub async fn get_task_logs(
         paged_response(logs, total, &pagination),
         "server.task.logs_retrieved",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 任务类型目录包含全部已注册执行器() {
+        let types = task_type_infos();
+        assert_eq!(types.len(), 12);
+        assert!(
+            types
+                .iter()
+                .any(|item| item.task_type == "snmp_inventory_sync")
+        );
+        assert!(
+            types
+                .iter()
+                .any(|item| item.task_type == "agent_metrics_rollup")
+        );
+    }
 }

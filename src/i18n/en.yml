@@ -200,10 +200,12 @@ log:
     template_spec_missing: "Import template skipped unknown table (spec drift, check spec.rs): {{table}}"
     template_write_failed: "Failed to write import template table, skipped: {{table}}: {{error}}"
   init:
-    config_tmp_chmod_failed: "Failed to set permissions on the config temp file: {{{error}}}"
-    config_tmp_remove_failed: "Failed to remove the config temp file: {{{error}}}"
+    config_commit_confirmed_after_error: "Config write returned an error, but re-reading disk confirmed that init mode is disabled; treating it as committed"
+    config_commit_unknown: "Config write failed and the init switch could not be re-read. The administrator was not deleted automatically; inspect config and users manually: user_id={{user_id}}, username={{username}}"
     pgisready_check_failed: "Failed to check pg_isready status"
     admin_create_failed: "Failed to create the admin user"
+    admin_rollback_done: "Failed to disable init mode; the administrator created in this attempt was removed and initialization can be retried: user_id={{user_id}}, username={{username}}"
+    admin_rollback_failed: "Failed to disable init mode and roll back the administrator created in this attempt; users may exist while init mode remains enabled. Manual inspection required: user_id={{user_id}}, username={{username}}, detail={{{detail}}}"
     creating_admin: "Creating admin user"
     db:
       status_check_failed: "Database status check failed: {{{error}}}"

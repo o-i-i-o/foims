@@ -36,7 +36,7 @@ pub(crate) struct LocalAttribution {
     pub local_port_count: i32,
 }
 
-/// 邻居本机学习口归属决策（纯函数，报告 §7.5）：
+/// 邻居本机学习口归属决策（纯函数）：
 ///
 /// 1. LLDP 证据优先：邻居 chassis MAC 命中本机 LLDP 邻居表 → 该邻居口即
 ///    学习口（物理口，最可信）；

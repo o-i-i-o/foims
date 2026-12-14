@@ -1,6 +1,6 @@
 //! 实时探测：识别（vendor::identify）+ 端口清单 + 行索引缓存初始化。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，探测不再包含任何资源组 OID 知识：
+//! 探测不包含资源组 OID 知识：
 //! 识别返回 [`crate::vendor::Identity`]（含解析后的采集计划与平台能力），
 //! 资源组候选在采集轮由 [`crate::collect::resource::ResourceReader`] 解释，
 //! 首轮 walk 的候选/行索引写入 [`DeviceProfile::cache`] 跨轮复用。
@@ -28,8 +28,7 @@ pub enum ProbeError {
 
 // OID 常量（公共 MIB；资源组 OID 全部由 profile 注册表声明）
 use crate::core::oids::{
-    if_descr, if_hc_in_octets as if_hc_in, if_high_speed, if_name, if_speed, if_type, sys_descr,
-    sys_object_id,
+    if_descr, if_high_speed, if_name, if_oper_status, if_speed, if_type, sys_descr, sys_object_id,
 };
 
 // 探测入口
@@ -85,13 +84,6 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
     let identity = identify_with_probe(reader, object_id.as_ref(), descr).await;
 
     let ports = discover_ports(reader).await;
-    let use_hc = match ports.first() {
-        Some(port) => match reader.get_many(&[if_hc_in().child(port.if_index)]).await {
-            Ok(vbs) => vbs.first().is_some_and(|vb| !vb.value.is_exception()),
-            Err(_) => false,
-        },
-        None => false,
-    };
 
     tracing::debug!(
         "SNMP 实时探测完成: profile={}, brand={}, platform={}, os_version={}, ports={}",
@@ -106,7 +98,8 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
         identity,
         cache: IndexCache::new(),
         ports,
-        use_hc,
+        // 实际采集口确定后由 LiveCollector 探测该口的 HC 计数器。
+        use_hc: false,
     })
 }
 
@@ -115,15 +108,16 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
 /// 物理以太网 + 聚合口类型（ethernetCsmacd/fastEthernet/gigabitEthernet/ieee8023adLag）。
 const LIVE_IF_TYPES: [u32; 4] = [6, 62, 117, 161];
 
-/// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed。
+/// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed 与 ifOperStatus。
 async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
-    // 五列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
-    let (names, descrs, types, high_speeds, speeds) = tokio::join!(
+    // 六列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
+    let (names, descrs, types, high_speeds, speeds, opers) = tokio::join!(
         walk_column(reader, if_name()),
         walk_column(reader, if_descr()),
         walk_column(reader, if_type()),
         walk_column(reader, if_high_speed()),
         walk_column(reader, if_speed()),
+        walk_column(reader, if_oper_status()),
     );
 
     let mut indexes: Vec<u32> = names
@@ -151,7 +145,7 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                 .filter(|s| !s.is_empty())?
                 .to_string();
             // 速率归一：ifSpeed 饱和值（Gauge32 4294967295）与 0 视为未知，
-            // 与趋势路径共用同一口径（修复方案 P0-A/M3）
+            // 与趋势路径共用同一口径
             let speed_bps = match high_speeds.get(&if_index).and_then(Value::as_u64) {
                 Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(1_000_000)),
                 _ => speeds
@@ -163,6 +157,7 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                 if_index,
                 name,
                 speed_bps,
+                oper_up: opers.get(&if_index).and_then(Value::as_u32) == Some(1),
             })
         })
         .collect();
@@ -177,7 +172,14 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 ///
 /// 与资源解释器共用同一份单弧 walk 原语，避免两套实现的口径漂移。
 pub(crate) async fn walk_column<R: SnmpReader>(reader: &R, base: Oid) -> BTreeMap<u32, Value> {
-    crate::collect::resource::walk_single_arc(reader, &base).await
+    crate::collect::resource::walk_indexed_column(reader, &base)
+        .await
+        .into_iter()
+        .filter_map(|(mut index, value)| {
+            // ifTable/ifXTable 列均为单段 ifIndex；复合后缀不属于这些列。
+            (index.len() == 1).then(|| (index.remove(0), value))
+        })
+        .collect()
 }
 
 /// 定向 GET 单值（异常值视为缺失）。同样复用资源解释器原语。

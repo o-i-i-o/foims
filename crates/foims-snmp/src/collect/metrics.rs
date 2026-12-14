@@ -1,5 +1,4 @@
-//! SNMP 趋势指标采集（5 分钟路径，设计 docs/agent-design.md §5.2.1
-//! 「二期：性能指标与流量曲线」）。
+//! SNMP 趋势指标采集（5 分钟路径）。
 //!
 //! 资源组（CPU/内存/磁盘/传感器）由调用方经 [`ResourceReader`] 解释
 //! profile 采集计划产出（[`read_resources`] 负责读数映射），流量采集
@@ -69,7 +68,7 @@ pub struct SnmpState {
     pub last_boot_source: Option<String>,
     /// 上一轮采集时刻（unix 秒），供重启估算停机时长与轮询间隔
     pub last_poll_ts: Option<i64>,
-    /// 上一轮磁盘 IO 计数（E14，UCD-DISKIO-MIB diskIOReads/diskIOWrites，
+    /// 上一轮磁盘 IO 计数（UCD-DISKIO-MIB diskIOReads/diskIOWrites，
     /// 键为 diskIODevice 名）
     #[serde(default)]
     pub disk_io: BTreeMap<String, (u64, u64)>,
@@ -83,9 +82,9 @@ pub struct DiskRow {
     pub name: String,
     pub total: u64,
     pub used: u64,
-    /// 读请求速率（E14，次/秒）
+    /// 读请求速率（次/秒）
     pub read_iops: Option<f64>,
-    /// 写请求速率（E14，次/秒）
+    /// 写请求速率（次/秒）
     pub write_iops: Option<f64>,
 }
 
@@ -96,6 +95,8 @@ pub struct SensorRow {
     /// ingest/前端按该值筛温度；其余取解释器类型键 voltage/current/…）
     pub kind: String,
     pub value: f64,
+    /// 展示单位（rpm/%/℃等），不参与指标聚合。
+    pub unit: &'static str,
 }
 
 /// 单轮 SNMP 指标采集结果：上报 JSON 明细 + 热列输入 + 写回状态
@@ -208,6 +209,7 @@ pub async fn read_resources<R: SnmpReader>(
             label: s.name.clone().unwrap_or_else(|| s.index.clone()),
             kind: sensor_kind_key(s.kind),
             value: s.value,
+            unit: s.unit,
         })
         .collect();
     // 趋势温度：多数 profile 仅声明 temp 族（无 sensors），须单独读取并合并；
@@ -224,6 +226,7 @@ pub async fn read_resources<R: SnmpReader>(
                 label,
                 kind: SENSOR_KIND_TEMP.to_string(),
                 value: t.celsius,
+                unit: "℃",
             });
         }
     }
@@ -282,7 +285,7 @@ pub async fn collect(
         collect_disk_io(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
-    // E14：磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
+    // 磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
     // 状态始终写本轮全量计数，下一轮差值不依赖本轮匹配结果
     let prev_disk_io = prev.map(|p| p.disk_io.clone()).unwrap_or_default();
     let elapsed_disk = prev.map(|p| now_unix - p.ts).unwrap_or(0);
@@ -339,7 +342,7 @@ pub async fn collect(
 
 // 纯函数（差值/归一/聚合，单测覆盖）
 
-/// UCD-DISKIO-MIB diskIOTable 采集（E14）：设备名 + 读/写请求计数三列并发
+/// UCD-DISKIO-MIB diskIOTable 采集：设备名 + 读/写请求计数三列并发
 /// walk，按设备名归并；表缺失（无 UCD-DISKIO）时返回空映射。
 async fn collect_disk_io(client: &Client<UdpHandle>) -> BTreeMap<String, (u64, u64)> {
     let (devices, reads, writes) = tokio::join!(
@@ -373,7 +376,7 @@ async fn collect_disk_io(client: &Client<UdpHandle>) -> BTreeMap<String, (u64, u
         .collect()
 }
 
-/// 把 diskIODevice 名匹配到磁盘行显示名（E14，纯函数）：diskIO 设备名
+/// 把 diskIODevice 名匹配到磁盘行显示名（纯函数）：diskIO 设备名
 /// （如 `sda`/`nvme0n1`）按 basename 对齐磁盘行（hrStorage 名多为
 /// `/dev/sda`/挂载路径），命中返回 (设备名, 计数)。
 fn match_disk_io<'a>(
@@ -387,7 +390,7 @@ fn match_disk_io<'a>(
         .map(|(key, counters)| (key, *counters))
 }
 
-/// 磁盘 IOPS 差值（E14，纯函数）：上一轮计数缺失/回绕/间隔非正 → None。
+/// 磁盘 IOPS 差值（纯函数）：上一轮计数缺失/回绕/间隔非正 → None。
 fn disk_io_iops(
     prev: Option<(u64, u64)>,
     cur: (u64, u64),
@@ -553,12 +556,12 @@ pub fn parse_linux_sysdescr(descr: &str) -> Option<(String, String)> {
 }
 
 /// hrSystemDate（HOST-RESOURCES-MIB，DateAndTime 八位串）解析并计算
-/// 与服务器时间的偏差秒数（F5，纯函数）。
+/// 与服务器时间的偏差秒数（纯函数）。
 ///
 /// DateAndTime 编码：年(2B, 网络序) 月 日 时 分 秒 分秒 [方向 时 分]，
 /// 后三字节（时区）可选：8 字节视为 UTC，11 字节按携带的时区偏移解析。
 /// 解析失败（长度非法/字段越界）返回 None。设备时钟可解析是偏差判断的
-/// 前提；NTP 状态 OID 需真机核对，首版不做（报告 §5.5）。
+/// 前提；NTP 状态 OID 需真机核对，首版不做。
 pub fn hr_system_date_offset_secs(bytes: &[u8], server_now: DateTime<Utc>) -> Option<i32> {
     if bytes.len() != 8 && bytes.len() != 11 {
         return None;
@@ -717,7 +720,7 @@ pub fn build_report_json(
                 "in_discards": n.disc_in_delta,
                 "out_discards": n.disc_out_delta,
             },
-            // E9：包级速率与队列长度（缺失为 null，消费方按需展示）
+            // 包级速率与队列长度（缺失为 null，消费方按需展示）
             "packets": {
                 "in_pps": n.pkts_in_pps,
                 "out_pps": n.pkts_out_pps,
@@ -729,6 +732,7 @@ pub fn build_report_json(
             "label": s.label,
             "kind": s.kind,
             "value": s.value,
+            "unit": s.unit,
         })).collect::<Vec<Value>>(),
         "_snmp_state": snap.state,
     })
@@ -795,17 +799,20 @@ mod tests {
                 label: "a".into(),
                 kind: "temp".into(),
                 value: 45.0,
+                unit: "℃",
             },
             SensorRow {
                 label: "b".into(),
                 kind: "temp".into(),
                 value: 62.5,
+                unit: "℃",
             },
             // 非温度类型不参与 max_temp 温度口径
             SensorRow {
                 label: "c".into(),
                 kind: "voltage".into(),
                 value: 120.0,
+                unit: "V",
             },
         ];
         assert_eq!(max_temp(&sensors), Some(62.5));
@@ -851,6 +858,7 @@ mod tests {
                 label: "coretemp".into(),
                 kind: "temp".into(),
                 value: 54.0,
+                unit: "℃",
             }],
             nets: vec![NetRate {
                 iface: "eth0".into(),

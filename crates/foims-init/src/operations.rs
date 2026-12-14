@@ -176,7 +176,7 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
 
         std::process::Command::new("pg_dump")
             .arg("-h")
-            .arg(&config.host)
+            .arg(foims_common::db::normalize_postgres_host(&config.host))
             .arg("-p")
             .arg(config.port.to_string())
             .arg("-U")
@@ -363,13 +363,41 @@ pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
 
     let tables: Vec<String> = sqlx::query_scalar(
-        r"
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-    ",
+        r#"
+        SELECT c.relname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p')
+        ORDER BY c.relname
+        "#,
     )
     .fetch_all(&mut *conn)
     .await?;
+
+    // 清库接口的历史契约是清空 FOIMS 的 public 表，而不是删除同库其他应用
+    // 或扩展（如 cron.job）的 schema/成员表。发现其他用户 schema 中的关系时
+    // 明确失败：整库重建路径会先做全 schema 备份，再 DROP DATABASE，可安全
+    // 处理这种布局；不能在此处报告“已清空”却遗漏它们，更不能误删其他应用。
+    let non_public_relations: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'public')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        "#,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if non_public_relations > 0 {
+        return Err(sqlx::Error::Protocol(
+            "检测到 public 之外的用户 schema 对象；清表接口仅处理 FOIMS public 表，请先备份并使用整库重建"
+                .to_string(),
+        ));
+    }
 
     if !tables.is_empty() {
         // 会话级 SET 失败降级继续而非中止：session_replication_role 仅
@@ -392,9 +420,9 @@ pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         // 后续借用该连接的语句静默跳过 FK 与触发器
         let drop_result: Result<(), sqlx::Error> = async {
             for table in &tables {
-                // 表名来自 information_schema，quote_ident 加固后经
-                // QueryBuilder push 拼接（DROP TABLE 不支持参数绑定）
-                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TABLE IF EXISTS ")
+                // 表名来自系统目录，quote_ident 加固后经 QueryBuilder 拼接；
+                // 仅限 public schema，DROP TABLE 不支持参数绑定。
+                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TABLE IF EXISTS public.")
                     .push(quote_ident(table))
                     .push(" CASCADE")
                     .build()

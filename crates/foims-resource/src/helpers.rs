@@ -1,6 +1,7 @@
-//! 资源域内部辅助：子网查询、房间校验。
+//! 资源域辅助：子网查询、房间/工位校验。
 //!
-//! 仅由本 crate 的各资源模块使用；不对外再导出。
+//! 大部分函数仅供本 crate 各资源模块使用；`validate_ip_in_subnet`、
+//! `validate_network_in_room` 等跨表规则同时作为公共入口供导入复用。
 //! 工位 MAC/IP 异动告警见 workstation_notify 模块。
 
 use chrono::{DateTime, Utc};
@@ -8,6 +9,7 @@ use uuid::Uuid;
 
 use foims_common::AppError;
 use foims_common::msg;
+use sqlx::PgConnection;
 
 // 查询参数解析
 
@@ -166,29 +168,101 @@ where
 /// 校验子网已绑定到指定房间：`room_networks` 无对应关联时返回 400
 ///（房间与子网的绑定只能经房间侧维护）。历史 Option 签名仅为兼容调用方；
 /// None 不再直接放行，而是按缺失子网拒绝，避免绕过房间归属校验。
-pub async fn validate_network_in_room<'e, E>(
-    executor: E,
+pub async fn validate_network_in_room(
+    conn: &mut sqlx::PgConnection,
     room_id: Uuid,
     subnet_id: Option<Uuid>,
-) -> Result<(), AppError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
+) -> Result<(), AppError> {
     let Some(nid) = subnet_id else {
         return Err(AppError::Validation(msg("server.ip.network_required")));
     };
+    // 自动探测路径可能尚未经过设备锁；显式校验也必须与网段 CIDR 变更
+    // 串行化。咨询锁在房间行锁之前获取，保持统一顺序。
+    crate::network::acquire_network_cidr_write_lock(conn).await?;
+    // 房间更新会整体替换 room_networks。行锁使“检查绑定后写 IP”与
+    // “解绑后删除旧 IP”串行化；调用方必须处于同一事务。
+    lock_room_for_network_binding(conn, room_id).await?;
     let network_in_room: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM room_networks WHERE room_id = $1 AND subnet_id = $2)",
     )
     .bind(room_id)
     .bind(nid)
-    .fetch_one(executor)
+    .fetch_one(&mut *conn)
     .await?;
 
     if !network_in_room {
         return Err(AppError::Validation(msg("server.network.not_in_room")));
     }
 
+    Ok(())
+}
+
+/// 锁定房间的网段绑定；房间不存在时仍返回统一的“未绑定”校验错误，
+/// 由设备存在性/外键路径处理更具体的资源缺失。
+async fn lock_room_for_network_binding(
+    conn: &mut sqlx::PgConnection,
+    room_id: Uuid,
+) -> Result<(), AppError> {
+    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM rooms WHERE id = $1 FOR UPDATE")
+        .bind(room_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if locked.is_none() {
+        return Err(AppError::Validation(msg("server.network.not_in_room")));
+    }
+    Ok(())
+}
+
+/// 锁定单个设备的房间绑定，并确认房间未在等待锁期间变化。
+pub async fn lock_device_room_for_ip_write(
+    conn: &mut sqlx::PgConnection,
+    device_id: Uuid,
+    expected_room_id: Uuid,
+) -> Result<(), AppError> {
+    lock_device_rooms_for_ip_write(conn, &[(device_id, expected_room_id)]).await
+}
+
+/// 按 UUID 顺序锁定一批设备房间，再重读设备房间快照。
+///
+/// 房间更新整体替换 `room_networks` 时持有同一行锁；设备换房则使用
+/// resource 的统一父级锁。加锁后若发现设备已换房，调用方必须回滚并重试，
+/// 不能继续使用旧的 `(房间, 子网)` 快照。
+pub async fn lock_device_rooms_for_ip_write(
+    conn: &mut sqlx::PgConnection,
+    expected: &[(Uuid, Uuid)],
+) -> Result<(), AppError> {
+    // 统一“网络 CIDR→房间→设备行”的顺序：网段收缩需要同一把网络锁，
+    // 房间绑定替换使用房间行锁，设备换房使用父级/设备锁。
+    crate::network::acquire_network_cidr_write_lock(conn).await?;
+    let mut room_ids = expected
+        .iter()
+        .map(|(_, room_id)| *room_id)
+        .collect::<Vec<_>>();
+    room_ids.sort_unstable();
+    room_ids.dedup();
+    for room_id in room_ids {
+        lock_room_for_network_binding(conn, room_id).await?;
+    }
+
+    let device_ids = expected
+        .iter()
+        .map(|(device_id, _)| *device_id)
+        .collect::<Vec<_>>();
+    let current: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, room_id FROM devices WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&device_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    for (device_id, expected_room) in expected {
+        let current_room = current
+            .iter()
+            .find(|(id, _)| id == device_id)
+            .map(|(_, room_id)| *room_id)
+            .ok_or_else(|| AppError::NotFound(msg("server.device.not_found")))?;
+        if current_room != *expected_room {
+            return Err(AppError::Conflict(msg("server.db.conflict")));
+        }
+    }
     Ok(())
 }
 
@@ -434,6 +508,43 @@ where
     Ok(())
 }
 
+/// 校验网卡 IP 的完整房间/子网归属链：网口 → 设备 → 房间，随后要求
+/// `(房间, 子网)` 精确存在于 `room_networks`，且地址属于该子网 CIDR。
+///
+/// 房间未绑定任何网段、只绑定其他网段或所选子网未绑定到该房间都会被
+/// 拒绝（失败关闭），不能退化为只检查 IP 与 CIDR。导入与资源 API 均可在
+/// 同一事务的 `&mut PgConnection` 上调用；调用方负责补充表行错误上下文。
+pub async fn validate_ip_room_binding(
+    conn: &mut sqlx::PgConnection,
+    interface_id: Uuid,
+    subnet_id: Uuid,
+    ip_address: &str,
+) -> Result<(), AppError> {
+    // 先给出统一的 IP 格式错误，避免非法文本在 CAST($n AS INET) 时
+    // 变成数据库格式错误；地址族与 CIDR 的包含关系仍由 SQL 精确判定。
+    foims_common::net::detect_ip_version(ip_address)?;
+
+    let device_room: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT d.id, d.room_id \
+         FROM device_interfaces di \
+         JOIN devices d ON d.id = di.device_id \
+         WHERE di.id = $1",
+    )
+    .bind(interface_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((device_id, room_id)) = device_room else {
+        return Err(AppError::Validation(
+            msg("server.ip.interface_invalid").with("interface_id", interface_id),
+        ));
+    };
+    lock_device_room_for_ip_write(conn, device_id, room_id).await?;
+
+    validate_network_in_room(&mut *conn, room_id, Some(subnet_id)).await?;
+    validate_ip_in_subnet(&mut *conn, subnet_id, ip_address).await?;
+    Ok(())
+}
+
 // 功率容量校验
 
 /// 功率上限作用域：机柜按机位关联设备求和，房间按归属设备求和。
@@ -659,6 +770,32 @@ where
     }
 }
 
+/// 校验工位布局声明的房间与工位实际所属房间一致。
+///
+/// `workstation_layouts.room_id` 是画布分区用的去规范化副本，不能独立于
+/// `workstations.room_id` 写入。导入路径应在布局 UPSERT 后调用，并自行
+/// 补充表名、行号等上下文；布局坐标与旋转范围仍由 models 规则校验。
+pub async fn validate_workstation_layout_room(
+    conn: &mut sqlx::PgConnection,
+    workstation_id: Uuid,
+    room_id: Uuid,
+) -> Result<(), AppError> {
+    let actual_room_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT room_id FROM workstations WHERE id = $1")
+            .bind(workstation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(actual_room_id) = actual_room_id else {
+        return Err(AppError::NotFound(msg("server.workstation.not_found")));
+    };
+    if actual_room_id != room_id {
+        return Err(AppError::Validation(msg(
+            "server.visualization.workstation_room_mismatch",
+        )));
+    }
+    Ok(())
+}
+
 // MAC 唯一性
 
 /// 归一 MAC 的 SQL 表达式（与 [`foims_common::net::normalize_mac`] 同口径）。
@@ -734,14 +871,13 @@ where
 ///
 /// 与设备保存/自动分配同一口径（`room_networks` 绑定 + 同族 CIDR `<<=`），
 /// 避免各路径各自拼一遍包含判断。
-pub(crate) async fn auto_subnet_in_room<'e, E>(
-    executor: E,
+pub(crate) async fn auto_subnet_in_room(
+    conn: &mut PgConnection,
     room_id: Uuid,
     ip_address: &str,
-) -> Result<Option<Uuid>, AppError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
+) -> Result<Option<Uuid>, AppError> {
+    crate::network::acquire_network_cidr_write_lock(conn).await?;
+    lock_room_for_network_binding(conn, room_id).await?;
     sqlx::query_scalar(
         r"SELECT nc.id
           FROM room_networks rn
@@ -755,7 +891,7 @@ where
     )
     .bind(room_id)
     .bind(ip_address)
-    .fetch_optional(executor)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(AppError::from)
 }

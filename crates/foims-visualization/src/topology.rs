@@ -949,7 +949,7 @@ pub async fn trigger_auto_discover(pool: &PgPool) -> Result<Response, Visualizat
     ))
 }
 
-// ===== LLDP/CDP 链路候选（E18） =====
+// LLDP/CDP 链路候选
 
 /// LLDP/CDP 链路候选行（JOIN 设备名，供拓扑页发现候选面板展示）
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
@@ -1546,8 +1546,6 @@ mod tests {
         let both_null = normalize_physical_endpoints(device_a, None, device_b, None);
         assert_ne!(both_null, null_forward);
     }
-
-    // ===== LLDP/CDP 链路候选生成器单测 =====
 
     fn iface(id: Uuid, device: Uuid, name: &str, mac: Option<&str>) -> IfaceRow {
         IfaceRow {

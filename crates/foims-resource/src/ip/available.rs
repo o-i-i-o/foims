@@ -63,8 +63,7 @@ pub fn find_available_ips_in_cidr(
     available
 }
 
-/// GET /api/resources/ip/available/{subnet_id}：获取网段内可用 IP（
-/// IPv4/IPv6 各取前 256 个，排除已登记地址、网关与网络/广播地址；网段不存在 404）。
+/// GET /api/resources/ip/available/{subnet_id}：获取网段内可用 IP（/// IPv4/IPv6 各取前 256 个，排除已登记地址、网关与网络/广播地址；网段不存在 404）。
 pub async fn get_available_ips<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(subnet_id): Path<Uuid>,

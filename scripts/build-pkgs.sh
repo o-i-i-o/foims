@@ -21,11 +21,15 @@
 #   - 配置文件以 config.toml.example 副本为基础打包（去除 .example 后缀）：
 #     仓库/开发机的本地 config.toml 可能含真实数据库连接信息，不进包；
 #     数据库连接要素由安装后的初始化向导在页面填写并回写配置文件；
-#     JWT 密钥由本脚本生成随机 32 字符替换示例占位符；
+#     JWT 保留公开示例占位符，首次启动由各实例独立生成并原子写回，
+#     绝不能在构建期给所有安装包预置同一密钥；
 #     配置唯一落点为 /etc/foims/config.toml
 #   - 数据库备份统一落在 /usr/share/foims/backups（postinst 建目录并
 #     归属 foims:foims 0750，systemd 单元 ReadWritePaths 放行；purge/erase
 #     时清理）
+#   - 证书目录 /etc/ssl/foims-ca、foims-certs、foims-import-certs、
+#     foims-import-cas 同样由 postinst 建目录（foims:foims 0750）：服务单元
+#     的 ReadWritePaths 逐一放行这四个路径，缺失任一目录会导致服务启动失败
 #   - nginx 生产配置安装到 /etc/nginx/conf.d/foims.conf（conffile）；
 #     nginx/PostgreSQL 不做包级强制依赖（兼容源码编译安装，无 dpkg 包
 #     记录的场景），改为 preinst 强制检查其 systemd 服务单元或运行中
@@ -37,7 +41,7 @@
 #     SupplementaryGroups（drop-in），兼容 www-data / nginx 等差异
 #   - 初始化脚本 init-pgsql.sh 安装到 /usr/share/foims/scripts/（建库移交
 #     脚本后，向导第 2 步依赖它；白名单复制，打包工具自身不进包）
-#   - Agent 二进制不在本包内：由 agent 独立工作空间 foims-agent/ 的 CI 直出
+#   - Agent 二进制不在本包内：由独立仓库 foims-agent 的 CI 直出
 #     各操作系统安装包发布到 Release 页；服务端 web 页仅现场打包配置包
 #     （agent.toml + 证书），不再打包二进制
 
@@ -52,7 +56,7 @@ SERVICE_SRC="$PROJECT_DIR/deploy/services/foims.service"
 
 # 前置检查：打包工具全部提前校验，避免耗时编译/前端构建结束后才在
 # 打包阶段失败（rpm/zip 在部分精简镜像中不预装）
-for cmd in cargo dpkg-deb rpmbuild rpm zip; do
+for cmd in cargo dpkg-deb rpmbuild rpm zip objdump; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "错误：缺少必要命令 $cmd" >&2
         exit 1
@@ -140,31 +144,17 @@ find "$DEBPAK_DIR/usr/share/foims/web" -type f -exec chmod 644 {} \;
 
 # 配置文件打包（conffile，升级时 dpkg 保留本地修改）：
 # 以 config.toml.example 副本去除示例后缀进包——本地 config.toml 可能
-# 含真实数据库连接信息，绝不直接打包；JWT 密钥由本脚本生成随机
-# 32 字符（纯字母数字前缀 + 字母数字，TOML 与 sed 分隔符安全）替换示例占位符
+# 含真实数据库连接信息，绝不直接打包。JWT 占位符由首次启动流程替换，
+# 避免同一批安装包共享密钥，也避免构建机随机值进入可复制的包内配置。
 if [ ! -f "config.toml.example" ]; then
     echo "错误：缺少 config.toml.example" >&2
     exit 1
 fi
 cp config.toml.example "$DEBPAK_DIR/etc/foims/config.toml"
-# 随机串管道各段均消费至 EOF（head 定长读文件后正常退出，base64/tr/cut
-# 读完上游才退出）：不存在提前退出的消费者，set -o pipefail 下不会触发
-# SIGPIPE。此前 "tr | head -c" 组合中 head 拿满即退出，tr 继续写入收到
-# Broken pipe，竞态性地使整条管道失败（CI 实测复现）
-RAW_SECRET="$(head -c 64 /dev/urandom | base64 | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-28)"
-# 固定前缀补齐大小写/数字/特殊字符四类，避免首启即触发弱密钥告警；
-# 28 位随机字母数字（约 166 位熵）承载全部强度
-JWT_SECRET="A1a!${RAW_SECRET}"
-if [ "${#JWT_SECRET}" -ne 32 ]; then
-    echo "错误：生成 JWT 随机密钥失败" >&2
-    exit 1
-fi
-sed -i "s|^secret = \"CHANGE_ME_TO_RANDOM_32_PLUS_CHARS\"|secret = \"$JWT_SECRET\"|" \
-    "$DEBPAK_DIR/etc/foims/config.toml"
-# 占位符未被替换说明示例文件结构变化（占位符行改名/删除），必须失败退出，
-# 否则包内配置会带着公开示例密钥进入生产
-if grep -q "CHANGE_ME_TO_RANDOM_32_PLUS_CHARS" "$DEBPAK_DIR/etc/foims/config.toml"; then
-    echo "错误：JWT 密钥占位符替换失败，请检查 config.toml.example 的 [jwt] secret 行" >&2
+# 示例结构必须仍保留唯一的 JWT 占位符；首次启动依赖该精确值识别待生成
+# 密钥。这里只校验结构，不在构建期替换为所有实例共享的随机值。
+if [ "$(grep -c '^secret = "CHANGE_ME_TO_RANDOM_32_PLUS_CHARS"$' "$DEBPAK_DIR/etc/foims/config.toml")" -ne 1 ]; then
+    echo "错误：config.toml.example 必须且只能包含一行标准 JWT 占位符" >&2
     exit 1
 fi
 chmod 640 "$DEBPAK_DIR/etc/foims/config.toml"
@@ -207,7 +197,7 @@ cat > "$DEBPAK_DIR/usr/share/polkit-1/actions/cc.example.foims.policy" << 'EOF'
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>FOIMS</vendor>
-  <vendor_url>https://github.com/example/foims</vendor_url>
+  <vendor_url>https://github.com/o-i-i-o/foims</vendor_url>
 
   <action id="cc.example.foims.restart">
     <description>Restart FOIMS Service</description>
@@ -244,6 +234,13 @@ echo ""
 echo "8. 创建 DEBIAN/control 文件..."
 mkdir -p "$DEBPAK_DIR/DEBIAN"
 
+# 不写死 libc6 版本：原生编译产物可能使用构建机更新的 GLIBC 符号。
+# 取二进制实际引用的最高 GLIBC_x.Y，避免安装到低版本系统后才无法启动。
+GLIBC_VERSION=$(objdump -T "$DEBPAK_DIR/usr/bin/$BINARY_NAME" \
+    | sed -n 's/.*GLIBC_\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+    | sort -V | tail -n1)
+[ -n "$GLIBC_VERSION" ] || { echo "错误：无法探测二进制 GLIBC 依赖" >&2; exit 1; }
+
 cat > "$DEBPAK_DIR/DEBIAN/control" << EOF
 Package: foims
 Version: $VERSION
@@ -252,10 +249,10 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: oi-io <boss@oi-io.cc>
 Installed-Size: 0
-Depends: libc6 (>= 2.31), adduser
+Depends: libc6 (>= $GLIBC_VERSION), adduser, openssl, postgresql-client
 Recommends: fail2ban
 Suggests: nginx (>= 1.28.1), postgresql (>= 15)
-Homepage: https://github.com/example/foims
+Homepage: https://github.com/o-i-i-o/foims
 Description: Organization Infrastructure Management System
  FOIMS is a high-performance organization infrastructure management
  platform based on Rust Axum and PostgreSQL, with a web interface.
@@ -351,10 +348,14 @@ case "$1" in
         rm -rf /opt/foims/web /opt/foims/config.toml
         rmdir /opt/foims 2>/dev/null || true
 
-        # 证书目录：服务用户 foims 需在运行期（证书管理页）写入生成，
-        # 750 仅属组可见；nginx master 以 root 读取私钥不受影响
+        # 证书目录：服务用户 foims 需在运行期（证书管理页）写入生成/导入，
+        # 750 仅属组可见；nginx master 以 root 读取私钥不受影响。
+        # 四个目录必须全部预先创建：systemd 单元的 ReadWritePaths 逐一放行
+        # 这些路径，任一缺失都会导致服务挂载命名空间初始化失败
         install -d -o foims -g foims -m 750 /etc/ssl/foims-ca
         install -d -o foims -g foims -m 750 /etc/ssl/foims-certs
+        install -d -o foims -g foims -m 750 /etc/ssl/foims-import-certs
+        install -d -o foims -g foims -m 750 /etc/ssl/foims-import-cas
 
         # 设置配置文件权限
         if [ -f /etc/foims/config.toml ]; then
@@ -381,7 +382,7 @@ case "$1" in
         NGINX_GROUP=$(id -gn "$NGINX_USER" 2>/dev/null || echo "$NGINX_USER")
 
         if [ -f /etc/foims/config.toml ] && grep -q '^uds_group' /etc/foims/config.toml; then
-            sed -i "s|^uds_group[[:space:]]*=.*|uds_group = \"$NGINX_USER\"|" /etc/foims/config.toml
+            sed -i "s|^uds_group[[:space:]]*=.*|uds_group = \"$NGINX_GROUP\"|" /etc/foims/config.toml
         fi
 
         # drop-in 覆盖服务单元的 SupplementaryGroups（/etc 优先于 /usr/lib，
@@ -527,7 +528,7 @@ cat > "$DEBPAK_DIR/usr/share/doc/foims/copyright" << 'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: foims
 Upstream-Contact: oi-io <boss@oi-io.cc>
-Source: https://github.com/example/foims
+Source: https://github.com/o-i-i-o/foims
 
 Files: *
 Copyright: 2024-2026 oi-io
@@ -605,6 +606,15 @@ nginx reverse proxy configuration (installed as a conffile).
 .I /etc/ssl/foims-certs/
 TLS certificates managed by the built-in certificate manager
 (default_cert.pem/.key is generated at install time by the postinst).
+.TP
+.I /etc/ssl/foims-ca/
+Site root CA (ca.pem and optional ca.key) generated by the certificate manager.
+.TP
+.I /etc/ssl/foims-import-certs/
+External certificates imported through the certificate manager.
+.TP
+.I /etc/ssl/foims-import-cas/
+External CA certificates imported through the certificate manager.
 .TP
 .I /usr/share/foims/web/
 Frontend static resources served by nginx (document root).
@@ -759,9 +769,9 @@ Version:        $VERSION
 Release:        1
 Summary:        Organization Infrastructure Management System
 License:        GPL-3.0-or-later
-URL:            https://github.com/example/foims
+URL:            https://github.com/o-i-i-o/foims
 Source0:        pak.tar.gz
-Requires:       systemd openssl
+Requires:       systemd openssl postgresql
 Recommends:     fail2ban
 Suggests:       nginx >= 1.28.1 postgresql-server >= 15
 
@@ -820,7 +830,8 @@ install -d -o foims -g foims -m 750 /usr/share/foims/backups
 # 旧版静态资源目录（/opt/foims）已废弃：升级时清理残留
 rm -rf /opt/foims/web /opt/foims/config.toml
 rmdir /opt/foims 2>/dev/null || true
-install -d -o foims -g foims -m 750 /etc/ssl/foims-ca /etc/ssl/foims-certs
+# 证书目录与 DEB postinst 同口径：四个目录全部建好（ReadWritePaths 逐一放行）
+install -d -o foims -g foims -m 750 /etc/ssl/foims-ca /etc/ssl/foims-certs /etc/ssl/foims-import-certs /etc/ssl/foims-import-cas
 if [ -f /etc/foims/config.toml ]; then
     chown foims:foims /etc/foims/config.toml
     chmod 640 /etc/foims/config.toml
@@ -834,7 +845,7 @@ if [ -z "\$NGINX_USER" ] || ! getent passwd "\$NGINX_USER" >/dev/null 2>&1; then
 fi
 NGINX_GROUP=\$(id -gn "\$NGINX_USER" 2>/dev/null || echo "\$NGINX_USER")
 if [ -f /etc/foims/config.toml ] && grep -q '^uds_group' /etc/foims/config.toml; then
-    sed -i "s|^uds_group[[:space:]]*=.*|uds_group = \"\$NGINX_USER\"|" /etc/foims/config.toml
+    sed -i "s|^uds_group[[:space:]]*=.*|uds_group = \"\$NGINX_GROUP\"|" /etc/foims/config.toml
 fi
 install -d -m 755 /etc/systemd/system/foims.service.d
 cat > /etc/systemd/system/foims.service.d/uds-group.conf <<FOIMS_EOF

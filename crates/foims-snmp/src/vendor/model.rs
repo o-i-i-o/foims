@@ -1,6 +1,6 @@
 //! Profile 数据模型：TOML schema（serde）→ 运行时结构（model）。
 //!
-//! 设计（docs/SNMP模块重构方案.md §5.2/§6）：一品牌一文件、整条替换、
+//! 配置约束：一品牌一文件、整条替换、
 //! 无字段合并。本模块只放类型与 schema→model 转换，不含 IO；
 //! 加载/覆盖/校验/冻结见 [`super::registry`]，匹配语义见 [`super::identify`]。
 
@@ -10,7 +10,7 @@ use async_snmp::Oid;
 use regex::Regex;
 use serde::Deserialize;
 
-// ───────────────────────── 运行时模型 ─────────────────────────
+// 运行时模型
 
 /// profile 类别：品牌族（不参与识别）与可识别 OS。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub enum ProfileKind {
     Os,
 }
 
-/// 族继承模式（§5.5）。
+/// 族继承模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollectMode {
     /// 本层候选在前，父族候选作运行期回退，贯穿到 generic（默认）。
@@ -31,7 +31,7 @@ pub enum CollectMode {
     Disable,
 }
 
-/// 行聚合（§5.6 pick 语义）：同一候选内多索引行 → 单读数。
+/// 行聚合（pick 语义）：同一候选内多索引行 → 单读数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pick {
     #[default]
@@ -189,7 +189,7 @@ impl Family {
     }
 }
 
-/// 单族计划：模式 + 行聚合 + 有序候选（首个 Success 生效，§5.6）。
+/// 单族计划：模式 + 行聚合 + 有序候选（首个 Success 生效）。
 #[derive(Debug, Default)]
 pub struct FamilyPlan {
     pub mode: CollectMode,
@@ -197,7 +197,7 @@ pub struct FamilyPlan {
     pub candidates: Vec<Candidate>,
 }
 
-/// 采集能力门控（平台域吸收代码推导的 caps，§4.3/§5.4）。
+/// 采集能力门控（由平台域推导 caps）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsKey {
     UcdMem,
@@ -286,7 +286,7 @@ pub struct Candidate {
 }
 
 /// 候选形态。标准 MIB 表（hrStorage / ENTITY-SENSOR / UCD 计数器）为
-/// 吸收型内建候选（§4.3），其余走声明式列/角色。
+/// 吸收型内建候选，其余走声明式列/角色。
 #[derive(Debug, Clone)]
 pub enum CandidateKind {
     /// 值列（CPU 百分比 / 温度 / 传感器值），逐列一条候选由 TOML 拆分，
@@ -314,7 +314,7 @@ pub struct Column {
     pub oid: Oid,
     /// true = 表列（walk 单弧索引行）；false = 标量（OID 含完整实例）。
     pub indexed: bool,
-    /// 单位换算（transform 原语，§5.6）。
+    /// 单位换算（transform 原语）。
     pub unit: Option<Unit>,
     /// CPU 列：LibreNMS processor_precision 语义（负值 = 上游上报空闲率）。
     /// 内存/存储列：字节乘数（unit 不足表达时使用）。
@@ -374,8 +374,8 @@ impl StorageType {
     }
 }
 
-/// 传感器类型（§4.2 一次做全）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 传感器类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SensorKind {
     Temperature,
     Voltage,
@@ -417,6 +417,21 @@ impl SensorKind {
             SensorKind::Load => "load",
         }
     }
+
+    /// 未由候选显式声明单位时的展示单位。厂商风扇表可能上报百分比，
+    /// 此时必须由 Column.unit = "percent" 覆盖，不能一律按 RPM。
+    pub fn default_unit(self) -> &'static str {
+        match self {
+            SensorKind::Temperature => "℃",
+            SensorKind::Voltage => "V",
+            SensorKind::Current => "A",
+            SensorKind::Power => "W",
+            SensorKind::Fan => "rpm",
+            SensorKind::Percent | SensorKind::Load => "%",
+            SensorKind::Frequency => "Hz",
+            SensorKind::Status => "",
+        }
+    }
 }
 
 /// 数值单位换算（transform 原语内部统一换算到基准单位：字节/摄氏度）。
@@ -430,9 +445,31 @@ pub enum Unit {
     Milli,
     Micro,
     Fahrenheit,
+    /// 风扇转速占全速的百分比（展示单位，不做数值换算）。
+    Percent,
+    /// 每分钟转数（展示单位，不做数值换算）。
+    Rpm,
+}
+
+impl Column {
+    /// 读数展示单位：候选显式 percent/rpm 优先，否则按传感器类型取默认值。
+    pub fn display_unit(&self, kind: SensorKind) -> &'static str {
+        self.unit
+            .and_then(Unit::display)
+            .unwrap_or_else(|| kind.default_unit())
+    }
 }
 
 impl Unit {
+    /// 仅展示、无需数值换算的单位；其他单位由数值变换处理。
+    pub fn display(self) -> Option<&'static str> {
+        match self {
+            Self::Percent => Some("%"),
+            Self::Rpm => Some("rpm"),
+            _ => None,
+        }
+    }
+
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "bytes" => Self::Bytes,
@@ -443,6 +480,8 @@ impl Unit {
             "milli" => Self::Milli,
             "micro" => Self::Micro,
             "fahrenheit" => Self::Fahrenheit,
+            "percent" => Self::Percent,
+            "rpm" => Self::Rpm,
             _ => return None,
         })
     }
@@ -458,7 +497,7 @@ impl Unit {
     }
 }
 
-// ───────────────────────── TOML schema（serde） ─────────────────────────
+// TOML schema（serde）
 
 #[derive(Deserialize)]
 pub(super) struct ProfilesFile {
@@ -476,7 +515,7 @@ pub(super) struct ProfileToml {
     pub brand: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
-    /// false 在加载后整条删除（现场覆盖停用，§5.3）。
+    /// false 在加载后整条删除（现场覆盖停用）。
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(rename = "match")]
@@ -603,7 +642,7 @@ pub(super) struct FieldToml {
     pub multiplier: Option<u64>,
 }
 
-// ───────────────────────── schema → model 转换 ─────────────────────────
+// schema → model 转换
 
 /// 转换错误：携带字段路径，启动失败时输出。
 #[derive(Debug)]
@@ -1093,7 +1132,7 @@ descr_regex = ["([a"]
         assert!(err.0.contains("descr_regex"), "{}", err.0);
     }
 
-    /// 内置/社区 profile 正则自检（P1-2 回归）：注册表加载即编译全部
+    /// 内置/社区 profile 正则自检：注册表加载即编译全部
     /// descr_regex（不可编译会启动失败）；此处额外断言无双重反斜杠
     /// （TOML 转义错误会把 `\w` 变成字面量 `\\w`，导致规则永不命中）。
     #[test]

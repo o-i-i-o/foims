@@ -1,8 +1,9 @@
 //! 机柜领域模型：机柜行模型、创建/更新请求，及聚合机位、配线架与功耗
 //! 统计的详情响应。
 
-use super::room::{PositionBrief, deserialize_trimmed_name, deserialize_trimmed_name_option};
+use super::room::PositionBrief;
 use super::workstation::PatchPanelBrief;
+use crate::models::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -50,6 +51,7 @@ pub struct CabinetWithNetworks {
 pub struct CabinetCreate {
     #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     pub room_id: Uuid,
     #[validate(range(
@@ -73,6 +75,7 @@ pub struct CabinetCreate {
 pub struct CabinetUpdate {
     #[serde(default, deserialize_with = "deserialize_trimmed_name_option")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,
     pub room_id: Option<Uuid>,
     #[validate(range(

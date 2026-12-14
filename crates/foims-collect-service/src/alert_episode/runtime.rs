@@ -19,7 +19,7 @@ use super::model::{
 };
 use super::state::{AlertWindows, Effects, Episode};
 
-/// 读取告警运行时的 AppState 能力（避免 agent-service 反向依赖主 crate）。
+/// 读取告警运行时的 AppState 能力（避免 collect-service 反向依赖主 crate）。
 ///
 /// 返回 None 表示本进程未启用告警评估（初始化模式无连接池），调用方据此跳过
 /// 评估与配置补扫。

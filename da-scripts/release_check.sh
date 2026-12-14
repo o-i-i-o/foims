@@ -12,7 +12,8 @@
 # 与 CI 的差异：
 #   - 本地执行前先 cargo fmt 自动修复（CI 仅 --check）
 #   - 依赖 node_modules 已存在时跳过 npm ci（CI 每次全新安装）
-#   - cargo test 已知环境性失败降级为警告不阻断：/etc/foims/encryption.key
+#   - cargo test 使用 --workspace --no-fail-fast，覆盖 CI 的全部 crate；
+#     已知环境性失败降级为警告不阻断：/etc/foims/encryption.key
 #     为 root 0600，非 root 用户下 crypto::tests 固定权限拒绝（CI 无此文件，
 #     与代码无关），判定标准见 is_known_env_failure
 #   - 注入式开发环境（AI agent 沙箱）会向 LD_LIBRARY_PATH 塞入自带 libstdc++，
@@ -118,7 +119,7 @@ is_known_env_failure() {
 run_cargo_test() {
     TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
     echo "[$TOTAL_CHECKS] 正在执行: 运行测试..."
-    if execute_check "cargo test --release"; then
+    if execute_check "cargo test --release --workspace --no-fail-fast"; then
         echo "  ${GREEN}✅ 通过${NC}: 运行测试"
     elif is_known_env_failure "$CHECK_LOG"; then
         WARN_COUNT=$((WARN_COUNT + 1))
@@ -212,6 +213,7 @@ main() {
         run_check "前端构建（vite build）" fe_build
         run_check "Biome（CSS + 格式）" fe_biome
         run_check "Oxlint（JS 质量）" fe_oxlint
+        run_check "可视化纯函数自检" "cd frontend && npm run selfcheck:viz"
         echo ""
     fi
 
@@ -220,7 +222,9 @@ main() {
     run_check "代码格式检查" "cargo fmt --check"
     run_check "Clippy 静态分析" "cargo clippy --release --workspace --all-targets -- -D warnings"
     run_cargo_test
+    run_check "TS 类型生成物漂移校验" "git add -N frontend/src/types/api/generated && git diff --exit-code -- frontend/src/types/api/generated"
     run_check "Release 构建" "cargo build --release"
+    run_check "Shell 脚本语法检查" "bash -n scripts/build-pkgs.sh scripts/init-pgsql.sh da-scripts/pak.sh da-scripts/fpak.sh da-scripts/release_check.sh"
     echo ""
 
     # 打包检查（对齐 CI build 任务）

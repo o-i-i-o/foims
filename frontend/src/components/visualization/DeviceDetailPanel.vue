@@ -1,8 +1,5 @@
 <script setup lang="ts">
 /**
- * 拓扑设备详情浮层（移植自 modals/visualization/topology-detail-modal.html +
- * TopologyModal.js）。
- *
  * 行为契约：
  * - 三页签（端口 / MAC 表 / LLDP 邻居）互斥展示，切换即重新拉取该面板数据
  *   （数据由 SNMP 周期性刷新，缓存会展示过期表）；

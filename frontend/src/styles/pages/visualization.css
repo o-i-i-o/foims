@@ -105,7 +105,7 @@
     touch-action: pinch-zoom;
   }
 
-  /* ==================== 画布主网格与坐标标尺（工位/设备可视化共用） ==================== */
+  /* 画布主网格与坐标标尺（工位/设备可视化共用） */
 
   /* 主网格线：每 5 格细网格（100px）一条，细网格由 pattern 背景提供 */
   .grid-major-line {
@@ -300,10 +300,9 @@
     opacity: 1;
   }
 
-  /* .port-tooltip 基础样式及悬停触发由 modals/unified-device-ports.css 全局提供，
-   此处不再重复定义 */
+  /* .port-tooltip 的基础样式与悬停显示由 components/device-ports.css 统一提供 */
 
-  /* ==================== 全局可视化 ==================== */
+  /* 全局可视化 */
 
   .topology-device-node {
     cursor: pointer;
@@ -727,7 +726,7 @@
     z-index: var(--z-visualization-overlay);
   }
 
-  /* ==================== 设备可视化：连线类型 ==================== */
+  /* 设备可视化：连线类型 */
 
   /* 手动物理示意连线（未录入线路时的草图）：基色沿用 .topology-connection，仅加虚线 */
   .topology-connection.manual {
@@ -795,7 +794,7 @@
     stroke-linejoin: round;
   }
 
-  /* ==================== 设备可视化：区域容器（房间外框 + 机柜内框） ==================== */
+  /* 设备可视化：区域容器（房间外框 + 机柜内框） */
 
   .containers-group {
     pointer-events: none;
@@ -830,7 +829,7 @@
     dominant-baseline: middle;
   }
 
-  /* ==================== 连线详情弹窗 ==================== */
+  /* 连线详情弹窗 */
 
   .connection-detail-type {
     display: flex;

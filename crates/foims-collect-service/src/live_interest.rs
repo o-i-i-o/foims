@@ -11,17 +11,33 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-/// 设备采样档位，数值越大优先级越高。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LiveDemand {
-    /// 无人观察：只维持低频资源组采样。
+/// 采样节奏档位。不同观察面的间隔与数据需求必须分开合并：主机列表的
+/// 1 秒节奏不能覆盖仪表盘的流量需求，反之亦然。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveCadence {
+    #[default]
     Baseline = 0,
-    /// 仪表盘卡片：需要全设备汇总与流量，但 5 秒级即可。
     Overview = 1,
-    /// 主机列表当前页：只更新列表展示的资源组。
     Watch = 2,
-    /// 选中设备详情：资源组 + 流量 + 全端口状态。
     Detail = 3,
+}
+
+/// 某台设备当前的合并需求：节奏取最高档，采集范围取各订阅的并集。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveDemand {
+    pub cadence: LiveCadence,
+    pub traffic: bool,
+    pub ports: bool,
+    pub sensors: bool,
+}
+
+impl LiveDemand {
+    fn merge(&mut self, cadence: LiveCadence, traffic: bool, ports: bool, sensors: bool) {
+        self.cadence = self.cadence.max(cadence);
+        self.traffic |= traffic;
+        self.ports |= ports;
+        self.sensors |= sensors;
+    }
 }
 
 /// 一条订阅覆盖的范围。
@@ -87,25 +103,25 @@ impl LiveInterest {
         }
     }
 
-    /// 某台设备当前的最高采样档位。
+    /// 某台设备当前的合并采样需求。
     pub fn demand_for(&self, device: Uuid) -> LiveDemand {
         let now = Instant::now();
         let inner = self.lock();
-        let mut demand = LiveDemand::Baseline;
+        let mut demand = LiveDemand::default();
         for entry in inner.entries.values() {
             if entry.expires <= now {
                 continue;
             }
             match &entry.scope {
-                InterestScope::Dashboard => demand = demand.max(LiveDemand::Overview),
+                InterestScope::Dashboard => demand.merge(LiveCadence::Overview, true, false, false),
                 InterestScope::Devices => {
                     if entry.devices.contains(&device) {
-                        demand = demand.max(LiveDemand::Watch);
+                        demand.merge(LiveCadence::Watch, false, false, false);
                     }
                 }
                 InterestScope::Detail(id) => {
                     if *id == device {
-                        demand = LiveDemand::Detail;
+                        demand.merge(LiveCadence::Detail, true, true, true);
                     }
                 }
             }
@@ -160,31 +176,44 @@ mod tests {
     fn demand_priority_and_scope() {
         let interest = Arc::new(LiveInterest::new(Duration::from_secs(30)));
         let target = device(1);
-        assert_eq!(interest.demand_for(target), LiveDemand::Baseline);
+        assert_eq!(interest.demand_for(target), LiveDemand::default());
 
         let dashboard = interest.lease(InterestScope::Dashboard, std::iter::empty::<Uuid>());
-        assert_eq!(interest.demand_for(device(2)), LiveDemand::Overview);
+        let overview = interest.demand_for(device(2));
+        assert_eq!(overview.cadence, LiveCadence::Overview);
+        assert!(overview.traffic);
 
         let watch = interest.lease(InterestScope::Devices, [target]);
-        assert_eq!(interest.demand_for(target), LiveDemand::Watch);
-        assert_eq!(interest.demand_for(device(2)), LiveDemand::Overview);
+        let merged = interest.demand_for(target);
+        assert_eq!(merged.cadence, LiveCadence::Watch);
+        assert!(merged.traffic, "列表快节奏不能关掉仪表盘流量");
+        assert!(!merged.ports && !merged.sensors);
+        assert_eq!(
+            interest.demand_for(device(2)).cadence,
+            LiveCadence::Overview
+        );
 
         let detail = interest.lease(InterestScope::Detail(target), std::iter::empty::<Uuid>());
-        assert_eq!(interest.demand_for(target), LiveDemand::Detail);
+        let detailed = interest.demand_for(target);
+        assert_eq!(detailed.cadence, LiveCadence::Detail);
+        assert!(detailed.traffic && detailed.ports && detailed.sensors);
 
         drop(detail);
-        assert_eq!(interest.demand_for(target), LiveDemand::Watch);
+        assert_eq!(interest.demand_for(target).cadence, LiveCadence::Watch);
         drop(watch);
-        assert_eq!(interest.demand_for(target), LiveDemand::Overview);
+        assert_eq!(interest.demand_for(target).cadence, LiveCadence::Overview);
         drop(dashboard);
-        assert_eq!(interest.demand_for(target), LiveDemand::Baseline);
+        assert_eq!(interest.demand_for(target), LiveDemand::default());
     }
 
     #[test]
     fn unreferenced_devices_stay_baseline() {
         let interest = Arc::new(LiveInterest::new(Duration::from_secs(30)));
         let _watch = interest.lease(InterestScope::Devices, [device(1)]);
-        assert_eq!(interest.demand_for(device(1)), LiveDemand::Watch);
-        assert_eq!(interest.demand_for(device(2)), LiveDemand::Baseline);
+        assert_eq!(interest.demand_for(device(1)).cadence, LiveCadence::Watch);
+        assert_eq!(
+            interest.demand_for(device(2)).cadence,
+            LiveCadence::Baseline
+        );
     }
 }

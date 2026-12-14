@@ -69,9 +69,12 @@ The configuration file is searched by priority: `/etc/foims/config.toml` → `./
 ### 2. Prepare the Database
 
 The database must be created manually in advance: run the provided `scripts/init-pgsql.sh` script
-(usage: `PG_PASSWORD=your_password ./scripts/init-pgsql.sh`, optionally adjusted via the
-`PG_USER`, `PG_DATABASE`, `PG_HOST`, and `PG_PORT` environment variables), or execute the
-database-creation SQL manually in PostgreSQL.
+(usage: `sudo PG_PASSWORD=your_password bash /usr/share/foims/scripts/init-pgsql.sh`, optionally
+adjusted via `PG_USER`, `PG_DATABASE`, `PG_HOST`, and `PG_PORT`), or execute the database-creation
+SQL manually in PostgreSQL. The script does not modify `config.toml`; enter the connection details
+in the initialization wizard so the successful connection test writes them atomically. Keep the
+sample JWT placeholder: first start generates a per-host secret and persists it, unless
+`FOIMS_JWT_SECRET` is supplied.
 
 Keep `[init] enabled = true` in `config.toml`, then visit the initialization wizard after the first start:
 after completing the PostgreSQL checks, fill in the connection information on the "Database Configuration" page and proceed via "Connection Test"

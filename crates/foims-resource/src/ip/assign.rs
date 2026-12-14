@@ -46,6 +46,7 @@ pub async fn create_device_ip<P: DbProvider>(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::NotFound(msg("server.device.not_found").with("id", id)))?;
+    crate::helpers::lock_device_room_for_ip_write(&mut tx, id, room_id).await?;
 
     let existing_ip: Option<Uuid> = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM interface_ips WHERE ip_address = CAST($1 AS INET)",
@@ -80,7 +81,7 @@ pub async fn create_device_ip<P: DbProvider>(
     // 一致时不再被静默覆盖——与批量创建路径的语义对齐
     let subnet_id = match req.subnet_id {
         Some(nid) => {
-            validate_network_in_room(&mut *tx, room_id, Some(nid)).await?;
+            validate_network_in_room(&mut tx, room_id, Some(nid)).await?;
             // 显式指定子网时还须校验 IP 落在该子网 CIDR 内（自动探测
             // 路径按 <<= 匹配天然满足，显式路径可能挂错网段）
             validate_ip_in_subnet(&mut *tx, nid, &req.ip_address).await?;
@@ -203,8 +204,9 @@ pub async fn auto_assign_ip<P: DbProvider>(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::NotFound(msg("server.device.not_found").with("id", device_id)))?;
+    crate::helpers::lock_device_room_for_ip_write(&mut tx, device_id, room_id).await?;
 
-    validate_network_in_room(&mut *tx, room_id, Some(req_subnet_id)).await?;
+    validate_network_in_room(&mut tx, room_id, Some(req_subnet_id)).await?;
 
     let network = sqlx::query(crate::helpers::NETWORK_QUERY)
         .bind(req_subnet_id)

@@ -1,4 +1,4 @@
-//! Agent 监控 Web API（设计 docs/agent-design.md §5.3）：Agent 列表、主机
+//! Agent 监控 Web API：Agent 列表、主机
 //! 负载 Top 榜、详情、历史曲线与 label/status 维护。
 //!
 //! 挂载于 /api/agents（与配置包下载同 nest，经 agent_admin_guard 纵深防御）。

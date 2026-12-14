@@ -1,4 +1,4 @@
-//! QUIC/HTTP3 指标接收服务端（设计 docs/agent-design.md §3.3）。
+//! QUIC/HTTP3 指标接收服务端。
 //!
 //! 监听 UDP（默认 [::]:9100 双栈），以站点 CA 为唯一客户端信任锚强制 mTLS
 //! （无客户端证书的连接在握手阶段被拒）。每条连接循环接受 h3 请求，
@@ -29,9 +29,9 @@ use crate::ingest;
 use crate::reload_status::{RELOAD_DISABLED, RELOAD_OK, RELOAD_PENDING_RETRY, ServiceReloadStatus};
 use crate::renew;
 
-/// 上报端点路径（协议约定 §3.3）
+/// 上报端点路径
 pub const REPORT_PATH: &str = "/agent/v1/report";
-/// 证书续期端点路径（协议约定 §3.4，mTLS 鉴权）
+/// 证书续期端点路径（mTLS 鉴权）
 pub const RENEW_PATH: &str = "/agent/v1/renew";
 /// 批量上报请求体上限（9 MiB）：agent 单批 8 MiB 之上留余量；
 /// 上报路径实际生效上限为 max_report_bytes 与该值取大者

@@ -306,6 +306,8 @@ pub async fn create_org_template<P: DbProvider>(
 
     let id = Uuid::new_v4();
     let now = Utc::now();
+    let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     sqlx::query(
         "INSERT INTO org_templates (id, name, levels, icons, description, created_at, updated_at)
@@ -318,7 +320,7 @@ pub async fn create_org_template<P: DbProvider>(
     .bind(&req.description)
     .bind(now)
     .bind(now)
-    .execute(&state.pool()?.get_conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if let sqlx::Error::Database(db_err) = &e
@@ -328,6 +330,7 @@ pub async fn create_org_template<P: DbProvider>(
         }
         AppError::from(e)
     })?;
+    tx.commit().await?;
 
     let template = OrgTemplate {
         id,
@@ -360,6 +363,85 @@ pub async fn create_org_template<P: DbProvider>(
     ))
 }
 
+/// 在用模板 levels 变更的存量路径兼容校验。
+///
+/// 返回结构一致时的类型重命名映射，供 API 同步迁移图标。CSV 导入在更新前
+/// 保存旧 levels，并在全部组织行写入后调用同一函数，避免两套判定漂移。
+pub async fn validate_in_use_levels_compatibility(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    old_levels: &serde_json::Value,
+    new_levels: Option<&serde_json::Value>,
+) -> Result<Option<std::collections::HashMap<String, String>>, AppError> {
+    let usage_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE template_id = $1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(new_levels) = new_levels else {
+        return Ok(None);
+    };
+    if usage_count == 0 || new_levels == old_levels {
+        return Ok(None);
+    }
+
+    // 1) 结构一致时仅允许“真重命名”，旧类型名必须彻底消失；交换名称或
+    //    调换子级顺序会使索引型 type_path 静默指向另一类型。
+    // 2) 结构变化时逐个核对存量路径解析出的类型名保持不变。
+    if let Some(mapping) = compute_type_name_mapping(old_levels, new_levels) {
+        let new_names: std::collections::HashSet<&str> = new_levels
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        for (old_name, new_name) in &mapping {
+            if old_name != new_name && new_names.contains(old_name.as_str()) {
+                return Err(AppError::Validation(
+                    msg("server.org_template.in_use_swap_forbidden")
+                        .with("count", usage_count)
+                        .with("name", old_name),
+                ));
+            }
+        }
+        return Ok(Some(mapping));
+    }
+
+    let node_paths: Vec<String> =
+        sqlx::query_scalar("SELECT type_path FROM organizations WHERE template_id = $1")
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+    for path in &node_paths {
+        let old_name = foims_common::org_levels::resolve_type_name(old_levels, path)?;
+        let new_name = foims_common::org_levels::resolve_type_name(new_levels, path);
+        if !matches!(new_name, Ok(name) if name == old_name) {
+            return Err(AppError::Validation(
+                msg("server.org_template.in_use_path_broken")
+                    .with("count", usage_count)
+                    .with("name", old_name),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// CSV 收尾：`original_levels` 必须是本批任何模板更新前的快照。
+pub async fn validate_imported_template_paths(
+    conn: &mut sqlx::PgConnection,
+    original_levels: &std::collections::HashMap<Uuid, serde_json::Value>,
+) -> Result<(), AppError> {
+    for (id, old_levels) in original_levels {
+        let current: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT levels FROM org_templates WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(new_levels) = current {
+            validate_in_use_levels_compatibility(conn, *id, old_levels, Some(&new_levels)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// PUT /api/resources/org-templates/{id}：更新组织模板（事务锁行与组织创建/删除
 /// 互斥；在用模板的 levels 变更不得改变存量节点类型语义）：破坏存量语义 400、
 /// 模板不存在 404、名称冲突 409。
@@ -380,6 +462,7 @@ pub async fn update_org_template<P: DbProvider>(
     }
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     // FOR UPDATE 锁定模板行，与 create_organization 的模板读取互斥：
     // 组织创建基于旧 levels 校验 type_path 期间，本事务的 levels 更新
@@ -393,64 +476,9 @@ pub async fn update_org_template<P: DbProvider>(
     .await?
     .ok_or_else(|| AppError::NotFound(msg("server.org_template.not_found")))?;
 
-    let usage_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE template_id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
+    let rename_mapping =
+        validate_in_use_levels_compatibility(&mut tx, id, &existing.levels, req.levels.as_ref())
             .await?;
-
-    // 使用中模板的 levels 变更校验：
-    // 允许任意增加层级/子类型（同层或下层）与删除未被引用的类型，
-    // 但存量组织节点的类型语义不得改变，具体规则：
-    // 1) 结构一致时（compute_type_name_mapping 返回 Some）：仅允许"真重命名"，
-    //    发生变更的旧类型名必须在新层级中彻底消失；若旧名仍存在，说明是调换
-    //    子级顺序或交换名称，索引型 type_path 会把存量节点静默改成其他类型
-    // 2) 结构变化时：逐个校验存量节点的 type_path 在新层级中解析出的类型名
-    //    与旧层级一致（等价于：被引用的类型不可删除、不可重命名，且同层
-    //    新类型的插入位置不得位于被引用索引之前）
-    let mut rename_mapping: Option<std::collections::HashMap<String, String>> = None;
-    if usage_count > 0
-        && let Some(ref new_levels) = req.levels
-        && new_levels != &existing.levels
-    {
-        if let Some(mapping) = compute_type_name_mapping(&existing.levels, new_levels) {
-            let new_names: std::collections::HashSet<&str> = new_levels
-                .as_object()
-                .map(|m| m.keys().map(String::as_str).collect())
-                .unwrap_or_default();
-            for (old_name, new_name) in &mapping {
-                if old_name != new_name && new_names.contains(old_name.as_str()) {
-                    return Err(AppError::Validation(
-                        msg("server.org_template.in_use_swap_forbidden")
-                            .with("count", usage_count)
-                            .with("name", old_name),
-                    ));
-                }
-            }
-            rename_mapping = Some(mapping);
-        } else {
-            let node_paths: Vec<String> =
-                sqlx::query_scalar("SELECT type_path FROM organizations WHERE template_id = $1")
-                    .bind(id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            for path in &node_paths {
-                let old_name = foims_common::org_levels::resolve_type_name(&existing.levels, path)?;
-                let new_name = foims_common::org_levels::resolve_type_name(new_levels, path);
-                let broken = match &new_name {
-                    Ok(name) => name != &old_name,
-                    Err(_) => true,
-                };
-                if broken {
-                    return Err(AppError::Validation(
-                        msg("server.org_template.in_use_path_broken")
-                            .with("count", usage_count)
-                            .with("name", old_name),
-                    ));
-                }
-            }
-        }
-    }
 
     // 计算更新后的 icons：请求值优先；未传时按重命名映射重排现有键（重命名传播到图标），
     // 并清理新 levels 中不存在的悬空键（避免仅改 levels 时旧图标键无限累积）
@@ -532,6 +560,7 @@ pub async fn delete_org_template<P: DbProvider>(
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     // FOR UPDATE 锁定模板行，与 create_organization / update_org_template
     // 的模板行锁互斥：引用计数检查与删除在同一锁持有期内完成，并发新增

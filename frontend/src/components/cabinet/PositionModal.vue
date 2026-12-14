@@ -2,7 +2,7 @@
 /**
  * 机位新增/编辑弹窗：
  * - 房间/机柜级联：房间选项从机柜数据源去重派生，机柜按房间过滤；
- * - 名称/机柜必填，U 位为有效正整数且起始不大于结束；
+ * - 名称/机柜必填，U 位为 1–48 的整数且起始不大于结束；
  * - 编辑模式通过 cabinet_id 反查所属房间后回显级联。
  */
 import { computed, onMounted, reactive, ref } from "vue";
@@ -102,11 +102,11 @@ function submit() {
     showToast(t("cabinet_position.cabinet_required"), "warning");
     return;
   }
-  if (Number.isNaN(form.startU) || form.startU <= 0) {
+  if (!Number.isInteger(form.startU) || form.startU < 1 || form.startU > 48) {
     showToast(t("cabinet_position.start_u_invalid"), "warning");
     return;
   }
-  if (Number.isNaN(form.endU) || form.endU <= 0) {
+  if (!Number.isInteger(form.endU) || form.endU < 1 || form.endU > 48) {
     showToast(t("cabinet_position.end_u_invalid"), "warning");
     return;
   }
@@ -214,13 +214,13 @@ onMounted(() => {
           <label for="cabinet-position-start-u">
             <span>{{ t("cabinet_position.start_u") }}</span><span class="required">*</span>
           </label>
-          <input id="cabinet-position-start-u" v-model.number="form.startU" type="number" min="1" max="45" required>
+          <input id="cabinet-position-start-u" v-model.number="form.startU" type="number" min="1" max="48" required>
         </div>
         <div class="form-group">
           <label for="cabinet-position-end-u">
             <span>{{ t("cabinet_position.end_u") }}</span><span class="required">*</span>
           </label>
-          <input id="cabinet-position-end-u" v-model.number="form.endU" type="number" min="1" max="45" required>
+          <input id="cabinet-position-end-u" v-model.number="form.endU" type="number" min="1" max="48" required>
         </div>
       </div>
       <div class="form-group form-group-block">

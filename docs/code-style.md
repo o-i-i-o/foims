@@ -59,7 +59,7 @@ foims（bin/lib）             应用组装层：路由装配/系统管理/日�
 ├── crates/foims-x509-management 证书管理
 ├── crates/foims-services        systemd 服务管理（foims/nginx）
 ├── crates/foims-scheduler       定时任务
-└──  crates/foims-agent-service   Agent 服务端（zip-deb-rpm 动态组包/下载 API/上报接收）
+└──  crates/foims-collect-service 采集服务（Agent 上报/SNMP/IPMI/Trap/实时快照/配置包）
 ```
 
 - 依赖方向自上而下，禁止反向依赖与环。
@@ -361,9 +361,9 @@ console.log('en缺失', [...z].filter(k=>!e.has(k)), 'zh缺失', [...e].filter(k
   - 后端 Rust 无 `latest` 语义（crates.io 只有具体版本号）：`Cargo.toml` 写具体
     版本、入库的 `Cargo.lock` 锁实际版本；升级 = 改版本串后跑
     `cargo check/clippy/test`，跨 major 需适配 API。
-  - 仓库有三棵独立依赖树：主 workspace、`foims-agent/`（独立仓库 foims-agent
-    的 workspace，本地 clone 于主仓根、`.gitignore` 排除，CI 自建于该仓）、
-    `foims-portal/`（`.gitignore` 排除，本地部署，升级后需单独 `cargo check`）。
+  - 主仓与独立仓库 [foims-agent](https://github.com/o-i-i-o/foims-agent) 各自维护
+    Cargo workspace 和依赖树；Agent 在独立仓库构建发布，本地联调 clone 可放在
+    主仓根（`.gitignore` 排除），但不属于主仓 workspace。
 - 空跑防护：审计命令的“0 诊断”须先证明命令确实在执行——历史上 `npx biome`
   曾解析到 npm 上同名旧包 biome@0.3.3（无 check 子命令，静默 exit 0）；修改
   biome 依赖/配置后可放一个不合格式的 CSS 探针（如 `.probe{color:red}`）确认

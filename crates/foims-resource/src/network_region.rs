@@ -11,16 +11,16 @@ use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::DbProvider;
 use foims_common::dependencies::{DEPENDENCY_ITEM_LIMIT, DependencyItem, DependencyNode};
+use foims_common::msg;
 use foims_common::pagination::{Pagination, paged_response};
-use foims_common::{log_error, msg};
 use foims_models::{NetworkRegion, NetworkRegionCreate, NetworkRegionUpdate};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 use validator::Validate;
 
-use super::network::acquire_network_cidr_write_lock;
+use super::network::{acquire_network_cidr_write_lock, require_network_region};
 
 /// GET /api/resources/network-regions：分页获取网络区域（`search` 匹配名称与
 /// 描述；`sort_by` 白名单 name/ipv4_cidrs/ipv6_cidrs/created_at）。
@@ -129,6 +129,49 @@ fn validate_region_cidr_array(
     Ok(())
 }
 
+/// 校验区域及其下辖网段在当前事务中的最终状态。
+///
+/// 供区域更新 API 与 CSV 在区域 upsert 后调用：区域自身 CIDR 数组必须满足
+/// 格式、地址族和重复项规则；区域下所有网段的双栈 CIDR 必须分别属于更新后
+/// 的区域范围。空列表/NULL 按既有语义表示该族不限制。本函数不提交或回滚。
+pub async fn validate_region_networks_state(
+    conn: &mut PgConnection,
+    region_id: Uuid,
+) -> Result<(), AppError> {
+    acquire_network_cidr_write_lock(conn).await?;
+    let region = require_network_region(conn, region_id).await?;
+    validate_region_cidr_array(region.ipv4_cidrs.as_ref(), "ipv4", "ipv4_cidrs")?;
+    validate_region_cidr_array(region.ipv6_cidrs.as_ref(), "ipv6", "ipv6_cidrs")?;
+
+    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT ipv4_cidr::TEXT, ipv6_cidr::TEXT FROM network_cidrs \
+         WHERE network_region_id = $1",
+    )
+    .bind(region_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let region_ipv4 = region.ipv4_cidrs.as_deref().unwrap_or_default();
+    let region_ipv6 = region.ipv6_cidrs.as_deref().unwrap_or_default();
+    for (ipv4, ipv6) in &rows {
+        if let Some(cidr) = ipv4
+            && !foims_common::net::cidr_belongs_to_region(cidr, region_ipv4)
+        {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "ipv4_cidrs"),
+            ));
+        }
+        if let Some(cidr) = ipv6
+            && !foims_common::net::cidr_belongs_to_region(cidr, region_ipv6)
+        {
+            return Err(AppError::Validation(
+                msg("server.common.invalid_param").with("param", "ipv6_cidrs"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// POST /api/resources/network-regions：创建网络区域（CIDR 数组在绑定 `CIDR[]`
 /// 前校验格式与数组内重复，非法值 400；重名预检与写入同事务，重名 409）。
 pub async fn create_network_region<P: DbProvider>(
@@ -178,6 +221,8 @@ pub async fn create_network_region<P: DbProvider>(
         }
         AppError::from(e)
     })?;
+
+    validate_region_networks_state(&mut tx, id).await?;
 
     tx.commit().await?;
 
@@ -315,47 +360,10 @@ pub async fn update_network_region<P: DbProvider>(
         AppError::from(e)
     })?;
 
-    // 区域 CIDR 更新后复查：其下所有网段的 CIDR 仍须被新区域范围包含，
-    // 越界则整体回滚（400），避免收缩区域后下辖网段悬空
+    // 区域 CIDR 更新后按数据库最终值复查双栈，避免只检查本次提交的地址族；
+    // 越界返回错误后由事务 drop 回滚，不再手工 rollback 并记录重复日志。
     if req.ipv4_cidrs.is_some() || req.ipv6_cidrs.is_some() {
-        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT ipv4_cidr::TEXT, ipv6_cidr::TEXT FROM network_cidrs WHERE network_region_id = $1",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (ipv4, ipv6) in &rows {
-            // 仅复核本次实际提交的地址族；另一族未提交时沿用库中列表，
-            // 不能按空数组误判其全部下辖网段越界。
-            if let Some(cidr) = ipv4
-                && let Some(region_cidrs) = req.ipv4_cidrs.as_ref()
-                && !foims_common::net::cidr_belongs_to_region(
-                    cidr,
-                    region_cidrs.as_deref().unwrap_or_default(),
-                )
-            {
-                if let Err(e) = tx.rollback().await {
-                    log_error!("log.network.region_update_rollback_failed", error = e);
-                }
-                return Err(AppError::Validation(
-                    msg("server.common.invalid_param").with("param", "ipv4_cidrs"),
-                ));
-            }
-            if let Some(cidr) = ipv6
-                && let Some(region_cidrs) = req.ipv6_cidrs.as_ref()
-                && !foims_common::net::cidr_belongs_to_region(
-                    cidr,
-                    region_cidrs.as_deref().unwrap_or_default(),
-                )
-            {
-                if let Err(e) = tx.rollback().await {
-                    log_error!("log.network.region_update_rollback_failed", error = e);
-                }
-                return Err(AppError::Validation(
-                    msg("server.common.invalid_param").with("param", "ipv6_cidrs"),
-                ));
-            }
-        }
+        validate_region_networks_state(&mut tx, id).await?;
     }
 
     tx.commit().await?;

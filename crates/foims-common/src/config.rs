@@ -7,7 +7,7 @@ use std::path::Path;
 // 配置文件搜索路径（按优先级）：系统配置目录（服务/安装包部署）、当前目录（仅开发
 // 环境直接运行二进制时使用；systemd 单元不设工作目录，不会命中此项）
 //
-//前端资源落到 /usr/share/foims/web），配置只落在 /etc/foims 或开发工作目录。
+// 前端静态资源由 nginx 托管，配置只落在 /etc/foims 或开发工作目录。
 pub const CONFIG_PATHS: [&str; 2] = ["/etc/foims/config", "config"];
 
 /// 命中的配置路径主干（不含 .toml 后缀，按 [`CONFIG_PATHS`] 优先级）；
@@ -125,6 +125,18 @@ pub struct ServerConfig {
     pub cors_allowed_origins: Vec<String>, // CORS允许的源列表
     #[serde(default)]
     pub listen: ListenConfig,
+}
+
+/// 配置示例中的公开 JWT 占位符；只在这一精确值出现时自动生成新机密。
+pub const JWT_SECRET_PLACEHOLDER: &str = "CHANGE_ME_TO_RANDOM_32_PLUS_CHARS";
+
+/// 旧打包脚本生成的共享密钥格式：固定前缀 + 28 位 ASCII 字母数字。
+/// 仅匹配这一精确形状，用于升级时消除旧包“所有实例同密钥”的历史风险。
+fn is_legacy_package_jwt_secret(secret: &str) -> bool {
+    let Some(random_part) = secret.strip_prefix("A1a!") else {
+        return false;
+    };
+    random_part.len() == 28 && random_part.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
@@ -344,9 +356,6 @@ pub struct SnmpConfig {
     /// 零配置即可获得实时展示）。
     #[serde(default)]
     pub live: Option<SnmpLiveConfig>,
-    /// 台账自动同步配置（缺省关闭；系统设置页 SNMP 卡片可开关）
-    #[serde(default)]
-    pub inventory: SnmpInventoryConfig,
 }
 
 /// SNMP 实时采集配置。
@@ -454,84 +463,6 @@ const fn default_snmp_live_inventory_refresh() -> u64 {
     21600
 }
 
-/// 台账自动同步段（与 foims-resource 手动同步路由的 section 一致）；
-/// `ports` 段同时覆盖端口与设备自身 IP 台账。
-pub const INVENTORY_SECTIONS: [&str; 8] = [
-    "ports", "vlans", "lag", "poe", "cdp", "lldp", "entities", "stp",
-];
-
-/// SNMP 台账自动同步配置（`[snmp.inventory]`）。
-///
-/// 与手动「同步」路由共用同一落库实现（foims-resource 的 `*_inner`
-/// 服务函数），由系统任务 `snmp_inventory_sync` 按 cron 周期驱动：
-/// 端口/自身 IP → VLAN/LAG/PoE/CDP/LLDP/实体。默认关闭（默认部署
-/// 零行为）；单设备单 section 失败互不影响，结果写入任务 last_result。
-#[derive(Debug, Deserialize, Clone, Serialize)]
-pub struct SnmpInventoryConfig {
-    /// 总开关（缺省关闭：关闭时任务 no-op，手动同步路由不受影响）
-    #[serde(default)]
-    pub enabled: bool,
-    /// 同步周期（秒）：60 的倍数，区间 [300, 3600]（5 分钟到每小时），
-    /// 由 [`Self::cron_expression`] 推导系统任务 cron
-    #[serde(default = "default_inventory_interval")]
-    pub interval_secs: u64,
-    /// 每轮启动抖动上限（秒）：执行器在 [0, jitter_secs) 内随机延迟后
-    /// 开始，避免整点并发采集风暴；不得超过 `interval_secs`
-    #[serde(default = "default_inventory_jitter")]
-    pub jitter_secs: u64,
-    /// 单轮最大并发设备数（1-64）
-    #[serde(default = "default_inventory_concurrency")]
-    pub max_concurrency: usize,
-    /// 启用的同步段；空列表表示全部关闭（显式配置为空即显式关闭）
-    #[serde(default = "default_inventory_sections")]
-    pub sections: Vec<String>,
-}
-
-const fn default_inventory_interval() -> u64 {
-    3600
-}
-
-const fn default_inventory_jitter() -> u64 {
-    90
-}
-
-const fn default_inventory_concurrency() -> usize {
-    2
-}
-
-fn default_inventory_sections() -> Vec<String> {
-    INVENTORY_SECTIONS
-        .iter()
-        .map(|section| (*section).to_string())
-        .collect()
-}
-
-impl Default for SnmpInventoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            interval_secs: default_inventory_interval(),
-            jitter_secs: default_inventory_jitter(),
-            max_concurrency: default_inventory_concurrency(),
-            sections: default_inventory_sections(),
-        }
-    }
-}
-
-impl SnmpInventoryConfig {
-    /// 由同步间隔推导 6 段 cron：分钟步进覆盖 5-59 分钟；达到或超过
-    /// 3600 秒统一每小时整点执行（cron 分钟域不支持 */60）。
-    #[must_use]
-    pub fn cron_expression(&self) -> String {
-        if self.interval_secs >= 3600 {
-            "0 0 * * * *".to_string()
-        } else {
-            let minutes = (self.interval_secs / 60).clamp(5, 59);
-            format!("0 */{minutes} * * * *")
-        }
-    }
-}
-
 const fn default_snmp_timeout() -> u64 {
     5
 }
@@ -557,7 +488,6 @@ impl Default for SnmpConfig {
             mac_scan_timeout_secs: default_mac_scan_timeout(),
             trap: SnmpTrapConfig::default(),
             live: None,
-            inventory: SnmpInventoryConfig::default(),
         }
     }
 }
@@ -653,7 +583,7 @@ pub struct Config {
     pub agent: AgentConfig,
 }
 
-/// Agent 采集（foims-agent 分发/接收）配置段（docs/agent-design.md）。
+/// Agent 采集服务的监听与注册配置段。
 #[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct AgentConfig {
     /// 注册令牌（64 位十六进制明文，与 jwt.secret 同级敏感）：agent 上报
@@ -798,6 +728,89 @@ impl Default for ConfigNotifier {
     }
 }
 
+/// 应用 JWT 密钥来源：非空环境变量优先；仅精确匹配公开示例占位符时，
+/// 为当前部署生成并持久化随机密钥。自定义弱密钥不在此处自动轮换。
+fn apply_jwt_secret(
+    current: &mut String,
+    config_file: &str,
+    env_secret: Option<String>,
+) -> Result<(), config::ConfigError> {
+    if let Some(secret) = env_secret {
+        if secret == JWT_SECRET_PLACEHOLDER {
+            return Err(config::ConfigError::Message(
+                "FOIMS_JWT_SECRET 不能使用仓库示例占位符".to_string(),
+            ));
+        }
+        *current = secret;
+        return Ok(());
+    }
+
+    if current == JWT_SECRET_PLACEHOLDER || is_legacy_package_jwt_secret(current) {
+        let secret = generate_local_jwt_secret();
+        update_toml_value(
+            config_file,
+            "jwt",
+            "secret",
+            toml_edit::Value::from(secret.as_str()),
+        )?;
+        *current = secret;
+    }
+    Ok(())
+}
+
+/// 生成本机 JWT 密钥：64 字节随机数经 Base64 编码，含大小写、数字与符号。
+fn generate_local_jwt_secret() -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rand::RngExt;
+
+    let mut bytes = [0u8; 64];
+    rand::rng().fill(&mut bytes);
+    STANDARD.encode(bytes)
+}
+
+/// 保留 TOML 原有格式与注释，仅替换指定段中已存在的键并原子落盘。
+///
+/// 初始化向导和首次启动密钥生成不能整体序列化 `Config`：那会丢弃示例
+/// 文件中的运维说明。目标段或键缺失时返回错误，避免调用方以为安全开关
+/// 已落盘而实际没有变化。
+pub fn update_toml_value(
+    path: &str,
+    section: &str,
+    key: &str,
+    value: toml_edit::Value,
+) -> Result<(), config::ConfigError> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| config::ConfigError::Message(format!("读取配置文件 {path} 失败: {e}")))?;
+    let mut document = content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| config::ConfigError::Message(format!("解析配置文件 {path} 失败: {e}")))?;
+    let Some(table) = document
+        .get_mut(section)
+        .and_then(|item| item.as_table_like_mut())
+    else {
+        return Err(config::ConfigError::Message(format!(
+            "配置文件 {path} 缺少 [{section}] 表，拒绝静默新增或继续使用未更新的值"
+        )));
+    };
+    let Some(item) = table.get_mut(key) else {
+        return Err(config::ConfigError::Message(format!(
+            "配置文件 {path} 的 [{section}] 段缺少 {key} 键，拒绝静默新增"
+        )));
+    };
+    let Some(old_value) = item.as_value_mut() else {
+        return Err(config::ConfigError::Message(format!(
+            "配置文件 {path} 的 [{section}].{key} 不是标量值"
+        )));
+    };
+    let decor = old_value.decor().clone();
+    let mut new_value = value;
+    *new_value.decor_mut() = decor;
+    *old_value = new_value;
+    crate::write_atomic(path, document.to_string().as_bytes())
+        .map_err(|e| config::ConfigError::Message(format!("原子写入配置文件 {path} 失败: {e}")))?;
+    Ok(())
+}
+
 impl Config {
     /// 加载配置：按 [`CONFIG_PATHS`] 命中文件 → `FOIMS_*` 环境变量覆盖 →
     /// 缺段归一（[snmp.live] 补默认）→ 关键项校验（database.host 非空、
@@ -840,11 +853,10 @@ impl Config {
             config.database.password = db_password;
         }
 
-        if let Ok(jwt_secret) = std::env::var("FOIMS_JWT_SECRET")
-            && !jwt_secret.is_empty()
-        {
-            config.jwt.secret = jwt_secret;
-        }
+        let env_secret = std::env::var("FOIMS_JWT_SECRET")
+            .ok()
+            .filter(|secret| !secret.is_empty());
+        apply_jwt_secret(&mut config.jwt.secret, &config_file, env_secret)?;
 
         if config.database.host.is_empty() {
             return Err(config::ConfigError::Message(
@@ -900,40 +912,6 @@ impl Config {
                 UNPRIVILEGED_PORT_MIN, UNPRIVILEGED_PORT_MAX, self.agent.port
             )));
         }
-        // 台账自动同步：间隔必须是 60 的倍数（cron 分钟步进推导），且落在
-        // 5 分钟～每小时；抖动不得超过间隔（否则延迟会吞掉后续轮次）；
-        // 并发与段名做白名单校验，落盘前拦住必然失败的配置
-        let inventory = &self.snmp.inventory;
-        if inventory.interval_secs < 300
-            || inventory.interval_secs > 3600
-            || !inventory.interval_secs.is_multiple_of(60)
-        {
-            return Err(config::ConfigError::Message(format!(
-                "SNMP inventory interval_secs must be a multiple of 60 in 300..=3600, got {}",
-                inventory.interval_secs
-            )));
-        }
-        if inventory.jitter_secs > inventory.interval_secs {
-            return Err(config::ConfigError::Message(format!(
-                "SNMP inventory jitter_secs ({}) must not exceed interval_secs ({})",
-                inventory.jitter_secs, inventory.interval_secs
-            )));
-        }
-        if inventory.max_concurrency == 0 || inventory.max_concurrency > 64 {
-            return Err(config::ConfigError::Message(format!(
-                "SNMP inventory max_concurrency must be in 1..=64, got {}",
-                inventory.max_concurrency
-            )));
-        }
-        if let Some(section) = inventory
-            .sections
-            .iter()
-            .find(|section| !INVENTORY_SECTIONS.contains(&section.as_str()))
-        {
-            return Err(config::ConfigError::Message(format!(
-                "SNMP inventory section '{section}' is unknown, expected one of {INVENTORY_SECTIONS:?}"
-            )));
-        }
         Ok(())
     }
 }
@@ -970,52 +948,133 @@ pub fn parse_duration(duration_str: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INVENTORY_SECTIONS, SnmpInventoryConfig, UNPRIVILEGED_PORT_MAX, UNPRIVILEGED_PORT_MIN,
-        is_valid_agent_port, is_valid_trap_port,
+        JWT_SECRET_PLACEHOLDER, UNPRIVILEGED_PORT_MAX, UNPRIVILEGED_PORT_MIN, apply_jwt_secret,
+        is_legacy_package_jwt_secret, is_valid_agent_port, is_valid_trap_port,
     };
+    use uuid::Uuid;
 
-    #[test]
-    fn 台账cron_按间隔推导() {
-        // 300s → 每 5 分钟；1800s → 每 30 分钟；3600s 及以上 → 每小时整点
-        let cron = |interval: u64| -> String {
-            SnmpInventoryConfig {
-                interval_secs: interval,
-                ..Default::default()
-            }
-            .cron_expression()
-        };
-        assert_eq!(cron(300), "0 */5 * * * *");
-        assert_eq!(cron(1800), "0 */30 * * * *");
-        assert_eq!(cron(3600), "0 0 * * * *");
-        assert_eq!(cron(7200), "0 0 * * * *");
+    fn jwt_test_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "foims-jwt-{tag}-{}-{}.toml",
+            std::process::id(),
+            Uuid::new_v4()
+        ))
+    }
+
+    fn write_jwt_config(path: &std::path::Path, secret: &str) {
+        std::fs::write(
+            path,
+            format!("# 保留说明\n[jwt]\n# 密钥注释\nsecret = \"{secret}\"\n"),
+        )
+        .unwrap_or_else(|e| panic!("写入 JWT 测试配置失败: {e}"));
     }
 
     #[test]
-    fn 台账配置_默认值合法且默认全段关闭() {
-        let config = SnmpInventoryConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.sections.len(), INVENTORY_SECTIONS.len());
-        assert!(config.max_concurrency > 0);
+    fn jwt占位符_生成并持久化且保留注释() {
+        let path = jwt_test_path("generate");
+        write_jwt_config(&path, JWT_SECRET_PLACEHOLDER);
+        let path_str = path.to_string_lossy().to_string();
+        let mut secret = JWT_SECRET_PLACEHOLDER.to_string();
+
+        apply_jwt_secret(&mut secret, &path_str, None)
+            .unwrap_or_else(|e| panic!("首次生成密钥失败: {e}"));
+        assert_ne!(secret, JWT_SECRET_PLACEHOLDER);
+        assert!(secret.len() >= 32);
+
+        let content =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取配置失败: {e}"));
+        assert!(content.contains("# 保留说明"));
+        assert!(content.contains("# 密钥注释"));
+        let persisted = content
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap_or_else(|e| panic!("解析配置失败: {e}"));
+        let saved = persisted
+            .get("jwt")
+            .and_then(|jwt| jwt.get("secret"))
+            .and_then(|item| item.as_str());
+        assert_eq!(saved, Some(secret.as_str()));
+
+        let mut reloaded = saved.unwrap_or_default().to_string();
+        apply_jwt_secret(&mut reloaded, &path_str, None)
+            .unwrap_or_else(|e| panic!("二次加载失败: {e}"));
+        assert_eq!(reloaded, secret, "非占位符不得再次轮换");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn 台账cron_分钟步进不超出合法域() {
-        for interval in [300u64, 600, 900, 1500, 3540] {
-            let cron = SnmpInventoryConfig {
-                interval_secs: interval,
-                ..Default::default()
-            }
-            .cron_expression();
-            // 分钟步进域必须落在 1-59 内，避免生成 */60 之类非法表达式
-            let step: u64 = cron
-                .split(' ')
-                .nth(1)
-                .unwrap_or_default()
-                .trim_start_matches("*/")
-                .parse()
-                .unwrap_or(0);
-            assert!((1..=59).contains(&step), "interval={interval} cron={cron}");
-        }
+    fn jwt旧包共享格式_精确识别并轮换() {
+        assert!(is_legacy_package_jwt_secret(&format!(
+            "A1a!{}",
+            "a".repeat(28)
+        )));
+        assert!(!is_legacy_package_jwt_secret(&format!(
+            "A1a!{}",
+            "a".repeat(27)
+        )));
+        assert!(!is_legacy_package_jwt_secret(&format!(
+            "A1b!{}",
+            "a".repeat(28)
+        )));
+        assert!(!is_legacy_package_jwt_secret(&format!(
+            "A1a!{}!",
+            "a".repeat(27)
+        )));
+
+        let path = jwt_test_path("legacy");
+        let legacy = format!("A1a!{}", "B".repeat(28));
+        write_jwt_config(&path, &legacy);
+        let path_str = path.to_string_lossy().to_string();
+        let mut secret = legacy.clone();
+        apply_jwt_secret(&mut secret, &path_str, None)
+            .unwrap_or_else(|e| panic!("旧包密钥轮换失败: {e}"));
+        assert_ne!(secret, legacy);
+        let content =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取配置失败: {e}"));
+        assert!(content.contains(&secret));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn jwt自定义密钥与环境变量_不回写文件() {
+        let path = jwt_test_path("env");
+        write_jwt_config(&path, "custom-secret-that-is-long-enough-123456");
+        let path_str = path.to_string_lossy().to_string();
+        let original =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取原始配置失败: {e}"));
+        let mut secret = JWT_SECRET_PLACEHOLDER.to_string();
+
+        apply_jwt_secret(
+            &mut secret,
+            &path_str,
+            Some("environment-secret-that-is-long-enough-123".to_string()),
+        )
+        .unwrap_or_else(|e| panic!("环境变量密钥应用失败: {e}"));
+        assert_eq!(secret, "environment-secret-that-is-long-enough-123");
+        let after = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取配置失败: {e}"));
+        assert_eq!(after, original, "环境变量不得回写覆盖文件密钥");
+
+        let mut custom = "custom-secret-that-is-long-enough-123456".to_string();
+        apply_jwt_secret(&mut custom, &path_str, None)
+            .unwrap_or_else(|e| panic!("自定义密钥不应报错: {e}"));
+        assert_eq!(custom, "custom-secret-that-is-long-enough-123456");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn jwt占位符_写入失败与环境变量占位符均拒绝() {
+        let missing = jwt_test_path("missing");
+        let mut secret = JWT_SECRET_PLACEHOLDER.to_string();
+        let result = apply_jwt_secret(&mut secret, &missing.to_string_lossy(), None);
+        assert!(result.is_err(), "无法持久化时不得仅在内存生成密钥");
+        assert!(!missing.exists(), "失败不应创建残缺配置");
+
+        let mut env_secret = "file-secret".to_string();
+        let result = apply_jwt_secret(
+            &mut env_secret,
+            "/unused/config.toml",
+            Some(JWT_SECRET_PLACEHOLDER.to_string()),
+        );
+        assert!(result.is_err(), "环境变量中的公开占位符必须拒绝");
     }
 
     #[test]

@@ -1,14 +1,18 @@
 <script setup lang="ts">
 /**
- * 定时任务创建/编辑弹窗：
- * 任务类型五选一 + cron 五字段逐段校验（含预览与示例表）+
- * mac_sync 设备复选/子网下拉配置 + log_cleanup / ip_status_sync 天数配置。
+ * 定时任务创建/编辑弹窗。
+ * 类型目录由后端下发：创建仅开放用户任务，编辑内置任务时锁定名称和类型。
+ * 五段用户 cron 补 0 秒后提交；内置任务直接编辑完整六段表达式。
  */
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet } from "../../api/client";
-import { createScheduledTask, updateScheduledTask } from "../../api/scheduledTasks";
+import {
+  createScheduledTask,
+  getTaskTypes,
+  updateScheduledTask
+} from "../../api/scheduledTasks";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import CronExamplesModal from "./CronExamplesModal.vue";
@@ -16,13 +20,12 @@ import type { Paged } from "../../types/api";
 import type { JsonValue } from "../../types/api/generated/serde_json/JsonValue";
 import type { ScheduledTask } from "../../types/api/generated/ScheduledTask";
 import type { ScheduledTaskCreate } from "../../types/api/generated/ScheduledTaskCreate";
+import type { TaskTypeInfo } from "../../types/api/generated/TaskTypeInfo";
 import type { Device } from "../../types/api/generated/Device";
 import type { Network } from "../../types/api/generated/Network";
 
-/** 设备列表行：generated Device + 列表端点附加的计算字段（未入 generated 模型，边界扩展） */
 type DeviceRow = Device & { snmp_configured: boolean; ip_address: string | null };
 
-/** cron 单段边界定义 */
 interface CronFieldDef {
   min: number;
   max: number;
@@ -31,100 +34,106 @@ interface CronFieldDef {
 
 const props = withDefaults(
   defineProps<{
-    /** 编辑任务对象；null 表示创建 */
     task?: ScheduledTask | null;
   }>(),
   { task: null }
 );
 
 const emit = defineEmits<{ close: []; saved: [] }>();
-
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
 const isEdit = computed(() => Boolean(props.task));
+const isSystem = computed(() => Boolean(props.task?.is_system));
 
-// 后端 config 为自由 JsonValue，按 task_type 收窄读取
+function configObject(config: JsonValue | null): Record<string, JsonValue> {
+  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
+    return config;
+  }
+  return {};
+}
 
-/** 读取 config 中指定键的字符串数组（非数组或元素非字符串一律丢弃） */
 function configStringArray(config: JsonValue | null, key: string): string[] {
-  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
-    const value = config[key];
-    if (Array.isArray(value)) {
-      return value.filter((item): item is string => typeof item === "string");
-    }
-  }
-  return [];
+  const value = configObject(config)[key];
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
-/** 读取 config 中指定键的字符串 */
 function configString(config: JsonValue | null, key: string): string {
-  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
-    const value = config[key];
-    if (typeof value === "string") {
-      return value;
-    }
-  }
-  return "";
+  const value = configObject(config)[key];
+  return typeof value === "string" ? value : "";
 }
 
-/** 读取 config 中指定键的数值（缺省返回 null） */
 function configNumber(config: JsonValue | null, key: string): number | null {
-  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
-    const value = config[key];
-    if (typeof value === "number") {
-      return value;
-    }
-  }
-  return null;
+  const value = configObject(config)[key];
+  return typeof value === "number" ? value : null;
 }
 
+const typesQuery = useQuery({
+  queryKey: ["task-types"],
+  queryFn: async () => {
+    const result = await getTaskTypes();
+    if (!result.success) {
+      throw new Error(result.message || t("common.load_failed"));
+    }
+    return result.data ?? [];
+  }
+});
+
+const allTypes = computed<TaskTypeInfo[]>(() => typesQuery.data.value ?? []);
+const creatableTypes = computed(() => allTypes.value.filter((item) => item.user_creatable));
+const currentTypeInfo = computed(() => allTypes.value.find((item) => item.task_type === taskType.value));
+
+const initialType = props.task?.task_type || "mac_sync";
 const name = ref(props.task?.name || "");
-const taskType = ref(props.task?.task_type || "mac_sync");
+const taskType = ref(initialType);
 const enabled = ref(props.task ? Boolean(props.task.enabled) : true);
 
-// cron 五字段：标准 Linux cron 顺序（分 时 日 月 星期）。
-// 系统任务为 6 段（含秒）表达式：表单不含秒位，回填时去掉秒段
 const CRON_FIELD_DEFS: CronFieldDef[] = [
+  { min: 0, max: 59 },
   { min: 0, max: 59 },
   { min: 0, max: 23 },
   { min: 1, max: 31, allowLastDay: true },
   { min: 1, max: 12 },
   { min: 0, max: 7 }
 ];
-const CRON_FIELD_LABEL_KEYS = [
+const FIVE_FIELD_LABEL_KEYS = [
   "scheduled_tasks.cron_fields.minute",
   "scheduled_tasks.cron_fields.hour",
   "scheduled_tasks.cron_fields.day",
   "scheduled_tasks.cron_fields.month",
   "scheduled_tasks.cron_fields.weekday"
 ];
+const SIX_FIELD_LABEL_KEYS = [
+  "scheduled_tasks.cron_fields.second",
+  ...FIVE_FIELD_LABEL_KEYS
+];
+const sixFieldCron = ref(
+  isSystem.value || (props.task?.cron_expression || "").trim().split(/\s+/).filter(Boolean).length === 6
+);
+const cronFieldDefs = computed(() => (sixFieldCron.value ? CRON_FIELD_DEFS : CRON_FIELD_DEFS.slice(1)));
+const cronLabelKeys = computed(() => (sixFieldCron.value ? SIX_FIELD_LABEL_KEYS : FIVE_FIELD_LABEL_KEYS));
 
 function parseCronFields(expression: string | null | undefined): string[] {
-  const fields = (expression || "").trim().split(/\s+/);
+  const fields = (expression || "").trim().split(/\s+/).filter(Boolean);
   if (fields.length === 6) {
-    fields.shift();
+    return sixFieldCron.value ? fields : fields.slice(1);
   }
-  return CRON_FIELD_DEFS.map((_, i) => fields[i] ?? "*");
+  const five = fields.length === 5 ? fields : ["*", "*", "*", "*", "*"];
+  return sixFieldCron.value ? ["0", ...five] : five;
 }
 
 const cronFields = ref<string[]>(parseCronFields(props.task?.cron_expression));
-// 逐字段非法标记（cron-field-invalid 标红）
-const cronInvalid = ref<boolean[]>(CRON_FIELD_DEFS.map(() => false));
+const cronInvalid = ref<boolean[]>(cronFieldDefs.value.map(() => false));
 const showCronExamples = ref(false);
-
 const cronPreview = computed(() => cronFields.value.join(" "));
 
-// 单段语法：*、数字、区间 a-b，均可带 /步进；逗号列表由调用方拆段逐个校验
 const CRON_SEGMENT_PATTERN = /^(\*|\d+|\d+-\d+)(\/\d+)?$/;
 
-// 单字段合法性：逐段校验语法，数值端点须落在该字段边界内，区间还须起点≤终点
 function isValidCronFieldValue(value: string, field: CronFieldDef): boolean {
   if (!value) {
     return false;
   }
   return value.split(",").every((part) => {
-    // 日字段额外支持 L（当月最后一天，后端解析器与触发库 croner 均支持）
     if (field.allowLastDay === true && part === "L") {
       return true;
     }
@@ -132,7 +141,6 @@ function isValidCronFieldValue(value: string, field: CronFieldDef): boolean {
       return false;
     }
     const [base = "", step] = part.split("/");
-    // 步长必须为正整数：0 步长会被后端拒绝（除零防护）
     if (step !== undefined && Number(step) < 1) {
       return false;
     }
@@ -149,12 +157,11 @@ function isValidCronFieldValue(value: string, field: CronFieldDef): boolean {
   });
 }
 
-// 逐字段校验并标红非法输入：全部合法时返回拼接后的表达式，否则返回 null
 function validateCronFields(): string | null {
   let allValid = true;
   const parts: string[] = [];
   cronFields.value.forEach((value, index) => {
-    const field = CRON_FIELD_DEFS[index];
+    const field = cronFieldDefs.value[index];
     const valid = field !== undefined && isValidCronFieldValue(value, field);
     cronInvalid.value[index] = !valid;
     if (!valid) {
@@ -162,7 +169,11 @@ function validateCronFields(): string | null {
     }
     parts.push(value);
   });
-  return allValid ? parts.join(" ") : null;
+  if (!allValid) {
+    return null;
+  }
+  // 后端同时接受五段和六段；统一规范化为六段，明确秒位，避免二次编辑歧义。
+  return isSystem.value ? parts.join(" ") : `0 ${parts.join(" ")}`;
 }
 
 function clearCronInvalid(index: number): void {
@@ -178,11 +189,9 @@ const devicesQuery = useQuery({
     }
     return result.data;
   },
-  // 仅 mac_sync 需要设备复选列表
-  enabled: computed(() => taskType.value === "mac_sync")
+  enabled: computed(() => currentTypeInfo.value?.config_form === "mac_sync")
 });
 
-// 与 IP 页拉取模态框同口径：仅列出配置了 SNMP 的设备
 const snmpDevices = computed<DeviceRow[]>(() => {
   const items = devicesQuery.data.value?.items ?? [];
   return items.filter((dev) => dev.snmp_configured);
@@ -197,14 +206,62 @@ const networksQuery = useQuery({
     }
     return result.data;
   },
-  enabled: computed(() => taskType.value === "mac_sync")
+  enabled: computed(() => currentTypeInfo.value?.config_form === "mac_sync")
 });
 
 const networks = computed<Network[]>(() => networksQuery.data.value?.items ?? []);
 
-// 勾选设备集合：多设备依次同步、后设备观测覆盖先设备写入
-const selectedDeviceIds = ref<Set<string>>(new Set(configStringArray(props.task?.config ?? null, "device_ids")));
-const subnetId = ref(configString(props.task?.config ?? null, "subnet_id"));
+const initialConfig = configObject(props.task?.config ?? null);
+const selectedDeviceIds = ref<Set<string>>(
+  new Set(configStringArray(initialConfig as JsonValue, "device_ids"))
+);
+const subnetId = ref(configString(initialConfig as JsonValue, "subnet_id"));
+const keepDays = ref(String(configNumber(initialConfig as JsonValue, "days") ?? 30));
+const staleDays = ref(String(configNumber(initialConfig as JsonValue, "days") ?? 30));
+const intervalSecs = ref(String(configNumber(initialConfig as JsonValue, "interval_secs") ?? 300));
+const inventoryJitter = ref(String(configNumber(initialConfig as JsonValue, "jitter_secs") ?? 90));
+const inventoryConcurrency = ref(
+  String(configNumber(initialConfig as JsonValue, "max_concurrency") ?? 2)
+);
+const inventorySections = ref<string[]>(
+  initialConfig.sections === undefined
+    ? [...(currentTypeInfo.value?.inventory_sections ?? [])]
+    : configStringArray(initialConfig as JsonValue, "sections")
+);
+
+// 新建任务切换类型时，用后端默认值初始化该类型表单；编辑时绝不覆盖已加载值。
+function applyTypeDefaults(taskTypeValue: string): void {
+  if (isEdit.value) {
+    return;
+  }
+  const info = allTypes.value.find((item) => item.task_type === taskTypeValue);
+  if (!info) {
+    return;
+  }
+  const defaults = configObject(info.default_config);
+  if (typeof defaults.days === "number") {
+    keepDays.value = String(defaults.days);
+    staleDays.value = String(defaults.days);
+  }
+  if (typeof defaults.interval_secs === "number") {
+    intervalSecs.value = String(defaults.interval_secs);
+  }
+  if (typeof defaults.jitter_secs === "number") {
+    inventoryJitter.value = String(defaults.jitter_secs);
+  }
+  if (typeof defaults.max_concurrency === "number") {
+    inventoryConcurrency.value = String(defaults.max_concurrency);
+  }
+  const sections = defaults.sections;
+  if (Array.isArray(sections)) {
+    inventorySections.value = sections.filter((item): item is string => typeof item === "string");
+  }
+  if (!props.task) {
+    const fields = (info.default_cron || "0 * * * * *").split(/\s+/);
+    cronFields.value = fields.length === 6 ? fields.slice(1) : parseCronFields(info.default_cron);
+    cronInvalid.value = cronFieldDefs.value.map(() => false);
+  }
+}
 
 function toggleDevice(id: string): void {
   const next = new Set(selectedDeviceIds.value);
@@ -216,8 +273,19 @@ function toggleDevice(id: string): void {
   selectedDeviceIds.value = next;
 }
 
-const keepDays = ref(String(configNumber(props.task?.config ?? null, "days") ?? 30));
-const staleDays = ref(String(configNumber(props.task?.config ?? null, "days") ?? 30));
+function toggleInventorySection(key: string): void {
+  const index = inventorySections.value.indexOf(key);
+  if (index >= 0) {
+    inventorySections.value.splice(index, 1);
+  } else {
+    inventorySections.value.push(key);
+  }
+}
+
+function readInteger(value: string, min: number, max: number): number | null {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
+}
 
 const submitInFlight = ref(false);
 
@@ -229,7 +297,10 @@ async function handleSubmit(): Promise<void> {
     showToast(t("scheduled_tasks.required_fields"), "warning");
     return;
   }
-  // cron 逐字段校验，非法时提前拦截：后端对创建仅告警落库，任务会静默永不执行
+  if (!currentTypeInfo.value) {
+    showToast(t("common.load_failed"), "warning");
+    return;
+  }
   const cronExpression = validateCronFields();
   if (!cronExpression) {
     showToast(t("scheduled_tasks.cron_invalid"), "warning");
@@ -237,24 +308,44 @@ async function handleSubmit(): Promise<void> {
   }
 
   let config: Record<string, JsonValue> = {};
-  if (taskType.value === "mac_sync") {
-    // 子网可缺省：空值表示全部子网，设备至少勾选一台
+  const form = currentTypeInfo.value?.config_form;
+  if (form === "mac_sync") {
     const deviceIds = [...selectedDeviceIds.value];
     if (deviceIds.length === 0) {
-      showToast(t("scheduled_tasks.required_fields"), "warning");
+      showToast(t("scheduled_tasks.mac_devices_required"), "warning");
       return;
     }
     config = subnetId.value ? { device_ids: deviceIds, subnet_id: subnetId.value } : { device_ids: deviceIds };
-  } else if (taskType.value === "log_cleanup") {
-    config = { days: Number.parseInt(keepDays.value, 10) || 30 };
-  } else if (taskType.value === "ip_status_sync") {
-    // 判停阈值下限为 1 天：0 会在下一轮把全部地址判停
-    const days = Number.parseInt(staleDays.value, 10) || 30;
-    if (days < 1) {
-      showToast(t("scheduled_tasks.config_fields.stale_days_invalid"), "warning");
+  } else if (form === "days") {
+    const days = readInteger(taskType.value === "log_cleanup" ? keepDays.value : staleDays.value, 1, 3650);
+    if (days === null) {
+      showToast(t("scheduled_tasks.config_fields.days_invalid"), "warning");
       return;
     }
     config = { days };
+  } else if (form === "interval") {
+    const interval = readInteger(intervalSecs.value, 60, 86400);
+    if (interval === null) {
+      showToast(t("scheduled_tasks.config_fields.interval_invalid"), "warning");
+      return;
+    }
+    config = { interval_secs: interval };
+  } else if (form === "inventory") {
+    const jitter = readInteger(inventoryJitter.value, 0, 3600);
+    const concurrency = readInteger(inventoryConcurrency.value, 1, 64);
+    if (jitter === null) {
+      showToast(t("scheduled_tasks.config_fields.jitter_invalid"), "warning");
+      return;
+    }
+    if (concurrency === null) {
+      showToast(t("scheduled_tasks.config_fields.concurrency_invalid"), "warning");
+      return;
+    }
+    config = {
+      jitter_secs: jitter,
+      max_concurrency: concurrency,
+      sections: [...inventorySections.value]
+    };
   }
 
   const data: ScheduledTaskCreate = {
@@ -282,6 +373,31 @@ async function handleSubmit(): Promise<void> {
     submitInFlight.value = false;
   }
 }
+
+watch(
+  () => allTypes.value.length,
+  (length) => {
+    if (length === 0) {
+      return;
+    }
+    if (!isEdit.value) {
+      applyTypeDefaults(taskType.value);
+    } else if (
+      taskType.value === "snmp_inventory_sync"
+      && initialConfig.sections === undefined
+    ) {
+      inventorySections.value = [...(currentTypeInfo.value?.inventory_sections ?? [])];
+    }
+  }
+);
+
+function typeLabel(type: string): string {
+  const key = `scheduled_tasks.task_types.${type}`;
+  const translated = t(key);
+  return translated === key ? type : translated;
+}
+
+const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_sections ?? []);
 </script>
 
 <template>
@@ -289,28 +405,40 @@ async function handleSubmit(): Promise<void> {
     <form @submit.prevent="handleSubmit">
       <div class="form-group">
         <label for="scheduled-task-name"><span>{{ t("scheduled_tasks.name") }}</span><span class="required">*</span></label>
-        <input id="scheduled-task-name" v-model="name" type="text" required autocomplete="off">
+        <input
+          id="scheduled-task-name"
+          v-model="name"
+          type="text"
+          required
+          autocomplete="off"
+          :readonly="isSystem"
+        >
+        <small v-if="isSystem" class="hint-text">{{ t("scheduled_tasks.system_identity_locked") }}</small>
       </div>
       <div class="form-group">
         <label for="scheduled-task-type"><span>{{ t("scheduled_tasks.type") }}</span><span class="required">*</span></label>
-        <select id="scheduled-task-type" v-model="taskType" required>
-          <option value="mac_sync">{{ t("scheduled_tasks.task_types.mac_sync") }}</option>
-          <option value="token_cleanup">{{ t("scheduled_tasks.task_types.token_cleanup") }}</option>
-          <option value="backup">{{ t("scheduled_tasks.task_types.backup") }}</option>
-          <option value="log_cleanup">{{ t("scheduled_tasks.task_types.log_cleanup") }}</option>
-          <option value="ip_status_sync">{{ t("scheduled_tasks.task_types.ip_status_sync") }}</option>
+        <select
+          id="scheduled-task-type"
+          v-model="taskType"
+          required
+          :disabled="isSystem"
+          @change="applyTypeDefaults(taskType)"
+        >
+          <option v-for="info in (isSystem ? allTypes : creatableTypes)" :key="info.task_type" :value="info.task_type">
+            {{ typeLabel(info.task_type) }}
+          </option>
         </select>
       </div>
       <div class="form-group cron-field-group">
         <label><span>{{ t("scheduled_tasks.cron") }}</span><span class="required">*</span></label>
-        <!-- 标准 Linux cron 五段格式：分 时 日 月 星期，提交时以空格拼成完整表达式 -->
-        <div class="cron-field-row">
-          <div v-for="(labelKey, index) in CRON_FIELD_LABEL_KEYS" :key="labelKey" class="cron-field">
+        <div class="cron-field-row" :class="{ 'cron-six-fields': isSystem }">
+          <div v-for="(labelKey, index) in cronLabelKeys" :key="labelKey" class="cron-field">
             <input
               v-model="cronFields[index]"
               type="text"
               required
               :title="t(labelKey)"
+              :aria-label="t(labelKey)"
               :class="{ 'cron-field-invalid': cronInvalid[index] }"
               @input="clearCronInvalid(index)"
             >
@@ -323,9 +451,8 @@ async function handleSubmit(): Promise<void> {
           <a href="#" @click.prevent="showCronExamples = true">{{ t("scheduled_tasks.cron_hint_link") }}</a>
         </small>
       </div>
-      <!-- MAC 同步配置：两列布局，左侧设备复选列表，右侧子网下拉
-          （与 IP 页拉取模态框同布局；窄屏由 form-row auto-fit 自动回落单列） -->
-      <div v-show="taskType === 'mac_sync'" class="form-row">
+
+      <div v-if="currentTypeInfo?.config_form === 'mac_sync'" class="form-row">
         <div class="form-group form-group-block">
           <span class="group-label"><span>{{ t("scheduled_tasks.config_fields.device") }}</span><span class="required">*</span></span>
           <div class="users-checkbox-list">
@@ -348,29 +475,63 @@ async function handleSubmit(): Promise<void> {
         <div class="form-group form-group-block">
           <label for="scheduled-task-subnet-id"><span>{{ t("scheduled_tasks.config_fields.network") }}</span></label>
           <select id="scheduled-task-subnet-id" v-model="subnetId">
-            <!-- 空值选项即“全部子网”：不选具体子网时同步该设备的全部子网 -->
             <option value="">{{ t("scheduled_tasks.config_fields.all_networks") }}</option>
             <option v-for="net in networks" :key="net.id" :value="net.id">{{ net.name || net.id }}</option>
           </select>
         </div>
       </div>
+
       <div class="form-row">
-        <div v-show="taskType === 'log_cleanup'" class="form-group">
-          <label for="scheduled-task-keep-days"><span>{{ t("scheduled_tasks.config_fields.keep_days") }}</span></label>
-          <input id="scheduled-task-keep-days" v-model="keepDays" type="number" min="0">
+        <div v-if="currentTypeInfo?.config_form === 'days' && taskType === 'log_cleanup'" class="form-group">
+          <label for="scheduled-task-keep-days">{{ t("scheduled_tasks.config_fields.keep_days") }}</label>
+          <input id="scheduled-task-keep-days" v-model="keepDays" type="number" min="1" max="3650">
         </div>
-        <div v-show="taskType === 'ip_status_sync'" class="form-group">
-          <label for="scheduled-task-stale-days"><span>{{ t("scheduled_tasks.config_fields.stale_days") }}</span></label>
-          <input id="scheduled-task-stale-days" v-model="staleDays" type="number" min="1">
+        <div v-if="currentTypeInfo?.config_form === 'days' && taskType === 'ip_status_sync'" class="form-group">
+          <label for="scheduled-task-stale-days">{{ t("scheduled_tasks.config_fields.stale_days") }}</label>
+          <input id="scheduled-task-stale-days" v-model="staleDays" type="number" min="1" max="3650">
+        </div>
+        <div v-if="currentTypeInfo?.config_form === 'interval'" class="form-group">
+          <label for="scheduled-task-interval">{{ t("scheduled_tasks.config_fields.interval_secs") }}</label>
+          <input id="scheduled-task-interval" v-model="intervalSecs" type="number" min="60" max="86400">
+          <small class="hint-text">{{ t("scheduled_tasks.config_fields.interval_hint") }}</small>
         </div>
       </div>
+
+      <template v-if="currentTypeInfo?.config_form === 'inventory'">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="inventory-jitter">{{ t("scheduled_tasks.config_fields.jitter") }}</label>
+            <input id="inventory-jitter" v-model="inventoryJitter" type="number" min="0" max="3600">
+          </div>
+          <div class="form-group">
+            <label for="inventory-concurrency">{{ t("scheduled_tasks.config_fields.concurrency") }}</label>
+            <input id="inventory-concurrency" v-model="inventoryConcurrency" type="number" min="1" max="64">
+          </div>
+        </div>
+        <div class="form-group">
+          <span class="group-label">{{ t("scheduled_tasks.config_fields.sections") }}</span>
+          <div class="users-checkbox-list snmp-inventory-sections">
+            <label v-for="section in inventorySectionOptions" :key="section" class="user-checkbox-item">
+              <input
+                type="checkbox"
+                :checked="inventorySections.includes(section)"
+                @change="toggleInventorySection(section)"
+              >
+              <span class="user-name">{{ t(`scheduled_tasks.inventory_sections.${section}`) }}</span>
+            </label>
+          </div>
+        </div>
+      </template>
+      <p v-if="currentTypeInfo?.config_form === 'none'" class="form-hint">
+        {{ t("scheduled_tasks.config_fields.no_parameters") }}
+      </p>
     </form>
     <template #footer>
       <label class="form-switch">
         <span>{{ t("scheduled_tasks.enabled") }}</span>
         <input v-model="enabled" type="checkbox">
       </label>
-      <button type="button" class="btn-primary" :disabled="submitInFlight" @click="handleSubmit">
+      <button type="button" class="btn-primary" :disabled="submitInFlight || typesQuery.isPending.value" @click="handleSubmit">
         {{ t("common.save") }}
       </button>
     </template>

@@ -16,9 +16,9 @@ pub use cron::calculate_next_run;
 pub use error::{SchedulerError, SchedulerResult};
 pub use execution_result::{TaskExecutionSummary, execution_duration_ms, message_payload};
 pub use executor::{TaskExecutor, TaskRegistry, TaskRegistryRef};
-pub use scheduler::{RunningScheduler, SchedulerState, error_message};
+pub use scheduler::{RunningScheduler, SchedulerState, error_message, sync_next_run_at};
 pub use task_lock::{TaskExecutionLock, task_advisory_lock_key, try_acquire_task_execution_lock};
-pub use task_log::{log_task_execution, sync_user_tasks_from_db};
+pub use task_log::log_task_execution;
 
 /// 任务执行上下文。
 ///

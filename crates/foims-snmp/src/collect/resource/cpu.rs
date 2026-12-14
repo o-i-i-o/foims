@@ -1,4 +1,4 @@
-//! CPU 族执行器（docs/SNMP模块重构方案.md §5.6）：值列（percent）与
+//! CPU 族执行器：值列（percent）与
 //! UCD ssCpuRaw 计数器差值（需上一轮状态）。
 //!
 //! 执行器返回「读数 + 可选行缓存元数据」；FamilySelection（含候选下标）
@@ -37,7 +37,7 @@ pub struct CpuCounters {
 /// 仅对两轮都存在的分量求差；若 idle 两列任一缺失，则不计算 idle 占比，
 /// 避免把缺失误认为 0 而产生 100% 忙的假象。
 ///
-/// 分量 `cur < prev` 视为设备重启/计数器清零（修复方案 P0-A/M5）：清零若
+/// 分量 `cur < prev` 视为设备重启/计数器清零：清零若
 /// 仍按 2^32 回绕校正会产出虚假使用率。UCD jiffies 单核回绕窗口约 497 天
 /// （100 jiffies/s），真回绕造成的单轮跳过可忽略，故直接按清零处理——
 /// 语义与共享实现 Bits32 分支的「窗口外 cur<prev → Reset」一致；调用方
@@ -85,10 +85,10 @@ async fn exec_column<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
     col: &Column,
 ) -> ExecOutput<super::CpuReading> {
-    let to_pct = |index: u32, value: Value| -> Option<super::CpuReading> {
+    let to_pct = |index: super::RowIndex, value: Value| -> Option<super::CpuReading> {
         let pct = transform::cpu_pct_value(&value, col.precision.unwrap_or(1))?;
         Some(super::CpuReading {
-            index: index.to_string(),
+            index: super::row_index_text(&index),
             usage_pct: pct,
         })
     };

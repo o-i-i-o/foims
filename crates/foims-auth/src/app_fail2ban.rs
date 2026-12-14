@@ -77,7 +77,7 @@ impl FailRecord {
 ///
 /// 记录按「IP 维度」与「用户名维度」分别计数（键带 `ip:`/`user:` 前缀）：
 /// 仅按 IP 计数时，攻击者伪造 IP 头（或分布式来源）即可绕过封禁，
-/// 而针对同一用户名的爆破仍应被拦截（见 security-review A-1）。
+/// 而针对同一用户名的爆破仍应被拦截。
 pub struct AppFail2ban {
     /// 记录键（"ip:<addr>" / "user:<name>"）→ 失败记录
     records: Mutex<HashMap<String, FailRecord>>,

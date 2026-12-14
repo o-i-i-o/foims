@@ -205,7 +205,7 @@ pub fn dot1d_tp_fdb_status() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3)
 }
 
-// ── BRIDGE-MIB STP（运行态，F1）──
+// BRIDGE-MIB STP（运行态）
 
 /// dot1dStpPortTable（entry 1，实例尾弧为桥端口号）
 pub fn dot1d_stp_port_table() -> Oid {
@@ -242,7 +242,7 @@ pub fn dot1d_stp_root_port() -> Oid {
     oid!(1, 3, 6, 1, 2, 1, 17, 2, 7, 0)
 }
 
-// ── EtherLike-MIB dot3StatsTable（链路质量，F2；entry 1，实例尾弧为 ifIndex）──
+// EtherLike-MIB dot3StatsTable（链路质量；entry 1，实例尾弧为 ifIndex）
 
 /// dot3StatsTable 列基：AlignmentErrors(2)/FCSErrors(3)/SingleCollisionFrames(4)/
 /// MultipleCollisionFrames(5)/LateCollisions(8)/ExcessiveCollisions(9)/

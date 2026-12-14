@@ -1,5 +1,5 @@
 //! SNMP Trap/Inform 接收服务：常驻 UDP 监听，收到的消息逐管理员写入站内通知，
-//! 在「日志-通知」页面展示；同时落 `snmp_events`（trap_received，E15）并按
+//! 在「日志-通知」页面展示；同时落 `snmp_events`（trap_received）并按
 //! 通知配置（NotifyScope snmp_event 订阅）经邮件/Webhook 渠道外发。
 //!
 //! 本模块属服务端数据采集面（与 SNMP 轮询、agent 上报接收同处一 crate），
@@ -516,14 +516,14 @@ async fn handle_notification(
             source = source_ip,
             recipients = written
         );
-        // E15：站内通知落库成功后同步落 snmp_events 并按通知配置外发；
+        // 站内通知落库成功后同步落 snmp_events 并按通知配置外发；
         // 两者失败均只留日志，不影响已完成的站内通知
         record_trap_event(pool, source_ip, &version, kind, &trap_oid, &varbinds_text).await;
         push_trap_external(pool, source_ip, &version, kind, &trap_oid).await;
     }
 }
 
-/// 标准 Trap OID（1.3.6.1.6.3.1.1.5.x）→ 名称段（E15，纯函数）；
+/// 标准 Trap OID（1.3.6.1.6.3.1.1.5.x）→ 名称段（纯函数）；
 /// 企业私有 OID 无标准名，返回 None。
 fn standard_trap_name(trap_oid: &str) -> Option<&'static str> {
     const STANDARD_TRAPS_PREFIX: &str = "1.3.6.1.6.3.1.1.5.";
@@ -539,7 +539,7 @@ fn standard_trap_name(trap_oid: &str) -> Option<&'static str> {
     }
 }
 
-/// Trap 事件严重级别（E15，纯函数）：链路断开/认证失败/邻居丢失 → warning，
+/// Trap 事件严重级别（纯函数）：链路断开/认证失败/邻居丢失 → warning，
 /// 其余（冷/热启动、企业私有等）→ info。
 fn trap_event_severity(trap_oid: &str) -> &'static str {
     match standard_trap_name(trap_oid) {
@@ -550,7 +550,7 @@ fn trap_event_severity(trap_oid: &str) -> &'static str {
     }
 }
 
-/// 来源 IP 反查台账设备（E15）：管理 IP 登记于 device_interfaces + interface_ips，
+/// 来源 IP 反查台账设备：管理 IP 登记于 device_interfaces + interface_ips，
 /// 未匹配返回 None（Trap 不落事件，避免设备外来源撑爆事实表）。
 async fn resolve_trap_device(pool: &sqlx::PgPool, source_ip: IpAddr) -> Option<Uuid> {
     sqlx::query_scalar(
@@ -567,7 +567,7 @@ async fn resolve_trap_device(pool: &sqlx::PgPool, source_ip: IpAddr) -> Option<U
     .flatten()
 }
 
-/// Trap 落 snmp_events（E15）：event_type=trap_received，detail 携带来源/
+/// Trap 落 snmp_events：event_type=trap_received，detail 携带来源/
 /// 版本/种类/Trap OID/变量绑定文本；写入失败仅记日志（事实表写入尽力而为，
 /// 不影响已完成的站内通知）。
 async fn record_trap_event(
@@ -606,7 +606,7 @@ async fn record_trap_event(
     }
 }
 
-/// Trap 按通知配置外发（E15）：经 foims_notify::push 双渠道分发，
+/// Trap 按通知配置外发：经 foims_notify::push 双渠道分发，
 /// 订阅范围由 NotifyScope（snmp_event）门控，无人订阅/未配置时静默跳过；
 /// 文案为发送方内联双语文案（与观测事件外发同口径）。
 async fn push_trap_external(
@@ -802,7 +802,7 @@ mod tests {
             standard_trap_name("1.3.6.1.6.3.1.1.5.7"),
             Some("enterprise_specific")
         );
-        // 企业私有 OID（ Cisco 前缀）无标准名
+        // 企业私有 OID（Cisco 前缀）无标准名
         assert_eq!(standard_trap_name("1.3.6.1.4.1.9.9.43.2.0.1"), None);
         assert_eq!(standard_trap_name("-"), None);
     }

@@ -15,6 +15,37 @@ pub use foims_common::validation::{
 
 // 验证函数
 
+/// 名称会进入 CSV 复合路径，禁止路径分隔符 "/"。
+pub fn validate_path_name(name: &str) -> Result<(), ValidationError> {
+    if name.contains('/') {
+        Err(ValidationError::new(
+            "server.import_export.name_contains_separator",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// 设备接口名编码为 "房间/设备:接口"，禁止端口分隔符 ":"；
+/// "/" 可保留在末段接口名中（SNMP 端口名常见，如 Gi1/0/1）。
+pub fn validate_interface_path_name(name: &str) -> Result<(), ValidationError> {
+    if name.contains(':') {
+        Err(ValidationError::new(
+            "server.import_export.name_contains_separator",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_path_name_option(name: &&String) -> Result<(), ValidationError> {
+    validate_path_name(name)
+}
+
+pub fn validate_interface_path_name_option(name: &&String) -> Result<(), ValidationError> {
+    validate_interface_path_name(name)
+}
+
 pub fn validate_device_type_string(device_type: &str) -> Result<(), ValidationError> {
     match device_type {
         "desktop" | "laptop" | "printer" | "server" | "network_device" | "switch" | "camera"
@@ -330,6 +361,24 @@ fn validate_length_str(
 }
 
 // Serde 辅助函数
+
+/// 必填业务名称：反序列化时先去除首尾空白，再进入长度与非空校验。
+pub fn deserialize_trimmed_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    Ok(name.trim().to_string())
+}
+
+/// 可选业务名称：字段缺失/null 保持 None，有值则去除首尾空白。
+pub fn deserialize_trimmed_name_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = Option::<String>::deserialize(deserializer)?;
+    Ok(name.map(|value| value.trim().to_string()))
+}
 
 /// 反序列化 Option<Option<T>>，区分三种状态：
 /// - 字段缺失 → None（不修改）

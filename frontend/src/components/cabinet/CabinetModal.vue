@@ -149,7 +149,7 @@ const saveMutation = useMutation({
     if (!form.roomId) {
       throw new Error(t("cabinet.room_required"));
     }
-    if (!Number.isInteger(form.capacity) || form.capacity <= 0) {
+    if (!Number.isInteger(form.capacity) || form.capacity < 1 || form.capacity > 48) {
       throw new Error(t("cabinet.capacity_invalid"));
     }
     const totalPowerWatts = readPowerWattsInput(form.totalPower, form.powerUnit);
@@ -160,6 +160,11 @@ const saveMutation = useMutation({
     const positionsError = validatePositions();
     if (positionsError) {
       throw new Error(positionsError);
+    }
+    for (const panel of patchPanels) {
+      if (!panel.name.trim()) {
+        throw new Error(t("cabinet.patch_panel_name_required"));
+      }
     }
 
     const cabinetData: CabinetCreate = {
@@ -187,7 +192,6 @@ const saveMutation = useMutation({
       }
     }
 
-    // 同步机位
     const syncResult = await apiPut<unknown, CabinetPositionsSync>(`/api/resources/cabinets/${cabinetId}/positions`, {
       positions: positions.map((pos) => ({
         id: pos.id,
@@ -201,7 +205,6 @@ const saveMutation = useMutation({
       throw new Error(syncResult.message || t("cabinet.positions_save_failed"));
     }
 
-    // 同步配线架
     const ppResult = await apiPut<unknown, CabinetPatchPanelsSync>(`/api/resources/cabinets/${cabinetId}/patch-panels`, {
       patch_panels: patchPanels.map((panel) => ({
         id: panel.id,
@@ -270,7 +273,7 @@ function submit() {
           <label for="cabinet-capacity">
             <span>{{ t("cabinet.capacity") }}</span><span class="required">*</span>
           </label>
-          <input id="cabinet-capacity" v-model.number="form.capacity" type="number" min="1" required>
+          <input id="cabinet-capacity" v-model.number="form.capacity" type="number" min="1" max="48" required>
         </div>
         <div class="form-group power-inline">
           <label for="cabinet-total-power">{{ t("cabinet.total_power") }}</label>
@@ -308,9 +311,9 @@ function submit() {
           </div>
           <div class="dyn-list">
             <div class="cabinet-columns-header" aria-hidden="true">
-              <span>{{ t("cabinet_position.name") }}</span>
-              <span>{{ t("cabinet_position.start_u") }}</span>
-              <span>{{ t("cabinet_position.end_u") }}</span>
+              <span>{{ t("cabinet_position.name") }}<span class="required">*</span></span>
+              <span>{{ t("cabinet_position.start_u") }}<span class="required">*</span></span>
+              <span>{{ t("cabinet_position.end_u") }}<span class="required">*</span></span>
               <span>{{ t("cabinet_position.description") }}</span>
               <span class="cabinet-item-actions" />
             </div>
@@ -325,20 +328,39 @@ function submit() {
                       v-model="pos.name"
                       type="text"
                       :placeholder="t('cabinet_position.name')"
+                      :aria-label="t('cabinet_position.name')"
                       autocomplete="off"
+                      required
                     >
                   </div>
                   <div class="form-group">
-                    <input v-model.number="pos.startU" type="number" min="1" max="48" :placeholder="t('cabinet_position.start_u')">
+                    <input
+                      v-model.number="pos.startU"
+                      type="number"
+                      min="1"
+                      max="48"
+                      :placeholder="t('cabinet_position.start_u')"
+                      :aria-label="t('cabinet_position.start_u')"
+                      required
+                    >
                   </div>
                   <div class="form-group">
-                    <input v-model.number="pos.endU" type="number" min="1" max="48" :placeholder="t('cabinet_position.end_u')">
+                    <input
+                      v-model.number="pos.endU"
+                      type="number"
+                      min="1"
+                      max="48"
+                      :placeholder="t('cabinet_position.end_u')"
+                      :aria-label="t('cabinet_position.end_u')"
+                      required
+                    >
                   </div>
                   <div class="form-group">
                     <input
                       v-model="pos.description"
                       type="text"
                       :placeholder="t('cabinet_position.description')"
+                      :aria-label="t('cabinet_position.description')"
                       autocomplete="off"
                     >
                   </div>
@@ -377,7 +399,7 @@ function submit() {
           </div>
           <div class="dyn-list">
             <div class="dyn-columns-header" aria-hidden="true">
-              <span>{{ t("cabinet.patch_panel_name") }}</span>
+              <span>{{ t("cabinet.patch_panel_name") }}<span class="required">*</span></span>
               <span class="dyn-columns-actions" />
             </div>
             <div v-if="patchPanels.length === 0" class="text-center hint-text">
@@ -391,7 +413,9 @@ function submit() {
                       v-model="panel.name"
                       type="text"
                       :placeholder="t('cabinet.patch_panel_name')"
+                      :aria-label="t('cabinet.patch_panel_name')"
                       autocomplete="off"
+                      required
                     >
                   </div>
                   <div class="form-group cabinet-item-actions">

@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use async_snmp::{Oid, Value};
 
 use super::{
-    CandidateFailure, EntitySensorSample, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_rows,
-    numeric, transform, varbind_text, walk_single_arc, walk_single_arc_checked,
+    CandidateFailure, EntitySensorSample, ExecArgs, ExecOutput, RowIndex, RowMeta, SelectionRows,
+    get_rows, numeric, row_index_text, transform, varbind_text, walk_indexed_column,
+    walk_indexed_column_checked,
 };
 use model::{CandidateKind, Column, SensorKind};
 
@@ -29,8 +30,8 @@ fn physical_name_oid() -> Oid {
 }
 
 /// 按实体索引取 entPhysicalName 文本（缺失/不可读返回 None）。
-fn sensor_name(names: &BTreeMap<u32, Value>, index: u32) -> Option<String> {
-    let value = names.get(&index)?;
+fn sensor_name(names: &BTreeMap<RowIndex, Value>, index: &[u32]) -> Option<String> {
+    let value = names.get(index)?;
     varbind_text(value)
 }
 
@@ -76,7 +77,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
         let values = get_rows(
             args.reader,
             &[(col_oid(COL_VALUE), true)],
-            selection.rows.keys().copied(),
+            selection.rows.keys().cloned(),
         )
         .await?;
         // 行名已在发现期缓存，定向采样不再重走 entPhysicalName 全表
@@ -98,7 +99,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
                 continue;
             }
             if let Some(reading) =
-                sensor_reading(index, name.clone(), *kind, &value, *scale, *precision)
+                sensor_reading(&index, name.clone(), *kind, &value, *scale, *precision)
             {
                 readings.push(reading);
             }
@@ -112,16 +113,16 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     // 主列（Type 决定行集合、Value 决定读数）用校验版：采集失败应中止
     // 该族而非被当成空表/无效值静默降级；标定列与名称列属辅助列，缺失
     // 只降级对应行
-    let types = walk_single_arc_checked(args.reader, &col_oid(COL_TYPE)).await?;
+    let types = walk_indexed_column_checked(args.reader, &col_oid(COL_TYPE)).await?;
     if types.is_empty() {
         return Err(CandidateFailure::Empty);
     }
-    let scales = walk_single_arc(args.reader, &col_oid(COL_SCALE)).await;
-    let precisions = walk_single_arc(args.reader, &col_oid(COL_PRECISION)).await;
-    let values = walk_single_arc_checked(args.reader, &col_oid(COL_VALUE)).await?;
-    let statuses = walk_single_arc(args.reader, &col_oid(COL_STATUS)).await;
+    let scales = walk_indexed_column(args.reader, &col_oid(COL_SCALE)).await;
+    let precisions = walk_indexed_column(args.reader, &col_oid(COL_PRECISION)).await;
+    let values = walk_indexed_column_checked(args.reader, &col_oid(COL_VALUE)).await?;
+    let statuses = walk_indexed_column(args.reader, &col_oid(COL_STATUS)).await;
     // 名称：entPhysicalName 与传感器同 entPhysicalIndex 索引
-    let names = walk_single_arc(args.reader, &physical_name_oid()).await;
+    let names = walk_indexed_column(args.reader, &physical_name_oid()).await;
 
     let mut cached = SelectionRows::new();
     let mut readings = Vec::new();
@@ -151,15 +152,18 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
         let scale = match scales.get(&index).and_then(|v| v.as_i32()) {
             Some(scale) => scale,
             None => {
-                tracing::debug!("ENTITY-SENSOR 行 {index} 缺 entPhySensorScale，按 units(9) 处理");
+                tracing::debug!(
+                    "ENTITY-SENSOR 行 {} 缺 entPhySensorScale，按 units(9) 处理",
+                    row_index_text(&index)
+                );
                 9
             }
         };
         let precision = precisions.get(&index).and_then(|v| v.as_i32()).unwrap_or(0);
         // 行名一次性取出：既用于本轮读数，也缓存供后续定向采样复用
-        let name = sensor_name(&names, index);
+        let name = sensor_name(&names, &index);
         cached.insert(
-            index,
+            index.clone(),
             RowMeta::Sensor {
                 kind,
                 scale,
@@ -167,7 +171,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
                 name: name.clone(),
             },
         );
-        if let Some(reading) = sensor_reading(index, name, kind, value, scale, precision) {
+        if let Some(reading) = sensor_reading(&index, name, kind, value, scale, precision) {
             readings.push(reading);
         }
     }
@@ -188,7 +192,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
 
 /// 换算单行：`raw × 10^scale / 10^precision`；状态类保持原值。
 fn sensor_reading(
-    index: u32,
+    index: &[u32],
     name: Option<String>,
     kind: SensorKind,
     value: &Value,
@@ -199,7 +203,10 @@ fn sensor_reading(
     let scale = match transform::entity_scale_factor(scale) {
         Some(factor) => factor,
         None => {
-            tracing::debug!("ENTITY-SENSOR 行 {index} 的 scale={scale} 超出范围，按 units 处理");
+            tracing::debug!(
+                "ENTITY-SENSOR 行 {} 的 scale={scale} 超出范围，按 units 处理",
+                row_index_text(index)
+            );
             1.0
         }
     };
@@ -214,10 +221,11 @@ fn sensor_reading(
         transform::sensor_value(value, None)?
     };
     Some(super::SensorReading {
-        index: index.to_string(),
+        index: row_index_text(index),
         kind,
         name,
         value,
+        unit: kind.default_unit(),
     })
 }
 
@@ -229,7 +237,8 @@ async fn exec_column<R: crate::core::SnmpReader>(
     let Some(kind) = args.candidate.sensor else {
         return Err(CandidateFailure::Unsupported);
     };
-    let to_reading = |index: u32, value: Value| -> Option<super::SensorReading> {
+    let to_reading = |index: RowIndex, value: Value| -> Option<super::SensorReading> {
+        let unit = col.display_unit(kind);
         if kind == SensorKind::Status {
             // 状态类：states 数值映射（未命中回退原值十进制）
             let raw = numeric(&value)?;
@@ -239,20 +248,22 @@ async fn exec_column<R: crate::core::SnmpReader>(
             };
             let value = text.parse::<f64>().ok()?;
             return Some(super::SensorReading {
-                index: index.to_string(),
+                index: row_index_text(&index),
                 kind,
                 name: None,
                 value,
+                unit,
             });
         }
         let raw = numeric(&value)?;
         let value =
             transform::sensor_value(raw * col.multiplier as f64 / col.divisor as f64, col.unit)?;
         Some(super::SensorReading {
-            index: index.to_string(),
+            index: row_index_text(&index),
             kind,
             name: None,
             value,
+            unit,
         })
     };
 
@@ -261,9 +272,126 @@ async fn exec_column<R: crate::core::SnmpReader>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{IndexCache, child_oid};
     use super::*;
+    use crate::core::SnmpGetError;
+    use crate::vendor::identify;
+    use async_snmp::{Oid, VarBind};
+    use std::sync::Mutex;
 
-    /// ENTITY-SENSOR 表基必须是 RFC 3433 `99.1.1.1`（P0-2 回归）：
+    struct FanReader {
+        rows: Vec<VarBind>,
+        gets: Mutex<Vec<Vec<Oid>>>,
+    }
+
+    impl FanReader {
+        fn new(rows: Vec<VarBind>) -> Self {
+            Self {
+                rows,
+                gets: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::core::SnmpReader for FanReader {
+        async fn get_many(&self, oids: &[Oid]) -> Result<Vec<VarBind>, String> {
+            self.gets
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(oids.to_vec());
+            oids.iter()
+                .map(|oid| {
+                    self.rows
+                        .iter()
+                        .find(|vb| &vb.oid == oid)
+                        .cloned()
+                        .ok_or_else(|| "noSuchName".to_string())
+                })
+                .collect()
+        }
+
+        async fn get_many_classified(&self, oids: &[Oid]) -> Result<Vec<VarBind>, SnmpGetError> {
+            self.get_many(oids).await.map_err(SnmpGetError::Protocol)
+        }
+
+        async fn walk(&self, base: &Oid) -> Result<Vec<VarBind>, String> {
+            Ok(self
+                .rows
+                .iter()
+                .filter(|vb| vb.oid.starts_with(base))
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn 华为风扇_复合索引发现与定向采样均保留完整后缀() {
+        let speed = Oid::parse("1.3.6.1.4.1.56813.5.25.31.1.1.10.1.5").unwrap();
+        let mut rows: Vec<VarBind> = [30u32, 31]
+            .into_iter()
+            .map(|slot| {
+                let oid = child_oid(&speed, &[slot, 1]);
+                VarBind::new(oid, Value::Integer(51))
+            })
+            .collect();
+        // 同一设备另有 ENTITY-SENSOR 电压和重复风扇行；风扇专用候选不能
+        // 遮蔽电压，通用候选中的 fan 也不得重复追加。
+        for (index, sensor_type, value) in [(7u32, 3, 12), (8, 10, 4200)] {
+            for (column, snmp_value) in [
+                (COL_TYPE, Value::Integer(sensor_type)),
+                (COL_VALUE, Value::Gauge32(value)),
+            ] {
+                let oid = child_oid(&col_oid(column), &[index]);
+                rows.push(VarBind::new(oid, snmp_value));
+            }
+        }
+        let reader = FanReader::new(rows);
+        let identity = identify(
+            Some(&Oid::parse("1.3.6.1.4.1.56813.2.23.853").unwrap()),
+            Some("FutureMatrix Versatile Routing Platform"),
+            None,
+        );
+        assert_eq!(identity.profile.id, "futurematrix");
+        let planned = identity.plan.family(crate::vendor::model::Family::Sensors);
+        assert_eq!(planned.candidates.len(), 3, "厂商 fan + ENTITY + LM");
+        assert!(identity.caps.entity_sensors);
+        let types = walk_indexed_column_checked(&reader, &col_oid(COL_TYPE))
+            .await
+            .unwrap();
+        assert_eq!(types.len(), 2);
+        let values = walk_indexed_column_checked(&reader, &col_oid(COL_VALUE))
+            .await
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        let cache = IndexCache::new();
+        let resources = super::super::ResourceReader::new(
+            &reader,
+            identity.plan,
+            identity.caps,
+            None,
+            false,
+            &cache,
+        );
+
+        let first = resources.sensors().await;
+        assert_eq!(first.len(), 3, "两个风扇 + 一个电压: {first:?}");
+        assert_eq!(first[0].index, "30.1");
+        assert_eq!(first[0].value, 51.0);
+        assert_eq!(first[0].unit, "%");
+        assert!(first.iter().any(|row| row.kind == SensorKind::Voltage));
+
+        let second = resources.sensors().await;
+        assert_eq!(second.len(), 3, "第二轮应分别走候选缓存定向 GET");
+        let gets = reader.gets.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(
+            gets.iter()
+                .flatten()
+                .any(|oid| { oid.to_string().ends_with(".10.1.5.30.1") }),
+            "第二轮 GET 必须带槽位和风扇序号两段索引，实际: {gets:?}"
+        );
+    }
+
+    /// ENTITY-SENSOR 表基必须是 RFC 3433 `99.1.1.1`：
     /// Type 列完整 OID = 1.3.6.1.2.1.99.1.1.1.1。
     #[test]
     fn 传感器表基oid_rfc3433() {

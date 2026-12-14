@@ -37,6 +37,22 @@ impl From<sqlx::Error> for DataError {
     }
 }
 
+impl From<AppError> for DataError {
+    fn from(error: AppError) -> Self {
+        match error {
+            AppError::Database(message) => DataError::Database(message),
+            AppError::NotFound(message) => DataError::NotFound(message),
+            AppError::Validation(message)
+            | AppError::Unauthorized(message)
+            | AppError::Forbidden(message)
+            | AppError::Snmp(message)
+            | AppError::Ipmi(message) => DataError::Validation(message),
+            AppError::Conflict(message) => DataError::Conflict(message),
+            AppError::Internal(message) => DataError::Internal(message),
+        }
+    }
+}
+
 impl From<validator::ValidationErrors> for DataError {
     fn from(err: validator::ValidationErrors) -> Self {
         DataError::Validation(foims_common::validation_errors_to_message(&err))

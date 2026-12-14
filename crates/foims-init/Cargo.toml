@@ -1,6 +1,6 @@
 [package]
 name = "foims-init"
-version = "0.1.38"
+version = "0.1.42"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Init Module - Database initialization and management"
@@ -34,6 +34,7 @@ rand = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

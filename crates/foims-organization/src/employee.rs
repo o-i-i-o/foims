@@ -131,6 +131,7 @@ pub async fn create_employee<P: DbProvider>(
     validate_phone(&phone)?;
 
     let mut tx = state.pool()?.get_conn().begin().await?;
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
     // 与组织删除锁同一父行：删除事务若先持锁，本插入等待后会看到父行不存在；
     // 本事务先持锁并提交员工后，删除事务的 EXISTS 检查必然能看到该员工。
@@ -299,36 +300,43 @@ pub async fn update_employee<P: DbProvider>(
     Ok(foims_common::ok_json((), "server.employee.updated"))
 }
 
-/// DELETE /api/resources/employees/{id}：删除员工（工位管理人引用为 ON DELETE
-/// RESTRICT，故先预检并 400 提示改挂，不存在 404）。
+/// DELETE /api/resources/employees/{id}：删除员工并解除其工位管理人引用；
+/// 员工不存在返回 404。解绑与删除同事务，避免预检后并发挂接产生孤儿引用。
 pub async fn delete_employee<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(id): Path<Uuid>,
     meta: RequestMeta,
 ) -> Result<Response, AppError> {
-    // 预检责任人引用：工位管理人是唯一责任位（FK RESTRICT），直接删除会报
-    // 数据库级错误，这里提前计数并映射为带数量的校验错误
-    let managed_workstations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM workstations WHERE manager_employee_id = $1")
+    let mut tx = state.pool()?.get_conn().begin().await?;
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM employees WHERE id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_one(&state.pool()?.get_conn())
+            .fetch_optional(&mut *tx)
             .await?;
-    if managed_workstations > 0 {
-        return Err(AppError::Validation(
-            msg("server.employee.in_use_by_workstation")
-                .with("count", managed_workstations.to_string()),
-        ));
-    }
-
-    let result = sqlx::query("DELETE FROM employees WHERE id = $1")
-        .bind(id)
-        .execute(&state.pool()?.get_conn())
-        .await?;
-    if result.rows_affected() == 0 {
+    if exists.is_none() {
         return Err(AppError::NotFound(msg("server.employee.not_found")));
     }
 
-    let details = serde_json::json!({ "employee_id": id.to_string() });
+    // 显式解绑使操作日志能记录影响数量；外键 ON DELETE SET NULL 兜底其他删除路径。
+    let unbound = sqlx::query(
+        "UPDATE workstations SET manager_employee_id = NULL, updated_at = NOW() \
+         WHERE manager_employee_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    sqlx::query("DELETE FROM employees WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let details = serde_json::json!({
+        "employee_id": id.to_string(),
+        "unbound_workstations": unbound,
+    });
     log_op_best_effort(
         &state.pool()?.get_conn(),
         &meta,

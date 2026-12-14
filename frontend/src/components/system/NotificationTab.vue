@@ -42,8 +42,6 @@ const queryClient = useQueryClient();
 
 const readonly = isSectionReadonly("system");
 
-// ---- SMTP 服务器列表（多服务器：新增/编辑走弹窗，确认与删除即时落库） ----
-
 const smtpServers = ref<SmtpServerDraft[]>([]);
 
 const smtpQuery = useQuery({
@@ -210,7 +208,6 @@ function secureLabel(secure: boolean): string {
   return t(secure ? "smtp.secure_yes" : "smtp.secure_no");
 }
 
-// ---- Webhook 通知（多目标：每条独立渠道 / 地址 / 加签密钥 / 订阅范围） ----
 
 const webhookTargets = ref<WebhookTargetDraft[]>([]);
 
@@ -392,7 +389,6 @@ async function testWebhookTarget(target: WebhookTargetDraft): Promise<void> {
   }
 }
 
-// ---- 邮件收件人（每个收件人独立订阅通知类型） ----
 
 type ScopeField = "ip_change" | "agent_alert" | "snmp_event";
 

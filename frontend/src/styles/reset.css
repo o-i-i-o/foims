@@ -31,11 +31,12 @@
   }
 
   body.no-wallpaper {
-    background-image: linear-gradient(135deg, #f2f9e2, #cfe5aa);
+    background-color: var(--wallpaper-hidden-color);
+    background-image: var(--wallpaper-hidden);
   }
 
-  [data-theme="dark"] body.no-wallpaper {
-    background-image: linear-gradient(135deg, #1b2612, #0c1207);
+  [data-appearance="simple"] body {
+    background-attachment: scroll;
   }
 
   #app {

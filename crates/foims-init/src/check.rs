@@ -955,7 +955,57 @@ pub async fn check_required_tables_exist(pool: &sqlx::PgPool) -> bool {
         }
     }
 
-    check_required_views_exist(pool).await
+    check_required_relationship_rules(pool).await && check_required_views_exist(pool).await
+}
+
+/// 检查无法由列/唯一索引清单表达的跨表删除与提交约束。
+async fn check_required_relationship_rules(pool: &sqlx::PgPool) -> bool {
+    let manager_delete_rule: Option<String> = sqlx::query_scalar(
+        "SELECT rc.delete_rule FROM information_schema.referential_constraints rc \
+         JOIN information_schema.table_constraints tc \
+           ON tc.constraint_catalog = rc.constraint_catalog \
+          AND tc.constraint_schema = rc.constraint_schema \
+          AND tc.constraint_name = rc.constraint_name \
+         JOIN information_schema.key_column_usage kcu \
+           ON kcu.constraint_catalog = tc.constraint_catalog \
+          AND kcu.constraint_schema = tc.constraint_schema \
+          AND kcu.constraint_name = tc.constraint_name \
+         WHERE tc.table_schema = 'public' AND tc.table_name = 'workstations' \
+           AND tc.constraint_type = 'FOREIGN KEY' \
+           AND kcu.column_name = 'manager_employee_id'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_default();
+    if manager_delete_rule.as_deref() != Some("SET NULL") {
+        tracing::warn!("工位管理人外键不是 ON DELETE SET NULL，数据库结构校验未通过");
+        return false;
+    }
+
+    for trigger in [
+        "trg_rooms_require_network",
+        "trg_room_networks_require_room_network",
+    ] {
+        let deferrable: Option<bool> = sqlx::query_scalar(
+            "SELECT t.tgdeferrable AND t.tginitdeferred FROM pg_trigger t \
+             JOIN pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND t.tgname = $1 AND NOT t.tgisinternal",
+        )
+        .bind(trigger)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or_default();
+        if deferrable != Some(true) {
+            tracing::warn!(
+                trigger,
+                "必需的房间子网初始延迟触发器缺失或定义不符，数据库结构校验未通过"
+            );
+            return false;
+        }
+    }
+
+    true
 }
 
 /// 必需视图清单（与 `schema/tables/views.rs` 一致）。
@@ -1119,13 +1169,35 @@ pub async fn validate_table_columns(pool: &sqlx::PgPool) -> Result<(), foims_com
     Ok(())
 }
 
-/// 检查系统是否已有业务数据（以 users 表是否非空为准）。
+/// 判断目标库是否存在需要备份的应用结构或数据。
 ///
-/// 空库（表尚未创建）是部署脚本建库后的合法初始状态：users 表
-/// 不存在时必然无业务数据，直接判定无数据；表存在时按行数判断。
-/// 查询错误向上传播（fail-fast）：本函数的结论决定
-/// `backup_and_drop_for_rebuild` 是否跳过备份直接删库，
-/// 把数据库故障误判为"无数据"会销毁存量业务数据。
+/// 不能用 `COUNT(users)>0` 代替：users 为空但设备/IP/日志等表仍有数据，
+/// 或 users 表缺失而其他业务表存在时，重建/清库同样必须先备份。查询覆盖
+/// 所有用户 schema，忽略系统目录与临时 schema，宁可多备份也不漏掉非 public
+/// 业务对象。
+pub async fn has_application_data(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+              AND n.nspname NOT LIKE 'pg_toast%'
+              AND n.nspname NOT LIKE 'pg_temp_%'
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        )
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// 检查是否已有初始管理员（以 users 表是否非空为准）。
+///
+/// 该结果只表达初始化状态，不能用于判断删库前是否需要备份；后者使用
+/// [`has_application_data`]，避免空 users 掩盖其他业务数据。
 pub async fn check_has_data(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
     let users_table_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users')",
@@ -1376,7 +1448,7 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
             "topology_connection_members",
             true,
         ),
-        // IP 地址全域唯一（ips.rs 建表 CONSTRAINT ... UNIQUE(ip_address)，
+        // IP 地址全域唯一（interface_ips.rs 建表 CONSTRAINT ... UNIQUE(ip_address)，
         // PostgreSQL 自动创建同名唯一索引）：单条创建与批量导入的并发
         // 去重均依赖该唯一索引兜底
         ("uq_interface_ips_ip_address", "interface_ips", true),
@@ -1399,6 +1471,8 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         ("uq_users_lower_email", "users", true),
         ("idx_task_logs_start_time", "task_logs", false),
         ("idx_task_logs_name_start_time", "task_logs", false),
+        // 统一到期派发按 enabled + next_run_at 扫描，部分索引只包含启用任务。
+        ("idx_scheduled_tasks_due", "scheduled_tasks", false),
         (
             "idx_snmp_neighbor_entries_device_time",
             "snmp_neighbor_entries",

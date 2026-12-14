@@ -13,7 +13,7 @@ pub enum DbErrorKind {
     /// 唯一键冲突（PG 23505），对应 409 语义。
     Conflict(AppMessage),
     /// 客户端输入错误：外键约束（23503）、CHECK 约束（23514）、
-    /// 数据格式（22P02/22023）及 inet/cidr 解析失败，对应 4xx 语义。
+    /// 数据格式（22P02/22023/22007/22008）及 inet/cidr 解析失败，对应 4xx 语义。
     Validation(AppMessage),
     /// 目标行不存在（RowNotFound），对应 404 语义。
     NotFound,
@@ -33,12 +33,17 @@ pub fn classify_db_error(err: &SqlxError) -> DbErrorKind {
             Some("23514") => DbErrorKind::Validation(
                 msg("server.db.check_violation").with("message", db_err.message()),
             ),
-            Some("22P02") => DbErrorKind::Validation(msg("server.db.invalid_format")),
+            Some("22P02" | "22007" | "22008") => {
+                DbErrorKind::Validation(msg("server.db.invalid_format"))
+            }
             Some("22023") => DbErrorKind::Validation(msg("server.db.invalid_parameter")),
             Some("08006" | "08001" | "08004" | "57P03") => {
                 DbErrorKind::Database(msg("server.db.connection_error"))
             }
             Some("57014") => DbErrorKind::Database(msg("server.db.timeout")),
+            // 房间至少一个子网的延迟约束触发器；独立 SQLSTATE 避免把中文
+            // 异常文本当作跨语言契约。
+            Some("P0402") => DbErrorKind::Validation(msg("server.room.network_required")),
             _ => {
                 let err_str = err.to_string();
                 if err_str.contains("invalid cidr") {
@@ -160,12 +165,24 @@ mod tests {
     fn 数据格式错误码_归为_validation() {
         for (code, key) in [
             ("22P02", "server.db.invalid_format"),
+            ("22007", "server.db.invalid_format"),
+            ("22008", "server.db.invalid_format"),
             ("22023", "server.db.invalid_parameter"),
         ] {
             let (kind, m) = kind_info(&classify_db_error(&db_err(Some(code), "bad input")));
             assert_eq!(kind, "validation", "SQLSTATE {code}");
             assert_eq!(m.key(), key);
         }
+    }
+
+    #[test]
+    fn 房间缺少子网_归为_validation() {
+        let (kind, message) = kind_info(&classify_db_error(&db_err(
+            Some("P0402"),
+            "room has no network",
+        )));
+        assert_eq!(kind, "validation");
+        assert_eq!(message.key(), "server.room.network_required");
     }
 
     #[test]

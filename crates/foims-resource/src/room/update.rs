@@ -11,8 +11,83 @@ use foims_common::AppJson;
 use foims_common::DbProvider;
 use foims_common::msg;
 use foims_models::{Room, RoomUpdate};
+use sqlx::PgConnection;
 use uuid::Uuid;
 use validator::Validate;
+
+/// 按房间最终落库状态复核组织与房型不变量。
+///
+/// 调用方必须处于同一事务，并在房间及子项写入完成后调用；本函数不依据
+/// “本次是否换组织/换房型”跳过检查，因此也适用于 CSV 按业务键 upsert 后
+/// 的最终状态校验。工位管理人允许为 NULL；员工缺失与跨组织引用都按
+/// 既有 `cross_org_workstations` 拒绝，避免触发器把异常变成 500。
+pub async fn validate_room_final_state(
+    conn: &mut PgConnection,
+    room_id: Uuid,
+) -> Result<(), AppError> {
+    let room: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT org_id, room_type FROM rooms WHERE id = $1")
+            .bind(room_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((org_id, room_type)) = room else {
+        return Err(AppError::Validation(msg("server.room.not_found")));
+    };
+
+    let subnet_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM room_networks WHERE room_id = $1")
+            .bind(room_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if subnet_count == 0 {
+        return Err(AppError::Validation(msg("server.room.network_required")));
+    }
+
+    let cross_org_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workstations w \
+         LEFT JOIN employees e ON e.id = w.manager_employee_id \
+         WHERE w.room_id = $1 \
+           AND w.manager_employee_id IS NOT NULL \
+           AND (e.id IS NULL OR e.org_id != $2)",
+    )
+    .bind(room_id)
+    .bind(org_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if cross_org_count > 0 {
+        return Err(AppError::Validation(
+            msg("server.room.cross_org_workstations").with("count", cross_org_count),
+        ));
+    }
+
+    let (ws_count, cab_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM workstations WHERE room_id = $1), \
+         (SELECT COUNT(*) FROM cabinets WHERE room_id = $1)",
+    )
+    .bind(room_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    validate_room_type_contents(&room_type, ws_count, cab_count)
+}
+
+/// 按最终房型判断存量工位/机柜是否可保留；数量来自同一事务内的实时查询。
+fn validate_room_type_contents(
+    room_type: &str,
+    ws_count: i64,
+    cab_count: i64,
+) -> Result<(), AppError> {
+    if ws_count > 0 && !crate::helpers::room_allows_workstation(room_type) {
+        return Err(AppError::Validation(
+            msg("server.room.type_change_has_workstations").with("count", ws_count),
+        ));
+    }
+    if cab_count > 0 && !crate::helpers::room_allows_cabinet(room_type) {
+        return Err(AppError::Validation(
+            msg("server.room.type_change_has_cabinets").with("count", cab_count),
+        ));
+    }
+    Ok(())
+}
 
 /// PUT /api/resources/rooms/{id}：更新房间（缺省字段保留旧值、null 清空总功率
 /// 上限；行锁内复核重名与组织/房型变更的存量子项约束，subnet_ids 整体替换：
@@ -26,10 +101,15 @@ pub async fn update_room<P: DbProvider>(
     req.validate()?;
 
     // 预检（存在性/重名/引用）与写入放同一事务，避免 TOCTOU；
-    // 存在性检查即 FOR UPDATE 锁行，为后续功率上限校验关闭并发写入窗口
+    // 存在性检查即 FOR UPDATE 锁行，为后续功率上限校验关闭并发写入窗口。
+    // 组织归属更新先取组织路径锁，保持“组织路径→房间→组织行”的顺序。
     let mut tx = state.pool()?.get_conn().begin().await?;
+    // 下方即使未修改 org_id 也会锁定当前组织行，因此必须始终先取
+    // 组织路径锁，与 CSV/组织写入保持相同的全局顺序。
+    foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
-    // 随存在性检查取回当前组织与房型：换组织/换房型需据此校验房内既有子项
+    // 随存在性检查取回当前组织与房型：仅实际变更这两项时复核存量子项，
+    // 与原更新接口的触发条件保持一致，避免无关编辑重复扫描房间子项。
     let current: Option<(Uuid, String)> =
         sqlx::query_as("SELECT org_id, room_type FROM rooms WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -38,6 +118,12 @@ pub async fn update_room<P: DbProvider>(
     let Some((current_org_id, current_room_type)) = current else {
         return Err(AppError::NotFound(msg("server.room.not_found")));
     };
+    let org_changed = req.org_id.is_some_and(|org_id| org_id != current_org_id);
+    let room_type_changed = req
+        .room_type
+        .as_ref()
+        .map(|room_type| room_type.to_uppercase())
+        .is_some_and(|room_type| room_type != current_room_type);
 
     // 重名预检：房间名全局唯一（uq_rooms_name）
     if let Some(name) = &req.name {
@@ -72,51 +158,6 @@ pub async fn update_room<P: DbProvider>(
             .await?;
     if org_locked.is_none() {
         return Err(AppError::Validation(msg("server.organization.not_found")));
-    }
-
-    // 换组织：房内工位管理人必须已属于新组织
-    //（触发器只守写入侧，换组织会让既有工位瞬间变成跨组织引用）
-    if let Some(org_id) = req.org_id
-        && org_id != current_org_id
-    {
-        let cross_org_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workstations w \
-             JOIN employees e ON e.id = w.manager_employee_id \
-             WHERE w.room_id = $1 AND e.org_id != $2",
-        )
-        .bind(id)
-        .bind(org_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if cross_org_count > 0 {
-            return Err(AppError::Validation(
-                msg("server.room.cross_org_workstations").with("count", cross_org_count),
-            ));
-        }
-    }
-
-    // 换房型：新类型必须容纳房内存量子项（办公类只能有工位、机房类只能有机柜），
-    // 与 helpers::room_allows_workstation / room_allows_cabinet 同一判定
-    if let Some(new_type) = req.room_type.as_ref().map(|t| t.to_uppercase())
-        && new_type != current_room_type
-    {
-        let (ws_count, cab_count): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM workstations WHERE room_id = $1), \
-             (SELECT COUNT(*) FROM cabinets WHERE room_id = $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if ws_count > 0 && !crate::helpers::room_allows_workstation(&new_type) {
-            return Err(AppError::Validation(
-                msg("server.room.type_change_has_workstations").with("count", ws_count),
-            ));
-        }
-        if cab_count > 0 && !crate::helpers::room_allows_cabinet(&new_type) {
-            return Err(AppError::Validation(
-                msg("server.room.type_change_has_cabinets").with("count", cab_count),
-            ));
-        }
     }
 
     if let Some(subnet_ids) = &req.subnet_ids {
@@ -215,6 +256,11 @@ pub async fn update_room<P: DbProvider>(
         }
     }
 
+    // 子网集合可能先删后插，必须等替换完成后再按最终状态复核。
+    if org_changed || room_type_changed || req.subnet_ids.is_some() {
+        validate_room_final_state(&mut tx, id).await?;
+    }
+
     tx.commit().await?;
 
     let room = sqlx::query_as::<_, Room>(
@@ -243,4 +289,27 @@ pub async fn update_room<P: DbProvider>(
     .await;
 
     Ok(foims_common::ok_json(room, "server.room.updated"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_room_type_contents;
+
+    #[test]
+    fn 房型与存量工位机柜兼容矩阵() {
+        for room_type in ["OFFICE", "LOBBY", "RECEPTION"] {
+            assert!(validate_room_type_contents(room_type, 2, 0).is_ok());
+            assert!(validate_room_type_contents(room_type, 0, 1).is_err());
+            assert!(validate_room_type_contents(room_type, 0, 0).is_ok());
+        }
+        for room_type in ["DATA_CENTER", "TELECOM_CLOSET"] {
+            assert!(validate_room_type_contents(room_type, 0, 2).is_ok());
+            assert!(validate_room_type_contents(room_type, 1, 0).is_err());
+            assert!(validate_room_type_contents(room_type, 0, 0).is_ok());
+        }
+        assert!(validate_room_type_contents("OTHER", 1, 1).is_ok());
+        assert!(validate_room_type_contents("UNKNOWN", 0, 0).is_ok());
+        assert!(validate_room_type_contents("UNKNOWN", 1, 0).is_err());
+        assert!(validate_room_type_contents("UNKNOWN", 0, 1).is_err());
+    }
 }

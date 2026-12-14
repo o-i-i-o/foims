@@ -35,7 +35,7 @@ tracing = { workspace = true }
 # 错误处理
 thiserror = { workspace = true }
 
-# Workspace crates（依赖方向：foims-resource / foims-agent-service → 本 crate，
+# Workspace crates（依赖方向：foims-resource / foims-collect-service → 本 crate，
 # 本 crate 不依赖二者）
 foims-common = { path = "../foims-common" }
 foims-models = { path = "../foims-models" }

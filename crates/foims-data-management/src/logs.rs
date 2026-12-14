@@ -156,53 +156,44 @@ pub async fn preview_logs_clear<P: DataProvider>(
     ))
 }
 
-/// GET /api/system/logs/stats：统计操作日志、登录日志与通知的总数及
-/// 最早一条的时间。
+/// 查询单表最早记录时间，时间列来自 LOG_TARGETS 编译期白名单。
+async fn fetch_oldest_log_time(
+    pool: &PgPool,
+    table: &str,
+    time_column: &str,
+) -> DataResult<Option<String>> {
+    let mut qb = QueryBuilder::<sqlx::Postgres>::new("SELECT ");
+    qb.push(time_column)
+        .push("::text FROM ")
+        .push(table)
+        .push(" ORDER BY ")
+        .push(time_column)
+        .push(" ASC LIMIT 1");
+    qb.build_query_scalar()
+        .fetch_optional(pool)
+        .await
+        .map_err(DataError::from)
+}
+
+/// GET /api/system/logs/stats：统计操作、登录、通知和任务日志的总数及
+/// 最早一条的时间。统计与清理共用 LOG_TARGETS，任务日志固定使用 start_time。
 pub async fn get_logs_stats<P: DataProvider>(provider: P) -> DataResult<Response> {
     let pool = provider.pool()?;
+    let mut stats = serde_json::Map::with_capacity(LOG_TARGETS.len());
 
-    let operation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operation_logs")
-        .fetch_one(&pool)
-        .await
-        .map_err(DataError::from)?;
-
-    let login_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_logs")
-        .fetch_one(&pool)
-        .await
-        .map_err(DataError::from)?;
-
-    let notification_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notifications")
-        .fetch_one(&pool)
-        .await
-        .map_err(DataError::from)?;
-
-    let operation_oldest: Option<String> = sqlx::query_scalar(
-        "SELECT created_at::text FROM operation_logs ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(DataError::from)?;
-
-    let login_oldest: Option<String> = sqlx::query_scalar(
-        "SELECT created_at::text FROM login_logs ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(DataError::from)?;
-
-    let notification_oldest: Option<String> = sqlx::query_scalar(
-        "SELECT created_at::text FROM notifications ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(DataError::from)?;
+    for (_, table, time_column) in LOG_TARGETS {
+        // days=0 在计数函数中不追加时间条件，即统计表内全量记录。
+        let count = count_clearable_rows(&pool, table, time_column, 0).await?;
+        let oldest = fetch_oldest_log_time(&pool, table, time_column).await?;
+        // 表白名单值正好也是响应 key：notifications 与三类 *_logs。
+        stats.insert(
+            (*table).to_string(),
+            json!({ "count": count, "oldest": oldest }),
+        );
+    }
 
     Ok(ok_json(
-        json!({
-            "operation_logs": { "count": operation_count, "oldest": operation_oldest },
-            "login_logs": { "count": login_count, "oldest": login_oldest },
-            "notifications": { "count": notification_count, "oldest": notification_oldest }
-        }),
+        serde_json::Value::Object(stats),
         "server.logs.stats_retrieved",
     ))
 }

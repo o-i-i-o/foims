@@ -1,7 +1,7 @@
 @layer modals {
   /* 统一设备端口管理样式 */
 
-  /* ============ 端口分组容器 ============ */
+  /* 端口分组容器 */
   .port-groups-container {
     display: flex;
     flex-wrap: wrap;
@@ -10,7 +10,7 @@
     overflow-y: auto;
   }
 
-  /* ============ 单个端口分组 ============ */
+  /* 单个端口分组 */
   .port-group {
     flex: 1;
     min-width: 15.625rem;
@@ -33,14 +33,14 @@
     color: var(--color-orange);
   }
 
-  /* ============ 端口网格 ============ */
+  /* 端口网格 */
   .port-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(2.5rem, 1fr));
     gap: var(--space-sm);
   }
 
-  /* ============ 单个端口项 ============ */
+  /* 单个端口项 */
   .port-item {
     width: 2.5rem;
     height: 2.5rem;
@@ -92,7 +92,7 @@
     background-color: var(--color-info-bg);
   }
 
-  /* ============ 端口悬停提示 ============ */
+  /* 端口悬停提示 */
   .port-tooltip {
     position: absolute;
     bottom: 100%;
@@ -129,7 +129,7 @@
     border-color: var(--color-text) transparent transparent transparent;
   }
 
-  /* ============ 空消息（限定在端口分组容器内，避免污染全局 .error-message） ============ */
+  /* 空消息（限定在端口分组容器内，避免污染全局 .error-message） */
   .port-groups-container .empty-message {
     text-align: center;
     padding: 1.25rem;
@@ -137,7 +137,7 @@
     width: 100%;
   }
 
-  /* ============ SNMP 端口冲突确认对话框 ============ */
+  /* SNMP 端口冲突确认对话框 */
   .port-conflict-summary {
     margin-bottom: var(--space-md);
     padding: 0.75rem 0.875rem;

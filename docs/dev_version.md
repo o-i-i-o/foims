@@ -1103,3 +1103,130 @@ v0.129.2
 2. 修复三处同一模式：foims-init schema/tables/topology.rs 索引 DDL 两个 CASE 各包一层括号；upgrade/1.0/audit-remediation.sql 第 5 节同款裸 CASE 同步加括号（存量库执行该脚本同样会失败）；foims-data-management import/resolve.rs 的 topology_connections physical 分支 ON CONFLICT 冲突推断列同步加括号（导入路径此前同样 42601）。
 3. 临时复现验证（已清理）：测试库上调用真实 create_tables，修复前复现 42601/position 233，修复后 create_tables + validate_table_columns + check_required_tables_exist 全部通过；PG16 psql 验证带括号 CASE 的唯一索引与 ON CONFLICT 推断均合法；check.rs 期望索引定义（CURRENT_PHYSICAL_INDEX_DEF 与片段标记）本就含括号形态，无需变更；check_has_data 对缺 users 表安全返回 false，上次失败残留的半套空表可被重建路径正常处理。
 验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、foims-init/foims-data-management 测试全绿（29+64）；重编译部署 /usr/bin/foims 并重启，/api/auth/init-status 与 /api/init/check-pgsql 正常，服务处于初始化模式待向导重试。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。
+
+v0.129.3
+2026121022240701
+代码组织命名对齐（纯结构性改名，无行为变化，z 段 +1，仅后端）：
+1. foims-init 建表文件 tables/ips.rs → tables/interface_ips.rs，对齐同目录「文件名=表名」惯例（devices.rs→devices 等）；mod.rs 声明/调用与 check.rs 注释同步。
+2. foims-collect-service（原 foims-agent-service）模块 api.rs → config_package_api.rs：该文件实际仅为「Agent 配置包下载 API」，与 agents_api.rs/live_api.rs 并列时名字过于泛化；lib.rs 模块声明保持字母序，routes/mod.rs 引用同步。
+3. crate 改名 foims-agent-service → foims-collect-service：crate 实际承载 Agent 接收 + SNMP/IPMI 采集 + Trap 接收 + 实时快照 + 降采样聚合（lib.rs 自述「数据采集服务」已超出 agent-service 之名），改为名实相符；目录 git mv、crate Cargo.toml name、根 Cargo.toml members/workspace 依赖/注释、6 个主程序源文件 use 路径、其余 crate 现行注释（foims-snmp/foims-ipmi/foims-notify/foims-x509-management）、docs/document.md 同步。
+4. 有意保留：system_configs 的 agent_service 配置键与 packaging.rs 的 foims-agent.service systemd 单元名（运行时/DB 值，改名会破坏存量部署）；dev_version 历史条目不回写。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings（0 错误）、cargo test -p foims-init（64）/ -p foims-collect-service（117）全绿；无 DB 结构与载荷类型变更。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 均不联动。
+
+v0.129.4
+2026121204241301
+注释清理与用户手册完善（文档/注释修改，z 段 +1）：
+1. 清理第一方 Rust/TS/Vue/CSS/Shell 注释：删除名称直译、步骤复述、注释掉的死代码、纯装饰分隔线和旧 HTML/JS 移植出处；修正 SystemPage/DataManagementTab/AgentsPage 等与当前七页签、数据页卡片职责、30s 列表轮询+SSE 实时读数不一致的说明；保留并发、事务、安全边界、协议格式、单位与兼容原因等 why 注释。
+2. 修正失效导航：移除指向已删除 docs/agent-design.md、docs/SNMP模块重构方案.md 的路径与章节号；foims-agent 双副本说明改为独立仓库及 Agent 仓内相对路径；code-style crate 树更新为 foims-collect-service，删除不存在的 foims-portal 依赖树；清理旧 modals/ 样式路径。
+3. README 重写安装/升级/手动部署/配置边界/初始化/快速开始/验证命令： Rust 最低版本按当前依赖修正为 1.94，Node.js 修正为 22.12+（或 20.19+），补充手动部署所需账户/目录/证书、数据库权限、UDP 9100/162、数据库化运行配置及升级备份注意事项；删除仓库不存在的捐赠图片引用。
+4. docs/document.md 从功能清单扩为用户与运维手册：补充角色权限矩阵及后端边界、控制台一次性验证码与初始化回环+Host 限制、首次录入顺序、各资源的保存/删除/功率/房型/网段约束、IP 自动分配真实入口、布局自动保存、Agent 独立安装包+配置包部署、告警抑制、通知订阅、syslog、内置/用户定时任务、CSV/SQL/JSON 备份恢复边界、升级与 FAQ；删除不存在的 FOIMS Portal 描述，补齐运行日志、Webhook、SNMP 新能力和当前 crate 清单。
+5. nginx 两个示例仅修正注释：说明仅追加 allow 不能绕过初始化的 Host 校验，推荐 SSH 本地端口转发；foims-dev.conf 文件头纠正为 HTTP 开发配置并删除与实际文件不符的包安装/TLS 描述，原有监听与代理指令不变；同时在 README/手册注明 ProtectSystem=strict 下证书目录的 ReadWritePaths 检查项——现有 foims.service 仅放行 foims-certs，CA 与导入目录未覆盖，本次不擅自改变服务行为，留待单独修复。
+验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、npm run typecheck、npm run build、biome check frontend（0 警告）、oxlint（388 文件 0 警告 0 错误）、git diff --check、Markdown 本地链接检查通过、可视化 geometry/viewmodel 自检经 npx tsx 执行全部通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。
+
+v0.129.5
+2026121210070501
+修复部署风险：systemd 证书目录未全部放行（部署配置修复，z 段 +1）
+1. deploy/services/foims.service：ReadWritePaths 由仅放行 /etc/ssl/foims-certs 扩为 /etc/ssl/foims-ca、/etc/ssl/foims-certs、/etc/ssl/foims-import-certs、/etc/ssl/foims-import-cas 四项。此前 ProtectSystem=strict 下根 CA 生成/轮换与外部证书、外部 CA 导入均写只读文件系统失败；注释同步说明各目录用途与「目录须预先存在」的启动约束。
+2. scripts/build-pkgs.sh：deb postinst 与 rpm %post 均改为创建四个证书目录（foims:foims 0750），保证 ReadWritePaths 指向的路径在服务启动前已存在；文件头补打包说明，man FILES 补 foims-ca / foims-import-certs / foims-import-cas 条目，与 purge/erase 已清理四目录的口径一致。
+3. README 与 docs/document.md 措辞由「应自行覆盖」改为「仓库单元已覆盖、安装包已建目录，自定义单元须保留四项」，消除文档与实现不一致。
+验证：bash -n scripts/build-pkgs.sh、systemd-analyze verify deploy/services/foims.service（无警告）、git diff --check 通过；未改业务逻辑、DB 结构或载荷类型。版本：仅 dev_version z+1，根 Cargo.toml 0.33.66、frontend/package.json 0.2.19 均不联动。
+
+v0.130.0
+2026121212251701
+数据管理 crate 逻辑缺陷与业务一致性全量整改（功能修复与导入可靠性改进，y 段 +1，前后端混合）：
+1. CSV 往返：LLDP 补 rem_index 并改为 (device_id,local_port,rem_index) 业务键；JSONB 数组按 JSON 导出、原生 inet/cidr 数组仍输出 PG 字面量；设备空 SNMP 凭据更新时保留旧密文，新增设备为空；interface_ips 导出并迁移 source；重复/空表头拒绝，日期时间与非有限数值在入库前校验，SQLSTATE 22007/22008 归为输入错误。
+2. 业务规则：网络/区域、房间组织与房型、IP 房间—子网绑定、工位布局房间、布局坐标、设备 SNMP 最终配置、机柜/机位/VLAN/功率/员工联系方式等统一复用 resource/models 校验；主拓扑端口归属设备、逻辑成员连接类型和在用组织模板 levels 兼容性补齐；区域与模板在同批依赖行写入后按最终状态复核。
+3. 并发与名称：导入涉及的已有设备接入人工接口写锁和提交后写代次；房间、工位、机柜、设备、组织及接口名称的路径分隔符规则与 CSV 编解码对齐。
+4. 备份与调度：PostgreSQL 主机统一 URL/CLI 形式，修复 [::1] 的 pg_dump/pgpass/psql；数据库口令拒绝 CR/LF；pg_dump 增加超时、stderr 排空、kill/wait 和临时文件守卫；定时备份失败仍清理旧文件并传播删除错误；days 仅缺键默认 30，显式 null/字符串/小数/越界值拒绝。
+5. 审计与日志：CSV 导入导出和整库 SQL 导出补操作审计；任务日志纳入统计卡，定时清理结果携带 log_type/days/deleted；用户手册改为单事务全回滚、非缺失行删除、凭据保留及 CSV/SQL 备份边界说明。
+验证：cargo check --workspace --all-targets 通过；foims-data-management 38 项测试、foims-common 172 项、foims-init 66 项、foims-models 345 项、foims-resource 86 项通过；完整 clippy/workspace 测试、前端构建与独立复核结果以最终任务证据为准。真实 PostgreSQL 冲突推断、pg_dump 挂起/取消和恢复演练受环境限制，未伪造运行时结果。
+版本联动：根 Cargo.toml 0.33.66→0.33.67，foims-common 0.3.30→0.3.31，foims-models 0.2.32→0.2.33，foims-resource 0.1.39→0.1.40，foims-organization 0.1.6→0.1.7，foims-auth 0.1.13→0.1.14，foims-init 0.1.38→0.1.39，foims-data-management 0.2.18→0.2.19，frontend/package.json 0.2.19→0.2.20。
+
+v0.130.1
+2026121218494501
+数据管理整改 R1/R2 独立复核问题修复（并发一致性与往返缺陷收尾，普通缺陷修复，z 段 +1，仅后端）：
+1. 补齐 devices 行的 `房间/设备名` 预锁路径；导入首表写入前按 TableSpec 引用统一锁定本批房间（含 rooms.name、旧设备房间与空间/线路端点），rooms 按名称排序；devices UPSERT 前再统一锁定新旧机柜、机位和工位并复核旧挂载点，功率终态 SUM 不再反向补锁；设备删除复用同一父级锁入口。
+2. 组织/模板与房间组织归属、员工创建共用 `foims-common::db` 的组织路径事务级咨询锁；仅导入 organizations 也会在写入前 `FOR UPDATE` 锁定并保存全部模板旧 levels，最终兼容复核覆盖隐式继承模板。
+3. IP 写入在房间锁后锁定设备行并重读房间，覆盖 CSV、单条/批量新增、自动分配和设备网卡整体保存；批量房间按 UUID 排序加锁。房间整体替换网段绑定与 IP 写入因此串行化，设备换房/删除使用相同父级锁序。
+4. 网段/区域导入在首次写入前获取全局网络写锁；`interface_ips.source` 仅 INSERT 保留、同实例 UPDATE 不覆盖；JSON/JSONB 字符串导出保留合法 JSON 引号；SQLSTATE 22007/22008 归入输入格式错误；在线 pg_dump 的 handler 取消会置位信号并 kill/wait 回收子进程。
+验证：cargo fmt、cargo clippy --workspace --all-targets -D warnings 通过；cargo test --workspace --no-fail-fast 全部套件 0 failed，其中 foims-data-management 45 项、foims-common 172 项、foims-resource 86 项、foims-organization 12 项。gen-ts-types、前端 typecheck/build/biome/oxlint 在本轮前端改动后已通过，后端锁修复未改载荷。独立复核已经历 R1-R4，R5 结论以 .trae/specs/data-management-remediation/review.md 为准。无可用 PostgreSQL 与真实 pg_dump，实库并发、HTTP 断连及恢复演练仍未执行，不声称运行时通过。
+版本：仅 dev_version z+1；v0.130.0 已完成的根 Cargo.toml、受影响 crate 与 frontend/package.json 版本不重复联动。
+
+v0.130.2
+2026121221410801
+数据管理整改 R3-R7 并发复核收尾（普通缺陷修复，z 段 +1，仅后端）：
+1. 导入房间预锁改为按 TableSpec 引用统一收集，覆盖 rooms.name、room_id 外键、设备/端口/机柜/机位/线路端点；interface_ips/device_nics/device_interfaces 从同行 device 取房间。rooms 按名称排序，旧设备房间查询修正为 JOIN rooms.name。
+2. IP 写入统一“网络 CIDR→房间→设备行”锁序：CSV、单条/批量 IP、自动分配、网卡保存与 SNMP 自身 IP 均在 CIDR/绑定检查前持网络锁；SNMP 删除全局最长前缀网段兜底，只能落入设备房间已绑定网段。
+3. 设备换房的 IP 检查移到 devices UPDATE 与网卡差量保存之后，对最终仍存在的全部接口 IP 生效，覆盖非托管网口；更新前快照在父级锁后以 FOR UPDATE 重读，并发换房/挂载/功率/SNMP 变更返回 409，UPDATE RETURNING 的实际房间用于后续保存与检查。
+验证：cargo fmt、cargo clippy --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 均通过，data-management 45 项、resource 86 项、common 172 项、organization 12 项；R8 独立复跑全测/clippy 并确认 I-16/I-17 闭合、TR-10.3=4/5。gen-ts-types 与前端检查沿用本轮已通过结果，后端后续修改未改载荷。真实 PostgreSQL 并发交错、CIDR 收缩、HTTP 断连、pg_dump 与恢复演练仍未执行；并发结论来自静态锁序/数据流和独立复核。
+版本：仅 dev_version z+1，不联动 Cargo.toml 或 frontend/package.json。
+
+v0.130.3
+2026121222222501
+CI/CD、打包脚本与初始化模块审计修复（普通缺陷修复，z 段 +1）：
+1. 发布门禁：ci/release 的 Release 均等待 frontend+build，手动 Release 的 frontend 等待 prepare；build 权限收敛为 contents:read，artifact 缺文件即失败；release_check 补齐 workspace 测试、TS 漂移、可视化自检与 shell 语法检查。
+2. 安装安全：删除 build-pkgs.sh 构建期为所有安装包生成同一 JWT 密钥的逻辑，改为首次启动仅对公开占位符生成本机随机密钥并原子写回，FOIMS_JWT_SECRET 优先且不回写，写盘失败拒绝启动；init-pgsql.sh 改为标识符白名单、Base64 psql 变量和 format(%I/%L) 安全 SQL，不再回显密码、打印 PGPASSWORD 命令或用 sed 修改 TOML，连接配置统一由向导测试通过后写入。
+3. 初始化可靠性：update_config_enabled/database 改用 toml_edit 原地保留注释，缺 [init]/[database] 或目标键时失败而非假成功；删除重复临时文件实现，统一 foims_common::write_atomic（0600 创建、继承权限、fsync、失败清理）；管理员已提交但 init 开关落盘失败时按本次 user_id 补偿删除，失败记录含用户 ID 的中英文日志。
+4. 数据保护：删库/清库前备份判断由 users 行数改为 has_application_data（普通/分区表、视图、物化视图、外部表），避免 users 为空但其他业务对象存在时无备份删库；check_has_data 仅表达初始管理员状态。
+5. 部署一致性：DEB/RPM/pak.sh 的 uds_group 与 SupplementaryGroups 统一使用 nginx worker 主组；pak.sh 覆盖配置前备份并生成 drop-in；DEB GLIBC 依赖按实际二进制符号生成，补 openssl/PostgreSQL 客户端依赖并修正仓库 URL。
+6. 文档：新增 docs/CI-CD与打包初始化审计报告-2026-12-12.md，README 中英文、运维手册和 config.toml.example 同步。
+验证：cargo fmt --check、cargo clippy --release --workspace --all-targets -D warnings、cargo test --release --workspace --no-fail-fast 全部通过（foims-init 67 项、foims-common 配置新增 3 项）；TS 生成物无漂移、npm run typecheck/build 通过；工作流 YAML、shell 语法、DEB 维护脚本 sh -n、UDS 主组模拟和 init-pgsql 隔离 mock 通过。RPM 构建/安装、真实 PostgreSQL provisioning、systemd 实机升级与故障注入未执行；当前 Node 未启用 Amaro，可视化自检报 ERR_NO_TYPESCRIPT，未声称通过。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.67、frontend/package.json 0.2.20 不联动；foims-common 0.3.31→0.3.32、foims-init 0.1.39→0.1.40。
+独立复核 R1 追加修复：旧包 A1a!+28 位共享 JWT 精确识别并轮换；修复单段相对配置路径 rename 后父目录 fsync 误报；配置写后重读与管理员补偿前磁盘 true 二次确认，无法确认时不删除管理员；init-pgsql 对既有库补 CONNECT/TEMPORARY/CREATE 并校验 owner/superuser；备份对象探测扩展到非系统全部 schema。复跑全量 clippy 与 workspace release 测试通过。测试副作用：复核代理违规连接本机 PostgreSQL，foims 角色密码被改且未找到可恢复配置，详见审计报告“测试执行意外与数据库待恢复事项”，需用户提供原密码或授权重置并同步开发配置。
+
+v0.131.0
+2026121312300001
+组织-人员/房间、子网与设备模型审计整改（功能修复，y 段 +1，前后端混合）：
+1. 员工删除改为事务内锁定、解绑工位并删除，操作日志记录解绑数；workstations.manager_employee_id 外键改 ON DELETE SET NULL，覆盖其他删除路径，前端确认文案同步为自动取消管理人。
+2. 每房至少一个子网：RoomCreate/RoomUpdate 校验非空，房间创建/更新与 CSV 按最终绑定复核，room_networks 导入收集目标房间；新增 P0402 延迟约束触发器（COMMIT 检查，允许先建房后绑网及先删后插），db_error 映射明确业务错误，init 自检覆盖外键删除动作与触发器。
+3. CSV 模块归属：room_networks 随 room 模块导出，全量顺序改为 organization→network→room（含绑定）→cabinet→device→cable-link→visualization，避免房间模块单独往返时缺少必需子网；前端模块说明与用户手册同步。
+4. 名称模型：共享 trim 助手统一设备、网卡/嵌套网口、独立网口、信息点、配线架和设备模板更新；纯空白由既有长度校验拒绝，嵌套网口补禁止冒号规则并保留 SNMP 接口名中的斜杠；补设备名/网卡/网口回归测试。
+5. 前端必填与边界：设备房间补星号和提交校验；房间区域/子网、动态工位/机柜/信息点名称、机柜机位 U 位/配线架补稳定必填标识与无障碍名称；网段增加双栈至少一项的组级提示；独立机位 U 位 45→48 并统一 1-48 整数校验，机柜容量限 1-48。
+6. 模板口径：按“仅预填、可覆盖”修正 DeviceCreate 误导注释，运行行为不变。
+升级：新增 upgrade/1.0/org-subnet-room-and-employee-delete.sql；先列出存量无子网房间并中止，人工补绑后重跑，不自动猜测网段；脚本幂等重建员工外键与房间触发器。详见 docs/存档/组织子网设备模型审计报告-2026-12-13.md。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、cargo test --workspace --no-fail-fast 全部通过（models 348、resource 86、organization 12、data-management 46，模块顺序测试为版本收尾时补充）；gen-ts-types 无漂移，npm typecheck/build 通过，Biome 2.6.8 与 Oxlint 1.94.0 均 0 警告。可视化自检因 Node v24.19.0 无内置 TS 支持报 ERR_NO_TYPESCRIPT，未声称通过；未连接真实 PostgreSQL，未执行升级脚本、并发/HTTP/浏览器实机验收或 pak.sh。
+版本：y 段 +1，根 Cargo.toml 0.33.67→0.33.68、frontend/package.json 0.2.20→0.2.21；foims-common 0.3.32→0.3.33、foims-models 0.2.33→0.2.34、foims-organization 0.1.7→0.1.8、foims-resource 0.1.40→0.1.41、foims-init 0.1.40→0.1.41、foims-data-management 0.2.19→0.2.20，Cargo.lock 与 frontend/package-lock.json 顶层版本同步（后者原停留 0.2.8，仅校正版本字段，不动依赖解析）。
+
+v0.131.1
+2026121318160101
+初始化页第一步区分“未处于初始化模式”与 PostgreSQL 检测失败（普通缺陷修复，z 段 +1，仅前端）：
+1. 进入页面及重新检查时先请求公开的 /api/auth/init-status；init_enabled=false 时显示警告态“系统未处于初始化模式”，明确本次未执行 PostgreSQL 检测，并提供返回登录页入口，不再把 /api/init/check-pgsql 的 404 或其他初始化路由不可用误报为数据库安装/运行故障。
+2. 模式状态查询失败时单独显示“无法确认初始化模式”；确认处于初始化模式后才调用 /api/init/check-pgsql，并兼容其顶层响应与统一 API 信封。检测请求失败、响应结构异常与已执行探测后的未安装/未运行分别提示，避免未知错误及不适用的安装建议。
+3. 中英文案同步，增加请求代次保护，防止语言切换或连续点击时旧响应覆盖新状态。
+验证：npm run typecheck、npm run build、Biome（24 个 CSS/格式文件 0 警告 0 错误）与 Oxlint（388 文件 0 警告 0 错误）通过；fpak.sh 部署后经真实浏览器验证：init_enabled=false 时仅请求 /api/auth/init-status，显示“系统未处于初始化模式”和返回登录页按钮，不调用 check-pgsql，跳转登录页成功；恢复 init_enabled=true 后显示 PostgreSQL 已安装并运行且可进入下一步，控制台无错误、无横向溢出。测试期间仅临时切换并恢复 init.enabled，配置逐字节还原，未操作数据库结构或业务数据。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.68、frontend/package.json 0.2.21 不联动。
+
+v0.131.2
+2026121320130101
+新增前端渲染性能分析与分阶段优化方案（文档修改，z 段 +1）：基于当前 Vue 3 路由懒加载、分页、SSE 共享通道和机柜分批渲染现状，定位画布提示/拖拽更新范围、实时列表整页补丁与 width 动画、运行日志全量解析和 DOM、玻璃效果与固定壁纸、隐藏页签计时、语言包启动成本及工位全量 IP 拉取等风险；按 P0-P2 给出改造步骤、回归重点、真实设备测量方法和验收门槛，明确不对普通分页表格盲目虚拟化。仅新增 docs/前端渲染性能优化方案-2026-12-13.md，未改业务代码、数据库结构、API 契约或前端版本；开发库数据量与自动化浏览器帧采样不足以形成 FPS 前后对比，文档未虚构性能实测结果。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.68、frontend/package.json 0.2.21 不联动。
+
+v0.132.0
+2026121321470401
+顶栏新增个性化入口与简约纯色主题（可见功能优化，y 段 +1，仅前端）：
+1. 主应用顶栏原壁纸按钮改为“个性化”按钮，弹窗集中提供玻璃/简约界面风格、浅色/深色模式与壁纸开关；选择即时生效，复用 ModalShell 焦点陷阱、Esc 和遮罩关闭，补齐中英双语文案、风格预览、开关语义与窄屏单列布局。登录页和初始化页保留原有明暗/壁纸快捷按钮。
+2. useTheme 新增 appearanceStyle 与 setAppearanceStyle，持久化到 foims-appearance；原有 foims-theme、foims-wallpaper 键继续沿用。theme-bootstrap.js 在首屏写入 data-appearance，避免刷新后风格闪烁。
+3. variables.css 新增简约风格的亮色/暗色表面、边框、阴影、模糊和背景 token，保留品牌色、状态色、布局与业务组件结构；主内容、侧栏、卡片、表格、弹窗和提示统一收敛，登录/初始化页同步关闭装饰光斑与固定背景。修正暗色侧栏背景和隐藏壁纸底色变量。
+验证：npm run build（含 vue-tsc）通过；Biome 2.6.8 检查本次 6 个全局样式文件、Oxlint 1.94.0 检查本次 4 个 TS/Vue 文件均 0 警告 0 错误；真实浏览器验证玻璃/简约 × 浅色/深色、壁纸开关、Esc/焦点返回、刷新持久化、英文文案、390px 窄屏、登录页继承及资源页表格。未执行 pak.sh 部署，生产环境复测待发布后进行。
+版本：y 段 +1，frontend/package.json 0.2.21→0.3.0 并同步 package-lock 顶层版本；根 Cargo.toml 0.33.68 不联动。
+
+v0.133.0
+2026121403271901
+台账同步迁入定时任务并开放全部内置任务编辑（功能优化，y 段 +1，前后端混合）：
+1. 新增任务类型目录与 GET /api/system/task-types，统一 12 类执行器的创建权限、默认 Cron/config、表单形态和参数校验。用户仍只能创建原五类任务；内置任务的名称、类型锁定且禁止删除，Cron、启停和参数可编辑，普通任务不能改成内置执行器。名称 trim 后非空且不得占用 system_ 前缀。
+2. 调度器移除内置任务固定内存 Job，用户与内置任务统一按数据库 next_run_at 到期认领，沿用条件 UPDATE、PostgreSQL 会话咨询锁、立即执行互斥、任务日志和运行状态回写；保存/启停/创建后 Notify 唤醒，15 秒兜底扫描、5 分钟补齐空 next_run_at。启动播种改为 ON CONFLICT DO NOTHING，不再覆盖管理员配置；停用后重新启用从当前时刻计算，不补跑错过轮次；执行中修改 Cron 不会被旧调度结果覆盖。关闭时等待派发循环。
+3. SNMP 台账参数从 [snmp.inventory] 迁入 snmp_inventory_sync 的任务 config（jitter_secs/max_concurrency/sections），Cron 成为唯一周期来源；执行器从 ctx.config 读取参数，LLDP 超时仍取 SNMP 基础配置。数据管理 SNMP 卡片删除台账区块，定时任务列表合并内置任务，弹窗按类型显示 days/MAC/interval/inventory 表单，补齐 STP 第八段和六段 Cron 编辑。旧 TOML 段不再生效；一次性启动迁移补旧空 config，并将旧版实际由 TOML 总开关控制的台账任务停用，避免升级后意外采集。
+4. agent_offline、agent_snmp_poll、agent_ipmi_poll 的 interval_secs 改严格校验 60-86400，非法配置不再静默回退；无参数任务拒绝未知字段。scheduled_tasks 新增启用任务的 next_run_at 部分索引，foims-init 建表/check.rs 与 upgrade/1.0/editable-builtin-tasks.sql 同步；本机 foims 库已实际执行该幂等索引 SQL。
+5. 用户手册更新内置任务可编辑范围、六段 Cron、轮询间隔与离线阈值关系及升级注意。TS 新增 TaskTypeInfo/TaskConfigForm，ScheduledTask 注释同步；zh/en 补齐 12 类任务和参数文案，删除旧 SNMP 台账区块文案。
+验证：cargo fmt、release workspace clippy --all-targets -D warnings 通过；foims task_catalog 8 项、scheduled_task 目录测试、scheduler 31 项、common 175 项、init 67 项、collect-service tasks 相关测试通过；workspace 全量测试仅 foims-x509-management 的 3 个既有导入用例失败（server.certificate.read_failed），其余套件通过，未将其记为全绿。npm typecheck/build、相关 Biome/Oxlint、中英键集合一致性和 git diff --check 通过。未重启正在运行的旧服务，未做新旧进程并存的 HTTP/实调度验证；真实 PostgreSQL 仅执行并确认了新索引，未修改业务数据。
+版本：y 段 +1，根 Cargo.toml 0.33.68→0.33.69，foims-common 0.3.33→0.3.34、foims-models 0.2.34→0.2.35、foims-scheduler 0.1.5→0.1.6、foims-collect-service 0.1.50→0.1.51、foims-init 0.1.41→0.1.42；frontend/package.json 0.3.0→0.4.0 并同步 package-lock 顶层版本。
+
+v0.134.0
+2026121403520001
+修复 SNMP 接口流量观察需求互相覆盖、默认采集口选择及华为/智选风扇采集（功能修复，y 段 +1，前后端混合）：
+1. 实时订阅由单一档位改为「节奏 + 数据范围」合并：主机列表的 1 秒 Watch 不再覆盖仪表盘 Overview 的流量需求，Detail 同时保留流量、全端口状态与传感器；档位变化提前唤醒逻辑继续按合并需求比较。
+2. 实时探测读取 ifOperStatus，未显式配置 monitor_if 时优先选择首个 link-up 物理/聚合口，全部 down/未知时才回落首口；HC 计数器验证改在最终采集口上执行，避免首口不支持 Counter64 时误降级，增加实际采集口与 HC 类型调试日志。
+3. 资源行索引由单 u32 改为完整索引后缀，支持华为 hwFanStatusTable 的「槽位.风扇序号」复合索引，发现、缓存、批量定向 GET 与其他单索引表共用同一实现；缓存键改为（族，候选），sensors 按类型合并，厂商 fan 成功后仍采集 ENTITY-SENSOR 的电压等其他类型，且通用 fan 不重复追加。
+4. 华为/智选 profile 增加 56813/2011 镜像的 hwEntityFanSpeed（.10.1.5）候选；依据 V200R/V600R MIB 文档按全速百分比展示，不再把所有 SNMP 风扇硬编码为 RPM。实时与趋势 sensors JSON 增加 unit，旧趋势记录缺 unit 时仍按 RPM/℃ 默认口径展示；详情 SNMP summary 优先使用详情 SSE 自身数据，避免同 IP 隐藏来源或共享列表未覆盖时误判不新鲜。
+验证：foims-snmp 162 项、foims-collect-service 117 项单测通过，含复合索引两轮 walk/GET、风扇与电压并存、fan 类型去重、默认 up 口及观察需求合并；release workspace clippy --all-targets -D warnings、npm typecheck/build、相关 Oxlint、git diff --check 通过，TS 生成类型无本次漂移。当前开发机位于 192.168.0.0/24，无法访问 192.168.10.1/.10 现场设备，未完成真实交换机端到端复测；未执行 pak.sh，未改数据库结构。
+版本：y 段 +1，根 Cargo.toml 0.33.69→0.33.70，foims-snmp 0.1.38→0.1.39、foims-collect-service 0.1.51→0.1.52；frontend/package.json 0.4.0→0.5.0 并同步 package-lock 顶层版本。

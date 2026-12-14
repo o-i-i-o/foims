@@ -68,7 +68,7 @@ impl CertPurpose {
     }
 }
 
-/// agent 系统物料固定文件基础名（与 foims-agent-service::cert.rs 的
+/// agent 系统物料固定文件基础名（与 foims-collect-service::cert.rs 的
 /// SERVER_CERT/CLIENT_CERT 对应，存于生成目录）：系统自动签发并自愈维护，
 /// 删除/应用操作一律拒绝，防止误删导致 agent mTLS 永久失效。
 const AGENT_SYSTEM_STEMS: [&str; 2] = ["agent_cert", "agent_client_cert"];

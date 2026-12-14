@@ -200,10 +200,12 @@ log:
     template_spec_missing: "导入模板生成跳过未知表（规格清单漂移，请排查 spec.rs）: {{table}}"
     template_write_failed: "导入模板生成写表失败，已跳过: {{table}}: {{error}}"
   init:
-    config_tmp_chmod_failed: "设置配置临时文件权限失败: {{{error}}}"
-    config_tmp_remove_failed: "清理配置临时文件失败: {{{error}}}"
+    config_commit_confirmed_after_error: "配置写入返回错误，但重新读盘确认初始化开关已关闭，按已提交处理"
+    config_commit_unknown: "配置写入失败且无法重新读取初始化开关；为避免误删管理员，未执行补偿删除，请人工核查配置与用户: user_id={{user_id}}, username={{username}}"
     pgisready_check_failed: "检查 pg_isready 运行状态失败"
     admin_create_failed: "创建管理员用户失败"
+    admin_rollback_done: "关闭初始化开关失败后，已删除本次创建的管理员，可修正配置后重试: user_id={{user_id}}, username={{username}}"
+    admin_rollback_failed: "关闭初始化开关失败，且补偿删除本次管理员失败；系统可能已有用户但初始化开关仍开启，请人工核查: user_id={{user_id}}, username={{username}}, detail={{{detail}}}"
     creating_admin: "正在创建管理员用户"
     db:
       status_check_failed: "数据库状态检查失败: {{{error}}}"

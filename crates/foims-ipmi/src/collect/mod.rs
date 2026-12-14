@@ -1,6 +1,6 @@
 //! IPMI 采集：SDR 仓库枚举 + 传感器读数聚合 + 电源状态。
 //!
-//! 只做纯采集（无并发/退避/落库，这些在 agent-service 侧）：给定已建立会话的
+//! 只做纯采集（无并发/退避/落库，这些在 collect-service 侧）：给定已建立会话的
 //! client，枚举 SDR 记录、读取温度/风扇/电压传感器，聚合 max_temp 与列表，
 //! 输出与 SNMP 快照同键位的 report JSON（`_ipmi_state` 私有键）。
 
@@ -84,7 +84,7 @@ pub fn max_of_temps(temps: &[SensorValue]) -> Option<f64> {
 }
 
 /// 在既有会话上执行完整采集（Get Device ID + Chassis Status + SDR 传感器）。
-/// 会话建立/关闭由调用方管理（agent-service 侧的实时 worker 复用会话）。
+/// 会话建立/关闭由调用方管理（collect-service 侧的实时 worker 复用会话）。
 pub async fn collect(client: &mut IpmiClient) -> Result<IpmiReading, IpmiErrorExt> {
     let device = read_device_id(client).await?;
     // 电源状态只有 true/false 两种有效读数；读取失败必须让本轮采集失败并保留

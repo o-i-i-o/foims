@@ -376,13 +376,14 @@ pub const TABLE_SPECS: &[TableSpec] = &[
                 target: Target::Device,
             },
             Col::Plain("local_port"),
+            Col::Plain("rem_index"),
             Col::Plain("neighbor_chassis_id"),
             Col::Plain("neighbor_port_id"),
             Col::Plain("neighbor_port_desc"),
             Col::Plain("neighbor_sys_name"),
             Col::Plain("neighbor_sys_desc"),
         ],
-        key: &["device_id", "local_port"],
+        key: &["device_id", "local_port", "rem_index"],
     },
     TableSpec {
         table: "device_nics",
@@ -445,10 +446,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             Col::Plain("ip_address"),
             Col::Plain("ip_version"),
             Col::Plain("status"),
+            Col::Plain("source"),
         ],
         key: &["ip_address"],
     },
-    // SNMP 台账/观测数据（E19 补齐）：仅引用设备，均无 UUID 导出列；
+    // SNMP 台账/观测数据（补齐）：仅引用设备，均无 UUID 导出列；
     // 时间戳列（created_at/updated_at）不导出，观测值列原样导出导入
     TableSpec {
         table: "device_entities",
@@ -786,10 +788,12 @@ pub const COMPOSITE_NAME_TABLES: &[(&str, &str)] = &[
     ("rooms", "name"),
     ("workstations", "name"),
     ("cabinets", "name"),
-    ("positions", "name"),
     ("devices", "name"),
     ("organizations", "name"),
 ];
+
+/// 接口位于 "房间/设备:接口" 的末段，允许 SNMP 常见的 "/"，仅禁止 ":"。
+pub const COLON_FORBIDDEN_TABLES: &[(&str, &str)] = &[("device_interfaces", "name")];
 
 impl Col {
     /// CSV 列名。
@@ -820,6 +824,15 @@ mod tests {
 
     /// 各表的业务键列必须能从列规格解析出值（普通列或引用列；
     /// 伴随列不写库，不能作为业务键）。
+    #[test]
+    fn 路径分隔符规则保留接口斜杠但禁止冒号() {
+        assert!(COMPOSITE_NAME_TABLES.contains(&("devices", "name")));
+        assert!(!COMPOSITE_NAME_TABLES.contains(&("device_interfaces", "name")));
+        assert!(COLON_FORBIDDEN_TABLES.contains(&("device_interfaces", "name")));
+        assert!(!COMPOSITE_NAME_TABLES.contains(&("positions", "name")));
+        assert!(!COMPOSITE_NAME_TABLES.contains(&("patch_panels", "name")));
+    }
+
     #[test]
     fn 业务键列均有来源() {
         for spec in TABLE_SPECS {

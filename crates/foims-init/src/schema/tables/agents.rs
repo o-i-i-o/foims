@@ -1,6 +1,6 @@
 //! 主机监控（monitored_hosts）与指标历史（host_metrics_history）表结构创建。
 //!
-//! 设计 docs/agent-design.md §5.2：agent 首报凭共享注册令牌鉴权后自动注册
+//! agent 首报凭共享注册令牌鉴权后自动注册
 //! （INSERT ... ON CONFLICT (machine_id) DO UPDATE），行初始 active，无
 //! pending/激活流程，亦无 per-install token（token_hash 列已移除，上报
 //! 鉴权比对系统配置的 enrollment_token 哈希）；唯一性用 partial unique

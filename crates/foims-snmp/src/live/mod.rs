@@ -1,7 +1,7 @@
 //! 实时采集调度层：探测（profile::probe）→ 单设备采集器（LiveCollector）
 //! → 快照（LiveSnapshot）。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，本层只剩调度与快照，不含 OID 知识：
+//! 本层只负责调度与快照，不含 OID 知识：
 //! 资源组（CPU/内存/温度）解释 [`crate::collect::resource::ResourceReader`]，
 //! 候选选择与行索引缓存在探测期建立的 [`crate::collect::resource::IndexCache`]
 //! 中跨轮复用。SNMP 读操作抽象（[`SnmpReader`]）由 core 提供，
@@ -33,6 +33,8 @@ pub struct PortMeta {
     pub if_index: u32,
     pub name: String,
     pub speed_bps: Option<u64>,
+    /// 探测时 ifOperStatus=1；未知不代表 down，只用于默认采集口排序。
+    pub oper_up: bool,
 }
 
 /// 设备实时画像：识别结果（profile/brand/caps + 解析后采集计划）、
@@ -43,7 +45,7 @@ pub struct DeviceProfile {
     /// 探测期初始化的候选/索引缓存（资源组解释器跨轮复用）。
     pub cache: IndexCache,
     pub ports: Vec<PortMeta>,
-    /// 设备是否支持 ifXTable 64 位计数器（探测期单点验证）。
+    /// 实际流量采集口是否支持 ifXTable 64 位计数器（建连后定向验证）。
     pub use_hc: bool,
 }
 
@@ -112,8 +114,10 @@ pub struct LiveSensorSnapshot {
     pub name: String,
     /// 类型契约词：temperature/voltage/fan/power/...
     pub kind: String,
-    /// 读数：温度 ℃、风扇 RPM、电压 V 等（单位由 kind 决定）
+    /// 读数：温度 ℃、风扇 RPM 或转速百分比、电压 V 等。
     pub value: f64,
+    /// 展示单位（rpm/%/℃等），由采集候选的单位声明决定。
+    pub unit: String,
 }
 
 /// 单设备实时快照（只进内存，不落库）。

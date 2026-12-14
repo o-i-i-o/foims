@@ -1,17 +1,17 @@
-//! 资源采集解释器（docs/SNMP模块重构方案.md §5.6）：唯一消费
+//! 资源采集解释器：唯一消费
 //! ResolvedCollectPlan 的地方——候选按声明顺序尝试，首个 Success 生效，
 //! 空结果继续下一条，Error 中止该族，抽象不可用跳过。
 //!
 //! 两条调用路径共用本解释器：
 //! - 秒级实时（live/collector.rs）：探测期一次全量发现（walk），候选与行索引
 //!   缓存进 [`IndexCache`]，此后每轮按缓存定向 GET；缓存失效自动重新发现；
-//! - 5 分钟趋势（foims-agent-service snmp_poll）：每轮全新缓存，一遍走完。
+//! - 5 分钟趋势（foims-collect-service snmp_poll）：每轮全新缓存，一遍走完。
 //!
-//! 候选结果五分类（§5.6）：Success / Empty（walk 无数据，试下一候选）/
+//! 候选结果五分类：Success / Empty（walk 无数据，试下一候选）/
 //! Invalid（数值无效，试下一候选）/ Unsupported（OID 不支持，试下一候选）/
 //! Error（超时/不可达，中止该族——防止一次失败把所有候选探一遍）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_snmp::{Oid, Value, VarBind};
@@ -30,7 +30,7 @@ pub mod storage;
 pub mod temp;
 pub mod transform;
 
-// ───────────────────────── 读数输出 ─────────────────────────
+// 读数输出
 
 /// CPU 读数。
 #[derive(Debug, Clone)]
@@ -65,9 +65,10 @@ pub struct SensorReading {
     pub kind: SensorKind,
     pub name: Option<String>,
     pub value: f64,
+    pub unit: &'static str,
 }
 
-// ───────────────────────── 缓存 ─────────────────────────
+// 缓存
 
 /// 行级缓存元数据：定向 GET 后仍需要的换算信息。
 #[derive(Debug, Clone)]
@@ -88,20 +89,24 @@ pub(super) enum RowMeta {
     },
 }
 
+/// 表行完整索引弧。普通 MIB 表只有一个 ifIndex/hrStorageIndex，华为
+/// hwFanStatusTable 等厂商表含多个索引列，必须保留完整后缀才能定向 GET。
+pub(super) type RowIndex = Vec<u32>;
+
 /// 单族已选候选：候选下标 + 行索引 → 元数据。
 #[derive(Debug, Clone)]
 pub(super) struct FamilySelection {
     pub candidate: usize,
-    pub rows: BTreeMap<u32, RowMeta>,
+    pub rows: BTreeMap<RowIndex, RowMeta>,
 }
 
 /// 探测期缓存（候选选择 + 行索引），实时路径跨轮复用、趋势路径单轮内复用。
 /// 内部可变：所有采集走 &self。
 #[derive(Debug, Default)]
 pub struct IndexCache {
-    /// 行缓存以 `Arc` 共享：实时路径每轮每族都会取用，克隆整族 BTreeMap
-    /// 的行数级分配不可接受，`Arc` 克隆为 O(1)。
-    families: Mutex<BTreeMap<Family, Arc<FamilySelection>>>,
+    /// 行缓存以 `Arc` 共享，键为（族，候选下标）：sensors 可同时保留
+    /// 厂商风扇候选与通用全类型候选，不能让后成功者覆盖前者的行索引。
+    families: Mutex<BTreeMap<(Family, usize), Arc<FamilySelection>>>,
     /// CPU 计数器差值候选的写回状态（下一轮 diff 的基准，仅趋势路径消费）。
     cpu_counters: Mutex<Option<cpu::CpuCounters>>,
     /// 本轮是否实际执行过 UCD 计数器候选（即使失败）：用于区分“采集失败”
@@ -127,25 +132,24 @@ impl IndexCache {
         Self::default()
     }
 
-    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<Family, Arc<FamilySelection>>> {
+    fn lock_families(&self) -> MutexGuard<'_, BTreeMap<(Family, usize), Arc<FamilySelection>>> {
         self.families.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// 取指定候选命中的行缓存：一次加锁内完成比对，命中仅克隆 `Arc`，
     /// 不再深拷贝整族行表。
     pub(super) fn get_for(&self, family: Family, candidate: usize) -> Option<Arc<FamilySelection>> {
-        self.lock_families()
-            .get(&family)
-            .filter(|sel| sel.candidate == candidate)
-            .cloned()
+        self.lock_families().get(&(family, candidate)).cloned()
     }
 
     pub(super) fn put(&self, family: Family, selection: FamilySelection) {
-        self.lock_families().insert(family, Arc::new(selection));
+        let candidate = selection.candidate;
+        self.lock_families()
+            .insert((family, candidate), Arc::new(selection));
     }
 
-    pub(super) fn drop_family(&self, family: Family) {
-        self.lock_families().remove(&family);
+    fn drop_candidate(&self, family: Family, candidate: usize) {
+        self.lock_families().remove(&(family, candidate));
     }
 
     /// 取出并清空 CPU 计数器写回状态，同时返回本轮是否尝试过计数器候选。
@@ -234,7 +238,7 @@ impl IndexCache {
     }
 }
 
-// ───────────────────────── 解释器入口 ─────────────────────────
+// 解释器入口
 
 /// 解释器入口：绑定 reader、解析后计划与运行上下文。
 /// `prev_cpu` 为上一轮 UCD 计数器（趋势路径传入）。
@@ -383,29 +387,42 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
         Vec::new()
     }
 
-    /// 传感器读数（全部有效行）。
+    /// 传感器读数（全部有效行）。sensors 按类型合并：专用 fan 候选成功后
+    /// 仍允许通用 ENTITY-SENSOR 提供电压/温度等其他类型，每种类型只取
+    /// 第一个成功候选，避免一个 fan 表遮蔽整族其他传感器。
     pub async fn sensors(&self) -> Vec<SensorReading> {
         // 上一轮遗留的共享样本不得跨轮使用；本轮全类型发现成功时会重新写入。
         self.cache.take_entity_sensors();
         let resolved = self.plan.family(Family::Sensors);
+        let mut readings = Vec::new();
+        let mut covered = BTreeSet::new();
         for (idx, candidate) in resolved.candidates.iter().enumerate() {
-            if self.gated(candidate) {
+            if candidate.sensor.is_some_and(|kind| covered.contains(&kind)) || self.gated(candidate)
+            {
                 continue;
             }
             let cached = self.cached(idx, Family::Sensors);
             match sensors::exec(self.args(candidate, cached.as_deref())).await {
                 Ok((rows, cached_rows)) => {
                     self.store(Family::Sensors, idx, cached_rows);
-                    return rows;
+                    // 同一候选可返回多个同类行（多个风扇/电压），全部保留；
+                    // 已被前一候选接管的类型（如厂商 fan 后的通用 fan）整体跳过。
+                    let accepted: BTreeSet<_> = rows
+                        .iter()
+                        .map(|row| row.kind)
+                        .filter(|kind| !covered.contains(kind))
+                        .collect();
+                    readings.extend(rows.into_iter().filter(|row| accepted.contains(&row.kind)));
+                    covered.extend(accepted);
                 }
                 Err(failure) => {
                     if !self.on_failure(Family::Sensors, idx, cached.is_some(), failure) {
-                        return Vec::new();
+                        return readings;
                     }
                 }
             }
         }
-        Vec::new()
+        readings
     }
 
     // ── 驱动辅助 ──
@@ -467,7 +484,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
     }
 
     /// 失败处置：返回 true 表示继续试下一候选。Error（超时/不可达）中止
-    /// 该族，防止一次故障把全部候选探一遍（§5.6）。
+    /// 该族，防止一次故障把全部候选探一遍。
     fn on_failure(
         &self,
         family: Family,
@@ -478,9 +495,9 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
         match failure {
             CandidateFailure::Error(msg) => {
                 if was_cached {
-                    // 定向采样失败说明缓存行索引已失效（行被删/v1 noSuchName），
-                    // 丢弃缓存以便下轮重新发现，避免该族永久卡在失效索引上
-                    self.cache.drop_family(family);
+                    // 定向采样失败说明该候选的行索引已失效（行被删/v1
+                    // noSuchName），只丢本候选；其他类型的候选缓存仍有效。
+                    self.cache.drop_candidate(family, idx);
                 }
                 tracing::warn!(
                     "SNMP 采集 {} 候选 {idx} 失败（{msg}），本族中止",
@@ -491,7 +508,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
             CandidateFailure::Empty => {
                 if was_cached {
                     // 缓存行全空：索引可能已变，丢弃缓存（本候选重发现/下候选接管）
-                    self.cache.drop_family(family);
+                    self.cache.drop_candidate(family, idx);
                 }
                 true
             }
@@ -499,7 +516,7 @@ impl<'a, R: SnmpReader> ResourceReader<'a, R> {
                 if was_cached {
                     // 定向采样值长期无效（如行索引漂移/值域变化）：丢弃缓存
                     // 以便下轮重新发现，避免每轮都带着同一份失效索引重试
-                    self.cache.drop_family(family);
+                    self.cache.drop_candidate(family, idx);
                 }
                 tracing::debug!(
                     "SNMP 采集 {} 候选 {idx} 数值无效，尝试下一候选",
@@ -520,7 +537,7 @@ fn is_hr_processor_candidate(candidate: &Candidate) -> bool {
     matches!(&candidate.kind, CandidateKind::Columns(col) if col.oid == crate::core::oids::hr_processor_load())
 }
 
-/// pick 行聚合（§5.6）：多索引行 → 单读数（Max/First）。
+/// pick 行聚合：多索引行 → 单读数（Max/First）。
 fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     match pick {
         Pick::Max => rows
@@ -532,9 +549,9 @@ fn aggregate<T>(pick: Pick, rows: Vec<T>, score: impl Fn(&T) -> f64) -> Vec<T> {
     }
 }
 
-// ───────────────────────── 执行器公共协议 ─────────────────────────
+// 执行器公共协议
 
-/// 候选失败分类（§5.6）。
+/// 候选失败分类。
 #[derive(Debug, PartialEq)]
 pub(super) enum CandidateFailure {
     /// walk 无数据 / 候选行全空
@@ -548,7 +565,7 @@ pub(super) enum CandidateFailure {
 }
 
 /// 行缓存元数据表（发现模式的产物；None = 该候选无需缓存）。
-pub(super) type SelectionRows = BTreeMap<u32, RowMeta>;
+pub(super) type SelectionRows = BTreeMap<RowIndex, RowMeta>;
 
 /// 执行器输出：读数 + 可选行缓存元数据。FamilySelection（含候选下标）
 /// 由驱动层组装。
@@ -599,12 +616,15 @@ pub(super) fn numeric_u64(value: &Value) -> Option<u64> {
     value.as_u64()
 }
 
-// ───────────────────────── 共享 IO 原语 ─────────────────────────
+// 共享 IO 原语
 
 /// 单弧索引 walk（容错版）：walk 失败记告警并返回空映射，供辅助列使用
 /// （辅助列缺失只降级对应字段，不中止候选）。
-pub(crate) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BTreeMap<u32, Value> {
-    match walk_single_arc_checked(reader, base).await {
+pub(crate) async fn walk_indexed_column<R: SnmpReader>(
+    reader: &R,
+    base: &Oid,
+) -> BTreeMap<RowIndex, Value> {
+    match walk_indexed_column_checked(reader, base).await {
         Ok(rows) => rows,
         Err(CandidateFailure::Error(e)) => {
             tracing::warn!("SNMP walk 失败，按空结果处理: oid={base}, error={e}");
@@ -616,10 +636,10 @@ pub(crate) async fn walk_single_arc<R: SnmpReader>(reader: &R, base: &Oid) -> BT
 
 /// 单弧索引 walk（校验版）：walk 失败返回 [`CandidateFailure::Error`]，
 /// 供主值列使用——区分「空表」与「采集失败」，避免截断/失败被当作空集。
-pub(super) async fn walk_single_arc_checked<R: SnmpReader>(
+pub(super) async fn walk_indexed_column_checked<R: SnmpReader>(
     reader: &R,
     base: &Oid,
-) -> Result<BTreeMap<u32, Value>, CandidateFailure> {
+) -> Result<BTreeMap<RowIndex, Value>, CandidateFailure> {
     let varbinds = reader.walk(base).await.map_err(CandidateFailure::Error)?;
     let mut rows = BTreeMap::new();
     for vb in varbinds {
@@ -652,26 +672,32 @@ pub(super) async fn get_one_checked<R: SnmpReader>(
     Ok(binds.first().and_then(varbind_value))
 }
 
-/// base + 索引 → 实例 OID。
-pub(super) fn child_oid(base: &Oid, index: u32) -> Oid {
+/// 行索引的稳定展示形式：单索引仍为 "1"，复合索引为 "30.1"。
+pub(super) fn row_index_text(index: &[u32]) -> String {
+    index
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// base + 完整行索引 → 实例 OID。
+pub(super) fn child_oid(base: &Oid, index: &[u32]) -> Oid {
     let mut arcs = base.arcs().to_vec();
-    arcs.push(index);
+    arcs.extend_from_slice(index);
     Oid::new(arcs)
 }
 
-/// 响应 OID 相对 base 的索引弧。
-pub(super) fn index_after(response: &Oid, base: &Oid) -> Option<u32> {
+/// 响应 OID 相对 base 的完整索引后缀；复合索引保留全部弧。
+pub(super) fn index_after(response: &Oid, base: &Oid) -> Option<RowIndex> {
     let base_arcs = base.arcs();
     let arcs = response.arcs();
-    if arcs.len() == base_arcs.len() + 1 && arcs.starts_with(base_arcs) {
-        Some(arcs[base_arcs.len()])
-    } else {
-        None
-    }
+    (arcs.len() > base_arcs.len() && arcs.starts_with(base_arcs))
+        .then(|| arcs[base_arcs.len()..].to_vec())
 }
 
 /// 单块隔离 GET：块内任一 OID 触发代理错误状态时二分重试定位并剔除该
-/// OID（修复方案 P0-A/M4：v1 设备单行缺失不再中止整族）；剔除以 debug
+/// OID（v1 设备单行缺失不再中止整族）；剔除以 debug
 /// 留痕。返回（响应 varbind，剔除数）。
 async fn get_many_isolated<R: SnmpReader>(
     reader: &R,
@@ -700,24 +726,24 @@ async fn get_many_isolated<R: SnmpReader>(
 
 /// 批量定向 GET：列（OID + 是否表列）× 行索引 → 实例值表（键为
 /// (列下标, 行索引)）。表列拼子实例 OID；标量列（`indexed = false`）直取
-/// 原始 OID——标量 OID 被拼上行索引会采到不存在的实例（修复方案 C1）。
+/// 原始 OID——标量 OID 被拼上行索引会采到不存在的实例。
 ///
 /// 全部实例都被代理拒绝时返回 Empty（该候选无数据，交后续候选），
 /// 传输失败返回 Error。
 pub(super) async fn get_rows<R: SnmpReader>(
     reader: &R,
     columns: &[(Oid, bool)],
-    indexes: impl Iterator<Item = u32>,
-) -> Result<BTreeMap<(usize, u32), Value>, CandidateFailure> {
-    let mut pairs: Vec<((usize, u32), Oid)> = Vec::new();
+    indexes: impl Iterator<Item = RowIndex>,
+) -> Result<BTreeMap<(usize, RowIndex), Value>, CandidateFailure> {
+    let mut pairs: Vec<((usize, RowIndex), Oid)> = Vec::new();
     for index in indexes {
         for (ci, (base, indexed)) in columns.iter().enumerate() {
             let oid = if *indexed {
-                child_oid(base, index)
+                child_oid(base, &index)
             } else {
                 base.clone()
             };
-            pairs.push(((ci, index), oid));
+            pairs.push(((ci, index.clone()), oid));
         }
     }
     // 分块并发：库层 get_many 会按单请求上限把 OID 串行切片，行数多时
@@ -742,7 +768,7 @@ pub(super) async fn get_rows<R: SnmpReader>(
                     let mut out = Vec::with_capacity(binds.len());
                     for vb in binds {
                         if let Some((key, _)) = chunk.iter().find(|(_, oid)| oid == &vb.oid) {
-                            out.push((*key, vb));
+                            out.push((key.clone(), vb));
                         }
                     }
                     Ok::<_, CandidateFailure>((out, skipped, oids.len()))
@@ -780,14 +806,14 @@ pub(super) async fn exec_value_column<R, T, F>(
 ) -> ExecOutput<T>
 where
     R: SnmpReader,
-    F: Fn(u32, Value) -> Option<T>,
+    F: Fn(RowIndex, Value) -> Option<T>,
 {
     // 定向采样：缓存行索引 GET（行名不重采）
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
             &[(col.oid.clone(), col.indexed)],
-            selection.rows.keys().copied(),
+            selection.rows.keys().cloned(),
         )
         .await?;
         let readings: Vec<_> = values
@@ -801,7 +827,7 @@ where
     }
 
     if col.indexed {
-        let rows = walk_single_arc_checked(args.reader, &col.oid).await?;
+        let rows = walk_indexed_column_checked(args.reader, &col.oid).await?;
         if rows.is_empty() {
             return Err(CandidateFailure::Empty);
         }
@@ -816,7 +842,7 @@ where
             ) {
                 continue;
             }
-            cached.insert(index, RowMeta::Plain);
+            cached.insert(index.clone(), RowMeta::Plain);
             if let Some(reading) = to_reading(index, value) {
                 readings.push(reading);
             }
@@ -829,7 +855,7 @@ where
         let Some(value) = get_one(args.reader, &col.oid).await else {
             return Err(CandidateFailure::Unsupported);
         };
-        let Some(reading) = to_reading(0, value) else {
+        let Some(reading) = to_reading(vec![0], value) else {
             return Err(CandidateFailure::Invalid);
         };
         Ok((vec![reading], None))
@@ -853,7 +879,10 @@ mod tests {
     fn index提取() {
         let base = Oid::new([1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2]);
         let resp = Oid::new([1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 768]);
-        assert_eq!(index_after(&resp, &base), Some(768));
+        assert_eq!(index_after(&resp, &base), Some(vec![768]));
         assert_eq!(index_after(&base, &base), None);
+        let composite = Oid::new([1, 3, 6, 1, 4, 1, 2011, 5, 25, 31, 1, 1, 10, 1, 5, 30, 1]);
+        let fan_speed = Oid::new([1, 3, 6, 1, 4, 1, 2011, 5, 25, 31, 1, 1, 10, 1, 5]);
+        assert_eq!(index_after(&composite, &fan_speed), Some(vec![30, 1]));
     }
 }

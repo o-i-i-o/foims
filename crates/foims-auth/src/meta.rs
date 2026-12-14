@@ -116,6 +116,29 @@ pub async fn log_op_best_effort(
     resource_id: Option<&Uuid>,
     details: &serde_json::Value,
 ) {
+    log_op_result_best_effort(
+        pool,
+        meta,
+        action,
+        resource_type,
+        resource_id,
+        details,
+        true,
+    )
+    .await;
+}
+
+/// 尽力而为记录成功或失败的管理操作。批量导入/导出即使返回错误，也属于
+/// 需要留痕的高风险操作，不能统一写成 success=true。
+pub async fn log_op_result_best_effort(
+    pool: &sqlx::PgPool,
+    meta: &RequestMeta,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<&Uuid>,
+    details: &serde_json::Value,
+    success: bool,
+) {
     if let Err(e) = log_system_operation(
         pool,
         OperationLogParams {
@@ -125,7 +148,7 @@ pub async fn log_op_best_effort(
             resource_type,
             resource_id,
             details,
-            success: true,
+            success,
         },
     )
     .await
@@ -135,7 +158,7 @@ pub async fn log_op_best_effort(
 
     // 审计外发（syslog）：旁路尽力而为，未启用（未注册钩子）时内部直接跳过
     let forward_message = format!(
-        "op action={action} resource={resource_type} ip={} user={} details={details}",
+        "op success={success} action={action} resource={resource_type} ip={} user={} details={details}",
         meta.ip_address,
         meta.user_id()
             .map(|u| u.to_string())

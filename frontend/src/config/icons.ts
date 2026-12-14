@@ -159,14 +159,11 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "rect", x: "3", y: "11", width: "18", height: "11", rx: "2", ry: "2" },
     { tag: "path", d: "M7 11V7a5 5 0 0 1 10 0v4" }
   ),
-  // 查看详情（眼睛）
   eye: icon(
     { tag: "path", d: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" },
     { tag: "circle", cx: "12", cy: "12", r: "3" }
   ),
-  // 编辑（铅笔，组织树/员工/模板行内操作）
   edit: icon({ tag: "path", d: "M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" }),
-  // 删除（垃圾桶）
   trash: icon(
     { tag: "polyline", points: "3 6 5 6 21 6" },
     {
@@ -216,6 +213,12 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "rect", x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" },
     { tag: "circle", cx: "8.5", cy: "8.5", r: "1.5" },
     { tag: "polyline", points: "21 15 16 10 5 21" }
+  ),
+  appearance: icon(
+    { tag: "path", d: "M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 0-3H12a1.5 1.5 0 0 1 0-3h3a6 6 0 0 0 6-6c0-3.3-4-6-9-6z" },
+    { tag: "circle", cx: "7.5", cy: "10.5", r: "1" },
+    { tag: "circle", cx: "12", cy: "7.5", r: "1" },
+    { tag: "circle", cx: "16.5", cy: "10.5", r: "1" }
   ),
   // 刷新（使用情况弹窗刷新按钮）
   refresh: icon(

@@ -6,6 +6,6 @@ import type { JsonValue } from "./serde_json/JsonValue";
  */
 export type ScheduledTask = { id: string, name: string, task_type: string, cron_expression: string, enabled: boolean, 
 /**
- * 系统内置任务（启动播种写入，前端只读，禁止修改/删除）
+ * 系统内置任务（稳定名称与类型锁定、禁止删除；Cron、启停和参数可编辑）
  */
 is_system: boolean, config: JsonValue, last_run_at: string | null, next_run_at: string | null, last_result: string | null, created_at: string, updated_at: string, };

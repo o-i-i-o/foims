@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 日志管理卡片：统计三卡 /
+ * 日志管理卡片：统计四卡 /
  * 日志清理（天数校验 + 确认弹窗）/ 日志外发 syslog 配置与测试报文。
  */
 import { computed, ref, watch } from "vue";
@@ -220,6 +220,11 @@ async function testLogForwarding(): Promise<void> {
         <div class="log-stat-title">{{ t("logs.notifications") }}</div>
         <div class="log-stat-value">{{ stats.notifications?.count ?? 0 }}</div>
         <div class="log-stat-info">{{ oldestText(stats.notifications?.oldest) }}</div>
+      </div>
+      <div class="log-stat-card">
+        <div class="log-stat-title">{{ t("logs.task_logs") }}</div>
+        <div class="log-stat-value">{{ stats.task_logs?.count ?? 0 }}</div>
+        <div class="log-stat-info">{{ oldestText(stats.task_logs?.oldest) }}</div>
       </div>
     </div>
 

@@ -1497,15 +1497,15 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.66"
+version = "0.33.70"
 dependencies = [
  "async-trait",
  "axum",
  "axum-extra",
  "chrono",
  "config",
- "foims-agent-service",
  "foims-auth",
+ "foims-collect-service",
  "foims-common",
  "foims-data-management",
  "foims-init",
@@ -1540,8 +1540,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "foims-agent-service"
-version = "0.1.50"
+name = "foims-auth"
+version = "0.1.14"
+dependencies = [
+ "axum",
+ "axum-extra",
+ "base64 0.23.1",
+ "bcrypt",
+ "chrono",
+ "dashmap",
+ "foims-common",
+ "foims-models",
+ "foims-notify",
+ "hex",
+ "jsonwebtoken",
+ "ldap3",
+ "openidconnect",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
+ "time",
+ "tokio",
+ "totp-rs",
+ "ts-rs",
+ "uuid",
+ "validator",
+]
+
+[[package]]
+name = "foims-collect-service"
+version = "0.1.52"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1584,38 +1614,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "foims-auth"
-version = "0.1.13"
-dependencies = [
- "axum",
- "axum-extra",
- "base64 0.23.1",
- "bcrypt",
- "chrono",
- "dashmap",
- "foims-common",
- "foims-models",
- "foims-notify",
- "hex",
- "jsonwebtoken",
- "ldap3",
- "openidconnect",
- "rand 0.10.4",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "sqlx",
- "time",
- "tokio",
- "totp-rs",
- "ts-rs",
- "uuid",
- "validator",
-]
-
-[[package]]
 name = "foims-common"
-version = "0.3.30"
+version = "0.3.34"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1635,6 +1635,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "toml_edit",
  "tracing",
  "ts-rs",
  "uuid",
@@ -1644,13 +1645,16 @@ dependencies = [
 
 [[package]]
 name = "foims-data-management"
-version = "0.2.18"
+version = "0.2.20"
 dependencies = [
  "async-trait",
  "axum",
  "chrono",
  "csv",
  "foims-common",
+ "foims-models",
+ "foims-organization",
+ "foims-resource",
  "futures-core",
  "serde",
  "serde_json",
@@ -1665,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "foims-init"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "axum",
  "bcrypt",
@@ -1678,6 +1682,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.1+spec-1.1.0",
+ "toml_edit",
  "tracing",
  "ts-rs",
  "uuid",
@@ -1704,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "foims-models"
-version = "0.2.32"
+version = "0.2.35"
 dependencies = [
  "chrono",
  "foims-common",
@@ -1738,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "foims-organization"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "axum",
  "chrono",
@@ -1753,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.39"
+version = "0.1.41"
 dependencies = [
  "axum",
  "chrono",
@@ -1777,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "foims-scheduler"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1805,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "async-snmp",
  "axum",

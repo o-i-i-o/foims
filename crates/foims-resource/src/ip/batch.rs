@@ -95,6 +95,11 @@ pub async fn batch_create_ip_details<P: DbProvider>(
         .collect();
 
     let device_rooms = load_device_rooms(&mut tx, &device_ids).await?;
+    let expected_rooms: Vec<(Uuid, Uuid)> = device_rooms
+        .iter()
+        .filter_map(|(device_id, room_id)| room_id.map(|room_id| (*device_id, room_id)))
+        .collect();
+    crate::helpers::lock_device_rooms_for_ip_write(&mut tx, &expected_rooms).await?;
     let room_ids: Vec<Uuid> = device_rooms
         .values()
         .filter_map(|room_id| *room_id)

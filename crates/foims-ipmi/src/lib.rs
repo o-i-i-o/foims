@@ -2,7 +2,7 @@
 //! handler 与实时快照类型。
 //!
 //! 依赖方向约束：仅依赖 foims-common / foims-models / foims-auth，不得依赖
-//! foims-resource 与 foims-agent-service（二者反向依赖本 crate）。
+//! foims-resource 与 foims-collect-service（二者反向依赖本 crate）。
 //!
 //! 真机约束（受 ruipmi 0.6.2 实现所限，已在设备列设计上收敛）：
 //! - 会话端口固定 623、特权固定 Administrator、超时/重试固定；

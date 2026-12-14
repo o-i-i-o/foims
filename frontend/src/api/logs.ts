@@ -31,6 +31,7 @@ export interface LogsStats {
   operation_logs?: LogCategoryStats | null;
   login_logs?: LogCategoryStats | null;
   notifications?: LogCategoryStats | null;
+  task_logs?: LogCategoryStats | null;
 }
 
 /** GET 返回 / PUT 提交同形的日志外发（syslog）配置 */

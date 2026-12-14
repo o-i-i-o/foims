@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * 数据管理页签：
- * Agent 上报服务 / SNMP Trap 接收 / 导入导出（CSV 校验含 magic bytes
- * 双重防线）/ 配置文件备份恢复 / 日志管理五张卡片。
+ * Agent 服务 / SNMP Trap / CSV 导入导出 / 配置备份恢复 / 日志管理卡片。
+ * 台账自动同步入口位于「定时任务」页签的 SNMP 台账同步任务中。
  */
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";
@@ -98,7 +98,6 @@ async function handleImportFile(event: Event): Promise<void> {
     const formData = new FormData();
     formData.append("file", file);
     showToast(t("import_export.importing"), "info");
-    // 导入 CSV 模块数据（ZIP 内多个 表名.csv，或按表头识别的单个 CSV）
     const result = await importCsvData(formData);
     if (result.success) {
       importResults.value = result.data?.results ?? [];
@@ -129,7 +128,6 @@ async function exportCsvData(): Promise<void> {
   }
   exporting.value = true;
   try {
-    // 按模块导出 CSV 数据（ZIP 打包，每张业务表一个 表名.csv）
     const result = await downloadCsvExport(exportType.value);
     if (!result.success) {
       showErrorWithDetail(t("import_export.export_failed"), result.message);

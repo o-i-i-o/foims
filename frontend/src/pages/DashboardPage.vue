@@ -957,7 +957,6 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
   white-space: nowrap;
 }
 
-/* 加载骨架条 shimmer 动画占位 */
 .skeleton {
   display: inline-block;
   width: 100%;

@@ -1,8 +1,5 @@
 <script setup lang="ts">
 /**
- * 创建拓扑连线弹窗（移植自 modals/visualization/topology-connection-modal.html +
- * visualizationManager.openTopologyConnectionModal）。
- *
  * 行为契约：
  * - 手动物理连线只需两端设备；逻辑连线（链路聚合）额外要求两侧各选成员端口；
  * - 端口下拉在切换到逻辑类型或切换设备时重新加载，带独立代次序号：

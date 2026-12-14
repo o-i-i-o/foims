@@ -1,7 +1,7 @@
 @layer modals {
   /* 设备弹窗辅助样式（模板管理列表 + 加载态/工具行） */
 
-  /* ==================== 设备模板管理 ==================== */
+  /* 设备模板管理 */
   .device-template-list {
     display: flex;
     flex-direction: column;
@@ -82,7 +82,7 @@
     margin-top: var(--space-sm);
   }
 
-  /* ==================== 宽幅与滚动辅助（MAC/LLDP 等数据表模态框） ==================== */
+  /* 宽幅与滚动辅助（MAC/LLDP 等数据表模态框） */
 
   /* MAC/LLDP 长表滚动区（外壳 body 不可挂类，由弹窗内滚动容器承接） */
   .modal-body-scroll {
@@ -151,7 +151,7 @@
   }
 }
 
-/* ==================== MAC 表 / LLDP 邻居表（模态内明细表） ====================
+/* MAC 表 / LLDP 邻居表（模态内明细表）
    自 tables.css 迁入：仅邻居表/LLDP/实体/POE/CDP/LAG/VLAN 台账等设备数据表模态使用。
    保持 @layer components（迁移前的层序语义不变），基础规则在前、列级变体在后
    （biome noDescendingSpecificity 约定） */

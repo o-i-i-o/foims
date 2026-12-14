@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: FOIMS 是基于 Rust/Axum 与 PostgreSQL 的组织基础设施管理系统，配合 Vue 3 前端，统一管理组织、IP、网络、机房机柜、设备链路、拓扑及主机监控告警。
+#Global-Invariants: 后端经 UDS/h2c 提供 API，nginx 托管静态前端；数据库结构变更须同步 foims-init 建表代码与 check.rs；跨 crate 共享类型归 foims-common，API 载荷变更须重新生成并提交前端类型；动态 SQL 使用 QueryBuilder，分页使用固定响应；敏感配置不得明文回显，Trap、Agent、通知等运行配置以数据库为事实源；v1.0.0 前不保留冗余兼容逻辑。
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled

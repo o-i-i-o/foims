@@ -35,7 +35,7 @@ pub struct ConfigPackageParams {
 /// Agent 端点角色守卫（admin/secadmin）。
 ///
 /// 必须挂在 auth_middleware 之内（先由其校验令牌并注入 JwtClaims）；
-/// 包内含注册令牌属敏感物料（设计 §6.5），此处与提取器形成纵深防御。
+/// 包内含注册令牌属敏感物料，此处与提取器形成纵深防御。
 pub async fn agent_admin_guard(req: Request, next: Next) -> Response {
     match req.extensions().get::<foims_auth::jwt::JwtClaims>() {
         Some(claims) if claims.role == "admin" || claims.role == "secadmin" => next.run(req).await,

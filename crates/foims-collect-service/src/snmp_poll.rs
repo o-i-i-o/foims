@@ -1,4 +1,4 @@
-//! SNMP 设备轮询采集（设计 docs/agent-design.md「SNMP 设备纳入主机监控」）。
+//! SNMP 设备轮询采集。
 //!
 //! 周期任务：扫描 devices 表中已配置 SNMP 凭据（community/username）且带
 //! 管理 IP 的设备，逐台采集并 upsert 为 `source='snmp'` 的 monitored_hosts 行：
@@ -67,7 +67,7 @@ struct SnmpSysInfo {
     uptime_secs: Option<i64>,
     /// uptime 来源（"hr"/"sys"）：来源切换时数值不可比，跳过重启判定
     uptime_source: Option<&'static str>,
-    /// 设备时间偏差秒（hrSystemDate − 服务器时间；不可解析为 None，F5）
+    /// 设备时间偏差秒（hrSystemDate − 服务器时间；不可解析为 None）
     time_offset_secs: Option<i32>,
 }
 
@@ -251,8 +251,8 @@ pub(crate) async fn ensure_snmp_host_present(
 /// 返回（不标记 active、不刷新 last_seen，由调用方计入失败数，
 /// 行 last_seen 不随失败推进，累积触发离线翻转）。
 ///
-/// 成败均落轮询健康（[`record_poll_success`]/[`record_poll_failure`]，
-/// F3）：成功记录响应时延与按日成功计数，失败累计连续失败与失败原因。
+/// 成败均落轮询健康（[`record_poll_success`]/[`record_poll_failure`]）：
+/// 成功记录响应时延与按日成功计数，失败累计连续失败与失败原因。
 async fn poll_and_upsert(
     pool: &PgPool,
     row: &SnmpDeviceRow,
@@ -314,7 +314,7 @@ async fn poll_device(
     }
     let rtt_ms = i64::try_from(poll_started.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-    // 链路质量快照（F2）：EtherLike walk 失败（设备不支持）整组跳过，
+    // 链路质量快照：EtherLike walk 失败（设备不支持）整组跳过，
     // 不影响本轮采集结果
     upsert_interface_quality(pool, device_id, &client).await;
     // sysName 缺失/为空时回落设备名，保证列表可读
@@ -500,7 +500,7 @@ fn collect_flags() -> JsonValue {
 }
 
 /// 轮询成功落健康状态：清空失败原因与连续失败计数、记录响应时延与
-/// 设备时间偏差（F5），并累加按日成功计数（可用率分子分母同源，
+/// 设备时间偏差，并累加按日成功计数（可用率分子分母同源，
 /// 见 device_snmp_poll_daily）。
 async fn record_poll_success(
     pool: &PgPool,
@@ -581,7 +581,7 @@ async fn record_poll_failure(pool: &PgPool, device_id: uuid::Uuid, error_text: &
     }
 }
 
-/// EtherLike 链路质量快照落库（F2）：walk dot3StatsTable（设备不支持时
+/// EtherLike 链路质量快照落库：walk dot3StatsTable（设备不支持时
 /// 空集整组跳过），对每行按上一轮快照计数器计算错误/冲突增量——低速
 /// 计数器走 [`low_rate_counter_delta`]（单次回绕校正 + 包率物理预算），
 /// 与标准 [`CounterDelta`] 口径同源（见 core/counter.rs 文档）。
@@ -782,7 +782,7 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     let uptime = read_uptime_ticks(client).await;
     let uptime_secs = uptime.map(|(ticks, _)| i64::from(ticks) / 100);
 
-    // 设备时间偏差（F5）：hrSystemDate 可解析时算与服务器时间的偏移秒，
+    // 设备时间偏差：hrSystemDate 可解析时算与服务器时间的偏移秒，
     // 不可解析（不支持/格式差异）容忍为 None，不影响其余采集
     let time_offset_secs = match client.get(&foims_snmp::core::oids::hr_system_date()).await {
         Ok(v) => v
@@ -804,7 +804,7 @@ async fn read_system_info(client: &Client<UdpHandle>) -> SnmpSysInfo {
     }
 }
 
-/// 设备识别（§5.4）：静态双通道（前缀/描述词/正则）优先；全未命中且注册表
+/// 设备识别：静态双通道（前缀/描述词/正则）优先；全未命中且注册表
 /// 存在探测规则时预取探测 OID 值走探测通道（与实时探测 live::probe 同语义）。
 /// 识别失败回落 generic 兜底 profile。
 async fn identify_device(

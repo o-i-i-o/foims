@@ -1278,8 +1278,6 @@ async function onWorkstationSaved(payload: WorkstationSavedPayload): Promise<voi
   }
 }
 
-// 初始化
-
 let initialized = false;
 
 async function initPage(): Promise<void> {

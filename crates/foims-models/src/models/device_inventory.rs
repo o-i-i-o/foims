@@ -29,7 +29,7 @@ pub struct EntityRecord {
     pub sw_rev: Option<String>,
     pub is_fru: Option<bool>,
     pub parent_index: Option<i32>,
-    /// 别名映射出的接口 ifIndex 列表（E13，entAliasMappingIdentifier）
+    /// 别名映射出的接口 ifIndex 列表（entAliasMappingIdentifier）
     pub interface_ifindexes: Vec<u32>,
 }
 
@@ -51,7 +51,7 @@ pub struct DeviceEntity {
     pub sw_rev: Option<String>,
     pub is_fru: Option<bool>,
     pub parent_index: Option<i32>,
-    /// 别名映射出的接口 ifIndex 数组（E13，entAliasMappingIdentifier）
+    /// 别名映射出的接口 ifIndex 数组（entAliasMappingIdentifier）
     #[ts(type = "unknown")]
     pub interface_ifindexes: serde_json::Value,
     pub created_at: DateTime<Utc>,
@@ -68,11 +68,11 @@ pub struct SensorRecord {
     pub sensor_value: Option<f64>,
     pub sensor_status: Option<i32>,
     pub name: Option<String>,
-    /// 计量单位文本（E13，按 entPhySensorType 映射）
+    /// 计量单位文本（按 entPhySensorType 映射）
     pub sensor_unit: Option<String>,
 }
 
-/// `device_poe_budget` 表行模型：设备 PoE 供电预算（E12，每设备一行）。
+/// `device_poe_budget` 表行模型：设备 PoE 供电预算（每设备一行）。
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow, ts_rs::TS)]
 #[ts(export)]
 pub struct DevicePoeBudget {
@@ -97,7 +97,7 @@ pub struct DeviceSensor {
     pub sensor_value: Option<f64>,
     pub sensor_status: Option<i32>,
     pub name: Option<String>,
-    /// 计量单位文本（E13）
+    /// 计量单位文本
     pub sensor_unit: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -110,9 +110,9 @@ pub struct VlanRecord {
     pub name: Option<String>,
     pub member_ports: Vec<u32>,
     pub untagged_ports: Vec<u32>,
-    /// 成员端口名（E5，ifName 优先、ifDescr 回退、ifIndex 兜底）
+    /// 成员端口名（ifName 优先、ifDescr 回退、ifIndex 兜底）
     pub member_names: Vec<String>,
-    /// 运行态成员端口 ifIndex（E7，dot1qVlanCurrentEgressPorts；设备未实现
+    /// 运行态成员端口 ifIndex（dot1qVlanCurrentEgressPorts；设备未实现
     /// 运行态表或该 VLAN 无运行态行时为 None）
     pub current_member_ports: Option<Vec<u32>>,
 }
@@ -129,10 +129,10 @@ pub struct DeviceVlan {
     pub member_ports: serde_json::Value,
     #[ts(type = "unknown")]
     pub untagged_ports: serde_json::Value,
-    /// 成员端口名数组（E5，与 member_ports 按 ifIndex 对齐）
+    /// 成员端口名数组（与 member_ports 按 ifIndex 对齐）
     #[ts(type = "unknown")]
     pub member_names: serde_json::Value,
-    /// 运行态成员端口 ifIndex 数组（E7，未采集为 null）
+    /// 运行态成员端口 ifIndex 数组（未采集为 null）
     #[ts(type = "unknown")]
     pub current_member_ports: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
@@ -147,7 +147,7 @@ pub struct CdpRecord {
     pub neighbor_port: Option<String>,
     pub neighbor_address: Option<String>,
     pub neighbor_platform: Option<String>,
-    /// 邻居 Native VLAN（E9，cdpCacheNativeVLAN 列 11）
+    /// 邻居 Native VLAN（cdpCacheNativeVLAN 列 11）
     pub native_vlan: Option<i32>,
 }
 
@@ -162,7 +162,7 @@ pub struct DeviceCdp {
     pub neighbor_port: Option<String>,
     pub neighbor_address: Option<String>,
     pub neighbor_platform: Option<String>,
-    /// 邻居 Native VLAN（E9，cdpCacheNativeVLAN）
+    /// 邻居 Native VLAN（cdpCacheNativeVLAN）
     pub native_vlan: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -205,13 +205,13 @@ pub struct PoeRecord {
     pub detection_status: Option<i32>,
     pub power_class: Option<i32>,
     pub measured_power_w: Option<f64>,
-    /// 供电优先级（E12，pethPsePortPowerPriority：1 critical/2 high/3 low）
+    /// 供电优先级（pethPsePortPowerPriority：1 critical/2 high/3 low）
     pub power_priority: Option<i32>,
-    /// 供电线对（E12，pethPsePortPowerPairs：1 signal/2 spare）
+    /// 供电线对（pethPsePortPowerPairs：1 signal/2 spare）
     pub power_pairs: Option<i32>,
 }
 
-/// PoE 供电预算（E12，pethMainPseTable 标量，每设备一组）。
+/// PoE 供电预算（pethMainPseTable 标量，每设备一组）。
 #[derive(Debug, Clone, Default)]
 pub struct PoeBudget {
     /// 供电总容量（瓦，pethMainPsePower）
@@ -232,9 +232,9 @@ pub struct DevicePoePort {
     pub detection_status: Option<i32>,
     pub power_class: Option<i32>,
     pub measured_power_w: Option<f64>,
-    /// 供电优先级（E12，1 critical/2 high/3 low）
+    /// 供电优先级（1 critical/2 high/3 low）
     pub power_priority: Option<i32>,
-    /// 供电线对（E12，1 signal/2 spare）
+    /// 供电线对（1 signal/2 spare）
     pub power_pairs: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

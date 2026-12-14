@@ -85,7 +85,7 @@ pub(crate) fn port_list_members(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// ifLastChange（TimeTicks）换算为绝对时刻（F6，纯函数）。
+/// ifLastChange（TimeTicks）换算为绝对时刻（纯函数）。
 ///
 /// ifLastChange 记录端口进入当前运行态时的 sysUpTime 值，故距上次
 /// 翻动的稳定时长 = (当前 sysUpTime − ifLastChange) 百分之一秒；
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(ports[0].description.as_deref(), Some("Gi1/0/1"));
         assert_eq!(ports[0].if_name.as_deref(), Some("Gi1/0/1"));
         assert_eq!(ports[0].status.as_deref(), Some("up"));
-        // F6：ifLastChange=40s 前的变更 → 绝对时刻 = now-60s；端口3 无
+        // ifLastChange=40s 前的变更 → 绝对时刻 = now-60s；端口3 无
         // last_change 列 → None
         let expect0 = chrono::TimeDelta::try_seconds(60)
             .and_then(|d| now.checked_sub_signed(d))

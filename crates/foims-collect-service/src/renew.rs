@@ -1,4 +1,4 @@
-//! 客户端证书续期处理（POST /agent/v1/renew，设计 docs/agent-design.md §3.4）。
+//! 客户端证书续期处理（POST /agent/v1/renew）。
 //!
 //! 鉴权完全依赖 mTLS：能建立连接即持有站点 CA 签发的 client 证书，续期
 //! 不授予任何新权限，仅换发同身份新证书。除链路证书外，请求体携带的

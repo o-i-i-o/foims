@@ -26,6 +26,15 @@ oid = "1.3.6.1.4.1.2011.5.25.31.1.1.1.1.9"
 [[profile.collect.temp.candidate.column]]
 oid = "1.3.6.1.4.1.2011.5.25.31.1.1.1.1.11"
 
+# hwFanStatusTable：索引为 hwEntityFanSlot + hwEntityFanSn 两段；
+# hwEntityFanSpeed(.10.1.5) 在 V200R/V600R MIB 中为全速百分比，不是 RPM。
+[profile.collect.sensors]
+[[profile.collect.sensors.candidate]]
+sensor = "fan"
+[[profile.collect.sensors.candidate.column]]
+oid = "1.3.6.1.4.1.2011.5.25.31.1.1.10.1.5"
+unit = "percent"
+
 [[profile]]
 id = "huawei-brand"
 kind = "os"

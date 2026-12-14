@@ -2,7 +2,7 @@
 //! 详情响应。
 
 use super::ip::IpDetail;
-use super::room::{deserialize_trimmed_name, deserialize_trimmed_name_option};
+use crate::models::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;

@@ -32,7 +32,6 @@ function tabLabel(tab: DebugTab): string {
   return t(`debug.tab_${tab}`);
 }
 
-// ---------- Ping ----------
 const ping = reactive({ host: "", count: "4", wait: "2" });
 const pingBusy = ref(false);
 const pingResult = ref<PingResult | null>(null);
@@ -59,7 +58,6 @@ async function runPing(): Promise<void> {
   }
 }
 
-// ---------- 端口 / DNS ----------
 const net = reactive({ mode: "port" as NetMode, host: "", port: "22", timeout: "3" });
 const netBusy = ref(false);
 const portResult = ref<PortResult | null>(null);
@@ -109,7 +107,6 @@ function runNet(): Promise<void> {
   return net.mode === "port" ? runPort() : runDns();
 }
 
-// ---------- SNMP ----------
 const snmp = reactive({
   target: "",
   op: "get" as "get" | "walk",
@@ -161,7 +158,6 @@ async function runSnmp(): Promise<void> {
   }
 }
 
-// ---------- MIB ----------
 const mib = reactive({ query: "sysDescr" });
 const mibBusy = ref(false);
 const mibRows = ref<MibEntry[] | null>(null);
@@ -183,7 +179,6 @@ async function runMib(): Promise<void> {
   }
 }
 
-// ---------- 小工具 ----------
 /** 空白字符串转 null（未填凭据不覆盖后端缺省） */
 function blankToNull(value: string): string | null {
   const trimmed = value.trim();

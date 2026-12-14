@@ -148,9 +148,72 @@ pub async fn init_system(
     // 先落盘配置，再同步翻转内存开关：init 完成到重启之间不再存在
     // 「配置已写 init.enabled=false 但进程仍按 true 服务」的毁库窗口（I-3）
     if let Err(e) = update_config_enabled(&ctx.config_path, false).await {
-        return Err(InitError::Internal(
-            msg("server.init.config_update_failed").with("error", e),
-        ));
+        // 写盘错误可能发生在 rename 成功后的目录 fsync 阶段。补偿删除前
+        // 必须重新确认磁盘开关仍为 true；若已经是 false，则配置事实上已
+        // 提交，不能删除唯一管理员，按成功完成初始化处理。
+        let disk_init_enabled = tokio::fs::read_to_string(&ctx.config_path)
+            .await
+            .ok()
+            .and_then(|content| content.parse::<toml::Value>().ok())
+            .and_then(|value| {
+                value
+                    .get("init")
+                    .and_then(|init| init.get("enabled"))
+                    .and_then(toml::Value::as_bool)
+            });
+        if disk_init_enabled == Some(true) {
+            // 明确确认磁盘仍为开启状态才可补偿删除；读取/解析失败时不得
+            // 猜测旧值，否则可能在配置已提交后误删唯一管理员。
+            match sqlx::query("DELETE FROM users WHERE id = $1 AND auth_provider = 'local'")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+            {
+                Ok(result) if result.rows_affected() == 1 => {
+                    foims_common::log_warn!(
+                        "log.init.admin_rollback_done",
+                        user_id = user_id,
+                        username = req.username
+                    );
+                }
+                Ok(result) => {
+                    foims_common::log_error!(
+                        "log.init.admin_rollback_failed",
+                        user_id = user_id,
+                        username = req.username,
+                        detail = format!("补偿删除影响行数异常: {}", result.rows_affected())
+                    );
+                }
+                Err(rollback_error) => {
+                    foims_common::log_error!(
+                        "log.init.admin_rollback_failed",
+                        user_id = user_id,
+                        username = req.username,
+                        detail = rollback_error
+                    );
+                }
+            }
+            return Err(InitError::Internal(
+                msg("server.init.config_update_failed").with("error", e),
+            ));
+        }
+        if disk_init_enabled == Some(false) {
+            foims_common::log_warn!("log.init.config_commit_confirmed_after_error");
+        } else {
+            // 无法确认磁盘值时按最坏情况失败关闭：立即关闭本进程所有初始化
+            // 写接口（各 handler 均检查该原子开关），但不武装自动重启。
+            // 运维核对并修正配置后手动重启，避免在可能已提交的状态下继续
+            // 接受清库、重建或导入。
+            ctx.disable_init();
+            foims_common::log_error!(
+                "log.init.config_commit_unknown",
+                user_id = user_id,
+                username = req.username
+            );
+            return Err(InitError::Internal(
+                msg("server.init.config_update_failed").with("error", e),
+            ));
+        }
     }
     ctx.disable_init();
     // 武装一次性重启许可：重启端点仅对刚完成初始化的请求放行一次
