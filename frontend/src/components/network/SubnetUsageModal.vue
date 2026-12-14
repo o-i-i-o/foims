@@ -11,10 +11,10 @@ import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { apiGet } from "../../api/client";
 import { showToast } from "../../composables/useToast";
+import { fetchAllPagedItems, type PagedItemsResult } from "../../composables/usePagedList";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
 import type { IpDetailWithNames } from "../../types/api/generated/IpDetailWithNames";
-import type { Paged } from "../../types/api";
 import type { Network } from "../../types/api/generated/Network";
 
 const props = withDefaults(defineProps<{ subnetId?: string }>(), { subnetId: "" });
@@ -41,22 +41,19 @@ const networkQuery = useQuery({
 const ipsQuery = useQuery({
   queryKey: computed(() => ["subnet-ips", props.subnetId]),
   enabled: computed(() => !!props.subnetId),
-  queryFn: async (): Promise<IpDetailWithNames[]> => {
-    // 按 subnet_id 过滤拉取：全库拉取在 IP 超过 page_size 上限时还会静默缺数据
-    const result = await apiGet<Paged<IpDetailWithNames>>(
-      `/api/resources/ip?subnet_id=${props.subnetId}&page_size=1000`
+  queryFn: async ({ signal }): Promise<PagedItemsResult<IpDetailWithNames>> => {
+    // 按 subnet_id 逐页拉取；达到硬上限后保留 truncated 标记，绝不把部分数据当全量。
+    return fetchAllPagedItems<IpDetailWithNames>(
+      `/api/resources/ip?subnet_id=${encodeURIComponent(props.subnetId)}`,
+      { signal }
     );
-    if (!result.success) {
-      throw new Error(result.message || t("ip.load_failed"));
-    }
-    return result.data?.items ?? [];
   }
 });
 
 const network = computed(() => networkQuery.data.value ?? null);
-const allNetworkIps = computed(() =>
-  Array.isArray(ipsQuery.data.value) ? ipsQuery.data.value : []
-);
+const allNetworkIps = computed(() => ipsQuery.data.value?.items ?? []);
+const ipsTruncated = computed(() => ipsQuery.data.value?.truncated ?? false);
+const ipsTotal = computed(() => ipsQuery.data.value?.total ?? 0);
 const isV6 = (ip: IpDetailWithNames) => ip.ip_address?.includes(":");
 const ipv4Ips = computed(() => allNetworkIps.value.filter((ip) => !isV6(ip)));
 const ipv6Ips = computed(() => allNetworkIps.value.filter((ip) => isV6(ip)));
@@ -233,10 +230,16 @@ function ipStateText(ip: string): string {
 
 const totalIps = computed(() => calculateTotalIps(network.value?.ipv4_cidr));
 const usedIps = computed(() => ipv4Ips.value.length);
-const unusedIps = computed(() => Math.max(0, totalIps.value - usedIps.value));
-const usageRate = computed(() =>
-  totalIps.value > 0 ? ((usedIps.value / totalIps.value) * 100).toFixed(2) : "0.00"
+// 截断时无法知道真实已用数/未用数/使用率，相关派生值显示未知而不是给出偏低的确定值。
+const unusedIps = computed(() =>
+  ipsTruncated.value ? null : Math.max(0, totalIps.value - usedIps.value)
 );
+const usageRate = computed(() => {
+  if (ipsTruncated.value) {
+    return "—";
+  }
+  return totalIps.value > 0 ? ((usedIps.value / totalIps.value) * 100).toFixed(2) : "0.00";
+});
 
 // 状态过滤：仅作用于可视化网格显隐，不影响下方列表
 const ipFilter = ref("all");
@@ -305,9 +308,11 @@ function formatDns(dns: string[] | null | undefined): string {
       <div v-if="networkQuery.isError.value || ipsQuery.isError.value" class="no-network-info" role="alert">
         <p>{{ networkQuery.error.value?.message || ipsQuery.error.value?.message }}</p>
       </div>
-
       <!-- IPv4 页签 -->
       <div v-else-if="activeTab === 'ipv4'" role="tabpanel">
+        <p v-if="ipsTruncated" class="usage-truncated" role="alert">
+          {{ t("network.usage_truncated", { loaded: allNetworkIps.length, total: ipsTotal }) }}
+        </p>
         <div class="usage-stats">
           <div class="stat-item">
             <span class="stat-label">{{ t("network.region") }}:</span>
@@ -331,15 +336,15 @@ function formatDns(dns: string[] | null | undefined): string {
           </div>
           <div class="stat-item">
             <span class="stat-label">{{ t("network.used_ips") }}:</span>
-            <span class="stat-value">{{ usedIps }}</span>
+            <span class="stat-value">{{ usedIps }}{{ ipsTruncated ? "+" : "" }}</span>
           </div>
           <div class="stat-item">
             <span class="stat-label">{{ t("network.unused_ips") }}:</span>
-            <span class="stat-value">{{ unusedIps }}</span>
+            <span class="stat-value">{{ unusedIps ?? "—" }}</span>
           </div>
           <div class="stat-item">
             <span class="stat-label">{{ t("network.usage_rate") }}:</span>
-            <span class="stat-value">{{ usageRate }}%</span>
+            <span class="stat-value">{{ usageRate }}{{ ipsTruncated ? "" : "%" }}</span>
           </div>
         </div>
 
@@ -444,6 +449,9 @@ function formatDns(dns: string[] | null | undefined): string {
           <p class="no-ipv6-hint">{{ t("network.add_ipv6_hint") }}</p>
         </div>
         <template v-else>
+          <p v-if="ipsTruncated" class="usage-truncated" role="alert">
+            {{ t("network.usage_truncated", { loaded: allNetworkIps.length, total: ipsTotal }) }}
+          </p>
           <div class="ipv6-info-section">
             <h5>{{ t("network.ipv6_info") }}</h5>
             <div class="ipv6-info-grid">
@@ -469,7 +477,7 @@ function formatDns(dns: string[] | null | undefined): string {
               </div>
               <div class="ipv6-info-item">
                 <span class="ipv6-info-label">{{ t("network.assigned") }}</span>
-                <span class="ipv6-info-value">{{ ipv6Stats.totalAssigned }}</span>
+                <span class="ipv6-info-value">{{ ipv6Stats.totalAssigned }}{{ ipsTruncated ? "+" : "" }}</span>
               </div>
               <div class="ipv6-info-item">
                 <span class="ipv6-info-label">{{ t("status.active") }}</span>
@@ -606,6 +614,16 @@ function formatDns(dns: string[] | null | undefined): string {
 
 .usage-stats {
   margin-bottom: 1.25rem;
+}
+
+.usage-truncated {
+  margin: 0 0 0.75rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius-md);
+  background: var(--color-warning-bg);
+  color: var(--color-warning-text);
+  font-size: 0.8125rem;
 }
 
 /* 作用域限定在 .usage-stats 内，避免与 cards.css 的 .stat-value 冲突 */

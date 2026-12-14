@@ -507,8 +507,10 @@ async fn handle_notification(
         }
     }
     if written > 0 {
-        // 冷却关闭时既不查询也不清理，同样不能写入条目，否则映射会无界增长。
-        if cooldown_secs > 0 {
+        // 只有全部目标管理员都写成功才进入冷却：部分失败时下一条 Trap
+        // 仍会重试全部收件人（至少一次），避免失败方在冷却窗口内无补偿。
+        // 空 admin 列表 written=0，也不得标记冷却。
+        if cooldown_secs > 0 && written == admin_ids.len() {
             mark_notification_written(cooldowns, cooldown_key);
         }
         log_info!(

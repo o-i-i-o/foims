@@ -230,6 +230,8 @@ pub async fn apply_network_config(
         .copied()
         .collect();
     if !removed_ids.is_empty() {
+        // 按 UUID 顺序锁定待删网口后再清链路，关闭清理与链路改挂之间的窗口。
+        crate::cable_link::lock_device_interface_rows(&mut *tx, &removed_ids).await?;
         // cable_links 无外键、由防删触发器守护：先清引用再删网口
         sqlx::query(
             r"DELETE FROM cable_links

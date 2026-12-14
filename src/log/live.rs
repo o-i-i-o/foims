@@ -183,7 +183,7 @@ fn notify_event(item: Result<(), BroadcastStreamRecvError>) -> Option<Result<Eve
 /// 会把连接卡在建连态；先写注释可立即刷出响应头并完成握手，注释本身不
 /// 触发前端任何事件。
 pub async fn get_live_logs(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     _viewer: AdminOrAuditorUser,
 ) -> Result<Response, AppError> {
     let Some(rx) = subscribe_live_logs() else {
@@ -193,7 +193,19 @@ pub async fn get_live_logs(
     let ready = tokio_stream::once(Ok::<Event, Infallible>(
         Event::default().comment("connected"),
     ));
-    let stream = ready.chain(BroadcastStream::new(rx).filter_map(notify_event));
+    let notifications = BroadcastStream::new(rx);
+    let shutdown = state.shutdown.subscribe();
+    let stream = ready.chain(futures_util::stream::unfold(
+        (notifications, shutdown),
+        |(mut notifications, mut shutdown)| async move {
+            let item = tokio::select! {
+                _ = shutdown.recv() => return None,
+                item = tokio_stream::StreamExt::next(&mut notifications) => item?,
+            };
+            let event = notify_event(item)?;
+            Some((event, (notifications, shutdown)))
+        },
+    ));
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()

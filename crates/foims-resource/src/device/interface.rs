@@ -106,7 +106,7 @@ pub async fn get_device_interfaces<P: DbProvider>(
             .await?;
 
     let data = sqlx::query_as::<_, DeviceInterface>(
-        r"SELECT * FROM device_interfaces WHERE device_id = $1 ORDER BY name LIMIT $2 OFFSET $3",
+        r"SELECT * FROM device_interfaces WHERE device_id = $1 ORDER BY name ASC, id ASC LIMIT $2 OFFSET $3",
     )
     .bind(device_id)
     .bind(pagination.page_size)
@@ -159,7 +159,7 @@ pub async fn get_all_device_interfaces<P: DbProvider>(
         .await?;
 
     data_builder
-        .push(" ORDER BY d.name, di.name LIMIT ")
+        .push(" ORDER BY d.name ASC, di.name ASC, di.id ASC LIMIT ")
         .push_bind(pagination.page_size)
         .push(" OFFSET ")
         .push_bind(pagination.offset);
@@ -523,13 +523,9 @@ pub async fn delete_device_interface<P: DbProvider>(
     let interface_write = super::sync::lock_manual_interface_write(device_id).await?;
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let interface_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM device_interfaces WHERE id = $1)",
-    )
-    .bind(interface_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !interface_exists {
+    // 先锁定端点再清理链路，与链路创建/改挂及设备级联删除互斥。
+    let locked = crate::cable_link::lock_device_interface_rows(&mut tx, &[interface_id]).await?;
+    if locked == 0 {
         return Err(AppError::NotFound(msg("server.device.interface.not_found")));
     }
 
@@ -859,6 +855,15 @@ pub async fn sync_ports_from_snmp_inner(
         // 同一事务稍后会写自身 IP；网络锁必须先于端口行锁与房间锁，
         // 与人工 IP/网段变更保持“网络→房间→设备”的统一顺序。
         crate::network::acquire_network_cidr_write_lock(&mut tx).await?;
+
+        // 后续陈旧/重复端口 DELETE 前统一锁住本设备全部网口，与链路
+        // 创建/改挂及人工删除共用端点锁，避免 NOT EXISTS 检查后插入链路。
+        let interface_ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM device_interfaces WHERE device_id = $1 ORDER BY id")
+                .bind(device_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        crate::cable_link::lock_device_interface_rows(&mut tx, &interface_ids).await?;
 
         let mut rows: Vec<SyncPortRow> = ports.iter().map(build_sync_port).collect();
         dedupe_batch_macs(&mut rows);

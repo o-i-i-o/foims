@@ -159,100 +159,163 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
 
     // 时间戳精度到毫秒：同一秒内的并发备份（初始化向导与手动触发
     // 重叠）不再共用同名文件；同名冲突再按 _1.._99 递增重试
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f");
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
 
     let config = config.clone();
-    // pg_dump 经 stdout 管道输出：备份文件由程序侧以 create_new + 0600
-    // 原子创建并写入，避免"先按 umask(0644) 落盘、成功后才补 chmod"
-    // 的暴露窗口；pg_dump 失败时不产生半成品文件
-    let output = tokio::task::spawn_blocking(move || {
-        let pgpass = PgPassFile::create(
-            &config.host,
-            config.port,
-            &config.database,
-            &config.username,
-            &config.password,
-        )?;
-
-        std::process::Command::new("pg_dump")
-            .arg("-h")
-            .arg(foims_common::db::normalize_postgres_host(&config.host))
-            .arg("-p")
-            .arg(config.port.to_string())
-            .arg("-U")
-            .arg(&config.username)
-            .arg("-d")
-            .arg(&config.database)
-            .arg("--no-owner")
-            .arg("--no-acl")
-            .arg("--clean")
-            .arg("--if-exists")
-            .env("PGPASSFILE", pgpass.path())
-            .output()
-            .map_err(|e| msg("server.init.db.pg_dump_exec_failed").with("error", e))
+    let backup_file = tokio::task::spawn_blocking(move || {
+        create_and_dump_database(&backup_dir, &timestamp, &config)
     })
     .await
     .map_err(|e| msg("server.init.db.pg_dump_task_failed").with("error", e))??;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(msg("server.init.db.backup_failed").with("error", stderr));
-    }
-
-    let sql_content = output.stdout;
-    if sql_content.is_empty() {
-        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump produced no output"));
-    }
-
-    // create_new + 0600 写入：文件创建即仅属主可读写；
-    // 同一毫秒内并发备份的文件名冲突按 _1.._99 有界递增重试
-    //（与 data-management backup.rs 同口径），写入失败时删除残留的
-    // 部分文件，不留可读取的半成品备份
-    #[cfg(unix)]
-    let (backup_file, write_result): (String, std::io::Result<()>) = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut handle = None;
-        let mut candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
-        for seq in 0..=99u32 {
-            if seq > 0 {
-                candidate = format!("{backup_dir}/foims_backup_{timestamp}_{seq}.sql");
-            }
-            match std::fs::OpenOptions::new()
-                .mode(0o600)
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    handle = Some(file);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(msg("server.init.db.backup_failed").with("error", e));
-                }
-            }
-        }
-        let Some(mut file) = handle else {
-            return Err(msg("server.init.db.backup_failed")
-                .with("error", "backup filename conflict exceeded retry limit"));
-        };
-        (candidate, file.write_all(&sql_content))
-    };
-    #[cfg(not(unix))]
-    let (backup_file, write_result): (String, std::io::Result<()>) = {
-        let candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
-        let result = std::fs::write(&candidate, &sql_content);
-        (candidate, result)
-    };
-    if let Err(e) = write_result {
-        let _ = tokio::fs::remove_file(&backup_file).await;
-        return Err(msg("server.init.db.backup_failed").with("error", e));
-    }
-
     foims_common::log_info!("log.init.db.backup_created", path = backup_file);
     Ok(backup_file)
+}
+
+/// 创建 0600 备份文件并直接写入 pg_dump stdout；失败、超时或空文件均清理。
+fn create_and_dump_database(
+    backup_dir: &str,
+    timestamp: &str,
+    config: &DatabaseConfig,
+) -> Result<String, AppMessage> {
+    let (backup_file, stdout) = create_backup_file(backup_dir, timestamp)?;
+    let pgpass = PgPassFile::create(
+        &config.host,
+        config.port,
+        &config.database,
+        &config.username,
+        &config.password,
+    )?;
+    let mut child = std::process::Command::new("pg_dump")
+        .arg("-h")
+        .arg(foims_common::db::normalize_postgres_host(&config.host))
+        .arg("-p")
+        .arg(config.port.to_string())
+        .arg("-U")
+        .arg(&config.username)
+        .arg("-d")
+        .arg(&config.database)
+        .arg("--no-owner")
+        .arg("--no-acl")
+        .arg("--clean")
+        .arg("--if-exists")
+        .env("PGPASSFILE", pgpass.path())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| msg("server.init.db.pg_dump_exec_failed").with("error", e))?;
+
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&backup_file);
+        return Err(msg("server.init.db.backup_failed").with("error", "stderr pipe unavailable"));
+    };
+    let stderr_reader = std::thread::Builder::new()
+        .name("init-pg-dump-stderr".to_string())
+        .spawn(move || read_bounded_stderr(stderr))
+        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?
+        {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_reader.join();
+            let _ = std::fs::remove_file(&backup_file);
+            return Err(msg("server.init.db.backup_failed").with("error", "pg_dump timed out"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| msg("server.init.db.backup_failed").with("error", "stderr reader panicked"))?
+        .map_err(|error| msg("server.init.db.backup_failed").with("error", error))?;
+
+    if !status.success() {
+        let _ = std::fs::remove_file(&backup_file);
+        return Err(msg("server.init.db.backup_failed")
+            .with("error", String::from_utf8_lossy(&stderr).into_owned()));
+    }
+    let metadata = std::fs::metadata(&backup_file)
+        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
+    if metadata.len() == 0 {
+        let _ = std::fs::remove_file(&backup_file);
+        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump produced no output"));
+    }
+    Ok(backup_file)
+}
+
+/// 独占创建备份文件，同一毫秒冲突按 _1.._99 重试。
+#[cfg(unix)]
+fn create_backup_file(
+    backup_dir: &str,
+    timestamp: &str,
+) -> Result<(String, std::fs::File), AppMessage> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut last_conflict = None;
+    for seq in 0..=99u32 {
+        let suffix = if seq == 0 {
+            String::new()
+        } else {
+            format!("_{seq}")
+        };
+        let candidate = format!("{backup_dir}/foims_backup_{timestamp}{suffix}.sql");
+        match std::fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_conflict = Some(error);
+            }
+            Err(error) => {
+                return Err(msg("server.init.db.backup_failed").with("error", error));
+            }
+        }
+    }
+    Err(msg("server.init.db.backup_failed")
+        .with("error", "backup filename conflict exceeded retry limit")
+        .with(
+            "detail",
+            last_conflict.map(|e| e.to_string()).unwrap_or_default(),
+        ))
+}
+
+#[cfg(not(unix))]
+fn create_backup_file(
+    backup_dir: &str,
+    timestamp: &str,
+) -> Result<(String, std::fs::File), AppMessage> {
+    let candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&candidate)
+        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
+    Ok((candidate, file))
+}
+
+/// 持续排空 stderr，最多保留 64 KiB 用于错误诊断。
+fn read_bounded_stderr<R: std::io::Read>(mut reader: R) -> std::io::Result<Vec<u8>> {
+    let mut retained = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(retained);
+        }
+        let remaining = 64 * 1024usize - retained.len().min(64 * 1024);
+        retained.extend_from_slice(&buffer[..count.min(remaining)]);
+    }
 }
 
 pub async fn drop_database(config: &DatabaseConfig) -> Result<(), AppMessage> {

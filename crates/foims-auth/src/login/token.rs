@@ -90,8 +90,8 @@ pub async fn logout<P: AuthProvider>(
 }
 
 /// POST /api/auth/refresh：刷新令牌（旋转 refresh，校验设备指纹、账户状态与
-/// 密码有效期；令牌缺失、过期、已撤销、重放或设备不符均转 401，重放会作废
-/// 该用户全部会话）。
+/// 密码有效期；令牌缺失、过期、已撤销、重放或设备不符均转 401。疑似重放
+/// 只拒绝本次请求并记录告警，避免并发正常轮换误作废全部会话。
 pub async fn refresh_token<P: AuthProvider>(
     State(state): State<Arc<P>>,
     RefreshToken(token): RefreshToken,
@@ -183,21 +183,15 @@ pub async fn refresh_token<P: AuthProvider>(
         chrono::DateTime::from_timestamp(claims.exp as i64, 0).unwrap_or_else(Utc::now);
     // 旋转令牌必须先成功撤销旧令牌：撤销失败（如 DB 故障）仍签发新令牌的话，
     // 旧 refresh token 在其有效期内继续可用，轮换防重放失效（A-8）。
-    // revoked_tokens.token_hash 唯一索引下，撤销冲突即「并发重放同一令牌」：
-    // 立即作废该用户全部会话并拒绝刷新（盗用检测），而非返回通用 DB 错误
+    // revoked_tokens.token_hash 唯一冲突既可能是并发正常轮换，也可能是旧令牌
+    // 事后重放。此处只拒绝本次刷新并留痕，不把无法区分的竞争直接扩大为全用户
+    // 会话吊销；已撤销令牌本身仍不可再次使用，审计可据日志进一步处置。
     if let Err(e) = crate::jwt::revoke_token(&conn, &token, Some(user_id), token_expiry).await {
-        let is_replay = e
+        let already_revoked = e
             .as_database_error()
             .is_some_and(sqlx::error::DatabaseError::is_unique_violation);
-        if is_replay {
+        if already_revoked {
             foims_common::log_warn!("log.auth.refresh_token_replay", user_id = user_id);
-            sqlx::query("UPDATE users SET tokens_invalidated_at = NOW() WHERE id = $1")
-                .bind(user_id)
-                .execute(&conn)
-                .await
-                .map_err(|e| {
-                    AppError::Database(msg("server.db.operation_failed").with("error", e))
-                })?;
             return Err(AppError::Unauthorized(msg("server.auth.token_revoked")));
         }
         foims_common::log_error!("log.auth.revoke_token_failed", error = e);

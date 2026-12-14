@@ -89,8 +89,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 /// 数据库连接池请求指标接线：/api 请求经此写入 `DbPool::metrics`
-/// （总请求数/等待数/失败数/平均耗时），使系统信息展示的池指标与
-/// 「等待请求 > 0」告警不再是恒 0 的假数据
+/// （总请求数/在途数/失败数/平均 API 耗时），这些指标不表示数据库连接获取等待
 async fn db_pool_metrics_middleware(
     State(app_state): State<Arc<AppState>>,
     req: Request,

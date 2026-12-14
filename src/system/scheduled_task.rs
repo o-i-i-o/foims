@@ -243,8 +243,8 @@ pub async fn update_scheduled_task(
            enabled = COALESCE($4, enabled),
            config = $5,
            next_run_at = COALESCE($6, next_run_at),
-           updated_at = $9
-           WHERE id = $10
+           updated_at = $7
+           WHERE id = $8
            RETURNING id, name, task_type, cron_expression, enabled, is_system, config,
                      last_run_at, next_run_at, last_result, created_at, updated_at",
     )

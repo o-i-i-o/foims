@@ -40,8 +40,9 @@ pub struct AlertRuntime {
     policy: RwLock<Option<CachedPolicy>>,
     /// 配置保存后置位：下一轮评估强制重载阈值与收件人
     policy_stale: AtomicBool,
-    /// SNMP 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='snmp' 行，
-    /// 避免 5 分钟前的快照读数把实时路径刚恢复的告警重新拖回 Pending
+    /// SNMP 主机是否由实时路径负责 cpu/mem/temp 评估：为真时兜底扫描保留
+    /// source='snmp' 行但只投影 disk_pct，避免旧快照干扰实时指标，同时让
+    /// 没有秒级来源的磁盘告警继续由 5 分钟快照维护。
     pub(super) live_covers_snmp: bool,
     /// IPMI 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='ipmi' 行
     /// （IPMI 仅温度参与告警，与 SNMP 同理由实时路径评估）
@@ -272,7 +273,12 @@ impl AlertRuntime {
                 .notify(ev.host, episode, &content, None, recipients)
                 .await
             {
-                Ok(_) => episode.notify_ids.clear(),
+                Ok(_) => {
+                    episode.notify_ids.clear();
+                    episode.resolved_notify_pending = false;
+                }
+                // 保留内存 pending 标记：episode 已是 Resolved，后续评估在
+                // 该分支继续产生 notify_resolved；不新增 DB 列，重启不补偿。
                 Err(e) => foims_common::log_error!("log.agent.alert_notify_failed", error = e),
             }
             if let Err(e) = self.upsert(episode).await {

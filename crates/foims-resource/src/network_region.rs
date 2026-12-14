@@ -39,14 +39,14 @@ pub async fn get_network_regions<P: DbProvider>(
     // 未命中白名单时回落默认序（值经 match 常量拼接，不引入用户输入）；
     // CIDR 列取数组首元素参与排序，空数组（NULL）固定排末尾
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY name DESC",
-        ("name", _) => "ORDER BY name ASC",
-        ("ipv4_cidrs", "desc") => "ORDER BY ipv4_cidrs[1] DESC NULLS LAST",
-        ("ipv4_cidrs", _) => "ORDER BY ipv4_cidrs[1] ASC NULLS LAST",
-        ("ipv6_cidrs", "desc") => "ORDER BY ipv6_cidrs[1] DESC NULLS LAST",
-        ("ipv6_cidrs", _) => "ORDER BY ipv6_cidrs[1] ASC NULLS LAST",
-        ("created_at", "asc") => "ORDER BY created_at ASC",
-        _ => "ORDER BY created_at DESC",
+        ("name", "desc") => "ORDER BY name DESC, id DESC",
+        ("name", _) => "ORDER BY name ASC, id ASC",
+        ("ipv4_cidrs", "desc") => "ORDER BY ipv4_cidrs[1] DESC NULLS LAST, id DESC",
+        ("ipv4_cidrs", _) => "ORDER BY ipv4_cidrs[1] ASC NULLS LAST, id ASC",
+        ("ipv6_cidrs", "desc") => "ORDER BY ipv6_cidrs[1] DESC NULLS LAST, id DESC",
+        ("ipv6_cidrs", _) => "ORDER BY ipv6_cidrs[1] ASC NULLS LAST, id ASC",
+        ("created_at", "asc") => "ORDER BY created_at ASC, id ASC",
+        _ => "ORDER BY created_at DESC, id DESC",
     };
 
     let total: i64 = if search.is_empty() {

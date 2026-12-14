@@ -1230,3 +1230,24 @@ v0.134.0
 4. 华为/智选 profile 增加 56813/2011 镜像的 hwEntityFanSpeed（.10.1.5）候选；依据 V200R/V600R MIB 文档按全速百分比展示，不再把所有 SNMP 风扇硬编码为 RPM。实时与趋势 sensors JSON 增加 unit，旧趋势记录缺 unit 时仍按 RPM/℃ 默认口径展示；详情 SNMP summary 优先使用详情 SSE 自身数据，避免同 IP 隐藏来源或共享列表未覆盖时误判不新鲜。
 验证：foims-snmp 162 项、foims-collect-service 117 项单测通过，含复合索引两轮 walk/GET、风扇与电压并存、fan 类型去重、默认 up 口及观察需求合并；release workspace clippy --all-targets -D warnings、npm typecheck/build、相关 Oxlint、git diff --check 通过，TS 生成类型无本次漂移。当前开发机位于 192.168.0.0/24，无法访问 192.168.10.1/.10 现场设备，未完成真实交换机端到端复测；未执行 pak.sh，未改数据库结构。
 版本：y 段 +1，根 Cargo.toml 0.33.69→0.33.70，foims-snmp 0.1.38→0.1.39、foims-collect-service 0.1.51→0.1.52；frontend/package.json 0.4.0→0.5.0 并同步 package-lock 顶层版本。
+
+v0.134.1
+2026121407193101
+新增全局死代码、逻辑缺陷与简化审计报告及配套整改方案（仅文档，z 段 +1）：覆盖主程序、15 个 workspace crate、前端三入口和部署/升级链路，归档 60 项功能与可靠性议题（含待业务裁决项）、8 项死代码候选和 8 组重复实现方向；按 P1/P2、静态确认/条件确认/业务裁决分级，逐项给出源码证据、触发条件、影响、现有防护和验证限制。整改方案映射 F-01～F-62 与 D/S 编号到 10 个工作包，给出六项开工决策、建议工时、实施顺序、测试与回滚要求。二次独立复核撤销 F-19（空 SSE 注册表仍有首帧）和 F-46（显式 NULL 端口仍参与交换），并修正 Cron 新建路径、告警阈值补扫、MAC 拉取范围、日志陈旧提示、历史升级脚本和候选刷新锁等表述；未把 Knip 默认入口误报、cargo-machete 候选或 generated DTO 零页面引用直接判为可删死代码。
+验证：release workspace clippy --all-targets -D warnings、前端 typecheck/build、Oxlint 1.94.0（391 文件）、Biome 2.6.8（24 文件）通过；workspace 测试解析到 34 个套件、1333 项通过、3 项失败，均为 foims-x509-management 既有导入用例在读取固定站点 CA 时被沙箱拒绝（server.certificate.read_failed），未记为全绿；可视化 selfcheck 因 Node v24.19.0 无 TypeScript 支持报 ERR_NO_TYPESCRIPT，未执行断言。报告 130 个源码链接均通过路径与行号范围检查，git diff --check 通过。未修改业务代码、数据库、Cargo.toml、frontend/package.json 或 TS 生成物，未部署/重启，未做真实 PostgreSQL、外部协议或浏览器验证。
+版本：仅 dev_version z+1，根 Cargo.toml 0.33.70、frontend/package.json 0.5.0 不联动。
+
+v0.135.0
+2026121419135901
+全局死代码、逻辑缺陷与简化审计整改（功能修复与可靠性优化，y 段 +1，前后端混合）：
+1. 认证与安全：修复定时任务更新 SQL 占位符错位；LDAP 匿名首次绑定与已有密码保留；主密钥备份不一致时失败关闭并保留双文件；重置/修改密码统一 UTF-8 72 字节上限；忘记密码使用配置中的公开地址；限流开关关闭时用户计费中间件直接放行；refresh 唯一冲突不再吊销该用户全部令牌；新增登录页 URL 重置密码入口。
+2. 并发与一致性：链路端点按规范顺序加锁，设备、信息点、配线架、网口、模板和房间同步删除共用锁序，修复清理链路后并发插入与级联删除竞态；设备/员工更新补行锁与 RETURNING 复核；列表排序补 id 决胜列，消除分页重复与漏行；机柜容量在应用、导入和数据库触发器三层校验，新增 P0403 独立错误码。
+3. 采集与调度：修复到期桶强制刷盘、恢复通知进程内重试、SNMP 实时值覆盖、调度关闭排空、旧采集时间覆盖热列、Trap 冷却误标记、证书复用剩余寿命检查、实时指纹缺少设备名等问题；单台交换机邻居表不再批量停用未观测 IP，失活统一由陈旧度任务处理；MAC 拉取同时指定子网与设备时取交集。
+4. 数据导入导出：设备 CSV 补 IPMI 字段并将 ipmi_password 纳入脱敏/空值保留；公式注入防护覆盖原始前导撇号且往返只剥一层；导入结束后复核机柜容量；统一房间名称校验并删除重复实现。
+5. 部署与证书：Nginx 固定图标与主题脚本缓存策略，新增 SNMP 调试读超时；新增 root oneshot nginx-apply helper 与 polkit 最小授权，服务账户不再直接写 nginx；证书删除前检查 Nginx 引用并处理 404；初始化备份改为 0600 新建文件、有界 stderr 与超时清理。
+6. 配置与前端：SMTP secure 布尔升级为 none/ssl/starttls 显式枚举并提供迁移 SQL；删除未使用的 session-timeout 接口及配置；连接池指标正名为在途请求/总耗时；可视化布局 ID 去重覆盖机柜与工作站；空页回退、只读门禁、日志/删除请求代次、SSE 首帧、分页截断提示、服务重启单飞、Dashboard 时钟、配置查询就绪门禁和定时任务编辑竞态等修复。
+7. 工程门禁：删除未使用依赖与重复代码；修复日志 SSE 流构造；类型生成脚本和 CI 统一使用绝对 TS_RS_EXPORT_DIR，避免 ts-rs 把副本写入 crates/*/frontend；修正拓扑索引静态检查定位与 NULLS NOT DISTINCT 断言。
+8. 对照整改方案二次复核补漏：系统信息在线数改查 active，nginx 新增 /reset-password 登录入口；房间/机柜新建主记录成功后保存 ID，子项失败重试转为更新而非重复创建；员工列表改统一分页并支持姓名/电话/邮箱搜索，新增 EmployeeSelect 远程搜索与已选值回显，两个工位管理人表单共用；定时任务 interval 提示按 agent_offline 与采集任务区分并说明与 Cron 无关；导入附带 CA 前明确提示会替换站点 CA、删除旧私钥并二次确认，修正后端注释与用户手册中的 IPMI/离线阈值旧口径；删除无调用方的 log_task_execution、JwtUtils::generate_secure_secret 及确认未使用的依赖。
+升级：新增 upgrade/1.0/smtp-tls-mode.sql 与 upgrade/1.0/position-cabinet-capacity.sql。容量脚本遇存量越界会中止，须按脚本注释人工处理后重跑；旧 secure=true 因无法区分历史 STARTTLS，按原 relay() 语义迁移为 ssl，需管理员复核。
+验证：cargo fmt、release workspace clippy --all-targets -D warnings 通过；cargo test --workspace --no-fail-fast 共 35 个套件 1348 项通过、0 失败；前端 typecheck/build 通过，Biome 检查 24 个文件、Oxlint 检查 392 个文件均 0 警告 0 错误；bash -n 与 polkit JS 语法检查通过；可视化 selfcheck 因 Node v24.19.0 无内置 TypeScript 支持报 ERR_NO_TYPESCRIPT，未执行断言。未执行真实 PostgreSQL 升级脚本、并发交错/HTTP 实机验收、systemd/polkit 实机重启和 pak.sh 部署，相关结论仅限静态与单元验证。
+版本：y 段 +1，根 Cargo.toml 0.33.70→0.33.71；foims-auth 0.1.14→0.1.15、foims-collect-service 0.1.52→0.1.53、foims-common 0.3.34→0.3.35、foims-data-management 0.2.20→0.2.21、foims-init 0.1.42→0.1.43、foims-notify 0.1.3→0.1.4、foims-organization 0.1.8→0.1.9、foims-resource 0.1.41→0.1.42、foims-scheduler 0.1.6→0.1.7、foims-visualization 0.2.11→0.2.12、foims-x509-management 0.3.1→0.3.2；frontend/package.json 0.5.0→0.6.0 并同步 package-lock 顶层版本。

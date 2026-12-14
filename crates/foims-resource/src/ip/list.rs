@@ -174,28 +174,36 @@ pub async fn get_ip_details<P: DbProvider>(
     // 视图列 ip_address 为 host() 输出的 TEXT，直排是字典序（"10.0.0.10" <
     // "10.0.0.2"）；转回 inet 后按数值大小排序（db-schema-review 第九节）
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("device_name", "desc") => "ORDER BY device_name DESC NULLS LAST, updated_at DESC",
-        ("device_name", _) => "ORDER BY device_name ASC NULLS LAST, updated_at DESC",
-        ("device_type", "desc") => "ORDER BY device_type DESC, updated_at DESC",
-        ("device_type", _) => "ORDER BY device_type ASC, updated_at DESC",
-        ("network_name", "desc") => "ORDER BY network_name DESC NULLS LAST, updated_at DESC",
-        ("network_name", _) => "ORDER BY network_name ASC NULLS LAST, updated_at DESC",
-        ("ip_address", "desc") => "ORDER BY ip_with_details.ip_address::inet DESC, updated_at DESC",
-        ("ip_address", _) => "ORDER BY ip_with_details.ip_address::inet ASC, updated_at DESC",
-        ("mac_address", "desc") => "ORDER BY mac_address DESC NULLS LAST, updated_at DESC",
-        ("mac_address", _) => "ORDER BY mac_address ASC NULLS LAST, updated_at DESC",
-        ("hostname", "desc") => "ORDER BY hostname DESC NULLS LAST, updated_at DESC",
-        ("hostname", _) => "ORDER BY hostname ASC NULLS LAST, updated_at DESC",
-        ("interface_name", "desc") => "ORDER BY interface_name DESC NULLS LAST, updated_at DESC",
-        ("interface_name", _) => "ORDER BY interface_name ASC NULLS LAST, updated_at DESC",
-        ("status", "desc") => "ORDER BY status DESC, updated_at DESC",
-        ("status", _) => "ORDER BY status ASC, updated_at DESC",
-        ("last_seen", "desc") => "ORDER BY last_seen DESC NULLS LAST",
-        ("last_seen", _) => "ORDER BY last_seen ASC NULLS LAST",
-        ("created_at", "desc") => "ORDER BY created_at DESC",
-        ("created_at", _) => "ORDER BY created_at ASC",
-        ("updated_at", "asc") => "ORDER BY updated_at ASC",
-        _ => "ORDER BY updated_at DESC",
+        ("device_name", "desc") => "ORDER BY device_name DESC NULLS LAST, updated_at DESC, id DESC",
+        ("device_name", _) => "ORDER BY device_name ASC NULLS LAST, updated_at DESC, id DESC",
+        ("device_type", "desc") => "ORDER BY device_type DESC, updated_at DESC, id DESC",
+        ("device_type", _) => "ORDER BY device_type ASC, updated_at DESC, id DESC",
+        ("network_name", "desc") => {
+            "ORDER BY network_name DESC NULLS LAST, updated_at DESC, id DESC"
+        }
+        ("network_name", _) => "ORDER BY network_name ASC NULLS LAST, updated_at DESC, id DESC",
+        ("ip_address", "desc") => {
+            "ORDER BY ip_with_details.ip_address::inet DESC, updated_at DESC, id DESC"
+        }
+        ("ip_address", _) => {
+            "ORDER BY ip_with_details.ip_address::inet ASC, updated_at DESC, id DESC"
+        }
+        ("mac_address", "desc") => "ORDER BY mac_address DESC NULLS LAST, updated_at DESC, id DESC",
+        ("mac_address", _) => "ORDER BY mac_address ASC NULLS LAST, updated_at DESC, id DESC",
+        ("hostname", "desc") => "ORDER BY hostname DESC NULLS LAST, updated_at DESC, id DESC",
+        ("hostname", _) => "ORDER BY hostname ASC NULLS LAST, updated_at DESC, id DESC",
+        ("interface_name", "desc") => {
+            "ORDER BY interface_name DESC NULLS LAST, updated_at DESC, id DESC"
+        }
+        ("interface_name", _) => "ORDER BY interface_name ASC NULLS LAST, updated_at DESC, id DESC",
+        ("status", "desc") => "ORDER BY status DESC, updated_at DESC, id DESC",
+        ("status", _) => "ORDER BY status ASC, updated_at DESC, id DESC",
+        ("last_seen", "desc") => "ORDER BY last_seen DESC NULLS LAST, id DESC",
+        ("last_seen", _) => "ORDER BY last_seen ASC NULLS LAST, id ASC",
+        ("created_at", "desc") => "ORDER BY created_at DESC, id DESC",
+        ("created_at", _) => "ORDER BY created_at ASC, id ASC",
+        ("updated_at", "asc") => "ORDER BY updated_at ASC, id ASC",
+        _ => "ORDER BY updated_at DESC, id DESC",
     };
 
     let mut count_builder =

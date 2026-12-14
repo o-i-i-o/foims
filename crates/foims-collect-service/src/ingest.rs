@@ -339,15 +339,20 @@ pub async fn ingest(
 
     // 帧间机器标识一致性：正常批量各帧 machine_id 相同，不一致说明请求体
     // 被拼装篡改，整批拒绝
-    let Some((last_report, last_collected_at, last_trimmed)) = valid.last() else {
+    let Some(machine_id) = valid.first().map(|(_, _, t)| t.machine_id.clone()) else {
         return error_json(StatusCode::BAD_REQUEST, "上报批次为空");
     };
-    let machine_id = last_trimmed.machine_id.clone();
     if valid.iter().any(|(_, _, t)| t.machine_id != machine_id) {
         return error_json(StatusCode::BAD_REQUEST, "批量帧 machine_id 不一致");
     }
+    // 补报批次通常按采集时间升序，但不能依赖发送端顺序：稳定排序后最后一帧
+    // 才是事件时间最新的快照，趋势喂料也按时间顺序进入聚合器。
+    valid.sort_by_key(|(_, collected_at, _)| *collected_at);
+    let Some((last_report, last_collected_at, last_trimmed)) = valid.last() else {
+        return error_json(StatusCode::BAD_REQUEST, "上报批次为空");
+    };
 
-    // 快照列以最后一帧（最新）刷新 monitored_hosts 主行，告警评估同帧
+    // 快照列以最新采集帧刷新 monitored_hosts 主行，告警评估同帧
     let mem_pct = mem_usage_pct(last_report.memory.total, last_report.memory.used);
     let disk_pct = disk_usage_pct(&last_report.disks);
     let temp = max_temp(&last_report.sensors);
@@ -407,7 +412,14 @@ pub async fn ingest(
               raw_metrics = EXCLUDED.raw_metrics,
               last_seen = NOW(),
               first_seen = COALESCE(monitored_hosts.first_seen, NOW())
-          WHERE monitored_hosts.last_seen IS NULL OR monitored_hosts.last_seen < NOW() - make_interval(secs => $14)
+          WHERE (monitored_hosts.last_seen IS NULL OR monitored_hosts.last_seen < NOW() - make_interval(secs => $14))
+            -- raw_metrics 内的 collected_at 是现有上报协议已持久化的事件时间，
+            -- 无需新增 DB 列。NULL/缺失按未知事件时间处理（允许首帧覆盖）；
+            -- 仅当库内事件时间不晚于本帧时才刷新热列，防止乱序补报回退。
+            AND $15 >= COALESCE(
+                  NULLIF(monitored_hosts.raw_metrics->>'collected_at', '')::timestamptz,
+                  '-infinity'::timestamptz
+                )
           RETURNING id, status",
     )
     .bind(&machine_id)
@@ -424,13 +436,46 @@ pub async fn ingest(
     .bind(uptime_secs)
     .bind(&raw_metrics)
     .bind(min_gap_secs)
+    .bind(*last_collected_at)
     .fetch_optional(&mut *tx)
     .await;
-    let (agent_id, status) = match upsert {
-        Ok(Some(row)) => row,
+    let (agent_id, status, snapshot_applied) = match upsert {
+        Ok(Some((id, status))) => (id, status, true),
         Ok(None) => {
-            // 冲突路径 + 频控闸门未放行：last_seen 处于最小上报间隔内
-            return error_json(StatusCode::TOO_MANY_REQUESTS, "上报过于频繁，请稍后再试");
+            // 0 行有两种原因：频控闸门未放行，或本帧 collected_at 早于库内
+            // 最新事件时间。后者不回退热列，但单独续 last_seen 以维持在线；
+            // 前者仍返回 429，不借旧帧绕过最小上报间隔。
+            let stale_touch = sqlx::query_as::<_, (Uuid, String)>(
+                r"UPDATE monitored_hosts
+                     SET last_seen = NOW(),
+                         status = CASE WHEN status = 'offline' THEN 'active' ELSE status END
+                   WHERE machine_id = $1
+                     AND (last_seen IS NULL
+                          OR last_seen < NOW() - make_interval(secs => $3))
+                     AND COALESCE(
+                           NULLIF(raw_metrics->>'collected_at', '')::timestamptz,
+                           '-infinity'::timestamptz
+                         ) > $2
+               RETURNING id, status",
+            )
+            .bind(&machine_id)
+            .bind(*last_collected_at)
+            .bind(min_gap_secs)
+            .fetch_optional(&mut *tx)
+            .await;
+            match stale_touch {
+                Ok(Some((id, status))) => (id, status, false),
+                Ok(None) => {
+                    return error_json(StatusCode::TOO_MANY_REQUESTS, "上报过于频繁，请稍后再试");
+                }
+                Err(e) => {
+                    foims_common::log_error!("log.agent.ingest_db_error", error = e);
+                    return error_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "入库失败：monitored_hosts 写入出错",
+                    );
+                }
+            }
         }
         Err(e) => {
             foims_common::log_error!("log.agent.ingest_db_error", error = e);
@@ -467,18 +512,20 @@ pub async fn ingest(
         ctx.metrics.ingest(agent_id, *collected_at, &snapshot);
     }
 
-    // 实时快照（不落库）：入库成功即覆盖内存注册表，SSE 下一节拍推送前端；
-    // 429 频控/禁用/入库失败路径不覆盖，注册表始终反映已接受的上报。
-    // machine_id 为键使删除主机后重注册（新 host_id）自动覆盖旧条目
-    ctx.agent_live.upsert(agent_live_snapshot(
-        agent_id,
-        machine_id.clone(),
-        last_trimmed.hostname.clone(),
-        ip.clone(),
-        last_trimmed.os.clone(),
-        last_report,
-        *last_collected_at,
-    ));
+    // 实时快照（不落库）：仅本帧确实推进 DB 热列时覆盖内存注册表；旧补报
+    // 只续 last_seen，不能在进程重启后用旧时刻回填一个比 DB 更旧的快照。
+    // machine_id 为键使删除主机后重注册（新 host_id）自动覆盖旧条目。
+    if snapshot_applied {
+        ctx.agent_live.upsert(agent_live_snapshot(
+            agent_id,
+            machine_id.clone(),
+            last_trimmed.hostname.clone(),
+            ip.clone(),
+            last_trimmed.os.clone(),
+            last_report,
+            *last_collected_at,
+        ));
+    }
 
     // 批量观测日志：单帧上报不产生噪音，仅多帧或有丢弃时记录
     if valid.len() > 1 || dropped > 0 {
@@ -490,20 +537,22 @@ pub async fn ingest(
         );
     }
 
-    // 告警评估：入库成功后按全局阈值评估最后一帧快照，开告警/窗口内累计/复位
-    // 交由 episode 运行时判定；其内部失败自行记日志，不影响已成功的上报响应
-    let values = crate::alerts::MetricValues {
-        cpu_pct: Some(last_report.cpu.usage_pct),
-        mem_pct,
-        disk_pct,
-        temp_c: temp,
-    };
-    let host = crate::alert_episode::HostRef {
-        id: agent_id,
-        hostname: last_trimmed.hostname.clone(),
-        ip,
-    };
-    ctx.alerts.evaluate_host(&host, values).await;
+    // 告警评估：只有热列实际应用的新帧才能驱动状态机；旧补报不得制造
+    // 新告警或把仍在持续的告警误判恢复。其内部失败自行记日志，不影响响应。
+    if snapshot_applied {
+        let values = crate::alerts::MetricValues {
+            cpu_pct: Some(last_report.cpu.usage_pct),
+            mem_pct,
+            disk_pct,
+            temp_c: temp,
+        };
+        let host = crate::alert_episode::HostRef {
+            id: agent_id,
+            hostname: last_trimmed.hostname.clone(),
+            ip,
+        };
+        ctx.alerts.evaluate_host(&host, values).await;
+    }
 
     // 响应体：上报链路无控制面语义（上报节奏由 agent 采集节拍驱动、无远程
     // 开关、client 版本独立自管理），回空 JSON 对象即可；agent 端不解析

@@ -510,7 +510,11 @@ fn take_expired(
     let expired: Vec<i64> = hb
         .buckets
         .iter()
-        .filter(|(ts, bucket)| **ts <= cutoff && bucket.dirty && !retry_pending(hb, **ts))
+        // force（优雅关闭全量落库）绕过桶时间过滤：Agent 时钟略超前时，
+        // 未来桶也必须写出，不能随进程退出丢失；dirty/retry_pending 约束不变。
+        .filter(|(ts, bucket)| {
+            (force || **ts <= cutoff) && bucket.dirty && !retry_pending(hb, **ts)
+        })
         .map(|(ts, _)| *ts)
         .take(remaining)
         .collect();
@@ -825,6 +829,25 @@ mod tests {
         assert_eq!(taken.len(), 2);
         assert!(taken.iter().any(|write| write.bucket_ts == 900));
         assert!(hb.retry.is_empty());
+    }
+
+    #[test]
+    fn 强制落库包含未来桶但不重复取在途与空壳() {
+        let host = Uuid::nil();
+        let mut hb = HostBuckets::default();
+        hb.buckets.insert(600, Bucket::new());
+        let mut taken = Vec::new();
+        take_expired(&mut hb, host, 300, 500, false, 500, &mut taken);
+        assert!(taken.is_empty(), "非 force 不取出 cutoff 之后的未来桶");
+
+        take_expired(&mut hb, host, 300, 500, true, 500, &mut taken);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].bucket_ts, 600);
+        assert!(hb.inflight.contains_key(&600));
+
+        let mut again = Vec::new();
+        take_expired(&mut hb, host, 300, 500, true, 500, &mut again);
+        assert!(again.is_empty(), "同桶仍在途时不得重复选取");
     }
 
     #[test]

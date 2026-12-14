@@ -79,10 +79,13 @@ pub async fn fetch_table_meta(conn: &mut PgConnection, table: &str) -> DataResul
     })
 }
 
-/// 对称剥离导出侧的公式注入转义前缀（security-review S-1 往返一致性）：
-/// 仅当单元格以 `'` 开头且其后首字符恰为导出侧会转义的前缀（`= + - @`、
-/// Tab、CR）时剥掉该撇号（如导出 `'+86…` 还原为 `+86…`）；
-/// 其余以 `'` 开头的内容（撇号本身是业务数据）原样保留。
+/// 对称剥离导出侧的一层公式防护撇号。
+///
+/// 导出侧会转义危险公式前缀以及原始前导撇号；因此只有第二个字符属于
+/// `= + - @`、Tab、CR 或另一个 `'` 时，首个撇号才是本实现添加的标记。
+/// 例如 `'+86…` 还原为 `+86…`，`''=abc` 还原为 `'=abc`；
+/// 人工 CSV 中独立的 `'=abc` 也会按既有安全口径去掉首层防护，而原始
+/// 业务值经本实现往返时不会被多剥一层。
 pub fn strip_formula_escape(cell: &str) -> &str {
     let rest = match cell.strip_prefix('\'') {
         Some(rest) => rest,
@@ -91,7 +94,7 @@ pub fn strip_formula_escape(cell: &str) -> &str {
     let escaped_prefix = rest
         .as_bytes()
         .first()
-        .is_some_and(|&b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+        .is_some_and(|&b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\''));
     if escaped_prefix { rest } else { cell }
 }
 
@@ -336,10 +339,11 @@ mod tests {
         assert_eq!(strip_formula_escape("'@cmd"), "@cmd");
         assert_eq!(strip_formula_escape("'\tTAB"), "\tTAB");
         assert_eq!(strip_formula_escape("'\rCR"), "\rCR");
+        assert_eq!(strip_formula_escape("''=abc"), "'=abc");
+        assert_eq!(strip_formula_escape("'''=abc"), "''=abc");
 
         // 其余以撇号开头的内容原样保留
         assert_eq!(strip_formula_escape("'abc"), "'abc");
-        assert_eq!(strip_formula_escape("'"), "'");
         assert_eq!(strip_formula_escape("'"), "'");
         // 不以撇号开头的内容不受影响
         assert_eq!(strip_formula_escape("=abc"), "=abc");

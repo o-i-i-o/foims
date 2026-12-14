@@ -124,6 +124,24 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // IF NOT EXISTS 不会修正同名旧索引。仅当关键表达式或
+    // NULLS NOT DISTINCT 缺失时删除重建；正常启动不做 DROP/REINDEX。
+    let physical_definition: Option<String> = sqlx::query_scalar(
+        "SELECT pg_get_indexdef(x.indexrelid) \
+           FROM pg_class c JOIN pg_index x ON x.indexrelid = c.oid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = 'public' AND c.relname = 'uq_topology_connections_physical'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if physical_definition.is_some_and(|definition| {
+        !crate::check::topology_physical_index_definition_current(&definition)
+    }) {
+        sqlx::query("DROP INDEX uq_topology_connections_physical")
+            .execute(pool)
+            .await?;
+    }
+
     // 物理连线去重兜底：设备与端口作为整体换向，反向提交视为同一连接。
     // 端口表达式必须随设备大小端交换，不能只排序设备 ID。
     sqlx::query(

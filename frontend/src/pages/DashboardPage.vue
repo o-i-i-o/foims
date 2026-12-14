@@ -7,7 +7,7 @@
  * 兜底与主端点同源依赖数据库，失败场景下同样不可用，仅会以 0 掩盖错误。
  * 查询统一 TanStack Query（staleTime 60s）。
  */
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref, type MaybeRefOrGetter } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
@@ -22,6 +22,7 @@ import {
   formatTime
 } from "../utils/formatter";
 import { useLiveAgents } from "../composables/useLiveAgents";
+import { useNowTick } from "../composables/useNowTick";
 import NavIcon from "../components/NavIcon.vue";
 import type { AlertThresholds } from "../types/api/generated/AlertThresholds";
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
@@ -40,9 +41,10 @@ const auth = useAuthStore();
 const CACHE_TTL = 60 * 1000;
 
 /** 榜单查询工厂：分页接口归一为 items 数组（data 归一为非空数组以保持模板旧语义） */
-function useTopList<T>(tag: string, url: string) {
+function useTopList<T>(tag: string, url: string, enabled?: MaybeRefOrGetter<boolean>) {
   const query = useQuery({
     queryKey: [tag],
+    enabled,
     queryFn: async (): Promise<T[]> => {
       const result = await apiGet<Paged<T>>(url);
       if (!result.success) {
@@ -94,7 +96,13 @@ const networksQuery = useTopList<NetworkTopItem>("dashboard-top-networks", "/api
 const ipsQuery = useTopList<IpDetailWithNames>("dashboard-top-ips", "/api/resources/ip?page_size=5");
 const roomsQuery = useTopList<RoomWithNetworks>("dashboard-top-rooms", "/api/resources/rooms?page_size=5");
 const cabinetsQuery = useTopList<CabinetWithNetworks>("dashboard-top-cabinets", "/api/resources/cabinets?page_size=5");
-const logsQuery = useTopList<OperationLog>("dashboard-top-logs", "/api/logs/operation?page_size=5");
+// 操作日志仅 admin/auditor 可读：其他角色不发请求，也不渲染错误卡片。
+const canReadLogs = computed(() => auth.role === "admin" || auth.role === "auditor");
+const logsQuery = useTopList<OperationLog>(
+  "dashboard-top-logs",
+  "/api/logs/operation?page_size=5",
+  canReadLogs
+);
 
 /** IP 榜单条目的归属行：区域 / 子网 */
 function ipRegionText(ip: IpDetailWithNames): string {
@@ -186,6 +194,8 @@ const { devices: liveDevices, connected: liveConnected } = useLiveAgents(
 );
 const hostMetricActive = ref<HostMetricKey>("cpu");
 const hostOnlyAbnormal = ref(false);
+// 手动固定页签或悬停暂停轮播后，陈旧标记仍随共享秒级时钟更新。
+const nowTick = useNowTick();
 
 // 阈值复用主机告警配置（CPU/内存/温度；流量无阈值）
 const thresholdsQuery = useQuery({
@@ -258,7 +268,7 @@ const liveByIp = computed(() => {
 const hostLoadItems = computed<HostLoadItem[]>(() => {
   const metric = hostMetricActive.value;
   const threshold = hostThreshold(metric);
-  const now = Date.now();
+  const now = nowTick.value;
   const items: HostLoadItem[] = [];
 
   // agent 快照：流量页签无此来源（只有 SNMP 实时推送带速率）
@@ -453,7 +463,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
           <div class="stat-value">{{ statValues.active }}</div>
         </div>
       </article>
-      <article class="stat-card stat-info clickable" @click="openSection($event, 'logs')">
+      <article v-if="canReadLogs" class="stat-card stat-info clickable" @click="openSection($event, 'logs')">
         <div class="stat-icon"><NavIcon name="chart" /></div>
         <div class="stat-content">
           <h3>{{ t("dashboard.today_operations") }}</h3>
@@ -565,7 +575,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
         </div>
       </article>
 
-      <article class="dashboard-card" @click="openSection($event, 'logs')">
+      <article v-if="canReadLogs" class="dashboard-card" @click="openSection($event, 'logs')">
         <header class="dashboard-card-header">
           <h3><span class="card-icon"><NavIcon name="logs" /></span><span>{{ t("dashboard.recent_logs") }}</span></h3>
         </header>

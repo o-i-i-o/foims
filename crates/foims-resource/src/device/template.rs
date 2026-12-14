@@ -13,6 +13,22 @@ use std::sync::Arc;
 use uuid::Uuid;
 use validator::Validate;
 
+/// 设备创建/改挂与模板删除共用的模板行锁；批量导入可一次传入多个 id。
+/// SQL 按 id 排序加锁，避免多模板批次交叉等待。
+pub async fn lock_device_template_rows(
+    conn: &mut sqlx::PgConnection,
+    template_ids: &[Uuid],
+) -> Result<(), AppError> {
+    if template_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT id FROM device_templates WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(template_ids)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// GET /api/resources/device-templates：列出全部模板摘要（不分页，按 created_at
 /// 升序，响应只含 id/名称/类型/品牌/型号）。
 pub async fn get_device_templates<P: DbProvider>(
@@ -59,8 +75,10 @@ pub async fn delete_device_template<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
+    // 设备创建/改挂也锁模板行：等待期间的新引用会在本事务 COUNT 中可见，
+    // 从而避免 COUNT=0 后被 ON DELETE SET NULL 静默解绑。
     let existing: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM device_templates WHERE id = $1")
+        sqlx::query_scalar("SELECT id FROM device_templates WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;

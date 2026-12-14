@@ -1,6 +1,6 @@
 [package]
 name = "foims"
-version = "0.33.70"
+version = "0.33.71"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS - Organization Infrastructure Management System based on Rust Axum and PostgreSQL"
@@ -54,6 +54,7 @@ arc-swap = "1.9.5"
 
 # Async trait
 async-trait = "0.1.92"
+futures-util = "0.3"
 # Axum
 axum = { version = "0.8.9", features = ["macros", "multipart", "ws", "http2"] }
 axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
@@ -160,11 +161,11 @@ default = []
 
 [dependencies]
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 tokio-stream = { workspace = true }
 
 # Workspace dependencies (使用共享版本)
 axum = { workspace = true }
-axum-extra = { workspace = true }
 chrono = { workspace = true }
 config = { workspace = true }
 foims-auth = { path = "crates/foims-auth" }
@@ -189,7 +190,6 @@ rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
-thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

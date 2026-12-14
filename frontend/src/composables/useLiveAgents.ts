@@ -109,7 +109,12 @@ function openSummarySource(
       return;
     }
     const parsed = parseJson(event.data);
-    if (Array.isArray(parsed)) {
+    // 空数组是合法的首帧（注册表暂无设备）；仅拒绝非数组及 null/数组行，
+    // 避免异常首帧进入按 row.ip 读取的 computed。
+    if (
+      Array.isArray(parsed) &&
+      parsed.every((row) => row !== null && typeof row === "object" && !Array.isArray(row))
+    ) {
       channel.devices.value = parsed as LiveSummaryRow[];
     }
   });

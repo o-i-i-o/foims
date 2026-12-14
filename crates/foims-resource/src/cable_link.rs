@@ -145,16 +145,22 @@ pub async fn get_cable_links<P: DbProvider>(
 
     // ORDER BY 白名单，未匹配时回落默认序，避免注入
     let order_clause = match (sort_by, sort_order) {
-        ("link_type", "desc") => " ORDER BY cl.link_type DESC, cl.updated_at DESC",
-        ("link_type", _) => " ORDER BY cl.link_type ASC, cl.updated_at DESC",
-        ("cable_label", "desc") => " ORDER BY cl.cable_label DESC NULLS LAST, cl.updated_at DESC",
-        ("cable_label", _) => " ORDER BY cl.cable_label ASC NULLS LAST, cl.updated_at DESC",
-        ("length_m", "desc") => " ORDER BY cl.length_m DESC NULLS LAST, cl.updated_at DESC",
-        ("length_m", _) => " ORDER BY cl.length_m ASC NULLS LAST, cl.updated_at DESC",
-        ("tested", "desc") => " ORDER BY cl.tested DESC, cl.updated_at DESC",
-        ("tested", _) => " ORDER BY cl.tested ASC, cl.updated_at DESC",
-        ("updated_at", "asc") => " ORDER BY cl.updated_at ASC",
-        _ => " ORDER BY cl.updated_at DESC",
+        ("link_type", "desc") => " ORDER BY cl.link_type DESC, cl.updated_at DESC, cl.id DESC",
+        ("link_type", _) => " ORDER BY cl.link_type ASC, cl.updated_at DESC, cl.id ASC",
+        ("cable_label", "desc") => {
+            " ORDER BY cl.cable_label DESC NULLS LAST, cl.updated_at DESC, cl.id DESC"
+        }
+        ("cable_label", _) => {
+            " ORDER BY cl.cable_label ASC NULLS LAST, cl.updated_at DESC, cl.id ASC"
+        }
+        ("length_m", "desc") => {
+            " ORDER BY cl.length_m DESC NULLS LAST, cl.updated_at DESC, cl.id DESC"
+        }
+        ("length_m", _) => " ORDER BY cl.length_m ASC NULLS LAST, cl.updated_at DESC, cl.id ASC",
+        ("tested", "desc") => " ORDER BY cl.tested DESC, cl.updated_at DESC, cl.id DESC",
+        ("tested", _) => " ORDER BY cl.tested ASC, cl.updated_at DESC, cl.id ASC",
+        ("updated_at", "asc") => " ORDER BY cl.updated_at ASC, cl.id ASC",
+        _ => " ORDER BY cl.updated_at DESC, cl.id DESC",
     };
 
     let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM cable_links cl");
@@ -215,36 +221,42 @@ async fn ensure_interfaces_on_different_devices(
     Ok(())
 }
 
-/// 端点 (类型, id) 存在性预检：端点资源缺失时返回 400。
-/// 表名来自类型白名单映射（非用户输入直拼），id 经参数绑定。
-async fn ensure_endpoint_exists(
+/// 端点类型对应的物理表。表名只来自本白名单，禁止拼接外部输入。
+fn endpoint_table(endpoint_type: &str) -> Result<&'static str, AppError> {
+    match endpoint_type {
+        "net_outlet" => Ok("net_outlets"),
+        "device_interface" => Ok("device_interfaces"),
+        "patch_panel" => Ok("patch_panels"),
+        // validate_endpoint_type 已在入口拦截非法类型，此分支仅为白名单完备
+        _ => Err(AppError::Validation(
+            msg("server.cable_link.invalid_endpoint_type")
+                .with("types", VALID_ENDPOINT_TYPES.join(", ")),
+        )),
+    }
+}
+
+/// 锁定单个端点行。
+///
+/// 链路写入统一按 `(endpoint_type, endpoint_id)` 字典序加锁，与
+/// [`sort_endpoints`] 的规范序一致；删除方必须在清理链路或级联删除前
+/// 使用同一顺序锁定全部相关端点，避免“清理链路后、级联删除前”插入新链路。
+pub(crate) async fn lock_endpoint_row(
     tx: &mut sqlx::PgConnection,
     endpoint_type: &str,
     endpoint_id: Uuid,
 ) -> Result<(), AppError> {
-    let table = match endpoint_type {
-        "net_outlet" => "net_outlets",
-        "device_interface" => "device_interfaces",
-        "patch_panel" => "patch_panels",
-        // validate_endpoint_type 已在入口拦截非法类型，此分支仅为白名单完备
-        _ => {
-            return Err(AppError::Validation(
-                msg("server.cable_link.invalid_endpoint_type")
-                    .with("types", VALID_ENDPOINT_TYPES.join(", ")),
-            ));
-        }
-    };
-    let mut builder = QueryBuilder::new("SELECT EXISTS(SELECT 1 FROM ");
+    let table = endpoint_table(endpoint_type)?;
+    let mut builder = QueryBuilder::new("SELECT id FROM ");
     builder.push(table);
     builder.push(" WHERE id = ");
     builder.push_bind(endpoint_id);
-    builder.push(")");
-    let exists: bool = builder
+    builder.push(" FOR UPDATE");
+    let locked: Option<Uuid> = builder
         .build_query_scalar()
         .persistent(false)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-    if !exists {
+    if locked.is_none() {
         return Err(AppError::Validation(
             msg("server.cable_link.endpoint_not_found")
                 .with("type", endpoint_type)
@@ -252,6 +264,55 @@ async fn ensure_endpoint_exists(
         ));
     }
     Ok(())
+}
+
+/// 按 `(类型, UUID)` 全局字典序锁定端点；调用方可同时传入链路的新旧端点。
+async fn lock_endpoints_in_order(
+    tx: &mut sqlx::PgConnection,
+    endpoints: &mut [(&str, Uuid)],
+) -> Result<(), AppError> {
+    endpoints.sort_unstable();
+    let mut previous = None;
+    for (endpoint_type, endpoint_id) in endpoints.iter().copied() {
+        let current = (endpoint_type, endpoint_id);
+        if previous == Some(current) {
+            continue;
+        }
+        lock_endpoint_row(tx, endpoint_type, endpoint_id).await?;
+        previous = Some(current);
+    }
+    Ok(())
+}
+
+/// 按固定规范序锁定链路两端点；A/B 已由调用方规范化，重复端点已排除。
+async fn lock_link_endpoints(
+    tx: &mut sqlx::PgConnection,
+    a_type: &str,
+    a_id: Uuid,
+    b_type: &str,
+    b_id: Uuid,
+) -> Result<(), AppError> {
+    let mut endpoints = [(a_type, a_id), (b_type, b_id)];
+    lock_endpoints_in_order(tx, &mut endpoints).await
+}
+
+/// 锁定一批待删除的设备网口。PostgreSQL 会先排序再逐行加锁，
+/// 与链路事务的单端点锁及其他批量删除保持同一 UUID 顺序。
+pub(crate) async fn lock_device_interface_rows(
+    tx: &mut sqlx::PgConnection,
+    interface_ids: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    if interface_ids.is_empty() {
+        return Ok(0);
+    }
+    let rows = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM device_interfaces \
+         WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(interface_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(rows.len() as u64)
 }
 
 /// 端点对重复（同 A/B 规范序端点已存在链路）→ 409 冲突。
@@ -311,14 +372,13 @@ pub async fn create_cable_link<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    // 任意两台不同设备允许直连；仅禁止同一设备的两个端口互连（环路风险）
+    // 锁序 1：按规范化 (类型, id) 锁定两端点，与删除路径互斥。
+    lock_link_endpoints(&mut tx, &a_type, a_id, &b_type, b_id).await?;
+
+    // 锁序 2：端点已锁定后复核两台设备的端口不得自连。
     if a_type == "device_interface" && b_type == "device_interface" {
         ensure_interfaces_on_different_devices(&mut tx, a_id, b_id).await?;
     }
-
-    // 端点资源存在性预检：缺失时返回 400
-    ensure_endpoint_exists(&mut tx, &a_type, a_id).await?;
-    ensure_endpoint_exists(&mut tx, &b_type, b_id).await?;
 
     // 重复端点对预检（uq_cable_links_endpoint_pair），并发兜底见 INSERT 的
     // 唯一冲突映射：正常业务冲突返回 409 而非 500
@@ -446,16 +506,29 @@ pub async fn update_cable_link<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cable_links WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !exists {
+    let existing: Option<(String, Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT a_endpoint_type, a_endpoint_id, b_endpoint_type, b_endpoint_id \
+         FROM cable_links WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((old_a_type, old_a_id, old_b_type, old_b_id)) = existing else {
         return Err(AppError::NotFound(msg("server.cable_link.not_found")));
-    }
+    };
 
-    // 端点变更后的端点对重复预检（排除自身，与 create 同一口径）
+    // 端点变更时，新旧四个端点合并后按全局顺序加锁。只锁新端点会与
+    // “删除旧端点→清理旧链路”形成反向等待；锁端点而非链路行可避免
+    // 与删除方“先端点、后链路”的顺序形成循环。
     if let Some((a_type, a_id, b_type, b_id)) = &new_endpoints {
+        let mut endpoints = vec![
+            (old_a_type.as_str(), old_a_id),
+            (old_b_type.as_str(), old_b_id),
+            (a_type.as_str(), *a_id),
+            (b_type.as_str(), *b_id),
+        ];
+        lock_endpoints_in_order(&mut tx, &mut endpoints).await?;
+
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cable_links \
              WHERE a_endpoint_type = $1 AND a_endpoint_id = $2 \
@@ -472,14 +545,10 @@ pub async fn update_cable_link<P: DbProvider>(
             return Err(duplicate_link_error());
         }
 
-        // 端点变更时校验不属于同一设备（与 create 同一口径）
+        // 全部端点锁定后再读设备归属，顺序与 create 的“端点→设备”一致。
         if a_type == "device_interface" && b_type == "device_interface" {
             ensure_interfaces_on_different_devices(&mut tx, *a_id, *b_id).await?;
         }
-
-        // 端点资源存在性预检（与 create 同一口径）
-        ensure_endpoint_exists(&mut tx, a_type, *a_id).await?;
-        ensure_endpoint_exists(&mut tx, b_type, *b_id).await?;
     }
 
     let has_field_update = req.link_type.is_some()

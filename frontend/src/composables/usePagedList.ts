@@ -9,7 +9,76 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/vue-query"
 import { apiGet } from "../api/client";
 import type { Paged } from "../types/api";
 
-export const PAGE_SIZE_OPTIONS: number[] = [10, 20, 50, 100];
+const PAGE_SIZE_OPTIONS: number[] = [10, 20, 50, 100];
+
+/** 选项类全量加载：单页使用服务端允许的上限，最多拉取 10 页（10000 条）。 */
+const PAGED_FETCH_PAGE_SIZE = 1000;
+const PAGED_FETCH_MAX_PAGES = 10;
+
+/** 限量分页聚合结果：truncated=true 时 total 仍是服务端报告的真实总数。 */
+export interface PagedItemsResult<T> {
+  items: T[];
+  total: number;
+  totalPages: number;
+  truncated: boolean;
+}
+
+/** 空页回退目标：total_pages=0 时回第 1 页，其余情况回到有效末页。 */
+export function emptyPageFallback(page: number, totalPages: number): number {
+  if (page <= 1) {
+    return page;
+  }
+  return Math.max(1, Math.trunc(totalPages) || 1);
+}
+
+/**
+ * 拉取选项/统计所需的全量分页数据。
+ * path 不含 page/page_size；达到 maxPages 后停止并以 truncated 明确标记。
+ * 任一页失败直接抛错，由调用方进入查询错误态，避免把部分数据当完整结果。
+ */
+export async function fetchAllPagedItems<T>(
+  path: string,
+  options: { pageSize?: number; maxPages?: number; signal?: AbortSignal } = {}
+): Promise<PagedItemsResult<T>> {
+  const pageSize = options.pageSize ?? PAGED_FETCH_PAGE_SIZE;
+  const maxPages = options.maxPages ?? PAGED_FETCH_MAX_PAGES;
+  const separator = path.includes("?") ? "&" : "?";
+  const items: T[] = [];
+  let total = 0;
+  let reportedPages = 1;
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    // 必须逐页等待 total_pages 才能提前停止，且顺序拉取避免一次性放大数据库查询。
+    // oxlint-disable-next-line eslint/no-await-in-loop
+    const result = await apiGet<Paged<T>>(
+      `${path}${separator}page=${page}&page_size=${pageSize}`,
+      options.signal ? { signal: options.signal } : {}
+    );
+    if (result.errorType === "request_cancelled") {
+      throw new DOMException("aborted", "AbortError");
+    }
+    if (!result.success || !result.data || !Array.isArray(result.data.items)) {
+      throw new Error(result.message);
+    }
+    const data = result.data;
+    items.push(...data.items);
+    total = Number.isFinite(data.total) ? Math.max(0, Math.trunc(data.total)) : items.length;
+    reportedPages = Number.isFinite(data.total_pages)
+      ? Math.max(0, Math.trunc(data.total_pages))
+      : 1;
+
+    if (page >= Math.max(1, reportedPages)) {
+      return { items, total, totalPages: reportedPages, truncated: items.length < total };
+    }
+  }
+
+  return {
+    items,
+    total,
+    totalPages: reportedPages,
+    truncated: true
+  };
+}
 
 /** 预取幂等窗口：窗口内重复 hover 同一页命中缓存不重发预取请求（注：点击翻页后
  * 本体查询按自身新鲜度策略判定刷新，该值不参与其判定——observer 侧读自身 staleTime） */
@@ -136,10 +205,7 @@ export function usePagedList<T>(options: UsePagedListOptions): PagedList<T> {
       if (!data || !Array.isArray(data.items) || data.items.length !== 0 || page.value <= 1) {
         return;
       }
-      const lastPage = data.total_pages;
-      if (lastPage > 0 && page.value > lastPage) {
-        page.value = lastPage;
-      }
+      page.value = emptyPageFallback(page.value, data.total_pages);
     }
   );
 

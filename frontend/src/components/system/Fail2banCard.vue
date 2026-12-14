@@ -56,7 +56,8 @@ watch(
     findtime.value = String(data.findtime ?? "");
     maxRetry.value = String(data.max_retry ?? "");
     bantime.value = String(data.bantime ?? "");
-  }
+  },
+  { immediate: true }
 );
 
 const saving = ref(false);

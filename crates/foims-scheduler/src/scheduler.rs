@@ -80,19 +80,20 @@ impl SchedulerState {
     pub async fn start(self) -> SchedulerResult<RunningScheduler> {
         let notify = Arc::new(Notify::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut workers = JoinSet::new();
-        workers.spawn(run_dispatch_loop(
+        let workers = Arc::new(AsyncMutex::new(JoinSet::new()));
+        let dispatch = tokio::spawn(run_dispatch_loop(
             self.pool,
             self.registry,
             self.db_config,
             notify.clone(),
             shutdown_rx,
+            workers.clone(),
         ));
-        let workers = Arc::new(AsyncMutex::new(workers));
         let handle = RunningScheduler {
             notify: notify.clone(),
             shutdown: shutdown_tx,
-            workers: workers.clone(),
+            dispatch: AsyncMutex::new(Some(dispatch)),
+            workers,
         };
         log_info!("log.task.scheduler_started");
         Ok(handle)
@@ -105,6 +106,7 @@ async fn run_dispatch_loop(
     db_config: DatabaseConfig,
     notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
+    workers: Arc<AsyncMutex<JoinSet<()>>>,
 ) {
     let running_map = Arc::new(Mutex::new(HashSet::new()));
     let mut last_sync =
@@ -124,7 +126,22 @@ async fn run_dispatch_loop(
             last_sync = std::time::Instant::now();
         }
 
-        dispatch_due_tasks(&pool, &registry, &db_config, running_map.clone()).await;
+        dispatch_due_tasks(
+            &pool,
+            &registry,
+            &db_config,
+            running_map.clone(),
+            &workers,
+            &shutdown,
+        )
+        .await;
+        // JoinSet 会保留已完成任务的返回值直到被回收；每轮派发后收割，
+        // 避免长期运行的调度器为每次执行累积句柄和 JoinError 状态。
+        let mut workers_guard = workers.lock().await;
+        while let Some(result) = workers_guard.try_join_next() {
+            log_join_error(result);
+        }
+        drop(workers_guard);
 
         tokio::select! {
             _ = notify.notified() => {}
@@ -183,6 +200,8 @@ async fn dispatch_due_tasks(
     registry: &TaskRegistryRef,
     db_config: &DatabaseConfig,
     running_map: Arc<Mutex<HashSet<uuid::Uuid>>>,
+    workers: &Arc<AsyncMutex<JoinSet<()>>>,
+    shutdown: &watch::Receiver<bool>,
 ) {
     let due: Vec<ScheduledTask> = match sqlx::query_as(
         "SELECT id, name, task_type, cron_expression, enabled, is_system, config, last_run_at, next_run_at, last_result, created_at, updated_at
@@ -201,6 +220,11 @@ async fn dispatch_due_tasks(
     };
 
     for task in due {
+        // 查询到期任务期间收到关闭通知时不再派发新执行；已启动的任务由
+        // shutdown 在 JoinSet 中等待，任务行的 next_run_at 保持原值。
+        if *shutdown.borrow() {
+            break;
+        }
         let newly_claimed = {
             let mut running = running_map
                 .lock()
@@ -217,7 +241,10 @@ async fn dispatch_due_tasks(
         let pool = pool.clone();
         let registry = registry.clone();
         let db_config = db_config.clone();
-        tokio::spawn(async move {
+        // 执行 future 与派发循环共用受管 JoinSet：shutdown 在循环退出后
+        // 继续 join_next，避免备份/日志写回等任务脱离调度器生命周期。
+        let mut workers = workers.lock().await;
+        workers.spawn(async move {
             // guard 随任务执行未来存活，结束或取消时自动移除进程内占用标记。
             let _guard = guard;
             if let Err(e) = dispatch_single_task(&pool, &registry, &db_config, task).await {
@@ -380,7 +407,15 @@ async fn dispatch_with_lock(
 pub struct RunningScheduler {
     notify: Arc<Notify>,
     shutdown: watch::Sender<bool>,
+    /// 派发循环单独持有：它不是执行任务，shutdown 先等它退出再排空 workers。
+    dispatch: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Arc<AsyncMutex<JoinSet<()>>>,
+}
+
+fn log_join_error(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        log_warn!("log.task.shutdown_failed", error = error.to_string());
+    }
 }
 
 impl RunningScheduler {
@@ -395,11 +430,17 @@ impl RunningScheduler {
                 error = "dispatch loop already stopped"
             );
         }
+        let dispatch = self.dispatch.lock().await.take();
+        if let Some(dispatch) = dispatch
+            && let Err(error) = dispatch.await
+        {
+            log_warn!("log.task.shutdown_failed", error = error.to_string());
+        }
+        // 派发循环已退出，不会再向 JoinSet 添加任务；这里等待全部已启动
+        // 执行 future（主程序另有整体超时，超时后运行时取消会触发 guard）。
         let mut workers = self.workers.lock().await;
         while let Some(result) = workers.join_next().await {
-            if let Err(error) = result {
-                log_warn!("log.task.shutdown_failed", error = error.to_string());
-            }
+            log_join_error(result);
         }
         log_info!("log.task.shutdown_completed");
     }

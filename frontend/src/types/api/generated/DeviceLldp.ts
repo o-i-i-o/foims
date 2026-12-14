@@ -3,7 +3,7 @@
 /**
  * device_lldps 表行模型：LLDP 邻居观测落库（SNMP 轮询同步）。
  *
- * 唯一键为 (device_id, local_port, rem_index)：同端口多邻居共存（E10）。
+ * 唯一键为 (device_id, local_port, rem_index)：同端口多邻居共存。
  */
 export type DeviceLldp = { id: string, device_id: string, local_port: string, 
 /**
@@ -11,6 +11,6 @@ export type DeviceLldp = { id: string, device_id: string, local_port: string,
  */
 rem_index: number, neighbor_chassis_id: string | null, neighbor_port_id: string | null, neighbor_port_desc: string | null, neighbor_sys_name: string | null, neighbor_sys_desc: string | null, 
 /**
- * 邻居管理地址（E8，lldpRemManAddr，优先 IPv4；未采集为 NULL）
+ * 邻居管理地址（lldpRemManAddr，优先 IPv4；未采集为 NULL）
  */
 neighbor_mgmt_address: string | null, created_at: string, updated_at: string, };

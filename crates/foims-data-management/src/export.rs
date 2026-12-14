@@ -3,8 +3,9 @@
 //! 每张业务表导出为一个 CSV 文件（`表名.csv`），打包为 ZIP（全部模块
 //! 或指定模块）。CSV 中外键一律写为业务名称（列定义见 [`crate::spec`]），
 //! 不含 UUID 与时间戳列；导入端按业务键匹配资源、UUID 由数据库生成。
-//! 设备表中的 SNMP 凭据列在导出时一律置空（脱敏），凭据不以明文或
-//! 密文形式离开本实例（跨实例迁移需在新实例手工补录，导入端空值落 NULL）。
+//! 设备表中的 SNMP/IPMI 口令与 SNMP community 在导出时一律置空（脱敏），
+//! 不以明文或密文形式离开本实例；IPMI 用户名、端口与认证算法仍随台账导出。
+//! 跨实例迁移需在新实例手工补录秘密，更新既有设备时空秘密不会清除旧值。
 //! 文件带 UTF-8 BOM，便于 Excel 直接打开中文内容。
 
 use crate::file_response::remove_temp_file;
@@ -544,12 +545,16 @@ async fn fetch_table_batch(
 /// 防止用户可控字段（名称/描述等）在 Excel/WPS 中被当作公式/DDE 执行
 /// （security-review S-1）
 fn escape_csv_formula(cell: &str) -> String {
+    // 前导撇号本身也必须再转义一层：否则原始值 "'=abc" 会与本实现
+    // 为公式 "=abc" 添加的防护撇号无法区分。导入侧只剥离本函数添加的
+    // 这一层，连续撇号按层还原。
     let dangerous = cell.starts_with('=')
         || cell.starts_with('+')
         || cell.starts_with('-')
         || cell.starts_with('@')
         || cell.starts_with('\t')
-        || cell.starts_with('\r');
+        || cell.starts_with('\r')
+        || cell.starts_with('\'');
     if dangerous {
         format!("'{cell}")
     } else {
@@ -760,7 +765,8 @@ pub async fn download_template(type_param: Query<HashMap<String, String>>) -> Da
 
 #[cfg(test)]
 mod tests {
-    use super::value_to_csv;
+    use super::{escape_csv_formula, value_to_csv};
+    use crate::import::rows::strip_formula_escape;
     use serde_json::json;
 
     #[test]
@@ -777,5 +783,27 @@ mod tests {
             "{10.0.0.0/24}"
         );
         assert_eq!(value_to_csv(&json!(null), Some("jsonb")), "");
+    }
+
+    #[test]
+    fn 公式防护与原始前导撇号可逆往返() {
+        for original in [
+            "=SUM(A1)",
+            "+86 138",
+            "-1",
+            "@cmd",
+            "'=abc",
+            "''=abc",
+            "'普通文本",
+            "普通文本",
+        ] {
+            let exported = escape_csv_formula(original);
+            assert_eq!(
+                strip_formula_escape(&exported),
+                original,
+                "原值 {original:?}"
+            );
+        }
+        assert_eq!(escape_csv_formula("'=abc"), "''=abc");
     }
 }

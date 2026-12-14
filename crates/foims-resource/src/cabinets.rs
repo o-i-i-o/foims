@@ -48,14 +48,14 @@ pub async fn get_cabinets<P: DbProvider>(
     // ORDER BY 白名单，未匹配时回落默认序，避免注入；各查询分支 push 的排序段
     // 只取此处的常量
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY c.name DESC",
-        ("room_name", "desc") => "ORDER BY rm.name DESC NULLS LAST, c.name ASC",
-        ("room_name", _) => "ORDER BY rm.name ASC NULLS LAST, c.name ASC",
-        ("capacity", "desc") => "ORDER BY c.capacity DESC, c.name ASC",
-        ("capacity", _) => "ORDER BY c.capacity ASC, c.name ASC",
-        ("created_at", "desc") => "ORDER BY c.created_at DESC",
-        ("created_at", _) => "ORDER BY c.created_at ASC",
-        _ => "ORDER BY c.name ASC",
+        ("name", "desc") => "ORDER BY c.name DESC, c.id DESC",
+        ("room_name", "desc") => "ORDER BY rm.name DESC NULLS LAST, c.name ASC, c.id ASC",
+        ("room_name", _) => "ORDER BY rm.name ASC NULLS LAST, c.name ASC, c.id ASC",
+        ("capacity", "desc") => "ORDER BY c.capacity DESC, c.name ASC, c.id ASC",
+        ("capacity", _) => "ORDER BY c.capacity ASC, c.name ASC, c.id ASC",
+        ("created_at", "desc") => "ORDER BY c.created_at DESC, c.id DESC",
+        ("created_at", _) => "ORDER BY c.created_at ASC, c.id ASC",
+        _ => "ORDER BY c.name ASC, c.id ASC",
     };
 
     let (total, cabinets) = if search.is_empty() && parsed_room_id.is_none() {
@@ -511,6 +511,21 @@ pub async fn update_cabinet<P: DbProvider>(
         .await?;
     }
 
+    if let Some(capacity) = req.capacity {
+        let max_end_u: Option<i32> =
+            sqlx::query_scalar("SELECT MAX(end_u) FROM positions WHERE cabinet_id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if max_end_u.is_some_and(|end_u| end_u > capacity) {
+            return Err(AppError::Validation(
+                msg("server.cabinet.capacity_below_positions")
+                    .with("capacity", capacity)
+                    .with("max_end_u", max_end_u.unwrap_or_default()),
+            ));
+        }
+    }
+
     if let Some(Some(limit)) = req.total_power_watts {
         crate::helpers::ensure_power_limit_covers_allocated(
             &mut tx,
@@ -607,6 +622,15 @@ pub async fn delete_cabinet<P: DbProvider>(
     // 先锁房间/机柜父行，再做机位与设备计数；设备挂靠同一机柜时必经
     // lock_position_for_device，因而无法在 COUNT 后并发提交。
     crate::position::lock_cabinets_in_order(&mut tx, &[Some(id)], &[]).await?;
+
+    // 配线架会随机柜级联删除：先锁全部端点，再检查链路引用，避免与
+    // 并发链路创建交叉。父机柜锁已由 lock_cabinets_in_order 获取。
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM patch_panels WHERE cabinet_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     let position_count =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM positions WHERE cabinet_id = $1")
@@ -936,6 +960,9 @@ pub async fn sync_cabinet_positions<P: DbProvider>(
             })?;
         }
     }
+
+    // 整批写入后按最终 U 区间复核，避免逐行检查被请求内的顺序影响。
+    crate::position::validate_cabinets_positions_capacity(&mut tx, &[id]).await?;
 
     tx.commit()
         .await

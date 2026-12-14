@@ -24,6 +24,7 @@ import LanguageMenu from "../components/LanguageMenu.vue";
 import NavIcon from "../components/NavIcon.vue";
 import PageHeader from "../components/PageHeader.vue";
 import { useTheme } from "../composables/useTheme";
+import type { UserInfo } from "../utils/session";
 
 const { t } = useI18n();
 const auth = useAuthStore();
@@ -148,6 +149,16 @@ usePageTimeout();
 /** 按角色过滤可见分区（RBAC；路由守卫兜底重定向） */
 const visibleNavItems = computed(() => NAV_ITEMS.filter((item) => !auth.hiddenSections.includes(item.name)));
 
+// /auth/me 更新角色后，当前停留页若刚变为无权访问，立即回仪表盘。
+watch(
+  () => auth.hiddenSections,
+  (hidden) => {
+    if (typeof route.name === "string" && hidden.includes(route.name)) {
+      void router.replace({ name: "dashboard" });
+    }
+  }
+);
+
 const showChangePassword = ref(false);
 
 /** 登录态复核：失败一律回登录页 */
@@ -156,10 +167,13 @@ async function verifySession() {
     return;
   }
   try {
-    const result = await apiGet("/api/auth/me");
-    if (!result.success) {
+    const result = await apiGet<Pick<UserInfo, "id" | "username" | "role">>("/api/auth/me");
+    if (!result.success || !result.data) {
       redirectToLogin();
+      return;
     }
+    // 其他会话调整角色后，以服务端当前 claims 刷新本地快照、菜单与只读能力。
+    auth.updateCurrentUser(result.data);
   } catch (error) {
     console.error("检查登录状态失败:", error);
     redirectToLogin();

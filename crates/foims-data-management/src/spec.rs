@@ -69,9 +69,14 @@ pub enum Target {
     TopologyConnection,
 }
 
-/// devices 表中明文导入、导出脱敏的凭据列（导入与导出必须共用同一清单）。
-pub(crate) const DEVICE_SECRET_COLUMNS: &[&str] =
-    &["snmp_community", "snmp_auth_password", "snmp_priv_password"];
+/// devices 表中允许 CSV 明文导入、导出固定置空的凭据列。
+/// IPMI 用户名不是秘密，随台账迁移；IPMI 口令与 SNMP 口令同策略。
+pub(crate) const DEVICE_SECRET_COLUMNS: &[&str] = &[
+    "snmp_community",
+    "snmp_auth_password",
+    "snmp_priv_password",
+    "ipmi_password",
+];
 
 /// 一张表的 CSV 规格。
 pub struct TableSpec {
@@ -347,6 +352,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             Col::Plain("snmp_priv_protocol"),
             Col::Plain("snmp_priv_password"),
             Col::Plain("snmp_port"),
+            Col::Plain("ipmi_username"),
+            Col::Plain("ipmi_password"),
+            Col::Plain("ipmi_port"),
+            Col::Plain("ipmi_auth_algo"),
             Col::Plain("power_watts"),
             Col::Plain("description"),
         ],
@@ -767,17 +776,6 @@ pub fn find_spec(table: &str) -> Option<&'static TableSpec> {
     TABLE_SPECS.iter().find(|s| s.table == table)
 }
 
-/// 按表头集合识别表（单个 CSV 导入时不比对文件名，仅凭表头匹配）。
-/// 各表表头集合互不相同，无歧义。
-pub fn spec_by_header(headers: &[String]) -> Option<&'static TableSpec> {
-    TABLE_SPECS.iter().find(|spec| {
-        let spec_headers: std::collections::HashSet<&str> =
-            spec.columns.iter().map(Col::csv_name).collect();
-        let got: std::collections::HashSet<&str> = headers.iter().map(String::as_str).collect();
-        spec_headers == got
-    })
-}
-
 /// 表的 CSV 表头（有序）。
 pub fn headers(spec: &TableSpec) -> Vec<&'static str> {
     spec.columns.iter().map(Col::csv_name).collect()
@@ -831,6 +829,22 @@ mod tests {
         assert!(COLON_FORBIDDEN_TABLES.contains(&("device_interfaces", "name")));
         assert!(!COMPOSITE_NAME_TABLES.contains(&("positions", "name")));
         assert!(!COMPOSITE_NAME_TABLES.contains(&("patch_panels", "name")));
+    }
+
+    #[test]
+    fn 设备csv保留ipmi非秘密配置并脱敏口令() {
+        let spec = find_spec("devices").unwrap_or_else(|| panic!("devices 规格应存在"));
+        let csv_headers = headers(spec);
+        for column in [
+            "ipmi_username",
+            "ipmi_password",
+            "ipmi_port",
+            "ipmi_auth_algo",
+        ] {
+            assert!(csv_headers.contains(&column), "缺少 CSV 列 {column}");
+        }
+        assert!(DEVICE_SECRET_COLUMNS.contains(&"ipmi_password"));
+        assert!(!DEVICE_SECRET_COLUMNS.contains(&"ipmi_username"));
     }
 
     #[test]

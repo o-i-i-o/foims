@@ -551,6 +551,18 @@ mod tests {
         )
     }
 
+    async fn import_without_site_ca(
+        request: CertificateImportRequest,
+    ) -> Result<PathBuf, CertManagerError> {
+        let dir = temp_dir("validation-isolated");
+        let cert_dir = dir.join("certs");
+        let result =
+            import_certificate_to_paths(request, &cert_dir, dir.join("ca.pem"), dir.join("ca.key"))
+                .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
     fn request(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> CertificateImportRequest {
         CertificateImportRequest {
             cert_pem,
@@ -563,7 +575,7 @@ mod tests {
 
     #[test]
     fn 导入_空输入返回校验错误() {
-        let err = with_runtime(import_certificate_with_ca(request(vec![], vec![])))
+        let err = with_runtime(import_without_site_ca(request(vec![], vec![])))
             .err()
             .unwrap_or_else(|| panic!("空输入应被拒绝"));
         match err {
@@ -578,7 +590,7 @@ mod tests {
     fn 导入_私钥格式非法返回校验错误() {
         let cert = pem_bytes("CERTIFICATE");
         let bad_key = pem_bytes("NOTE");
-        let err = with_runtime(import_certificate_with_ca(request(cert, bad_key)))
+        let err = with_runtime(import_without_site_ca(request(cert, bad_key)))
             .err()
             .unwrap_or_else(|| panic!("非法私钥应被拒绝"));
         match err {
@@ -593,7 +605,7 @@ mod tests {
     fn 导入_证书不可解析返回校验错误() {
         let cert = pem_bytes("CERTIFICATE");
         let key = pem_bytes("PRIVATE KEY");
-        let err = with_runtime(import_certificate_with_ca(request(cert, key)))
+        let err = with_runtime(import_without_site_ca(request(cert, key)))
             .err()
             .unwrap_or_else(|| panic!("不可解析证书应被拒绝"));
         match err {
@@ -621,12 +633,9 @@ mod tests {
     fn 导入_假私钥被拒绝() {
         let (cert, _) = real_cert_pem();
         let fake_key = pem_bytes("PRIVATE KEY");
-        let err = with_runtime(import_certificate_with_ca(request(
-            cert.into_bytes(),
-            fake_key,
-        )))
-        .err()
-        .unwrap_or_else(|| panic!("假私钥应被拒绝"));
+        let err = with_runtime(import_without_site_ca(request(cert.into_bytes(), fake_key)))
+            .err()
+            .unwrap_or_else(|| panic!("假私钥应被拒绝"));
         match err {
             CertManagerError::Validation(m) => {
                 assert_eq!(m.key(), "server.certificate.cert_file_invalid")
@@ -639,7 +648,7 @@ mod tests {
     fn 导入_私钥与证书公钥不匹配被拒绝() {
         let (cert, _) = real_cert_pem();
         let other_key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
-        let err = with_runtime(import_certificate_with_ca(request(
+        let err = with_runtime(import_without_site_ca(request(
             cert.into_bytes(),
             other_key.serialize_pem().into_bytes(),
         )))

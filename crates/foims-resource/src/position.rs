@@ -80,14 +80,14 @@ pub async fn get_positions<P: DbProvider>(
 
     // ORDER BY 白名单，未匹配时回落默认序，避免注入
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY name DESC",
-        ("cabinet_name", "desc") => "ORDER BY cabinet_name DESC, name ASC",
-        ("cabinet_name", _) => "ORDER BY cabinet_name ASC, name ASC",
-        ("start_u", "desc") => "ORDER BY start_u DESC, name ASC",
-        ("start_u", _) => "ORDER BY start_u ASC, name ASC",
-        ("created_at", "desc") => "ORDER BY created_at DESC",
-        ("created_at", _) => "ORDER BY created_at ASC",
-        _ => "ORDER BY name ASC",
+        ("name", "desc") => "ORDER BY name DESC, p.id DESC",
+        ("cabinet_name", "desc") => "ORDER BY cabinet_name DESC, name ASC, p.id ASC",
+        ("cabinet_name", _) => "ORDER BY cabinet_name ASC, name ASC, p.id ASC",
+        ("start_u", "desc") => "ORDER BY start_u DESC, name ASC, p.id ASC",
+        ("start_u", _) => "ORDER BY start_u ASC, name ASC, p.id ASC",
+        ("created_at", "desc") => "ORDER BY created_at DESC, p.id DESC",
+        ("created_at", _) => "ORDER BY created_at ASC, p.id ASC",
+        _ => "ORDER BY name ASC, p.id ASC",
     };
 
     let search_pattern = (!search.is_empty()).then(|| foims_common::net::escape_like(&search));
@@ -141,6 +141,37 @@ pub async fn get_positions<P: DbProvider>(
     ))
 }
 
+/// 批量复核机柜最终容量，供 CSV 全部写入后使用。返回首个越界机柜，
+/// 不依据 CSV 中单行的旧容量或中间 U 值提前拒绝。
+pub async fn validate_cabinets_positions_capacity(
+    conn: &mut sqlx::PgConnection,
+    cabinet_ids: &[Uuid],
+) -> Result<(), AppError> {
+    if cabinet_ids.is_empty() {
+        return Ok(());
+    }
+    let exceeded: Option<(Uuid, i32, i32)> = sqlx::query_as(
+        "SELECT c.id, c.capacity, MAX(p.end_u)::int AS max_end_u \
+           FROM cabinets c JOIN positions p ON p.cabinet_id = c.id \
+          WHERE c.id = ANY($1) \
+          GROUP BY c.id, c.capacity \
+         HAVING MAX(p.end_u) > c.capacity \
+          LIMIT 1",
+    )
+    .bind(cabinet_ids)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((_, capacity, max_end_u)) = exceeded {
+        tracing::warn!(capacity, max_end_u, "机柜最终容量低于机位结束 U");
+        return Err(AppError::Validation(
+            msg("server.position.u_exceeds_capacity")
+                .with("capacity", capacity)
+                .with("end_u", max_end_u),
+        ));
+    }
+    Ok(())
+}
+
 /// U 位区间重叠预检（与 trg_check_position_overlap 触发器同口径）：
 /// 预检返回 400；并发窗口由触发器兜底，触发 P0001 的语句统一在
 /// map_err 中映射为校验错误。
@@ -165,6 +196,32 @@ pub(crate) async fn ensure_no_u_overlap(
     .await?;
     if overlap > 0 {
         return Err(AppError::Validation(msg("server.position.u_range_overlap")));
+    }
+    Ok(())
+}
+
+/// 校验机位结束 U 不超过所属机柜容量；空调用仅适用于无柜机位。
+pub(crate) async fn ensure_position_within_capacity(
+    conn: &mut sqlx::PgConnection,
+    cabinet_id: Option<Uuid>,
+    end_u: i32,
+) -> Result<(), AppError> {
+    let Some(cabinet_id) = cabinet_id else {
+        return Ok(());
+    };
+    let capacity: Option<i32> = sqlx::query_scalar("SELECT capacity FROM cabinets WHERE id = $1")
+        .bind(cabinet_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(capacity) = capacity else {
+        return Err(AppError::NotFound(msg("server.cabinet.not_found")));
+    };
+    if end_u > capacity {
+        return Err(AppError::Validation(
+            msg("server.position.u_exceeds_capacity")
+                .with("capacity", capacity)
+                .with("end_u", end_u),
+        ));
     }
     Ok(())
 }
@@ -382,6 +439,7 @@ pub async fn create_cabinet_position<P: DbProvider>(
     )
     .await?;
 
+    ensure_position_within_capacity(&mut tx, Some(cabinet_id), req.end_u).await?;
     ensure_no_u_overlap(&mut tx, Some(cabinet_id), req.start_u, req.end_u, None).await?;
 
     let id = Uuid::new_v4();
@@ -575,6 +633,7 @@ pub async fn update_cabinet_position<P: DbProvider>(
         };
         let final_start_u = req.start_u.unwrap_or(cur_start_u);
         let final_end_u = req.end_u.unwrap_or(cur_end_u);
+        ensure_position_within_capacity(&mut tx, final_cabinet_id, final_end_u).await?;
         ensure_no_u_overlap(
             &mut tx,
             final_cabinet_id,

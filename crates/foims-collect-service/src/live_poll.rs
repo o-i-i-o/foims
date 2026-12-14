@@ -187,6 +187,8 @@ struct WorkerContext {
 /// 已启动 worker 的句柄：凭据/地址/主机行变化时用于比对与重启。
 struct WorkerHandle {
     params: SnmpParams,
+    /// 展示/告警 HostRef 使用的设备名：改名后重启 worker 刷新上下文。
+    device_name: String,
     monitor_if: Option<String>,
     /// 告警主体 id：删除主机行后重建会得到新 id，必须让旧 worker 重启，
     /// 否则指标/告警会继续写入已失效的 agent_id。
@@ -311,6 +313,7 @@ async fn reconcile(
 
         if workers.get(&device_id).is_some_and(|worker| {
             worker.params == params
+                && worker.device_name == row.device.name
                 && worker.monitor_if == row.monitor_if
                 && worker.host_id == host_id
         }) {
@@ -339,6 +342,7 @@ async fn reconcile(
             device_id,
             WorkerHandle {
                 params,
+                device_name: row.device.name.clone(),
                 monitor_if: row.monitor_if.clone(),
                 host_id,
                 task: tokio::spawn(run_device_worker(context)),
@@ -706,6 +710,8 @@ struct IpmiWorkerContext {
 /// 已启动 IPMI worker 的句柄：凭据/地址/主机行变化时用于比对与重启。
 struct IpmiWorkerHandle {
     params: IpmiParams,
+    /// 展示/告警 HostRef 使用的设备名：改名后重启 worker 刷新上下文。
+    device_name: String,
     /// 告警主体 id：主机行重建后必须重启旧 worker（同 SNMP 路径）。
     host_id: Uuid,
     task: JoinHandle<()>,
@@ -847,10 +853,11 @@ async fn reconcile_ipmi(
             }
         };
 
-        if workers
-            .get(&device_id)
-            .is_some_and(|worker| worker.params == params && worker.host_id == host_id)
-        {
+        if workers.get(&device_id).is_some_and(|worker| {
+            worker.params == params
+                && worker.device_name == row.device.name
+                && worker.host_id == host_id
+        }) {
             continue;
         }
         if let Some(worker) = workers.remove(&device_id) {
@@ -874,6 +881,7 @@ async fn reconcile_ipmi(
             device_id,
             IpmiWorkerHandle {
                 params,
+                device_name: row.device.name.clone(),
                 host_id,
                 task: tokio::spawn(run_ipmi_worker(context)),
             },

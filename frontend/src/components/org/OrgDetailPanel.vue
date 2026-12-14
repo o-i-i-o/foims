@@ -11,6 +11,7 @@ import type { OrganizationTreeNode } from "../../types/api/generated/Organizatio
 
 defineProps<{
   node: OrganizationTreeNode | null;
+  readonly?: boolean;
 }>();
 
 /** 当前视图：人员 / 房间 */
@@ -45,7 +46,7 @@ const { t } = useI18n();
         </button>
       </div>
 
-      <OrgEmployeeList v-if="tab === 'employees'" :org-id="node.id" />
+      <OrgEmployeeList v-if="tab === 'employees'" :org-id="node.id" :readonly="readonly" />
       <OrgRoomList v-else :org-id="node.id" />
     </template>
     <div v-else class="org-empty-state">{{ t("organization.detail_empty") }}</div>

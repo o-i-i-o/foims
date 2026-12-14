@@ -2,8 +2,8 @@
 //! 订阅收件人解析。
 //!
 //! 服务器列表存于 `system_configs`（config_type='smtp'，key='servers'，
-//! JSON 对象数组），每台服务器独立配置主机/端口/账号/密码/发件人与 TLS
-//! 开关；列表第一台为默认服务器，供密码重置、验证码等系统邮件使用。
+//! JSON 对象数组），每台服务器独立配置主机/端口/账号/密码/发件人与
+//! TLS 模式；列表第一台为默认服务器，供密码重置、验证码等系统邮件使用。
 //! 通知邮件收件人可各自指定 SMTP 服务器（`MailRecipient.smtp_server_id`），
 //! 未指定或指向已删除服务器时回落默认服务器。
 //!
@@ -33,6 +33,20 @@ use crate::lang::{LocalizedText, NotifyLang};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SPAWN_BLOCKING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// SMTP 连接加密模式；存储与 API 载荷共用同一枚举，避免字符串口径分叉。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum SmtpTlsMode {
+    /// 不加密（仅适用于可信内网）
+    #[default]
+    None,
+    /// 隐式 TLS（通常端口 465）
+    Ssl,
+    /// STARTTLS 升级（通常端口 587）
+    Starttls,
+}
 
 /// SMTP 服务器列表在 system_configs 中的存储位置
 const SMTP_CONFIG_TYPE: &str = "smtp";
@@ -67,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_与_qq_主机走_relay_其余明文构造成功() {
+    fn tls模式与_qq_主机构造成功() {
         let base = SmtpServer {
             id: "s1".to_string(),
             name: "默认服务器".to_string(),
@@ -76,20 +90,24 @@ mod tests {
             username: "u".to_string(),
             password: "p".to_string(),
             from: "ops@example.com".to_string(),
-            secure: true,
+            tls_mode: SmtpTlsMode::Starttls,
         };
-        // secure 走 relay（STARTTLS），仅构造传输器不建立连接
         assert!(build_smtp_transport(&base).is_ok());
+        let ssl = SmtpServer {
+            tls_mode: SmtpTlsMode::Ssl,
+            ..base.clone()
+        };
+        assert!(build_smtp_transport(&ssl).is_ok());
         // 明文分支：builder_dangerous 同样只构造不连接
         let insecure = SmtpServer {
-            secure: false,
+            tls_mode: SmtpTlsMode::None,
             host: "mail.example.com".to_string(),
             ..base.clone()
         };
         assert!(build_smtp_transport(&insecure).is_ok());
-        // QQ 邮箱即便 secure=false 也强制走 relay
+        // QQ 邮箱即便选择 none 也强制隐式 TLS。
         let qq = SmtpServer {
-            secure: false,
+            tls_mode: SmtpTlsMode::None,
             host: "smtp.qq.com".to_string(),
             ..base
         };
@@ -105,7 +123,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("服务器 JSON 应可读: {e}"));
         assert_eq!(server.name, "");
         assert_eq!(server.password, "");
-        assert!(!server.secure);
+        assert_eq!(server.tls_mode, SmtpTlsMode::None);
     }
 
     #[test]
@@ -156,16 +174,23 @@ pub async fn send_email_async(
     send_with_timeout(transport, email).await
 }
 
-/// 根据配置构建 SMTP 传输器。
-///
-/// `secure` 或 QQ 邮箱等强制 TLS 的主机走 relay（STARTTLS）；
-/// 其余走明文连接并记录告警。
+/// 根据显式 TLS 模式构建传输器；QQ 邮箱沿用隐式 TLS 特例。
 fn build_smtp_transport(config: &SmtpServer) -> Result<SmtpTransport, AppError> {
     let credentials = Credentials::new(config.username.clone(), config.password.clone());
+    let tls_mode = if config.host == "smtp.qq.com" {
+        SmtpTlsMode::Ssl
+    } else {
+        config.tls_mode
+    };
 
-    if config.secure || config.host == "smtp.qq.com" {
-        let transport = SmtpTransport::relay(&config.host)
-            .map_err(|e| AppError::Internal(msg("server.smtp.connect_failed").with("error", e)))?
+    if matches!(tls_mode, SmtpTlsMode::Ssl | SmtpTlsMode::Starttls) {
+        let builder = if tls_mode == SmtpTlsMode::Starttls {
+            SmtpTransport::starttls_relay(&config.host)
+        } else {
+            SmtpTransport::relay(&config.host)
+        }
+        .map_err(|e| AppError::Internal(msg("server.smtp.connect_failed").with("error", e)))?;
+        let transport = builder
             .port(config.port)
             .credentials(credentials)
             .timeout(Some(SMTP_TIMEOUT))
@@ -188,6 +213,9 @@ fn build_smtp_transport(config: &SmtpServer) -> Result<SmtpTransport, AppError> 
 /// （发送/测试路径）中为明文。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmtpServer {
+    /// 连接加密方式：none / ssl（隐式 TLS）/ starttls。
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
     /// 服务器 ID（UUID，前端生成；测试端点据此定位已保存服务器）
     pub id: String,
     /// 备注名（便于识别多台服务器；空时列表显示占位符）
@@ -199,8 +227,6 @@ pub struct SmtpServer {
     #[serde(default)]
     pub password: String,
     pub from: String,
-    #[serde(default)]
-    pub secure: bool,
 }
 
 /// 保存载荷：`password` 为 `None`（或空串）表示按 id 保留已存密码。
@@ -212,7 +238,7 @@ pub struct SmtpServerUpsert {
     pub username: String,
     pub password: Option<String>,
     pub from: String,
-    pub secure: bool,
+    pub tls_mode: SmtpTlsMode,
 }
 
 /// 读取服务器列表（`password` 保持密文形态，供保存合并与配置回显使用）。
@@ -310,7 +336,7 @@ pub async fn save_smtp_servers(
             username: upsert.username.trim().to_string(),
             password,
             from: upsert.from.trim().to_string(),
-            secure: upsert.secure,
+            tls_mode: upsert.tls_mode,
         });
     }
 

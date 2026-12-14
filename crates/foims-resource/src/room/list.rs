@@ -36,14 +36,14 @@ pub async fn get_rooms<P: DbProvider>(
     let search_pattern = foims_common::net::escape_like(&search);
 
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => " ORDER BY r.name DESC",
-        ("created_at", "desc") => " ORDER BY r.created_at DESC",
-        ("created_at", _) => " ORDER BY r.created_at ASC",
-        ("room_type", "desc") => " ORDER BY r.room_type DESC, r.name ASC",
-        ("room_type", _) => " ORDER BY r.room_type ASC, r.name ASC",
-        ("org_name", "desc") => " ORDER BY org_name DESC, r.name ASC",
-        ("org_name", _) => " ORDER BY org_name ASC, r.name ASC",
-        _ => " ORDER BY r.name ASC",
+        ("name", "desc") => " ORDER BY r.name DESC, r.id DESC",
+        ("created_at", "desc") => " ORDER BY r.created_at DESC, r.id DESC",
+        ("created_at", _) => " ORDER BY r.created_at ASC, r.id ASC",
+        ("room_type", "desc") => " ORDER BY r.room_type DESC, r.name ASC, r.id ASC",
+        ("room_type", _) => " ORDER BY r.room_type ASC, r.name ASC, r.id ASC",
+        ("org_name", "desc") => " ORDER BY org_name DESC, r.name ASC, r.id ASC",
+        ("org_name", _) => " ORDER BY org_name ASC, r.name ASC, r.id ASC",
+        _ => " ORDER BY r.name ASC, r.id ASC",
     };
 
     let org_filter: Option<Uuid> = match query.get("org_id") {

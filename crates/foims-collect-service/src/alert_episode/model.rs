@@ -48,13 +48,14 @@ pub(super) struct EmailAlert<'a> {
 /// 兜底扫描读取的主机快照行（列口径与实时路径的指标一致，None = 无值）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(super) struct SweepHost {
-    id: Uuid,
-    hostname: Option<String>,
-    ip: Option<String>,
-    cpu_pct: Option<f64>,
-    mem_pct: Option<f64>,
-    disk_pct: Option<f64>,
-    temp_c: Option<f64>,
+    pub(super) id: Uuid,
+    pub(super) hostname: Option<String>,
+    pub(super) ip: Option<String>,
+    pub(super) source: String,
+    pub(super) cpu_pct: Option<f64>,
+    pub(super) mem_pct: Option<f64>,
+    pub(super) disk_pct: Option<f64>,
+    pub(super) temp_c: Option<f64>,
 }
 
 impl SweepHost {
@@ -66,12 +67,16 @@ impl SweepHost {
         }
     }
 
-    pub(super) fn values(&self) -> MetricValues {
+    pub(super) fn values(&self, live_covers_snmp: bool) -> MetricValues {
+        // SNMP 实时路径负责 cpu/mem/temp，但实时快照不采集磁盘；开启实时
+        // 覆盖后，兜底行只把 disk_pct 交给状态机，其余置 None，避免 5 分钟
+        // 旧快照覆盖实时判定。IPMI 不做此投影：其开关仍决定是否整行纳入。
+        let disk_only = live_covers_snmp && self.source == "snmp";
         MetricValues {
-            cpu_pct: self.cpu_pct,
-            mem_pct: self.mem_pct,
+            cpu_pct: if disk_only { None } else { self.cpu_pct },
+            mem_pct: if disk_only { None } else { self.mem_pct },
             disk_pct: self.disk_pct,
-            temp_c: self.temp_c,
+            temp_c: if disk_only { None } else { self.temp_c },
         }
     }
 }
@@ -115,6 +120,8 @@ impl EpisodeRow {
             threshold,
             exceed_count: self.exceed_count,
             notify_ids: split_ids(&self.notify_ids),
+            // 待重试标记只在当前进程内存中保留，重启后无法从 DB 推断。
+            resolved_notify_pending: false,
             persisted: true,
             dirty: false,
         })

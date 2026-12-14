@@ -112,10 +112,11 @@ mkdir -p "$DEBPAK_DIR/usr/share/polkit-1/rules.d"
 echo ""
 echo "4. 复制二进制文件..."
 cp -f "target/release/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/"
-chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
+cp -f target/release/foims-nginx-apply "$DEBPAK_DIR/usr/bin/"
+chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
 # strip 可选（最小化环境可能未装 binutils）
 if command -v strip >/dev/null 2>&1; then
-    strip "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
+    strip "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
 fi
 
 echo ""
@@ -214,21 +215,14 @@ cat > "$DEBPAK_DIR/usr/share/polkit-1/actions/cc.example.foims.policy" << 'EOF'
 </policyconfig>
 EOF
 
-cat > "$DEBPAK_DIR/usr/share/polkit-1/rules.d/foims.rules" << 'EOF'
-// Allow foims user to restart foims.service without authentication
-polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.systemd1.manage-units" &&
-        action.lookup("unit") == "foims.service" &&
-        action.lookup("verb") == "restart" &&
-        subject.user == "foims") {
-        return polkit.Result.YES;
-    }
-});
-EOF
+cp "$PROJECT_DIR/deploy/polkit/foims.rules" \
+    "$DEBPAK_DIR/usr/share/polkit-1/rules.d/foims.rules"
 
 echo ""
-echo "7. 安装 systemd service 文件（来源 deploy/services/foims.service）..."
+echo "7. 安装 systemd service 文件（来源 deploy/services/）..."
 cp "$SERVICE_SRC" "$DEBPAK_DIR/usr/lib/systemd/system/foims.service"
+cp "$PROJECT_DIR/deploy/services/foims-nginx-apply.service" \
+    "$DEBPAK_DIR/usr/lib/systemd/system/foims-nginx-apply.service"
 
 echo ""
 echo "8. 创建 DEBIAN/control 文件..."
@@ -676,12 +670,13 @@ EOF
 
 echo ""
 echo "17. 设置文件权限..."
-chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
+chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
 chmod 755 "$DEBPAK_DIR/DEBIAN/preinst"
 chmod 755 "$DEBPAK_DIR/DEBIAN/postinst"
 chmod 755 "$DEBPAK_DIR/DEBIAN/prerm"
 chmod 755 "$DEBPAK_DIR/DEBIAN/postrm"
 chmod 644 "$DEBPAK_DIR/usr/lib/systemd/system/foims.service"
+chmod 644 "$DEBPAK_DIR/usr/lib/systemd/system/foims-nginx-apply.service"
 chmod 644 "$DEBPAK_DIR/usr/share/doc/foims/copyright"
 
 # 为特定目录设置权限
@@ -904,12 +899,14 @@ fi
 
 %files
 %attr(755,root,root) /usr/bin/foims
+%attr(755,root,root) /usr/bin/foims-nginx-apply
 /usr/share/foims/web
 /var/log/foims
 %dir /etc/foims
 %config(noreplace) /etc/foims/config.toml
 %config(noreplace) /etc/nginx/conf.d/foims.conf
 /usr/lib/systemd/system/foims.service
+/usr/lib/systemd/system/foims-nginx-apply.service
 /usr/share/foims/deploy
 /usr/share/foims/scripts
 /usr/share/doc/foims

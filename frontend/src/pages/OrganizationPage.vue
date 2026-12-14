@@ -25,9 +25,13 @@ import OrgNodeModal from "../components/org/OrgNodeModal.vue";
 import OrgTreeNode from "../components/org/OrgTreeNode.vue";
 import TemplateModal from "../components/org/TemplateModal.vue";
 import { queryKeys } from "../utils/queryKeys";
+import { isSectionReadonly } from "../utils/roleCapabilities";
+import { useAuthStore } from "../stores/auth";
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+const auth = useAuthStore();
+const readonly = computed(() => isSectionReadonly("organization", auth.role));
 
 const treeQuery = useQuery({
   queryKey: queryKeys.organizationsTree,
@@ -194,12 +198,26 @@ provide("orgTreeCtx", {
   allExpanded,
   search: searchState,
   selectedId: selectedOrgId,
+  readonly,
   resolveIcon,
   onSelect: selectOrg,
   onAction
 });
 
+function openTemplateManagement(): void {
+  if (!readonly.value) templateModalOpen.value = true;
+}
+
+function openAddRoot(): void {
+  if (readonly.value) return;
+  orgModal.mode = "add-root";
+  orgModal.node = null;
+  orgModal.parentId = "";
+  orgModal.open = true;
+}
+
 function onAction(node: OrganizationTreeNode, action: string): void {
+  if (readonly.value) return;
   if (action === "add-child") {
     orgModal.mode = "add-child";
     orgModal.node = null;
@@ -227,6 +245,7 @@ const blockedDelete = reactive<{ open: boolean; name: string; nodes: DependencyN
  * 原确认框——预检失败不能阻断删除尝试，最终由服务端事务内拦截兜底。
  */
 async function guardDeleteOrg(node: OrganizationTreeNode): Promise<void> {
+  if (readonly.value) return;
   const nodes = await fetchDeleteDependencies("organizations", node.id);
   if (!nodes || nodes.length === 0) {
     deletingOrg.value = node;
@@ -266,6 +285,14 @@ function handleOrgSaved() {
   invalidateTree();
   queryClient.invalidateQueries({ queryKey: ["org-available-types"] });
 }
+
+watch(readonly, (value) => {
+  if (!value) return;
+  orgModal.open = false;
+  templateModalOpen.value = false;
+  deletingOrg.value = null;
+  blockedDelete.open = false;
+});
 </script>
 
 <template>
@@ -281,10 +308,10 @@ function handleOrgSaved() {
         :placeholder="t('organization.search_placeholder')"
         :aria-label="t('organization.search_placeholder')"
       >
-      <button type="button" class="btn btn-secondary btn-sm" @click="templateModalOpen = true">
+      <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" @click="openTemplateManagement">
         {{ t("org_template.management") }}
       </button>
-      <button type="button" class="btn btn-primary btn-sm" @click="orgModal.mode = 'add-root'; orgModal.node = null; orgModal.parentId = ''; orgModal.open = true">
+      <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openAddRoot">
         {{ t("organization.add_node") }}
       </button>
     </PageActions>
@@ -303,7 +330,7 @@ function handleOrgSaved() {
       </div>
 
       <!-- 右栏：选中组织的人员/房间详情 -->
-      <OrgDetailPanel :node="selectedNode" />
+      <OrgDetailPanel :node="selectedNode" :readonly="readonly" />
     </div>
 
     <!-- 组织节点新增/编辑 -->

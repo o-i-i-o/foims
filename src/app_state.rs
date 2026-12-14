@@ -28,9 +28,8 @@ pub struct AppState {
     pub config_notifier: Arc<ConfigNotifier>,
     /// Trap/Agent 配置热重载状态（GET /api/system/config 只读展示）。
     pub reload_status: Arc<foims_collect_service::ServiceReloadStatus>,
-    /// 进程启动时的配置快照。仅供 `AuthProvider::config()` trait 实现——
-    /// 该 trait（foims-auth，签名 `fn config(&self) -> &Config`）要求按引用
-    /// 返回，无法从共享槽出借；其内部唯一读取点为重置链接的 public_url。
+    /// 进程启动时的配置快照。供 `AuthProvider::config()` trait 实现及
+    /// 需与启动期保持一致的限流开关读取；可热更新配置应走共享槽。
     startup_config: Config,
     pub pool: Option<DbPool>,
     pub jwt_utils: JwtUtils,
@@ -108,6 +107,12 @@ impl AppState {
     #[must_use]
     pub fn config_snapshot(&self) -> Arc<Config> {
         self.config.load_full()
+    }
+
+    /// 限流配置标注为重启生效，用户桶补记必须与预鉴权中间件使用同一启动值。
+    #[must_use]
+    pub fn rate_limit_enabled(&self) -> bool {
+        self.startup_config.rate_limit.enabled
     }
 
     /// 刷新共享配置槽，并同步进程级 SNMP 超时/重试参数。

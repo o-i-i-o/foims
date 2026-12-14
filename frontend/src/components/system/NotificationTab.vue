@@ -55,6 +55,8 @@ const smtpQuery = useQuery({
   },
   enabled: computed(() => props.active)
 });
+// 配置未成功加载前禁止写操作，避免用空列表覆盖服务端已有配置
+const smtpReady = computed(() => smtpQuery.isSuccess.value === true);
 
 watch(
   () => smtpQuery.data.value,
@@ -71,7 +73,7 @@ watch(
       password: "",
       hasPassword: Boolean(server.has_password),
       from: server.from,
-      secure: server.secure
+      tlsMode: server.tls_mode
     }));
   }
 );
@@ -165,7 +167,7 @@ async function persistSmtpServers(
         // 留空表示保留已存密码（后端按 id 合并）
         password: server.password,
         from: server.from,
-        secure: server.secure
+        tls_mode: server.tlsMode
       }))
     };
     const result = await updateSmtpConfig(payload);
@@ -203,9 +205,15 @@ async function testSmtpServer(server: SmtpServerDraft): Promise<void> {
   }
 }
 
-/** 连接类型展示（配置只持久化布尔 secure，无法区分 SSL/STARTTLS） */
-function secureLabel(secure: boolean): string {
-  return t(secure ? "smtp.secure_yes" : "smtp.secure_no");
+/** 连接类型展示 */
+function secureLabel(tlsMode: SmtpServerDraft["tlsMode"]): string {
+  if (tlsMode === "ssl") {
+    return t("smtp.ssl_ssl");
+  }
+  if (tlsMode === "starttls") {
+    return t("smtp.ssl_starttls");
+  }
+  return t("smtp.ssl_none");
 }
 
 
@@ -222,6 +230,7 @@ const webhookQuery = useQuery({
   },
   enabled: computed(() => props.active)
 });
+const webhookReady = computed(() => webhookQuery.isSuccess.value === true);
 
 watch(
   () => webhookQuery.data.value,
@@ -405,6 +414,7 @@ const recipientsQuery = useQuery({
   },
   enabled: computed(() => props.active)
 });
+const recipientsReady = computed(() => recipientsQuery.isSuccess.value === true);
 
 watch(
   () => recipientsQuery.data.value,
@@ -508,7 +518,7 @@ async function saveRecipients(): Promise<void> {
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              :disabled="persistingSmtp"
+              :disabled="persistingSmtp || !smtpReady"
               @click="openAddServer"
             >
               {{ t("smtp.add_server") }}
@@ -538,12 +548,12 @@ async function saveRecipients(): Promise<void> {
               </td>
               <td>{{ server.host }}:{{ server.port }}</td>
               <td>{{ server.from }}</td>
-              <td class="col-center">{{ secureLabel(server.secure) }}</td>
+              <td class="col-center">{{ secureLabel(server.tlsMode) }}</td>
               <td class="col-center smtp-actions-cell">
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
-                  :disabled="readonly || persistingSmtp"
+                  :disabled="readonly || persistingSmtp || !smtpReady"
                   @click="openEditServer(index)"
                 >
                   {{ t("common.edit") }}
@@ -559,7 +569,7 @@ async function saveRecipients(): Promise<void> {
                 <button
                   type="button"
                   class="btn btn-danger btn-sm"
-                  :disabled="readonly || persistingSmtp"
+                  :disabled="readonly || persistingSmtp || !smtpReady"
                   @click="requestRemoveServer(index)"
                 >
                   {{ t("common.delete") }}
@@ -574,7 +584,7 @@ async function saveRecipients(): Promise<void> {
       <!-- 邮件通知（每收件人独立订阅通知类型） -->
       <SystemSectionCard icon="bell" :title="t('notification.settings')">
         <template #actions>
-          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRecipients" @click="saveRecipients">
+          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRecipients || !recipientsReady" @click="saveRecipients">
             {{ t("common.save") }}
           </button>
         </template>
@@ -603,7 +613,7 @@ async function saveRecipients(): Promise<void> {
               <select
                 :value="scopeOf(user.id).smtp_server_id"
                 class="form-control recipient-server-select"
-                :disabled="readonly"
+                :disabled="readonly || !recipientsReady"
                 :aria-label="`${user.username} ${t('notification.smtp_server')}`"
                 @change="setSmtpServer(user.id, ($event.target as HTMLSelectElement).value)"
               >
@@ -616,7 +626,7 @@ async function saveRecipients(): Promise<void> {
               <select
                 :value="scopeOf(user.id).language"
                 class="form-control recipient-lang-select"
-                :disabled="readonly"
+                :disabled="readonly || !recipientsReady"
                 :aria-label="`${user.username} ${t('notification.language_label')}`"
                 @change="setLanguage(user.id, ($event.target as HTMLSelectElement).value as NotifyLang)"
               >
@@ -629,7 +639,7 @@ async function saveRecipients(): Promise<void> {
                 <input
                   type="checkbox"
                   :checked="scopeOf(user.id).ip_change"
-                  :disabled="readonly"
+                  :disabled="readonly || !recipientsReady"
                   :aria-label="`${user.username} ${t('notification.type_ip_change')}`"
                   @change="setScope(user.id, 'ip_change', ($event.target as HTMLInputElement).checked)"
                 >
@@ -640,7 +650,7 @@ async function saveRecipients(): Promise<void> {
                 <input
                   type="checkbox"
                   :checked="scopeOf(user.id).agent_alert"
-                  :disabled="readonly"
+                  :disabled="readonly || !recipientsReady"
                   :aria-label="`${user.username} ${t('notification.type_agent_alert')}`"
                   @change="setScope(user.id, 'agent_alert', ($event.target as HTMLInputElement).checked)"
                 >
@@ -651,7 +661,7 @@ async function saveRecipients(): Promise<void> {
                 <input
                   type="checkbox"
                   :checked="scopeOf(user.id).snmp_event"
-                  :disabled="readonly"
+                  :disabled="readonly || !recipientsReady"
                   :aria-label="`${user.username} ${t('notification.type_snmp_event')}`"
                   @change="setScope(user.id, 'snmp_event', ($event.target as HTMLInputElement).checked)"
                 >
@@ -671,7 +681,7 @@ async function saveRecipients(): Promise<void> {
             <button
               type="button"
               class="btn btn-secondary btn-sm"
-              :disabled="persisting"
+              :disabled="persisting || !webhookReady"
               @click="openAddTarget"
             >
               {{ t("webhook.add_target") }}
@@ -710,7 +720,7 @@ async function saveRecipients(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="readonly || persisting"
+                :disabled="readonly || persisting || !webhookReady"
                 @click="openEditTarget(index)"
               >
                 {{ t("common.edit") }}
@@ -726,7 +736,7 @@ async function saveRecipients(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-danger btn-sm"
-                :disabled="readonly || persisting"
+                :disabled="readonly || persisting || !webhookReady"
                 @click="requestRemoveTarget(index)"
               >
                 {{ t("common.delete") }}

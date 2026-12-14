@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply FOIMS selected certificate to nginx configuration
+After=nginx.service
+ConditionPathExists=/run/foims/nginx-apply.request
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/foims-nginx-apply
+# 申请只允许由 foims 服务账户写入；helper 以 root 运行且不接受外部路径参数。
+ExecStopPost=/bin/rm -f /run/foims/nginx-apply.request
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/nginx
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true

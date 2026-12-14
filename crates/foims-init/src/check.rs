@@ -985,6 +985,8 @@ async fn check_required_relationship_rules(pool: &sqlx::PgPool) -> bool {
     for trigger in [
         "trg_rooms_require_network",
         "trg_room_networks_require_room_network",
+        "trg_cabinets_positions_capacity",
+        "trg_positions_capacity_final",
     ] {
         let deferrable: Option<bool> = sqlx::query_scalar(
             "SELECT t.tgdeferrable AND t.tginitdeferred FROM pg_trigger t \
@@ -1275,8 +1277,14 @@ const TOPOLOGY_PHYSICAL_DEFINITION_MARKERS: &[&str] = &[
      THEN source_device_port_id ELSE target_device_port_id END",
     "CASE WHEN source_device_id <= target_device_id \
      THEN target_device_port_id ELSE source_device_port_id END",
+    "NULLS NOT DISTINCT",
     "WHERE connection_type = 'physical'",
 ];
+
+/// schema 幂等补建前判断同名物理拓扑索引是否需要替换。
+pub(crate) fn topology_physical_index_definition_current(definition: &str) -> bool {
+    missing_index_definition_markers(definition, TOPOLOGY_PHYSICAL_DEFINITION_MARKERS).is_empty()
+}
 
 /// 同名索引的表达式无法由 `indisunique` 区分时，用关键定义片段补充校验。
 /// 值只写表达式片段，不绑定完整索引 SQL 或 PostgreSQL 的输出格式。
@@ -1533,7 +1541,7 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
 mod tests {
     use super::{
         TOPOLOGY_PHYSICAL_DEFINITION_MARKERS, TOPOLOGY_PHYSICAL_INDEX, get_required_indexes,
-        missing_index_definition_markers,
+        missing_index_definition_markers, topology_physical_index_definition_current,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -1840,6 +1848,15 @@ mod tests {
     }
 
     #[test]
+    fn 同名物理索引缺少nulls_not_distinct不能通过() {
+        let old_definition = CURRENT_PHYSICAL_INDEX_DEF.replace(" NULLS NOT DISTINCT", "");
+        assert!(!topology_physical_index_definition_current(&old_definition));
+        assert!(topology_physical_index_definition_current(
+            CURRENT_PHYSICAL_INDEX_DEF
+        ));
+    }
+
+    #[test]
     fn 物理索引谓词缺失或类型不符均不能通过() {
         let without_predicate = CURRENT_PHYSICAL_INDEX_DEF.split(" WHERE ").next();
         let Some(without_predicate) = without_predicate else {
@@ -1849,14 +1866,14 @@ mod tests {
             without_predicate,
             TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
         );
-        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[2]]);
+        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[3]]);
 
         let wrong_predicate = CURRENT_PHYSICAL_INDEX_DEF.replace("'physical'", "'logical'");
         let missing = missing_index_definition_markers(
             &wrong_predicate,
             TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
         );
-        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[2]]);
+        assert_eq!(missing, vec![TOPOLOGY_PHYSICAL_DEFINITION_MARKERS[3]]);
     }
 
     #[test]
@@ -1867,9 +1884,11 @@ mod tests {
             .unwrap_or_else(|error| panic!("读取 {topology_path:?} 失败: {error}"));
         let mut sql = String::new();
         push_rust_string_literals(&source, &mut sql);
+        // topology.rs 在 DDL 前还有同名索引的目录查询，必须定位 CREATE 语句，
+        // 不能取第一次出现的索引名。
         let index_start = sql
-            .find(TOPOLOGY_PHYSICAL_INDEX)
-            .unwrap_or_else(|| panic!("topology.rs 缺少 {TOPOLOGY_PHYSICAL_INDEX}"));
+            .find("CREATE UNIQUE INDEX IF NOT EXISTS uq_topology_connections_physical")
+            .unwrap_or_else(|| panic!("topology.rs 缺少 {TOPOLOGY_PHYSICAL_INDEX} 建表 DDL"));
         let index_ddl = &sql[index_start..];
         let index_ddl = index_ddl.split(';').next().unwrap_or(index_ddl);
 

@@ -169,10 +169,10 @@ pub async fn device_probe_ip(
 pub struct PoolMetrics {
     pub active_connections: AtomicU32,
     pub idle_connections: AtomicU32,
-    pub waiting_requests: AtomicU32,
+    pub inflight_requests: AtomicU32,
     pub total_requests: AtomicU64,
     pub failed_requests: AtomicU64,
-    pub avg_wait_time_ms: AtomicU64,
+    pub avg_request_time_ms: AtomicU64,
     pub last_updated: AtomicU64,
     pub leak_warning_count: AtomicU32,
 }
@@ -183,10 +183,10 @@ impl PoolMetrics {
         Self {
             active_connections: AtomicU32::new(0),
             idle_connections: AtomicU32::new(0),
-            waiting_requests: AtomicU32::new(0),
+            inflight_requests: AtomicU32::new(0),
             total_requests: AtomicU64::new(0),
             failed_requests: AtomicU64::new(0),
-            avg_wait_time_ms: AtomicU64::new(0),
+            avg_request_time_ms: AtomicU64::new(0),
             last_updated: AtomicU64::new(0),
             leak_warning_count: AtomicU32::new(0),
         }
@@ -194,12 +194,12 @@ impl PoolMetrics {
 
     pub fn record_request_start(&self) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        self.waiting_requests.fetch_add(1, Ordering::Relaxed);
+        self.inflight_requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 请求计数守卫：`record_request_start` 的配对封装。
-    /// 正常路径调用 [`RequestMetricGuard::finish`] 记账完整指标并消费守卫；
-    /// handler panic 展开时经 [`Drop`] 兜底回退 waiting_requests，避免指标单调虚高。
+    /// API 在途请求计数守卫：`record_request_start` 的配对封装。
+    /// 正常路径调用 [`RequestMetricGuard::finish`] 记账整个 handler 耗时并消费守卫；
+    /// handler panic 展开时经 [`Drop`] 兜底回退 inflight_requests，避免指标单调虚高。
     pub fn begin_request(&self) -> RequestMetricGuard<'_> {
         self.record_request_start();
         RequestMetricGuard {
@@ -209,13 +209,13 @@ impl PoolMetrics {
     }
 
     pub fn record_request_complete(&self, wait_time_ms: u64, success: bool) {
-        self.waiting_requests.fetch_sub(1, Ordering::Relaxed);
+        self.inflight_requests.fetch_sub(1, Ordering::Relaxed);
 
         if !success {
             self.failed_requests.fetch_add(1, Ordering::Relaxed);
         }
 
-        self.update_avg_wait_time(wait_time_ms);
+        self.update_avg_request_time(wait_time_ms);
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -227,15 +227,15 @@ impl PoolMetrics {
         self.last_updated.store(now, Ordering::Relaxed);
     }
 
-    fn update_avg_wait_time(&self, wait_time_ms: u64) {
-        let mut current = self.avg_wait_time_ms.load(Ordering::Relaxed);
+    fn update_avg_request_time(&self, wait_time_ms: u64) {
+        let mut current = self.avg_request_time_ms.load(Ordering::Relaxed);
         loop {
             let new_avg = if current == 0 {
                 wait_time_ms
             } else {
                 (current * 9 + wait_time_ms) / 10
             };
-            match self.avg_wait_time_ms.compare_exchange_weak(
+            match self.avg_request_time_ms.compare_exchange_weak(
                 current,
                 new_avg,
                 Ordering::Relaxed,
@@ -260,17 +260,17 @@ impl PoolMetrics {
         PoolMetricsSnapshot {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             idle_connections: self.idle_connections.load(Ordering::Relaxed),
-            waiting_requests: self.waiting_requests.load(Ordering::Relaxed),
+            inflight_requests: self.inflight_requests.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),
             failed_requests: self.failed_requests.load(Ordering::Relaxed),
-            avg_wait_time_ms: self.avg_wait_time_ms.load(Ordering::Relaxed),
+            avg_request_time_ms: self.avg_request_time_ms.load(Ordering::Relaxed),
             last_updated: self.last_updated.load(Ordering::Relaxed),
             leak_warning_count: self.leak_warning_count.load(Ordering::Relaxed),
         }
     }
 }
 
-/// [`PoolMetrics::begin_request`] 返回的请求计数守卫。
+/// [`PoolMetrics::begin_request`] 返回的 API 请求计数与总耗时守卫。
 /// `metrics` 为 `None` 表示已完成记账（finish 消费），Drop 时不再重复回退。
 pub struct RequestMetricGuard<'a> {
     metrics: Option<&'a PoolMetrics>,
@@ -278,7 +278,7 @@ pub struct RequestMetricGuard<'a> {
 }
 
 impl RequestMetricGuard<'_> {
-    /// 正常路径完成记账：回退等待计数并累计总耗时/成败，随后消费守卫。
+    /// 正常路径完成记账：回退在途计数并累计 API 总耗时/成败，随后消费守卫。
     pub fn finish(mut self, success: bool) {
         if let Some(metrics) = self.metrics.take() {
             metrics.record_request_complete(
@@ -293,7 +293,7 @@ impl std::ops::Drop for RequestMetricGuard<'_> {
     fn drop(&mut self) {
         // panic 展开路径：完整指标无从判定，仅回退等待计数防止单调虚高
         if let Some(metrics) = self.metrics.take() {
-            metrics.waiting_requests.fetch_sub(1, Ordering::Relaxed);
+            metrics.inflight_requests.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -304,10 +304,10 @@ impl std::ops::Drop for RequestMetricGuard<'_> {
 pub struct PoolMetricsSnapshot {
     pub active_connections: u32,
     pub idle_connections: u32,
-    pub waiting_requests: u32,
+    pub inflight_requests: u32,
     pub total_requests: u64,
     pub failed_requests: u64,
-    pub avg_wait_time_ms: u64,
+    pub avg_request_time_ms: u64,
     pub last_updated: u64,
     pub leak_warning_count: u32,
 }
@@ -536,7 +536,7 @@ impl DbPool {
             log_error!(
                 "log.db.pool_exhausted",
                 total = total,
-                waiting = self.metrics.waiting_requests.load(Ordering::Relaxed)
+                waiting = self.metrics.inflight_requests.load(Ordering::Relaxed)
             );
         }
     }
@@ -578,7 +578,7 @@ impl DbPool {
                                     error = e,
                                     active = metrics.active_connections,
                                     idle = metrics.idle_connections,
-                                    waiting = metrics.waiting_requests,
+                                    waiting = metrics.inflight_requests,
                                     size = status.size
                                 );
                             }
@@ -589,12 +589,12 @@ impl DbPool {
 
                         let metrics = pool_clone.get_metrics();
                         let status = pool_clone.get_pool_status();
-                        if metrics.waiting_requests > 0 || (status.size > 0 && metrics.active_connections as f32 / status.size as f32 > 0.8) {
+                        if metrics.inflight_requests > 0 || (status.size > 0 && metrics.active_connections as f32 / status.size as f32 > 0.8) {
                             log_info!(
                                 "log.db.pool_status",
                                 active = metrics.active_connections,
                                 idle = metrics.idle_connections,
-                                waiting = metrics.waiting_requests,
+                                waiting = metrics.inflight_requests,
                                 size = status.size
                             );
                         }
@@ -649,11 +649,11 @@ mod tests {
 
         metrics.record_request_start();
         assert_eq!(metrics.total_requests.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.waiting_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 1);
 
         metrics.record_request_complete(100, true);
-        assert_eq!(metrics.waiting_requests.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.avg_wait_time_ms.load(Ordering::Relaxed), 100);
+        assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.avg_request_time_ms.load(Ordering::Relaxed), 100);
 
         metrics.update_connection_counts(5, 3);
         assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 5);

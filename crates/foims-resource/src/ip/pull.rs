@@ -78,7 +78,7 @@ pub async fn get_pull_default_devices<P: DbProvider>(
 }
 
 /// POST /api/resources/ip/pull：逐台执行所选交换机的 MAC 拉取同步（设备去重保序），
-/// 聚合更新/判活/变更计数并返回所选子网或设备的 IP 行。
+/// 聚合观测更新/变更计数并返回 IP 行；同时指定子网与设备集合时取交集。
 pub async fn pull_ip_details<P: DbProvider>(
     State(state): State<Arc<P>>,
     _user: foims_auth::extractor::AuthUser,
@@ -100,7 +100,6 @@ pub async fn pull_ip_details<P: DbProvider>(
         updated_count: 0,
         unchanged_count: 0,
         skipped_count: 0,
-        deactivated_count: 0,
         ip_change_count: 0,
         bound_count: 0,
         conflict_count: 0,
@@ -112,7 +111,6 @@ pub async fn pull_ip_details<P: DbProvider>(
         total.updated_count += result.updated_count;
         total.unchanged_count += result.unchanged_count;
         total.skipped_count += result.skipped_count;
-        total.deactivated_count += result.deactivated_count;
         total.ip_change_count += result.ip_change_count;
         total.bound_count += result.bound_count;
         total.conflict_count += result.conflict_count;
@@ -150,43 +148,24 @@ pub async fn pull_ip_details<P: DbProvider>(
         return Ok(foims_common::ok_json(Vec::<IpDetail>::new(), empty_message));
     }
 
-    // 全部子网模式返回所选设备名下的全部 IP 行，避免全量返回所有子网
-    let results: Vec<IpDetail> = match req.subnet_id {
-        Some(subnet_id) => {
-            sqlx::query_as::<_, IpDetail>(
-                r"SELECT m.id, m.device_interface_id, di.device_id, m.subnet_id,
-                   nc.network_region_id AS network_region_id,
-                   nc.name AS network_name, nr.name AS network_region,
-                   host(m.ip_address) as ip_address, m.ip_version, di.mac_address AS mac_address, m.status,
-                   m.last_seen::TIMESTAMPTZ, m.created_at::TIMESTAMPTZ, m.updated_at::TIMESTAMPTZ
-                   FROM interface_ips m
-                   JOIN device_interfaces di ON m.device_interface_id = di.id
-                   LEFT JOIN network_cidrs nc ON m.subnet_id = nc.id
-                   LEFT JOIN network_regions nr ON nc.network_region_id = nr.id
-                   WHERE m.subnet_id = $1",
-            )
-            .bind(subnet_id)
-            .fetch_all(&conn)
-            .await?
-        }
-        None => {
-            sqlx::query_as::<_, IpDetail>(
-                r"SELECT m.id, m.device_interface_id, di.device_id, m.subnet_id,
-                   nc.network_region_id AS network_region_id,
-                   nc.name AS network_name, nr.name AS network_region,
-                   host(m.ip_address) as ip_address, m.ip_version, di.mac_address AS mac_address, m.status,
-                   m.last_seen::TIMESTAMPTZ, m.created_at::TIMESTAMPTZ, m.updated_at::TIMESTAMPTZ
-                   FROM interface_ips m
-                   JOIN device_interfaces di ON m.device_interface_id = di.id
-                   LEFT JOIN network_cidrs nc ON m.subnet_id = nc.id
-                   LEFT JOIN network_regions nr ON nc.network_region_id = nr.id
-                   WHERE di.device_id = ANY($1)",
-            )
-            .bind(&device_ids)
-            .fetch_all(&conn)
-            .await?
-        }
-    };
+    // 子网与设备条件始终取交集：None 子网表示全部子网，但设备范围不扩大。
+    let results: Vec<IpDetail> = sqlx::query_as::<_, IpDetail>(
+        r"SELECT m.id, m.device_interface_id, di.device_id, m.subnet_id,
+           nc.network_region_id AS network_region_id,
+           nc.name AS network_name, nr.name AS network_region,
+           host(m.ip_address) as ip_address, m.ip_version, di.mac_address AS mac_address, m.status,
+           m.last_seen::TIMESTAMPTZ, m.created_at::TIMESTAMPTZ, m.updated_at::TIMESTAMPTZ
+           FROM interface_ips m
+           JOIN device_interfaces di ON m.device_interface_id = di.id
+           LEFT JOIN network_cidrs nc ON m.subnet_id = nc.id
+           LEFT JOIN network_regions nr ON nc.network_region_id = nr.id
+           WHERE ($1::uuid IS NULL OR m.subnet_id = $1)
+             AND di.device_id = ANY($2)",
+    )
+    .bind(req.subnet_id)
+    .bind(&device_ids)
+    .fetch_all(&conn)
+    .await?;
 
     // 同步结果以 key + 计数参数返回，由前端按语言翻译汇总文案
     let message = if total.updated_count == 0
@@ -202,7 +181,6 @@ pub async fn pull_ip_details<P: DbProvider>(
             .with("updated", total.updated_count)
             .with("unchanged", total.unchanged_count)
             .with("skipped", total.skipped_count)
-            .with("deactivated", total.deactivated_count)
             .with("ip_change", total.ip_change_count)
             .with("bound", total.bound_count)
             .with("conflict", total.conflict_count)

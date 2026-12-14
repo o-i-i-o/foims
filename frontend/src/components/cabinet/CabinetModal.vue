@@ -36,6 +36,8 @@ const emit = defineEmits<{ close: []; saved: [] }>();
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+// 新建机柜成功后保留 ID，机位/配线架同步失败时重试更新原记录而非重建。
+const createdCabinetId = ref<string | null>(null);
 
 // totalPower 为输入框原始值（未换算），保留 string | number 联合
 const form = reactive<{
@@ -175,7 +177,7 @@ const saveMutation = useMutation({
       description: form.description.trim() || null
     };
 
-    let cabinetId = props.cabinet?.id;
+    let cabinetId = props.cabinet?.id ?? createdCabinetId.value;
     if (cabinetId) {
       const result = await apiPut<Cabinet, CabinetCreate>(`/api/resources/cabinets/${cabinetId}`, cabinetData);
       if (!result.success) {
@@ -186,10 +188,13 @@ const saveMutation = useMutation({
       if (!result.success) {
         throw new Error(result.message || t("cabinet.save_failed"));
       }
-      cabinetId = result.data?.id;
-      if (!cabinetId) {
+      const createdId = result.data?.id;
+      if (!createdId) {
         throw new Error(t("cabinet.save_failed"));
       }
+      cabinetId = createdId;
+      createdCabinetId.value = createdId;
+      showToast(t("cabinet.main_saved_retry_hint"), "info");
     }
 
     const syncResult = await apiPut<unknown, CabinetPositionsSync>(`/api/resources/cabinets/${cabinetId}/positions`, {

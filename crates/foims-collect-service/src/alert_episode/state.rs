@@ -130,6 +130,10 @@ pub struct Episode {
     pub exceed_count: i64,
     /// 当前累计通知的行 ID（就地刷新文案用；恢复后清空）
     pub notify_ids: Vec<Uuid>,
+    /// 恢复通知尚未成功发送：仅内存态，不新增 DB 列。进程重启后该标记
+    /// 丢失（最多漏发重启前的一次恢复通知），但同一进程内后续评估会持续
+    /// 重试；通知采用至少一次语义，崩溃窗口内也可能重复。
+    pub resolved_notify_pending: bool,
     /// 行是否已落库（未落库的 Pending 消散无需 DELETE，省掉无效写）
     pub persisted: bool,
     pub dirty: bool,
@@ -158,6 +162,7 @@ impl Episode {
             threshold,
             exceed_count: 0,
             notify_ids: Vec::new(),
+            resolved_notify_pending: false,
             persisted: false,
             dirty: false,
         }
@@ -189,6 +194,7 @@ impl Episode {
     pub(super) fn resolve(&mut self, now: DateTime<Utc>) {
         self.status = EpisodeStatus::Resolved;
         self.resolved_at = Some(now);
+        self.resolved_notify_pending = true;
     }
 
     /// 纯状态推进一步：按本次读数更新内存态并返回需要执行的副作用。
@@ -209,6 +215,10 @@ impl Episode {
             effects.persist = true;
         }
         let Some(value) = value else {
+            // 恢复事实已由上一轮有效读数确认，重试通知不依赖本轮是否有值；
+            // 否则停止上报的主机可能永远失去恢复通知补偿机会。
+            effects.notify_resolved =
+                self.status == EpisodeStatus::Resolved && self.resolved_notify_pending;
             return effects;
         };
         let level = level_of(value, threshold, windows.hysteresis_pct);
@@ -261,7 +271,11 @@ impl Episode {
                 }
             },
             EpisodeStatus::Resolved => {
-                if level != Level::Over {
+                if level != Level::Over || self.resolved_notify_pending {
+                    // 上次恢复通知发送失败：状态仍是 Resolved，继续产生重试
+                    // 副作用；成功后由运行时清除标记。若已再次超标，也先把
+                    // 恢复通知补发成功，下一轮再进入新 episode，避免丢恢复。
+                    effects.notify_resolved = self.resolved_notify_pending;
                     return effects;
                 }
                 // 恢复后再次超标：开新 episode（计数清零），保留 resolved_at

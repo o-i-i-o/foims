@@ -271,16 +271,16 @@ pub async fn get_networks<P: DbProvider>(
 
     // ORDER BY 白名单，未匹配时回落默认序，避免注入
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY n.name DESC",
-        ("name", _) => "ORDER BY n.name ASC",
-        ("network_region", "desc") => "ORDER BY nt.name DESC, n.name ASC",
-        ("network_region", _) => "ORDER BY nt.name ASC, n.name ASC",
-        ("ipv4_cidr", "desc") => "ORDER BY n.ipv4_cidr DESC",
-        ("ipv4_cidr", _) => "ORDER BY n.ipv4_cidr ASC",
-        ("ipv6_cidr", "desc") => "ORDER BY n.ipv6_cidr DESC",
-        ("ipv6_cidr", _) => "ORDER BY n.ipv6_cidr ASC",
-        ("created_at", "asc") => "ORDER BY n.created_at ASC",
-        _ => "ORDER BY n.created_at DESC",
+        ("name", "desc") => "ORDER BY n.name DESC, n.id DESC",
+        ("name", _) => "ORDER BY n.name ASC, n.id ASC",
+        ("network_region", "desc") => "ORDER BY nt.name DESC, n.name ASC, n.id ASC",
+        ("network_region", _) => "ORDER BY nt.name ASC, n.name ASC, n.id ASC",
+        ("ipv4_cidr", "desc") => "ORDER BY n.ipv4_cidr DESC, n.id DESC",
+        ("ipv4_cidr", _) => "ORDER BY n.ipv4_cidr ASC, n.id ASC",
+        ("ipv6_cidr", "desc") => "ORDER BY n.ipv6_cidr DESC, n.id DESC",
+        ("ipv6_cidr", _) => "ORDER BY n.ipv6_cidr ASC, n.id ASC",
+        ("created_at", "asc") => "ORDER BY n.created_at ASC, n.id ASC",
+        _ => "ORDER BY n.created_at DESC, n.id DESC",
     };
 
     let has_filters = !search.is_empty()

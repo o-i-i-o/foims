@@ -104,18 +104,18 @@ pub async fn get_devices<P: DbProvider>(
         .unwrap_or_else(|| "asc".to_string());
 
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY d.name DESC",
-        ("device_type", "desc") => "ORDER BY d.device_type DESC, d.name ASC",
-        ("device_type", _) => "ORDER BY d.device_type ASC, d.name ASC",
-        ("brand", "desc") => "ORDER BY d.brand DESC NULLS LAST, d.name ASC",
-        ("brand", _) => "ORDER BY d.brand ASC NULLS LAST, d.name ASC",
-        ("model", "desc") => "ORDER BY d.model DESC NULLS LAST, d.name ASC",
-        ("model", _) => "ORDER BY d.model ASC NULLS LAST, d.name ASC",
-        ("room_name", "desc") => "ORDER BY d.room_name DESC NULLS LAST, d.name ASC",
-        ("room_name", _) => "ORDER BY d.room_name ASC NULLS LAST, d.name ASC",
-        ("created_at", "desc") => "ORDER BY d.created_at DESC",
-        ("created_at", _) => "ORDER BY d.created_at ASC",
-        _ => "ORDER BY d.name ASC",
+        ("name", "desc") => "ORDER BY d.name DESC, d.id DESC",
+        ("device_type", "desc") => "ORDER BY d.device_type DESC, d.name ASC, d.id ASC",
+        ("device_type", _) => "ORDER BY d.device_type ASC, d.name ASC, d.id ASC",
+        ("brand", "desc") => "ORDER BY d.brand DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("brand", _) => "ORDER BY d.brand ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("model", "desc") => "ORDER BY d.model DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("model", _) => "ORDER BY d.model ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("room_name", "desc") => "ORDER BY d.room_name DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("room_name", _) => "ORDER BY d.room_name ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("created_at", "desc") => "ORDER BY d.created_at DESC, d.id DESC",
+        ("created_at", _) => "ORDER BY d.created_at ASC, d.id ASC",
+        _ => "ORDER BY d.name ASC, d.id ASC",
     };
 
     let search_pattern = foims_common::net::escape_like(&search);
@@ -379,6 +379,10 @@ pub async fn create_device<P: DbProvider>(
     )
     .await?;
 
+    if let Some(template_id) = req.template_id {
+        super::lock_device_template_rows(&mut tx, &[template_id]).await?;
+    }
+
     if let Some(ws_id) = req.workstation_id {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workstations WHERE id = $1)")
@@ -458,7 +462,7 @@ pub async fn create_device<P: DbProvider>(
     let (final_device_type, final_brand, final_model) = if let Some(tmpl_id) = req.template_id {
         let (tmpl_type, tmpl_brand, tmpl_model) =
             sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-                "SELECT device_type, brand, model FROM device_templates WHERE id = $1",
+                "SELECT device_type, brand, model FROM device_templates WHERE id = $1 FOR UPDATE",
             )
             .bind(tmpl_id)
             .fetch_optional(&mut *tx)
@@ -745,17 +749,6 @@ pub async fn update_device<P: DbProvider>(
         return Err(AppError::NotFound(msg("server.device.not_found")));
     }
 
-    if let Some(Some(template_id)) = req.template_id {
-        let template_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_templates WHERE id = $1)")
-                .bind(template_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !template_exists {
-            return Err(AppError::NotFound(msg("server.device_template.not_found")));
-        }
-    }
-
     // room_id 引用存在性校验（None 表示不修改）
     if let Some(room_id) = req.room_id {
         let room_exists: bool =
@@ -887,6 +880,18 @@ pub async fn update_device<P: DbProvider>(
             .collect::<Vec<_>>(),
     )
     .await?;
+
+    if let Some(Some(template_id)) = req.template_id {
+        super::lock_device_template_rows(&mut tx, &[template_id]).await?;
+        let template_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM device_templates WHERE id = $1")
+                .bind(template_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if template_exists.is_none() {
+            return Err(AppError::NotFound(msg("server.device_template.not_found")));
+        }
+    }
 
     let locked_snapshot: DeviceUpdateSnapshot =
         sqlx::QueryBuilder::<sqlx::Postgres>::new(DEVICE_UPDATE_SNAPSHOT_SQL)
@@ -1186,6 +1191,14 @@ pub async fn delete_device<P: DbProvider>(
         &workstation_id.into_iter().collect::<Vec<_>>(),
     )
     .await?;
+
+    // 设备下全部网口按 UUID 排序一次锁定，再清理链路，与链路写入共序。
+    let interface_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM device_interfaces WHERE device_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    crate::cable_link::lock_device_interface_rows(&mut tx, &interface_ids).await?;
 
     // 预清理引用本设备接口的线路：devices 级联删除 device_interfaces
     // 时会触发 cable_links 的防删触发器，直接 DELETE 会报 500 且设备

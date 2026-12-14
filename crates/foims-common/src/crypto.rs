@@ -71,6 +71,15 @@ pub enum CryptoKeyError {
         "读取备份密钥也失败: {0}。为避免生成新密钥覆盖唯一备份、导致存量密文永久不可解密，拒绝启动；请手工恢复 /etc/foims/encryption.key 后重试"
     )]
     BackupKeyReadFailed(String),
+    #[error(
+        "主密钥 {key_path} 与现有备份 {backup_path} 不一致，已停止覆盖备份并保留两个文件；请人工核对并确认正确密钥后再启动"
+    )]
+    BackupKeyMismatch {
+        key_path: String,
+        backup_path: String,
+    },
+    #[error("同步备份前读取现有备份失败: {0}；为避免覆盖可能唯一的正确备份，已停止启动")]
+    BackupSyncReadFailed(String),
     #[error("保存加密密钥失败: {0}")]
     KeyWriteFailed(String),
     #[error("收紧加密密钥文件权限失败: {0}")]
@@ -163,6 +172,24 @@ fn load_key_material(
     if Path::new(key_path).exists() {
         match fs::read(key_path) {
             Ok(key) if key.len() == 32 => {
+                // 主密钥长度合法不等于内容正确。覆盖备份前必须比对现有备份：
+                // 不一致时两个文件都可能是唯一正确副本，禁止任何一方覆盖另一方。
+                match fs::read(key_backup_path) {
+                    Ok(backup) if backup == key => {}
+                    Ok(_) => {
+                        log_error!(
+                            "log.crypto.backup_mismatch_refuse_overwrite",
+                            main_path = key_path,
+                            backup_path = key_backup_path
+                        );
+                        return Err(CryptoKeyError::BackupKeyMismatch {
+                            key_path: key_path.to_string(),
+                            backup_path: key_backup_path.to_string(),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(CryptoKeyError::BackupSyncReadFailed(e.to_string())),
+                }
                 write_key_file_atomic(key_backup_path, &key);
                 return Ok((key, false));
             }
@@ -637,6 +664,32 @@ mod tests {
         assert_eq!(key, existing);
         // 加载成功后备份应被同步刷新
         assert_eq!(fs::read(&backup_path).unwrap_or_default(), existing);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_load_key_material_refuses_to_overwrite_mismatched_backup() {
+        // 等长但错误的主密钥不得覆盖可能正确的备份；两个文件都必须原样保留。
+        let base = temp_dir("mismatch");
+        let (key_path, backup_path) = key_paths_in(&base);
+        let main_key = vec![0x11u8; 32];
+        let backup_key = vec![0x22u8; 32];
+        write_key_file(&key_path, &main_key).unwrap_or_else(|e| panic!("预置主密钥失败: {e}"));
+        write_key_file(&backup_path, &backup_key)
+            .unwrap_or_else(|e| panic!("预制备份密钥失败: {e}"));
+
+        match load_key_material(&key_path, &backup_path) {
+            Err(CryptoKeyError::BackupKeyMismatch {
+                key_path: error_key_path,
+                backup_path: error_backup_path,
+            }) => {
+                assert_eq!(error_key_path, key_path);
+                assert_eq!(error_backup_path, backup_path);
+            }
+            other => panic!("主备不一致应 fail-closed，实际: {other:?}"),
+        }
+        assert_eq!(fs::read(&key_path).unwrap_or_default(), main_key);
+        assert_eq!(fs::read(&backup_path).unwrap_or_default(), backup_key);
         let _ = fs::remove_dir_all(&base);
     }
 

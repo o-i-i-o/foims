@@ -22,7 +22,7 @@ use super::email_code::enforce_email_send_limit;
 /// POST /api/auth/forgot-password：发起密码找回（公开端点；每 IP 与目标邮箱
 /// 每小时限 3 次，超限转 400；无论邮箱是否存在均返回统一成功响应防枚举；
 /// 重置令牌 SHA-256 哈希落库，邮件链接 1 小时有效）。
-pub async fn forgot_password<P: AuthProvider>(
+pub async fn forgot_password<P: AuthProvider + foims_common::ConfigProvider>(
     State(state): State<Arc<P>>,
     meta: RequestMeta,
     AppJson(mut req): AppJson<ForgotPasswordRequest>,
@@ -64,8 +64,13 @@ pub async fn forgot_password<P: AuthProvider>(
             } else {
                 let smtp_config = foims_notify::smtp::get_default_smtp_server(&conn).await;
                 if let Some(ref _config) = smtp_config {
-                    // 使用应用公共URL（而非SMTP主机名）构建重置链接
-                    let base_url = state.config().server.public_url.trim_end_matches('/');
+                    // ConfigProvider 返回共享槽的 Arc 快照；仅在构造链接期间持有，
+                    // 不返回临时引用，也不使用 AuthProvider 的启动快照。
+                    let public_url = foims_common::ConfigProvider::config(state.as_ref())
+                        .server
+                        .public_url
+                        .clone();
+                    let base_url = public_url.trim_end_matches('/');
                     let reset_link = format!("{base_url}/reset-password?token={reset_token}");
                     let email_body = format!("请点击以下链接重置密码：{reset_link}");
                     if let Err(e) =
@@ -152,6 +157,10 @@ pub struct ChangePasswordRequest {
     #[validate(length(min = 1, message = "server.auth.validation.password_required"))]
     pub old_password: String,
     #[validate(length(min = 8, message = "server.user.validation.password_length"))]
+    #[validate(custom(
+        function = "foims_models::validate_password_max_bytes",
+        message = "server.user.validation.password_max_length"
+    ))]
     pub new_password: String,
 }
 

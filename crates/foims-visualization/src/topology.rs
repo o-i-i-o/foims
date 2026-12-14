@@ -1222,30 +1222,36 @@ pub(crate) fn generate_link_candidates(
 pub async fn refresh_link_candidates(
     pool: &PgPool,
 ) -> Result<LinkCandidateGenerateResult, VisualizationError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(7_342_819_506_118_247)")
+        .execute(&mut *tx)
+        .await?;
+
     let lldp: Vec<LldpObsRow> = sqlx::query_as(
         "SELECT device_id, local_port, neighbor_chassis_id AS chassis_id, neighbor_port_id AS port_id
            FROM device_lldps",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let cdp: Vec<CdpObsRow> = sqlx::query_as(
         "SELECT device_id, local_port, neighbor_device_id AS neighbor_device, neighbor_port
            FROM device_cdps",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let ifaces: Vec<IfaceRow> =
         sqlx::query_as("SELECT id, device_id, name, if_name, mac_address FROM device_interfaces")
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
     let devices: Vec<DeviceRow> = sqlx::query_as("SELECT id, name, hostname FROM devices")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
 
     let drafts = generate_link_candidates(&lldp, &cdp, &ifaces, &devices);
 
-    let mut tx = pool.begin().await?;
-
+    // HTTP 手动生成与定时任务可能同时刷新；事务级咨询锁覆盖读取、
+    // 快照清理与幂等键 UPSERT，等待者取得锁后读取最新观测。
+    // 调度器的任务 advisory lock 仍保留，用于避免同一任务重复执行。
     let mut generated = 0usize;
     for draft in &drafts {
         // 幂等键与唯一索引 uq_topology_link_candidates_key 表达式一致；

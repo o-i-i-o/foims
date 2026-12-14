@@ -75,15 +75,15 @@ pub async fn get_workstations<P: DbProvider>(
 
     // ORDER BY 白名单，未匹配时回落默认序，避免注入
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY w.name DESC",
-        ("room_name", "desc") => "ORDER BY room_name DESC, w.name ASC",
-        ("room_name", _) => "ORDER BY room_name ASC, w.name ASC",
+        ("name", "desc") => "ORDER BY w.name DESC, w.id DESC",
+        ("room_name", "desc") => "ORDER BY room_name DESC, w.name ASC, w.id ASC",
+        ("room_name", _) => "ORDER BY room_name ASC, w.name ASC, w.id ASC",
         // 管理人可空：未指定的工位无论升降序都排在末尾
-        ("manager_name", "desc") => "ORDER BY manager_name DESC NULLS LAST, w.name ASC",
-        ("manager_name", _) => "ORDER BY manager_name ASC NULLS LAST, w.name ASC",
-        ("created_at", "desc") => "ORDER BY w.created_at DESC",
-        ("created_at", _) => "ORDER BY w.created_at ASC",
-        _ => "ORDER BY w.name ASC",
+        ("manager_name", "desc") => "ORDER BY manager_name DESC NULLS LAST, w.name ASC, w.id ASC",
+        ("manager_name", _) => "ORDER BY manager_name ASC NULLS LAST, w.name ASC, w.id ASC",
+        ("created_at", "desc") => "ORDER BY w.created_at DESC, w.id DESC",
+        ("created_at", _) => "ORDER BY w.created_at ASC, w.id ASC",
+        _ => "ORDER BY w.name ASC, w.id ASC",
     };
 
     let mut count_builder = QueryBuilder::<Postgres>::new(

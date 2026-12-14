@@ -180,8 +180,15 @@ const showTaskModal = ref(false);
 const logsTaskName = ref("");
 const showLogsModal = ref(false);
 
+// 编辑详情请求代次：快速切换任务或改为新建时，只允许最后一次操作打开弹窗
+let editRequestSeq = 0;
+
 async function openEdit(task: ScheduledTask): Promise<void> {
+  const seq = ++editRequestSeq;
   const result = await getScheduledTask(task.id);
+  if (seq !== editRequestSeq) {
+    return;
+  }
   if (!result.success || !result.data) {
     showErrorWithDetail(t("common.load_failed"), result.message || "");
     return;
@@ -191,6 +198,7 @@ async function openEdit(task: ScheduledTask): Promise<void> {
 }
 
 function openCreate(): void {
+  editRequestSeq += 1;
   editingTask.value = null;
   showTaskModal.value = true;
 }

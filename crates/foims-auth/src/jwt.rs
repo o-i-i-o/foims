@@ -1,11 +1,9 @@
 //! JWT 签发/验签、请求令牌提取与令牌黑名单。
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{Duration, Utc};
 use dashmap::DashMap;
 use foims_common::config::{Config, parse_duration};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
@@ -127,14 +125,6 @@ impl JwtUtils {
         }
 
         Ok(())
-    }
-
-    #[must_use]
-    pub fn generate_secure_secret() -> String {
-        let mut bytes = [0u8; 64]; // 64字节 = 512位
-        let mut rng = rand::rng();
-        rng.fill(&mut bytes);
-        STANDARD.encode(bytes)
     }
 
     pub fn generate_access_token(
@@ -446,7 +436,6 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 host_ipv6: None,
                 public_url: "http://127.0.0.1".to_string(),
-                session_timeout: None,
                 page_timeout: None,
                 cors_allowed_origins: Vec::new(),
                 listen: ListenConfig::default(),
@@ -519,19 +508,6 @@ mod tests {
         assert!(JwtUtils::validate_secret_strength("").is_err());
         // 多字节字符按字节计数：10 个中文 = 30 字节，低于下限应拒绝
         assert!(JwtUtils::validate_secret_strength("一二三四五六七八九十").is_err());
-    }
-
-    #[test]
-    fn test_generate_secure_secret_is_random_and_512bit() {
-        let secret1 = JwtUtils::generate_secure_secret();
-        let secret2 = JwtUtils::generate_secure_secret();
-        assert_ne!(secret1, secret2, "两次生成的密钥不应相同");
-        // 64 字节随机数经 Base64 编码后固定 88 字符（512 位熵）
-        assert_eq!(secret1.len(), 88, "Base64(64B) 长度应为 88");
-        let decoded = STANDARD
-            .decode(&secret1)
-            .unwrap_or_else(|e| panic!("生成的密钥应为合法 Base64: {e}"));
-        assert_eq!(decoded.len(), 64, "解码后应为 64 字节");
     }
 
     // 令牌签发与验签往返

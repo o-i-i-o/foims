@@ -13,7 +13,7 @@ use crate::app_state::AppState;
 use foims_common::AppError;
 use foims_common::AppJson;
 use foims_common::msg;
-use foims_notify::smtp::{self, SmtpServerUpsert};
+use foims_notify::smtp::{self, SmtpServerUpsert, SmtpTlsMode};
 
 /// SMTP 服务器回显条目（GET /api/system/smtp/config）。
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
@@ -25,7 +25,7 @@ pub struct SmtpServerView {
     pub port: u16,
     pub username: String,
     pub from: String,
-    pub secure: bool,
+    pub tls_mode: SmtpTlsMode,
     /// 是否已配置密码（密文不回传，口径同 Webhook has_secret）
     pub has_password: bool,
 }
@@ -60,7 +60,7 @@ pub async fn get_smtp_config(
                     port: server.port,
                     username: server.username,
                     from: server.from,
-                    secure: server.secure,
+                    tls_mode: server.tls_mode,
                     has_password: !server.password.is_empty(),
                 })
                 .collect(),
@@ -87,7 +87,7 @@ pub struct SmtpServerPayload {
     pub password: String,
     #[validate(email(message = "server.common.validation.email_format"))]
     pub from: String,
-    pub secure: bool,
+    pub tls_mode: SmtpTlsMode,
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
@@ -135,7 +135,7 @@ pub async fn update_smtp_config(
                 Some(server.password.clone())
             },
             from: server.from.clone(),
-            secure: server.secure,
+            tls_mode: server.tls_mode,
         })
         .collect::<Vec<_>>();
 

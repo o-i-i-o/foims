@@ -23,12 +23,12 @@ use crate::log::{get_live_logs, get_login_logs, get_operation_logs, get_run_logs
 use crate::system::certificate;
 use crate::system::config::{
     backup_config, disable_init_mode, get_dashboard_stats, get_enrollment_token,
-    get_notification_recipients, get_page_timeout_config, get_password_policy,
-    get_session_timeout_config, get_smtp_config, get_supported_languages, get_system_config,
-    get_system_info, get_webhook_config, regenerate_enrollment_token, restore_config,
-    send_system_email, test_smtp_connection, test_webhook, update_language_setting,
-    update_notification_recipients, update_page_timeout_config, update_password_policy,
-    update_session_timeout_config, update_smtp_config, update_system_config, update_webhook_config,
+    get_notification_recipients, get_page_timeout_config, get_password_policy, get_smtp_config,
+    get_supported_languages, get_system_config, get_system_info, get_webhook_config,
+    regenerate_enrollment_token, restore_config, send_system_email, test_smtp_connection,
+    test_webhook, update_language_setting, update_notification_recipients,
+    update_page_timeout_config, update_password_policy, update_smtp_config, update_system_config,
+    update_webhook_config,
 };
 use crate::system::scheduled_task::{
     create_scheduled_task, delete_scheduled_task, get_scheduled_task, get_scheduled_tasks,
@@ -335,6 +335,11 @@ async fn charge_user_rate_limit_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    // 总开关关闭时与预鉴权限流一致：直接放行，不创建/累加用户桶。
+    if !state.rate_limit_enabled() {
+        return next.run(req).await;
+    }
+
     if let Some(claims) = req.extensions().get::<foims_auth::jwt::JwtClaims>()
         && let Err(e) = state.rate_limiter.charge_user(&claims.sub)
     {
@@ -1012,10 +1017,6 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/system/page-timeout",
             get(get_page_timeout_config).put(update_page_timeout_config),
-        )
-        .route(
-            "/api/system/session-timeout",
-            get(get_session_timeout_config).put(update_session_timeout_config),
         )
         .route(
             "/api/system/notification/recipients",

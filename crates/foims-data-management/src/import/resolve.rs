@@ -1300,8 +1300,8 @@ async fn update_by_id(
     Ok(())
 }
 
-/// 设备 SNMP 凭据是敏感字段：CSV 导出固定为空。更新已有行时必须省略
-/// 这些列，不能把脱敏空值当成“清空密码”；插入新行时空值仍为 NULL。
+/// 设备秘密字段（SNMP 与 IPMI 口令）在 CSV 导出时固定为空。
+/// 更新已有行时省略空值，避免导出再导入误清凭据；插入新行时仍为 NULL。
 fn writable_values(spec: &TableSpec, values: &ResolvedValues) -> ResolvedValues {
     let mut filtered = values.clone();
     if spec.table == "devices" {

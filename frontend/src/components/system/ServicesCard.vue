@@ -71,7 +71,24 @@ function unitName(service: string): string {
 
 const opInFlight = ref(false);
 const confirmOp = ref<null | { service: string; op: ServiceOp }>(null);
-let recoveryTimer: ReturnType<typeof setInterval> | null = null;
+
+/** 每个服务最多一个恢复轮询；checking 防止慢请求期间叠加下一轮 GET。 */
+interface RecoveryPoll {
+  timer: ReturnType<typeof setInterval>;
+  checking: boolean;
+}
+const recoveryPolls = new Map<string, RecoveryPoll>();
+let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+let disposed = false;
+
+function stopRecoveryPoll(service: string): void {
+  const poll = recoveryPolls.get(service);
+  if (!poll) {
+    return;
+  }
+  clearInterval(poll.timer);
+  recoveryPolls.delete(service);
+}
 
 function requestOp(service: string, op: ServiceOp): void {
   if (opInFlight.value) {
@@ -114,9 +131,11 @@ async function runOp(service: string, op: ServiceOp): Promise<void> {
       return;
     }
     if (op === "restart") {
-      // 命令已送达、后台延迟执行：轮询等待服务恢复
-      showToast(t("services.restart_sent"), "info");
-      waitForServiceRecovery(service);
+      // 命令已送达、后台延迟执行：轮询等待服务恢复；卸载后不再启动轮询。
+      if (!disposed) {
+        showToast(t("services.restart_sent"), "info");
+        waitForServiceRecovery(service);
+      }
       return;
     }
     showToast(t("services.op_done", { name: t(`services.name_${service}`), op: t(`services.op_${op}`) }), "success");
@@ -126,48 +145,69 @@ async function runOp(service: string, op: ServiceOp): Promise<void> {
   }
 }
 
-// 重启恢复轮询：重启窗口期连接失败属预期继续轮询；超时提示手动刷新
+// 重启恢复轮询：重启窗口期连接失败属预期继续轮询；超时提示手动刷新。
+// 先清该服务旧轮询，再按服务单飞；卸载后迟到响应不再提示或刷新页面。
 function waitForServiceRecovery(service: string): void {
+  if (disposed) return;
+  stopRecoveryPoll(service);
   const deadline = Date.now() + 40000;
-  recoveryTimer = setInterval(() => {
-    if (Date.now() > deadline) {
-      if (recoveryTimer !== null) {
-        clearInterval(recoveryTimer);
+  const poll: RecoveryPoll = {
+    timer: setInterval(() => {
+      const current = recoveryPolls.get(service);
+      if (current !== poll) {
+        return;
       }
-      recoveryTimer = null;
-      showToast(t("services.restart_timeout"), "warning");
-      return;
-    }
-    getSystemServices()
-      .then((result) => {
-        const target =
-          result.success && Array.isArray(result.data)
-            ? result.data.find((item) => item.name === service)
-            : null;
-        if (target?.active) {
-          if (recoveryTimer !== null) {
-            clearInterval(recoveryTimer);
+      if (Date.now() > deadline) {
+        stopRecoveryPoll(service);
+        showToast(t("services.restart_timeout"), "warning");
+        return;
+      }
+      if (current.checking) {
+        return;
+      }
+      current.checking = true;
+      void getSystemServices()
+        .then((result) => {
+          if (recoveryPolls.get(service) !== poll) {
+            return;
           }
-          recoveryTimer = null;
-          showToast(t("services.restart_recovered"), "success");
-          if (service === "foims") {
-            // foims 恢复后整页刷新（重建会话状态）
-            setTimeout(() => location.reload(), 800);
-          } else {
-            servicesQuery.refetch();
+          const target =
+            result.success && Array.isArray(result.data)
+              ? result.data.find((item) => item.name === service)
+              : null;
+          if (target?.active) {
+            stopRecoveryPoll(service);
+            showToast(t("services.restart_recovered"), "success");
+            if (service === "foims") {
+              // foims 恢复后整页刷新（重建会话状态）；卸载时取消延迟任务
+              reloadTimer = setTimeout(() => location.reload(), 800);
+            } else {
+              void servicesQuery.refetch();
+            }
           }
-        }
-      })
-      .catch(() => {
-        // 重启窗口期后端不可达：保持轮询
-      });
-  }, 2000);
+        })
+        .catch(() => {
+          // 重启窗口期后端不可达：保持轮询
+        })
+        .finally(() => {
+          if (recoveryPolls.get(service) === poll) {
+            poll.checking = false;
+          }
+        });
+    }, 2000),
+    checking: false
+  };
+  recoveryPolls.set(service, poll);
 }
 
 onUnmounted(() => {
-  if (recoveryTimer) {
-    clearInterval(recoveryTimer);
-    recoveryTimer = null;
+  disposed = true;
+  for (const service of recoveryPolls.keys()) {
+    stopRecoveryPoll(service);
+  }
+  if (reloadTimer !== null) {
+    clearTimeout(reloadTimer);
+    reloadTimer = null;
   }
 });
 </script>

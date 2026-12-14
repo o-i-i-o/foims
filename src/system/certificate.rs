@@ -236,8 +236,8 @@ fn serve_file(content: Vec<u8>, filename: &str, content_type: &str) -> Result<Re
 }
 
 /// POST /api/system/certificate/import：导入证书对（系统管理员；multipart
-/// 字段 cert/key 必填、ca 可选且仅供导出终端根证书使用、purpose 可选声明
-/// 用途（缺省 nginx，非法值 400）；缺失或格式非法 400）。
+/// 字段 cert/key 必填，ca 可选且会在校验通过后替换站点 CA 及旧 CA 私钥，
+/// purpose 可选声明用途（缺省 nginx，非法值 400）；缺失或格式非法 400）。
 pub async fn import(
     State(state): State<Arc<AppState>>,
     meta: RequestMeta,
@@ -346,6 +346,40 @@ pub async fn delete(
     ))
 }
 
+/// 生产 systemd 沙箱下经固定 root oneshot 单元应用证书。
+/// 申请文件只含已校验的 kind/stem，写入与 systemctl 启动由配置锁串行化。
+async fn apply_via_privileged_helper(
+    kind: CertKind,
+    file_stem: &str,
+) -> Result<Vec<String>, AppError> {
+    let request_path = std::path::Path::new("/run/foims/nginx-apply.request");
+    let body = format!("{}\n{file_stem}\n", kind_name(kind));
+    foims_common::write_atomic(request_path, body.as_bytes()).map_err(|error| {
+        AppError::Internal(msg("server.certificate.nginx_conf_write_failed").with("error", error))
+    })?;
+    let output = tokio::process::Command::new("systemctl")
+        .args(["start", "foims-nginx-apply.service"])
+        .output()
+        .await
+        .map_err(|error| {
+            AppError::Internal(msg("server.certificate.apply_failed").with("error", error))
+        })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Internal(
+            msg("server.certificate.apply_failed").with("error", detail.into_owned()),
+        ));
+    }
+    Ok(vec!["/etc/nginx/conf.d/foims.conf".to_string()])
+}
+
+fn kind_name(kind: CertKind) -> &'static str {
+    match kind {
+        CertKind::Generated => "generated",
+        CertKind::Imported => "imported",
+    }
+}
+
 /// POST /api/system/certificate/{kind}/{file_stem}/apply：把该证书的证书/私钥
 /// 路径整体替换进 nginx 的 foims.conf（系统管理员；kind 非法 400，文件不存在
 /// 404；不自动重启服务，由前端提示用户重启生效）。
@@ -358,13 +392,18 @@ pub async fn apply(
     let cert_kind = CertKind::parse(&kind)
         .ok_or_else(|| AppError::Validation(msg("server.certificate.kind_invalid")))?;
 
-    let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
-
-    let updated: Vec<String> = result
-        .updated
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    foims_x509_management::validate_stem(&file_stem)?;
+    let _apply_lock = state.config_write_lock.lock().await;
+    let updated = if std::env::var_os("FOIMS_NGINX_APPLY_HELPER").is_some() {
+        apply_via_privileged_helper(cert_kind, &file_stem).await?
+    } else {
+        let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
+        result
+            .updated
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    };
     let details = serde_json::json!({
         "kind": kind,
         "file_stem": file_stem,

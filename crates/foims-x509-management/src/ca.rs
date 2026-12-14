@@ -482,36 +482,6 @@ pub async fn import_ca(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Result<PathBuf, C
     Ok(target_dir)
 }
 
-/// 仅导入 CA 证书（无私钥）：供"随服务器证书一并导入 CA"场景。
-///
-/// 先删除既有 ca.key（NotFound 容忍）再写入 ca.pem：若先写证书后删私钥，
-/// 中途失败会留下"新证书 + 旧私钥"的错配状态，后续签发产出废证书；
-/// 先删私钥失败至多回到"旧证书且不可签发"的一致状态。
-pub async fn set_ca_cert_only(cert_pem: Vec<u8>) -> Result<(), CertManagerError> {
-    if cert_pem.is_empty() {
-        return Err(CertManagerError::Validation(msg(
-            "server.certificate.cert_file_missing",
-        )));
-    }
-    let validated = {
-        let cert_for_check = cert_pem.clone();
-        tokio::task::spawn_blocking(move || validate_ca(&cert_for_check, None))
-            .await
-            .map_err(|e| {
-                CertManagerError::Internal(
-                    msg("server.certificate.generate_failed").with("error", e.to_string()),
-                )
-            })?
-    };
-    validated?;
-    commit_ca_cert_only(cert_pem).await.map(|_| ())
-}
-
-/// 在站点 CA 路径锁内提交 cert-only 变更；供独立 CA 导入与叶子导入共用。
-pub(crate) async fn commit_ca_cert_only(cert_pem: Vec<u8>) -> Result<(), CertManagerError> {
-    commit_ca_files(root_ca_cert_path(), root_ca_key_path(), cert_pem, true).await
-}
-
 /// 可指定 CA 文件路径的提交实现，临时目录故障注入测试也走同一生产路径。
 pub(crate) async fn commit_ca_files(
     cert_path: PathBuf,

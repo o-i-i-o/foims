@@ -4,8 +4,9 @@
 //! server 证书（serverAuth EKU + 本机全部网卡 IP 的 SAN），为 agent 签发共享
 //! client 证书（clientAuth EKU，SAN 留空——上报身份仅由证书链保证，随下载包
 //! 分发）。四个物料文件齐备、`agent_ca_fingerprint` 指纹文件与当前站点 CA
-//! 一致、且 `agent_cert_sans` 记录的签发时 IP 覆盖当前本机全部非回环 IP 时
-//! 直接复用，不重复签发；站点 CA 轮换（重新 init）后指纹不匹配，或本机
+//! 一致、`agent_cert_sans` 记录的签发时 IP 覆盖当前本机全部非回环 IP、且
+//! 两张证书剩余寿命仍在续期窗口内时直接复用，不重复签发；站点 CA 轮换
+//! （重新 init）后指纹不匹配、证书临近失效/过期，或本机
 //! 新增网卡/IP 变更（agent 按 IP 连服务端，旧 SAN 不含新 IP 会导致 mTLS
 //! 握手失败），自动重签全部物料并更新记录文件，实现 IP 变更自愈。
 //!
@@ -289,9 +290,38 @@ async fn sans_cover_current_ips(dir: &Path) -> bool {
     }
 }
 
+/// 证书剩余寿命是否仍足以复用：低于续期窗口或无法解析时拒绝。
+fn cert_lifetime_allows_reuse(cert_pem: &str, label: &str) -> bool {
+    match foims_common::x509::cert_remaining(cert_pem) {
+        Ok((remaining_days, _))
+            if remaining_days >= crate::renew::RENEW_REMAINING_DAYS_THRESHOLD =>
+        {
+            true
+        }
+        Ok((remaining_days, _)) => {
+            foims_common::log_warn!(
+                "log.agent.certs_reuse_rejected",
+                detail = "cert_expiring",
+                label = label,
+                remaining_days = remaining_days
+            );
+            false
+        }
+        Err(error) => {
+            foims_common::log_warn!(
+                "log.agent.certs_reuse_rejected",
+                detail = "cert_parse_failed",
+                label = label,
+                error = error
+            );
+            false
+        }
+    }
+}
+
 /// 复用判定：四个物料文件可读 + 指纹文件与当前 CA 指纹一致 + SAN 记录覆盖
-/// 当前本机 IP + 两张证书 PEM 含证书起始头，全部满足才返回既有物料；
-/// 任一不满足返回 None（走重签路径）。
+/// 当前本机 IP + 两张证书 PEM 可解析且剩余寿命达到续期窗口，全部满足才返回
+/// 既有物料；任一不满足返回 None（走重签路径）。
 /// server 私钥只校验可读性（内容格式由 TLS 加载兜底）；指纹文件缺失或不匹配
 /// 一律重签，防止站点 CA 轮换后旧物料被复用；SAN 记录不覆盖当前 IP（新增
 /// 网卡/IP 变更）同样重签；物料缺失是首次启动的常态，不告警。
@@ -345,6 +375,11 @@ async fn try_reuse_material(dir: &Path, ca_fingerprint: &str) -> Option<AgentCer
         );
         return None;
     }
+    if !cert_lifetime_allows_reuse(&server_cert, "server")
+        || !cert_lifetime_allows_reuse(&client_cert, "client")
+    {
+        return None;
+    }
 
     Some(AgentCertMaterial {
         server_cert_path: server_cert_path.display().to_string(),
@@ -387,7 +422,7 @@ async fn ensure_agent_certs_in(
     let ca_cert = read_pem(ca_cert_path, "站点 CA 证书").await?;
     let ca_fingerprint = ca_cert_fingerprint(&ca_cert)?;
 
-    // 物料齐备且指纹匹配即复用；证书过期由 TLS 握手暴露
+    // 物料齐备、指纹/SAN 匹配且两张证书都在续期窗口内才复用。
     if let Some(material) = try_reuse_material(dir, &ca_fingerprint).await {
         return Ok(material);
     }
@@ -644,6 +679,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&material_dir);
         let _ = fs::remove_dir_all(&ca_dir);
+    }
+
+    #[test]
+    fn 证书复用寿命_低于续期窗口或无法解析均拒绝() {
+        fn leaf_with_days(valid_days: i64) -> String {
+            let key = KeyPair::generate().unwrap_or_else(|e| panic!("生成密钥失败: {e}"));
+            let mut params = CertificateParams::default();
+            params.distinguished_name = leaf_dn("foims-cert-lifetime-test");
+            params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+            params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(valid_days);
+            params.is_ca = IsCa::ExplicitNoCa;
+            params
+                .self_signed(&key)
+                .unwrap_or_else(|e| panic!("生成测试证书失败: {e}"))
+                .pem()
+        }
+
+        let valid = leaf_with_days(365);
+        assert!(cert_lifetime_allows_reuse(&valid, "test-valid"));
+        let expiring = leaf_with_days(1);
+        assert!(!cert_lifetime_allows_reuse(&expiring, "test-expiring"));
+        let expired = leaf_with_days(-1);
+        assert!(!cert_lifetime_allows_reuse(&expired, "test-expired"));
+        assert!(!cert_lifetime_allows_reuse(
+            "not a certificate",
+            "test-invalid"
+        ));
     }
 
     #[test]

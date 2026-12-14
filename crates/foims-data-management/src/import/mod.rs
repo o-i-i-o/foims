@@ -49,6 +49,7 @@ const ENUM_WHITELISTS: &[(&str, &str, bool, &[&str])] = &[
         ],
     ),
     ("devices", "snmp_version", false, &["v1", "v2c", "v3"]),
+    ("devices", "ipmi_auth_algo", false, &["sha1", "sha256"]),
     (
         "device_templates",
         "device_type",
@@ -214,6 +215,8 @@ pub async fn import_csv<P: DataProvider>(
     let mut imported_room_ids: Vec<uuid::Uuid> = Vec::new();
     let mut imported_subnet_ids: Vec<uuid::Uuid> = Vec::new();
     let mut imported_employee_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut imported_position_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut imported_cabinet_ids: Vec<uuid::Uuid> = Vec::new();
     // 固定模块顺序：ZIP 内文件顺序不影响导入结果
     for module in MODULES {
         for table in module.tables {
@@ -278,6 +281,19 @@ pub async fn import_csv<P: DataProvider>(
                     resolved_devices.insert(row.row_no, values);
                 }
                 lock_imported_device_parents(&mut tx, resolved_devices.values()).await?;
+                // 与模板删除共用行锁，避免 COUNT 后被 ON DELETE SET NULL。
+                let template_ids = resolved_devices
+                    .values()
+                    .filter_map(|values| {
+                        values
+                            .get("template_id")
+                            .and_then(|value| value.as_deref())
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    })
+                    .collect::<Vec<_>>();
+                foims_resource::device::lock_device_template_rows(&mut tx, &template_ids)
+                    .await
+                    .map_err(DataError::from)?;
             }
 
             let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
@@ -345,9 +361,13 @@ pub async fn import_csv<P: DataProvider>(
                         }
                         "network_cidrs" => imported_subnet_ids.push(id),
                         "employees" => imported_employee_ids.push(id),
+                        "positions" => imported_position_ids.push(id),
                         // 只导入子表、不带 rooms 时，也必须复核目标房间的
                         // 房型和管理人组织；room_id 已由引用解析为 UUID。
                         "workstations" | "cabinets" => {
+                            if *table == "cabinets" {
+                                imported_cabinet_ids.push(id);
+                            }
                             if let Some(room_id) = values
                                 .get("room_id")
                                 .and_then(|value| value.as_deref())
@@ -419,6 +439,24 @@ pub async fn import_csv<P: DataProvider>(
     imported_subnet_ids.dedup();
     imported_region_ids.sort();
     imported_region_ids.dedup();
+    // 容量在全部机柜/机位写入后按最终状态复核：先收集被导入机位当前
+    // 所属机柜，再与本批显式更新的机柜合并，覆盖“只改机位”和“只缩容”。
+    if !imported_position_ids.is_empty() {
+        let position_cabinet_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT cabinet_id FROM positions \
+             WHERE id = ANY($1::uuid[]) AND cabinet_id IS NOT NULL",
+        )
+        .bind(&imported_position_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(DataError::from)?;
+        imported_cabinet_ids.extend(position_cabinet_ids);
+    }
+    imported_cabinet_ids.sort();
+    imported_cabinet_ids.dedup();
+    foims_resource::position::validate_cabinets_positions_capacity(&mut tx, &imported_cabinet_ids)
+        .await
+        .map_err(DataError::from)?;
     for room_id in imported_room_ids {
         foims_resource::room::validate_room_final_state(&mut tx, room_id)
             .await
@@ -889,6 +927,14 @@ async fn resolve_row<P: DataProvider>(
                 if plain.is_empty() {
                     continue;
                 }
+                if *col == "ipmi_password" && plain.chars().count() > 20 {
+                    return Err(DataError::Validation(
+                        msg("server.device.validation.ipmi_password_length")
+                            .with("table", spec.table)
+                            .with("row", row.row_no)
+                            .with("column", *col),
+                    ));
+                }
                 let encrypted = provider.encrypt_password(plain).await?;
                 // CSV 按“明文长度 ≤ 列宽”校验，而凭据以密文落库（+28 字节
                 // 再 base64 膨胀），明文贴着列宽上限时密文可能溢出；
@@ -1028,14 +1074,19 @@ async fn validate_import_business_row(
             }
         }
         "devices" => {
-            if let Some(port) = required_i32("snmp_port")
-                && !(1..=65535).contains(&port)
-            {
-                return Err(context(
-                    msg("server.common.invalid_param")
-                        .with("param", "snmp_port")
-                        .with("value", port),
-                ));
+            for (column, port) in [
+                ("snmp_port", required_i32("snmp_port")),
+                ("ipmi_port", required_i32("ipmi_port")),
+            ] {
+                if let Some(port) = port
+                    && !(1..=65535).contains(&port)
+                {
+                    return Err(context(
+                        msg("server.common.invalid_param")
+                            .with("param", column)
+                            .with("value", port),
+                    ));
+                }
             }
             if let Some(power) = required_i32("power_watts") {
                 check_i32("power_watts", power, foims_models::validate_power_watts)?;

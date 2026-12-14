@@ -108,7 +108,8 @@ pub async fn get_available_ips<P: DbProvider>(
             "subnet_id": subnet_id,
             "network_name": network.name,
             "network_region": network.network_region,
-            "available_count": available_ips.len(),
+            // 仅表示本次截断后实际返回的条数，不是 CIDR 内真实可用总量。
+            "returned_count": available_ips.len(),
             "available_ips": available_ips
         }),
         "server.ip.available_fetched",

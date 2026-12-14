@@ -34,8 +34,16 @@ CREATE INDEX IF NOT EXISTS idx_task_logs_name_start_time
 
 -- 3. 拓扑节点最新 ARP 子查询：device_id + updated_at + id 确定性排序。
 --    使用新索引名；IF NOT EXISTS 不会修改已存在的旧同名索引。
-CREATE INDEX IF NOT EXISTS idx_snmp_arp_entries_device_time
-    ON snmp_arp_entries(device_id, updated_at DESC, id DESC);
+--    本脚本属于旧表历史整改链；已执行 neighbor-rename 或新基线没有旧表时
+--    跳过本索引，避免乱序重跑因关系不存在而中止。
+DO $$
+BEGIN
+    IF to_regclass('public.snmp_arp_entries') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_snmp_arp_entries_device_time
+            ON snmp_arp_entries(device_id, updated_at DESC, id DESC);
+    END IF;
+END
+$$;
 
 -- 4. U 位重叠触发器：锁父机柜行，关闭 READ COMMITTED 下并发检查窗口。
 CREATE OR REPLACE FUNCTION check_position_overlap() RETURNS TRIGGER AS $$
@@ -74,6 +82,8 @@ CREATE TRIGGER trg_check_position_overlap
 --        count(*)
 -- FROM topology_connections WHERE connection_type='physical'
 -- GROUP BY 1,2,3,4 HAVING count(*) > 1;
+-- 旧版本可能已创建同名但缺少 NULLS NOT DISTINCT 的索引；IF NOT EXISTS
+-- 无法修正定义，因此本整改脚本始终重建为当前表达式（上方重复核查必须先通过）。
 DROP INDEX IF EXISTS uq_topology_connections_physical;
 CREATE UNIQUE INDEX uq_topology_connections_physical
     ON topology_connections (

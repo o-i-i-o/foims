@@ -1,6 +1,6 @@
 [package]
 name = "foims-resource"
-version = "0.1.41"
+version = "0.1.42"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Resource - networks, rooms, cabinets, workstations, devices, IPs, cable links"
@@ -49,9 +49,6 @@ dashmap = { workspace = true }
 # Async
 # （tokio::join 并行查询）
 tokio = { workspace = true }
-
-# 错误处理
-thiserror = { workspace = true }
 
 # 日志
 tracing = { workspace = true }

@@ -16,8 +16,6 @@ pub(super) struct MacSyncResult {
     pub(super) updated_count: usize,
     pub(super) unchanged_count: usize,
     pub(super) skipped_count: usize,
-    /// 本次拉取被判失活的 active 地址数（判活范围内未观测到的地址）
-    pub(super) deactivated_count: usize,
     /// 本次拉取景出的 IP 变更数（已知 MAC 出现在非登记 IP 上）
     pub(super) ip_change_count: usize,
     /// MAC 优先认领本轮生效的绑定数（新建或网口/状态发生变化）
@@ -47,7 +45,6 @@ struct ObservedMacRow {
     ip: String,
     mac: String,
     ip_row_id: Uuid,
-    ip_subnet_id: Option<Uuid>,
     iface_id: Uuid,
     iface_mac: Option<String>,
     workstation_id: Option<Uuid>,
@@ -63,7 +60,8 @@ struct DeviceSwapNotice {
     source_device: String,
 }
 
-/// 以交换机 SNMP 邻居表观测同步设备网口 MAC 与 IP 判活，单事务落库、通知在事务外下发（空观测时回滚判活翻转）。
+/// 以单台交换机的 SNMP 邻居观测同步网口 MAC，并刷新/恢复实际命中的 IP。
+/// 单台设备不是完整子网在线来源，因此不批量停用未观测地址；陈旧失活由独立定时任务处理。
 pub(super) async fn sync_switch_macs(
     pool: &sqlx::PgPool,
     device_id: Uuid,
@@ -98,23 +96,8 @@ pub(super) async fn sync_switch_macs(
     // 纯派生数据，不写 interface_ips，人工 IP 优先级不变。
     let claim_outcome = apply_mac_claims(&mut tx, device_id, subnet_id.is_none()).await?;
 
-    // IP 判活
-    // 判活范围：指定子网取该子网；全部子网模式仅取本次观测触达的子网
-    //（设备邻居表未覆盖的网段不参与判活，避免误杀无关网段地址）。
-    // 范围内未被本次观测命中的 active 地址判为失活；未命中行不刷新
-    // last_seen（保留真实最后在线时间）。
-    // 空观测无法区分“邻居表确实清空”和“本轮采集不完整”，保守跳过判活；
-    // 仍继续执行变更检测，但不做任何批量 inactive 翻转。
-    let deactivated_count = if observed.is_empty() {
-        tracing::warn!(
-            device_id = %device_id,
-            subnet_id = ?subnet_id,
-            "邻居表观测为空，视为不可判定并跳过本轮 IP 判活"
-        );
-        0
-    } else {
-        deactivate_unobserved(&mut tx, subnet_id, &observed).await?
-    };
+    // 不把“本机未观测到”解释为“全网离线”：下面只刷新 observed 中实际
+    // 命中的 IP。未命中行保留原 status 与 last_seen，等待陈旧度任务处理。
 
     // 来源设备名随通知注明；设备已删除时降级为 UUID 字符串
     let device_name: String =
@@ -141,7 +124,6 @@ pub(super) async fn sync_switch_macs(
             updated_count: 0,
             unchanged_count: 0,
             skipped_count: 0,
-            deactivated_count,
             ip_change_count,
             bound_count: claim_outcome.bound_count,
             conflict_count: claim_outcome.conflict_count,
@@ -159,12 +141,10 @@ pub(super) async fn sync_switch_macs(
     let mut pending_notifications: Vec<DeviceSwapNotice> = Vec::new();
 
     for row in observed {
-        // ip_subnet_id 仅用于判活范围推导，此处不再使用
         let ObservedMacRow {
             ip,
             mac,
             ip_row_id,
-            ip_subnet_id: _,
             iface_id,
             iface_mac,
             workstation_id,
@@ -242,7 +222,6 @@ pub(super) async fn sync_switch_macs(
         updated_count,
         unchanged_count,
         skipped_count,
-        deactivated_count,
         ip_change_count,
         bound_count: claim_outcome.bound_count,
         conflict_count: claim_outcome.conflict_count,
@@ -274,7 +253,7 @@ async fn load_neighbor_observations(
         Some(subnet_id) => {
             sqlx::query_as(
                 r"SELECT host(sm.ip_address) AS ip, sm.mac_address AS mac,
-                      i.id AS ip_row_id, i.subnet_id AS ip_subnet_id,
+                      i.id AS ip_row_id,
                       di.id AS iface_id, di.mac_address AS iface_mac,
                       di.device_id AS iface_device_id, dv.workstation_id AS workstation_id
               FROM snmp_neighbor_entries sm
@@ -291,7 +270,7 @@ async fn load_neighbor_observations(
         None => {
             sqlx::query_as(
                 r"SELECT host(sm.ip_address) AS ip, sm.mac_address AS mac,
-                      i.id AS ip_row_id, i.subnet_id AS ip_subnet_id,
+                      i.id AS ip_row_id,
                       di.id AS iface_id, di.mac_address AS iface_mac,
                       di.device_id AS iface_device_id, dv.workstation_id AS workstation_id
               FROM snmp_neighbor_entries sm
@@ -305,47 +284,6 @@ async fn load_neighbor_observations(
             .await
         }
     }
-}
-
-/// 判活翻转：判活范围内未被本次观测命中的 active 地址置 inactive，返回翻转数。
-async fn deactivate_unobserved(
-    tx: &mut sqlx::PgConnection,
-    subnet_id: Option<Uuid>,
-    observed: &[ObservedMacRow],
-) -> Result<usize, sqlx::Error> {
-    if observed.is_empty() {
-        // 保守不变量：空观测视为不可判定，任何调用路径都不得批量置 inactive。
-        return Ok(0);
-    }
-    let observed_ip_ids: Vec<Uuid> = observed.iter().map(|r| r.ip_row_id).collect();
-    // 判活范围：指定子网取该子网；全部子网模式仅取本次观测触达的子网
-    //（设备邻居表未覆盖的网段不参与判活，避免误杀无关网段地址）。
-    let flip_scope: Vec<Uuid> = match subnet_id {
-        Some(subnet_id) => vec![subnet_id],
-        None => {
-            let mut scope: Vec<Uuid> = Vec::new();
-            for sid in observed.iter().filter_map(|r| r.ip_subnet_id) {
-                if !scope.contains(&sid) {
-                    scope.push(sid);
-                }
-            }
-            scope
-        }
-    };
-    if flip_scope.is_empty() {
-        return Ok(0);
-    }
-    // observed_ip_ids 为空时 `id != ALL('{}')` 恒真，全范围判活
-    let flipped = sqlx::query(
-        "UPDATE interface_ips SET status = 'inactive'
-         WHERE status = 'active' AND subnet_id = ANY($1) AND id != ALL($2)",
-    )
-    .bind(&flip_scope)
-    .bind(&observed_ip_ids)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    Ok(usize::try_from(flipped).unwrap_or(usize::MAX))
 }
 
 /// 以 NOT EXISTS 守卫写入网口 MAC：预检（SELECT 判冲突）与 UPDATE 之间
@@ -902,9 +840,8 @@ async fn record_claim_events(pool: &sqlx::PgPool, device_id: Uuid, events: &[Obs
 /// 按 last_seen 新鲜度同步 IP 状态（供 ip_status_sync 定时任务调用）：
 /// 超过 stale_days 未观测到的 active 地址翻转为 inactive。返回转停用数。
 ///
-/// 不设反向恢复：MAC 拉取判活（sync_switch_macs）已按观测即时恢复活跃
-/// 地址，旧的「inactive 且 last_seen 在阈值内则恢复」兜底会把拉取判活的
-/// 地址按陈旧 last_seen 复活，与新判活互相打架（每日来回翻转）。
+/// 不设反向恢复：MAC 拉取只把实际观测到的地址即时恢复活跃；
+/// 未观测地址不能仅凭旧 last_seen 被批量复活。
 pub async fn sync_ip_status_by_staleness(
     pool: &sqlx::PgPool,
     stale_days: i32,

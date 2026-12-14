@@ -9,7 +9,7 @@ use crate::error::CertManagerError;
 use crate::listing::CertKind;
 
 /// 校验文件基础名（不含扩展名，删除/应用操作按 stem 定位 .pem 与 .key）
-pub(crate) fn validate_stem(stem: &str) -> Result<(), CertManagerError> {
+pub fn validate_stem(stem: &str) -> Result<(), CertManagerError> {
     let valid = !stem.is_empty()
         && !stem.contains('/')
         && !stem.contains('\\')
@@ -32,6 +32,14 @@ pub(crate) fn validate_stem(stem: &str) -> Result<(), CertManagerError> {
 /// agent 系统物料（agent_cert / agent_client_cert，由 agent 服务自动签发
 /// 与自愈维护）禁止删除——误删会导致 agent mTLS 永久失效。
 pub async fn delete_certificate(kind: CertKind, file_stem: &str) -> Result<(), CertManagerError> {
+    delete_certificate_from_dir(std::path::Path::new(kind.dir()), file_stem).await
+}
+
+/// 允许测试注入证书目录；生产入口固定使用 [`CertKind::dir`]。
+async fn delete_certificate_from_dir(
+    cert_dir: &std::path::Path,
+    file_stem: &str,
+) -> Result<(), CertManagerError> {
     validate_stem(file_stem)?;
 
     let (_, system_managed) = crate::listing::purpose_from_stem(file_stem);
@@ -41,16 +49,17 @@ pub async fn delete_certificate(kind: CertKind, file_stem: &str) -> Result<(), C
         )));
     }
 
-    let cert_path = std::path::Path::new(kind.dir()).join(format!("{file_stem}.pem"));
-    let key_path = std::path::Path::new(kind.dir()).join(format!("{file_stem}.key"));
+    let cert_path = cert_dir.join(format!("{file_stem}.pem"));
+    let key_path = cert_dir.join(format!("{file_stem}.key"));
 
-    let cert_exists = tokio::fs::try_exists(&cert_path).await.unwrap_or(false);
-    let key_exists = tokio::fs::try_exists(&key_path).await.unwrap_or(false);
+    let cert_exists = crate::path_exists(&cert_path).await?;
+    let key_exists = crate::path_exists(&key_path).await?;
     if !cert_exists && !key_exists {
         return Err(CertManagerError::NotFound(msg(
             "server.certificate.not_found",
         )));
     }
+    crate::nginx::ensure_not_referenced_by_nginx(&cert_path, &key_path).await?;
 
     let delete_err = |e: std::io::Error| {
         CertManagerError::Internal(
@@ -135,9 +144,12 @@ mod tests {
     #[test]
     fn 删除证书_不存在的stem返回未找到() {
         let stem = format!("no_such_{}", uuid_like_stem());
-        let err = with_runtime(delete_certificate(CertKind::Generated, &stem))
+        let dir = std::env::temp_dir().join(format!("foims-delete-missing-{}", uuid_like_stem()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("建临时目录失败: {e}"));
+        let err = with_runtime(delete_certificate_from_dir(&dir, &stem))
             .err()
             .unwrap_or_else(|| panic!("不存在的 stem 应报未找到"));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(err, CertManagerError::NotFound(_)));
     }
 

@@ -40,14 +40,15 @@ fn validate_phone(phone: &Option<String>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// GET /api/resources/employees：获取员工列表（可选 org_id / search 过滤，
-/// 登录即可读，供下拉与模态框使用）。
+/// GET /api/resources/employees：获取员工分页列表（可选 org_id / search
+/// 过滤，登录即可读；page_size 上限 1000，下拉选择器须处理分页）。
 pub async fn get_employees<P: DbProvider>(
     State(state): State<Arc<P>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, AppError> {
     let org_id = query.get("org_id").cloned();
     let search = query.get("search").cloned().unwrap_or_default();
+    let pagination = foims_common::pagination::Pagination::from_query(&query);
     let parsed_org_id = org_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
     // org_id 参数给了但解析失败时直接返回校验错误（避免误当全量查询）
     if org_id.is_some() && parsed_org_id.is_none() {
@@ -83,7 +84,35 @@ pub async fn get_employees<P: DbProvider>(
             .push_bind(org_id);
     }
 
-    builder.push(" ORDER BY e.name ASC LIMIT 1000");
+    let mut count_builder = QueryBuilder::<Postgres>::new(
+        "SELECT COUNT(*) FROM employees e JOIN organizations o ON e.org_id = o.id",
+    );
+    if let Some(pattern) = search_pattern.as_deref() {
+        count_builder
+            .push(" WHERE (e.name ILIKE ")
+            .push_bind(pattern)
+            .push(" OR e.phone ILIKE ")
+            .push_bind(pattern)
+            .push(" OR e.email ILIKE ")
+            .push_bind(pattern)
+            .push(")");
+        if let Some(org_id) = parsed_org_id {
+            count_builder.push(" AND e.org_id = ").push_bind(org_id);
+        }
+    } else if let Some(org_id) = parsed_org_id {
+        count_builder.push(" WHERE e.org_id = ").push_bind(org_id);
+    }
+    let total: i64 = count_builder
+        .build_query_scalar()
+        .persistent(false)
+        .fetch_one(&state.pool()?.get_conn())
+        .await?;
+
+    builder
+        .push(" ORDER BY e.name ASC, e.id ASC LIMIT ")
+        .push_bind(pagination.page_size)
+        .push(" OFFSET ")
+        .push_bind(pagination.offset);
     let items = builder
         .build_query_as::<Employee>()
         .persistent(false)
@@ -91,7 +120,7 @@ pub async fn get_employees<P: DbProvider>(
         .await?;
 
     Ok(foims_common::ok_json(
-        items,
+        foims_common::pagination::paged_response(items, total, &pagination),
         "server.employee.list_retrieved",
     ))
 }
@@ -223,11 +252,13 @@ pub async fn update_employee<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM employees WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !exists {
+    // 与删除路径共用员工行锁，避免普通 EXISTS 后被并发删除仍提交更新。
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM employees WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
         return Err(AppError::NotFound(msg("server.employee.not_found")));
     }
 
@@ -249,7 +280,7 @@ pub async fn update_employee<P: DbProvider>(
 
     // 更新语义：name/gender 缺省保留旧值；phone/email/hire_date 三态
     // （缺省保留 / null 清空 / 值覆盖），CASE WHEN 与 network.rs 同口径
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE employees SET
          name = COALESCE($1, name),
          gender = COALESCE($2, gender),
@@ -280,6 +311,9 @@ pub async fn update_employee<P: DbProvider>(
         }
         AppError::from(e)
     })?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound(msg("server.employee.not_found")));
+    }
 
     tx.commit().await?;
 

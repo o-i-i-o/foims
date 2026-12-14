@@ -520,9 +520,31 @@ pub struct UpdateLdapConfigRequest {
     pub default_role: String,
 }
 
+/// 解析保存时的绑定密码：显式输入优先；留空且已有配置时保留原密码；
+/// 首次配置仅允许空 bind_dn 的匿名检索使用空密码，服务账号缺少密码则拒绝。
+fn resolve_bind_password(
+    submitted: &str,
+    existing_password: Option<String>,
+    bind_dn: &str,
+) -> Result<String, AppError> {
+    if !submitted.is_empty() {
+        return Ok(submitted.to_string());
+    }
+    if let Some(password) = existing_password {
+        return Ok(password);
+    }
+    if bind_dn.is_empty() {
+        return Ok(String::new());
+    }
+    Err(AppError::NotFound(msg(
+        "server.ldap.not_configured_password",
+    )))
+}
+
 /// PUT /api/system/ldap/config：更新 LDAP 配置（系统管理员 admin/sysadmin，
 /// 否则 403；过滤器必须含 %s 或 {username} 占位符，否则 400；bind_password
-/// 留空表示沿用旧值，无旧配置时 404；密码加密落库，ldap:// 明文记告警）。
+/// 留空表示沿用旧值；无旧配置时仅允许空 bind_dn 的匿名首次保存，密码加密
+/// 落库，ldap:// 明文记告警）。
 pub async fn update_ldap_config<P: AuthProvider>(
     State(state): State<Arc<P>>,
     _sysadmin: crate::extractor::SysAdminUser,
@@ -537,14 +559,15 @@ pub async fn update_ldap_config<P: AuthProvider>(
     }
 
     let pool = &state.pool()?.get_conn();
-    let bind_password = if req.bind_password.is_empty() {
+    let existing_password = if req.bind_password.is_empty() {
         get_ldap_config_from_db(pool)
             .await?
-            .ok_or_else(|| AppError::NotFound(msg("server.ldap.not_configured_password")))?
-            .bind_password
+            .map(|config| config.bind_password)
     } else {
-        req.bind_password.clone()
+        None
     };
+    let bind_password =
+        resolve_bind_password(&req.bind_password, existing_password, req.bind_dn.as_str())?;
 
     let url = req.url.trim_end_matches('/').to_string();
     // 明文 ldap:// 下绑定密码可被网络窃听（除非部署侧启用 StartTLS），
@@ -671,6 +694,30 @@ mod tests {
         assert_eq!(config.default_role, "user", "默认建户角色为 user");
         // 默认过滤器应包含用户名占位符
         assert!(config.user_filter.contains("%s"));
+    }
+
+    #[test]
+    fn test_resolve_bind_password_allows_first_anonymous_save() {
+        let password = resolve_bind_password("", None, "")
+            .unwrap_or_else(|e| panic!("首次匿名绑定应允许空密码: {e}"));
+        assert_eq!(password, "");
+    }
+
+    #[test]
+    fn test_resolve_bind_password_preserves_existing_and_requires_service_password() {
+        let preserved = resolve_bind_password("", Some("stored-secret".to_string()), "")
+            .unwrap_or_else(|e| panic!("已有配置留空应保留密码: {e}"));
+        assert_eq!(preserved, "stored-secret");
+
+        let replaced =
+            resolve_bind_password("new-secret", Some("old-secret".to_string()), "cn=svc")
+                .unwrap_or_else(|e| panic!("显式新密码应优先: {e}"));
+        assert_eq!(replaced, "new-secret");
+
+        assert!(
+            resolve_bind_password("", None, "cn=svc,dc=example,dc=com").is_err(),
+            "首次服务账号配置缺少密码应拒绝"
+        );
     }
 
     #[test]

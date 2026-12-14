@@ -132,8 +132,12 @@ impl AlertRuntime {
         };
         if policy.thresholds.enabled {
             for host in &hosts {
-                self.evaluate_with_policy(&host.reference(), host.values(), &policy)
-                    .await;
+                self.evaluate_with_policy(
+                    &host.reference(),
+                    host.values(self.live_covers_snmp),
+                    &policy,
+                )
+                .await;
             }
         }
         self.cleanup_missing().await;
@@ -142,14 +146,11 @@ impl AlertRuntime {
     }
 
     async fn load_hosts(&self) -> Result<Vec<SweepHost>, sqlx::Error> {
-        // agent 始终兜底；SNMP/IPMI 仅当各自实时路径未开启时纳入（否则由实时
-        // 路径按秒级读数评估，兜底扫描的 5 分钟快照会与之冲突）。source 列表
-        // 全为固定字面量，经 QueryBuilder 拼接无注入风险。
+        // agent 与 SNMP 始终纳入：SNMP 开启实时覆盖时仅使用磁盘列（见
+        // SweepHost::values），其余指标不能用旧快照参与状态机；IPMI 没有
+        // 磁盘指标，开启实时路径后仍整来源排除。source 均为固定字面量。
         let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(SWEEP_SQL_PREFIX);
-        qb.push("'agent'");
-        if !self.live_covers_snmp {
-            qb.push(", 'snmp'");
-        }
+        qb.push("'agent', 'snmp'");
         if !self.live_covers_ipmi {
             qb.push(", 'ipmi'");
         }
@@ -159,7 +160,7 @@ impl AlertRuntime {
 
     /// 主机行被删除/禁用/离线后其 episode 不再有意义：静默清理
     /// （失联不等于恢复，不发恢复通知）。口径取全量 active 主机，不能复用
-    /// 兜底扫描的结果集——实时路径覆盖的 SNMP 主机不在扫描子集内。
+    /// 兜底扫描的结果集——IPMI 开启实时覆盖后整来源不参与兜底扫描。
     /// 查询失败时跳过清理，避免把仍在告警的 episode 误删后重复通知。
     async fn cleanup_missing(&self) {
         let active = match sqlx::query_scalar::<_, Uuid>(ACTIVE_HOST_SQL)
@@ -196,7 +197,11 @@ impl AlertRuntime {
     async fn purge_resolved(&self) {
         let cutoff = Utc::now() - chrono::Duration::seconds(RESOLVED_KEEP_SECS);
         self.episodes.retain(|_, episode| {
-            episode.status != EpisodeStatus::Resolved
+            // 恢复通知仍未成功时不能被保留期回收，否则长时间 DB/通知故障
+            // 会让 pending 重试随条目消失；DB 旧 resolved 行可照常清理，
+            // 下一次重试成功后的 upsert 会重新写入该行。
+            episode.resolved_notify_pending
+                || episode.status != EpisodeStatus::Resolved
                 || episode.resolved_at.is_none_or(|at| at >= cutoff)
         });
         let result = sqlx::query(
