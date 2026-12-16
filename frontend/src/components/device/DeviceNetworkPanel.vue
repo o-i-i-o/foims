@@ -127,7 +127,7 @@ function networkText(row: IpRow): string {
       <table class="data-table" :aria-label="t('devices_management.network_tab')">
         <thead>
           <tr>
-            <th class="index-column">{{ t("common.index") }}</th>
+            <th>{{ t("common.index") }}</th>
             <th
               class="sortable th-searchable"
               :class="sortClass(list, 'network_name')"
@@ -173,7 +173,7 @@ function networkText(row: IpRow): string {
             </th>
             <th>{{ t("common.type") }}</th>
             <th
-              class="sortable col-center"
+              class="sortable"
               :class="sortClass(list, 'status')"
               :aria-sort="sortAria(list, 'status')"
               tabindex="0"
@@ -183,7 +183,7 @@ function networkText(row: IpRow): string {
               {{ t("ip.status") }}
             </th>
             <th
-              class="sortable col-center"
+              class="sortable"
               :class="sortClass(list, 'last_seen')"
               :aria-sort="sortAria(list, 'last_seen')"
               tabindex="0"
@@ -202,18 +202,18 @@ function networkText(row: IpRow): string {
             <td :colspan="columnCount" class="text-center">{{ t("ip.no_ip_data") }}</td>
           </tr>
           <tr v-for="(row, index) in list.items" v-else :key="row.id">
-            <td class="index-column">{{ seqIndex(list, index) }}</td>
+            <td>{{ seqIndex(list, index) }}</td>
             <td>{{ networkText(row) }}</td>
             <td>{{ row.ip_address }}</td>
             <td>{{ row.mac_address || "-" }}</td>
             <td>{{ row.interface_name || "-" }}</td>
-            <td class="col-center">{{ getDeviceTypeName(t, row.device_type ?? "") }}</td>
-            <td class="col-center">
+            <td>{{ getDeviceTypeName(t, row.device_type ?? "") }}</td>
+            <td>
               <span class="status-badge" :class="statusClass(row.status)">
                 {{ getStatusText(row.status) }}
               </span>
             </td>
-            <td class="col-center">{{ formatDateTime(row.last_seen) }}</td>
+            <td>{{ formatDateTime(row.last_seen) }}</td>
           </tr>
         </tbody>
       </table>

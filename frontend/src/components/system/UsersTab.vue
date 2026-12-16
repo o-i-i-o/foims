@@ -113,14 +113,14 @@ async function doDelete(id: string): Promise<void> {
       <table id="users-table" class="data-table" :aria-label="t('user.list')">
         <thead>
           <tr>
-            <th class="index-column">{{ t("common.index") }}</th>
+            <th>{{ t("common.index") }}</th>
             <th :class="sortClass(list, 'username')" @click="onThSort($event, list, 'username')">{{ t("auth.username") }}</th>
             <th :class="sortClass(list, 'email')" @click="onThSort($event, list, 'email')">{{ t("user.email") }}</th>
-            <th class="col-center" :class="sortClass(list, 'role')" @click="onThSort($event, list, 'role')">{{ t("user.role") }}</th>
-            <th class="col-center" :class="sortClass(list, 'enabled')" @click="onThSort($event, list, 'enabled')">{{ t("user.status") }}</th>
-            <th class="col-center" :class="sortClass(list, 'two_factor_enabled')" @click="onThSort($event, list, 'two_factor_enabled')">2FA</th>
-            <th class="col-center" :class="sortClass(list, 'created_at')" @click="onThSort($event, list, 'created_at')">{{ t("common.created_at") }}</th>
-            <th class="col-center">{{ t("common.actions") }}</th>
+            <th :class="sortClass(list, 'role')" @click="onThSort($event, list, 'role')">{{ t("user.role") }}</th>
+            <th :class="sortClass(list, 'enabled')" @click="onThSort($event, list, 'enabled')">{{ t("user.status") }}</th>
+            <th :class="sortClass(list, 'two_factor_enabled')" @click="onThSort($event, list, 'two_factor_enabled')">2FA</th>
+            <th :class="sortClass(list, 'created_at')" @click="onThSort($event, list, 'created_at')">{{ t("common.created_at") }}</th>
+            <th>{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -131,22 +131,22 @@ async function doDelete(id: string): Promise<void> {
             <td colspan="8" class="text-center">{{ t("common.no_data") }}</td>
           </tr>
           <tr v-for="(user, index) in list.items" v-else :key="user.id">
-            <td class="index-column">{{ seqIndex(list, index) }}</td>
+            <td>{{ seqIndex(list, index) }}</td>
             <td>{{ user.username }}</td>
             <td>{{ user.email }}</td>
-            <td class="col-center">{{ roleLabel(user.role) }}</td>
-            <td class="col-center">
+            <td>{{ roleLabel(user.role) }}</td>
+            <td>
               <span class="status-badge" :class="user.enabled ? 'status-active' : 'status-inactive'">
                 {{ user.enabled ? t("user.status_enabled") : t("user.status_disabled") }}
               </span>
             </td>
-            <td class="col-center">
+            <td>
               <span class="two-factor-badge" :class="user.two_factor_enabled ? 'two-factor-enabled' : 'two-factor-disabled'">
                 {{ user.two_factor_enabled ? t("user.two_factor_enabled") : t("user.two_factor_disabled") }}
               </span>
             </td>
-            <td class="col-center">{{ formatDateTime(user.created_at) }}</td>
-            <td v-if="!readonly" class="col-center">
+            <td>{{ formatDateTime(user.created_at) }}</td>
+            <td v-if="!readonly">
               <button
                 type="button"
                 class="icon-btn btn-edit"

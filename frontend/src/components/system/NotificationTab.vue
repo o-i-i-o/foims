@@ -530,10 +530,10 @@ async function saveRecipients(): Promise<void> {
           <thead>
             <tr>
               <th>{{ t("smtp.server_name") }}</th>
-              <th>{{ t("smtp.host") }}</th>
-              <th>{{ t("smtp.from") }}</th>
-              <th class="col-center">{{ t("smtp.secure_type") }}</th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th class="col-left">{{ t("smtp.host") }}</th>
+              <th class="col-left">{{ t("smtp.from") }}</th>
+              <th>{{ t("smtp.secure_type") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -546,10 +546,10 @@ async function saveRecipients(): Promise<void> {
                 <span v-else class="cell-muted">—</span>
                 <span v-if="index === 0" class="smtp-default-tag">{{ t("smtp.default_tag") }}</span>
               </td>
-              <td>{{ server.host }}:{{ server.port }}</td>
-              <td>{{ server.from }}</td>
-              <td class="col-center">{{ secureLabel(server.tlsMode) }}</td>
-              <td class="col-center smtp-actions-cell">
+              <td class="col-left">{{ server.host }}:{{ server.port }}</td>
+              <td class="col-left">{{ server.from }}</td>
+              <td>{{ secureLabel(server.tlsMode) }}</td>
+              <td class="smtp-actions-cell">
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
@@ -692,11 +692,11 @@ async function saveRecipients(): Promise<void> {
       <table class="data-table webhook-table">
         <thead>
           <tr>
-            <th>{{ t("webhook.target_name") }}</th>
-            <th class="col-center">{{ t("webhook.channel") }}</th>
-            <th class="col-center">{{ t("notification.language_label") }}</th>
+            <th class="col-left">{{ t("webhook.target_name") }}</th>
+            <th>{{ t("webhook.channel") }}</th>
+            <th>{{ t("notification.language_label") }}</th>
             <th>{{ t("webhook.scope_label") }}</th>
-            <th class="col-center">{{ t("common.actions") }}</th>
+            <th>{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -704,19 +704,19 @@ async function saveRecipients(): Promise<void> {
             <td colspan="5" class="text-center">{{ t("webhook.empty") }}</td>
           </tr>
           <tr v-for="(target, index) in webhookTargets" v-else :key="target.id">
-            <td>
+            <td class="col-left">
               <span v-if="target.name" class="webhook-target-name">{{ target.name }}</span>
               <span v-else class="cell-muted">—</span>
             </td>
-            <td class="col-center">{{ t(`webhook.channel_${target.channel}`) }}</td>
-            <td class="col-center">{{ t(`notification.lang_${target.language}`) }}</td>
+            <td>{{ t(`webhook.channel_${target.channel}`) }}</td>
+            <td>{{ t(`notification.lang_${target.language}`) }}</td>
             <td>
               <span v-if="target.ipChange || target.agentAlert || target.snmpEvent" class="webhook-scope-text">
                 {{ scopeText(target) }}
               </span>
               <span v-else class="cell-muted">—</span>
             </td>
-            <td class="col-center webhook-actions-cell">
+            <td class="webhook-actions-cell">
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"

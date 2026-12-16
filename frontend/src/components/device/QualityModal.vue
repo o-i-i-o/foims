@@ -111,7 +111,7 @@ loadData();
             <td class="lldp-index">{{ collisionTotal(r) }}</td>
             <td class="lldp-index">{{ deltaText(r.errors_delta) }}</td>
             <td class="lldp-index">{{ deltaText(r.collisions_delta) }}</td>
-            <td class="col-center">{{ formatDateTime(r.collected_at) }}</td>
+            <td>{{ formatDateTime(r.collected_at) }}</td>
           </tr>
         </tbody>
       </table>

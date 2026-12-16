@@ -154,7 +154,9 @@
 /* MAC 表 / LLDP 邻居表（模态内明细表）
    自 tables.css 迁入：仅邻居表/LLDP/实体/POE/CDP/LAG/VLAN 台账等设备数据表模态使用。
    保持 @layer components（迁移前的层序语义不变），基础规则在前、列级变体在后
-   （biome noDescendingSpecificity 约定） */
+   （biome noDescendingSpecificity 约定）。
+   表头与单元格默认水平居中（与 .data-table 家族同口径），长文本/分组标题行
+   在列级变体中改为左对齐 */
 
 @layer components {
   /* MAC 表组内明细表 */
@@ -166,13 +168,14 @@
   .mac-group-table th {
     border: 1px solid var(--color-border-dark);
     padding: 6px;
-    text-align: left;
     background: var(--color-bg);
+    text-align: center;
   }
 
   .mac-group-table td {
     border: 1px solid var(--color-border-dark);
     padding: 6px;
+    text-align: center;
   }
 
   /* LLDP 邻居表 */
@@ -189,12 +192,14 @@
   .lldp-table th {
     border: 1px solid var(--color-border-dark);
     padding: 12px 10px;
+    text-align: center;
     font-weight: 600;
   }
 
   .lldp-table td {
     border: 1px solid var(--color-border-dark);
     padding: 10px;
+    text-align: center;
   }
 
   /* MAC 表空数据提示 */
@@ -240,7 +245,6 @@
   /* LLDP 列级变体 */
   .lldp-table th.lldp-col-index {
     width: 60px;
-    text-align: center;
   }
 
   /* 隔行底色：与原内联实现一致（首行主背景，偶数行次背景） */
@@ -253,7 +257,6 @@
   }
 
   .lldp-table td.lldp-index {
-    text-align: center;
     color: var(--color-text-muted);
     padding: 10px 8px;
   }
@@ -272,14 +275,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    text-align: left;
     font-size: 0.9em;
     color: var(--color-text-secondary);
   }
 
   /* 实体清单按父索引分组的标题行（视觉与 MAC 表分组标题一致：组底色 + 左色条，
-     td 自带背景覆盖 zebra 隔行色） */
+     td 自带背景覆盖 zebra 隔行色）；整行标题按分组标题惯例左对齐 */
   .lldp-table td.entity-group-cell {
     background: var(--color-bg-hover);
+    text-align: left;
     font-weight: 700;
     border-left: 3px solid var(--color-success);
   }

@@ -685,7 +685,7 @@ watch(readonly, (value) => {
         <table id="network-regions-table" class="data-table" :aria-label="t('resources.network_regions')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th
                 class="sortable"
                 :class="sortClass(regions, 'name')"
@@ -707,15 +707,15 @@ watch(readonly, (value) => {
               >
                 {{ t("network.ipv6_cidrs") }}
               </th>
-              <th>{{ t("common.description") }}</th>
+              <th class="col-left">{{ t("common.description") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="sortClass(regions, 'created_at')"
                 @click="onThSort($event, regions, 'created_at')" tabindex="0" :aria-sort="sortAria(regions, 'created_at')" @keydown="onThSortKeydown($event, regions, 'created_at')"
               >
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -727,7 +727,7 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(region, index) in regions.items" :key="region.id">
-                <td class="index-column">{{ seqIndex(regions, index) }}</td>
+                <td>{{ seqIndex(regions, index) }}</td>
                 <td>{{ region.name }}</td>
                 <td>
                   <template v-if="region.ipv4_cidrs && region.ipv4_cidrs.length > 0">
@@ -741,9 +741,9 @@ watch(readonly, (value) => {
                   </template>
                   <template v-else>-</template>
                 </td>
-                <td>{{ region.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(region.created_at) }}</td>
-                <td class="col-center">
+                <td class="col-left">{{ region.description || "-" }}</td>
+                <td>{{ formatDateTime(region.created_at) }}</td>
+                <td>
                   <button
                     type="button"
                     v-if="!readonly"
@@ -788,7 +788,7 @@ watch(readonly, (value) => {
         <table id="networks-table" class="data-table" :aria-label="t('resources.network_segments')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable th-searchable" :class="sortClass(networks, 'name')" @click="onThSort($event, networks, 'name')" tabindex="0" :aria-sort="sortAria(networks, 'name')" @keydown="onThSortKeydown($event, networks, 'name')">
                 <span>{{ t("common.name") }}</span>
                 <ThSearch v-model="networkFilters.name" :aria-label="t('common.name')" />
@@ -805,10 +805,10 @@ watch(readonly, (value) => {
                 <span>{{ t("network.ipv6_cidr") }}</span>
                 <ThSearch v-model="networkFilters.ipv6" :aria-label="t('network.ipv6_cidr')" />
               </th>
-              <th class="sortable col-center" :class="sortClass(networks, 'created_at')" @click="onThSort($event, networks, 'created_at')" tabindex="0" :aria-sort="sortAria(networks, 'created_at')" @keydown="onThSortKeydown($event, networks, 'created_at')">
+              <th class="sortable" :class="sortClass(networks, 'created_at')" @click="onThSort($event, networks, 'created_at')" tabindex="0" :aria-sort="sortAria(networks, 'created_at')" @keydown="onThSortKeydown($event, networks, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -820,13 +820,13 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in networks.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(networks, index) }}</td>
+                <td>{{ seqIndex(networks, index) }}</td>
                 <td>{{ item.name }}</td>
                 <td>{{ item.network_region }}</td>
                 <td>{{ item.ipv4_cidr || "-" }}</td>
                 <td>{{ item.ipv6_cidr || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
                     class="icon-btn btn-usage"
@@ -880,25 +880,25 @@ watch(readonly, (value) => {
         <table id="rooms-table" class="data-table" :aria-label="t('resources.rooms')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(rooms, 'name')" @click="onThSort($event, rooms, 'name')" tabindex="0" :aria-sort="sortAria(rooms, 'name')" @keydown="onThSortKeydown($event, rooms, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(rooms, 'room_type')" @click="onThSort($event, rooms, 'room_type')" tabindex="0" :aria-sort="sortAria(rooms, 'room_type')" @keydown="onThSortKeydown($event, rooms, 'room_type')">
+              <th class="sortable" :class="sortClass(rooms, 'room_type')" @click="onThSort($event, rooms, 'room_type')" tabindex="0" :aria-sort="sortAria(rooms, 'room_type')" @keydown="onThSortKeydown($event, rooms, 'room_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable" :class="sortClass(rooms, 'org_name')" @click="onThSort($event, rooms, 'org_name')" tabindex="0" :aria-sort="sortAria(rooms, 'org_name')" @keydown="onThSortKeydown($event, rooms, 'org_name')">
                 {{ t("organization.parent_org") }}
               </th>
-              <th class="col-center">{{ t("room.workstation_count") }}</th>
-              <th class="col-center">{{ t("room.power") }}</th>
-              <th class="col-center">{{ t("room.power_supply") }}</th>
+              <th>{{ t("room.workstation_count") }}</th>
+              <th>{{ t("room.power") }}</th>
+              <th>{{ t("room.power_supply") }}</th>
               <th>{{ t("room.networks") }}</th>
-              <th>{{ t("common.description") }}</th>
-              <th class="sortable col-center" :class="sortClass(rooms, 'created_at')" @click="onThSort($event, rooms, 'created_at')" tabindex="0" :aria-sort="sortAria(rooms, 'created_at')" @keydown="onThSortKeydown($event, rooms, 'created_at')">
+              <th class="col-left">{{ t("common.description") }}</th>
+              <th class="sortable" :class="sortClass(rooms, 'created_at')" @click="onThSort($event, rooms, 'created_at')" tabindex="0" :aria-sort="sortAria(rooms, 'created_at')" @keydown="onThSortKeydown($event, rooms, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
+              <th>
                 {{ t("common.actions") }}
               </th>
             </tr>
@@ -912,16 +912,16 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in rooms.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(rooms, index) }}</td>
+                <td>{{ seqIndex(rooms, index) }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ getRoomTypeName(item.room_type) }}</td>
+                <td>{{ getRoomTypeName(item.room_type) }}</td>
                 <!-- 所属组织：非空外键，联查恒有值 -->
                 <td>{{ item.org_name }}</td>
-                <td class="col-center">{{ item.workstation_count ?? "0" }}</td>
+                <td>{{ item.workstation_count ?? "0" }}</td>
                 <!-- 当前功率：该房间全部设备功耗之和（固定以瓦显示） -->
-                <td class="col-center">{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
+                <td>{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
                 <!-- 电源功率：供电上限（未设置显示 "-"） -->
-                <td class="col-center">{{ formatPowerValue(item.total_power_watts, "W") }}</td>
+                <td>{{ formatPowerValue(item.total_power_watts, "W") }}</td>
                 <td>
                   <template v-if="item.networks && item.networks.length > 0">
                     <div v-for="network in item.networks" :key="network.id">
@@ -930,9 +930,9 @@ watch(readonly, (value) => {
                   </template>
                   <template v-else>-</template>
                 </td>
-                <td>{{ item.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td class="col-left">{{ item.description || "-" }}</td>
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
                     v-if="!readonly"
@@ -995,24 +995,24 @@ watch(readonly, (value) => {
         <table id="cabinets-table" class="data-table" :aria-label="t('resources.cabinets')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(cabinets, 'room_name')" @click="onThSort($event, cabinets, 'room_name')" tabindex="0" :aria-sort="sortAria(cabinets, 'room_name')" @keydown="onThSortKeydown($event, cabinets, 'room_name')">
                 {{ t("cabinet.room") }}
               </th>
               <th class="sortable" :class="sortClass(cabinets, 'name')" @click="onThSort($event, cabinets, 'name')" tabindex="0" :aria-sort="sortAria(cabinets, 'name')" @keydown="onThSortKeydown($event, cabinets, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(cabinets, 'capacity')" @click="onThSort($event, cabinets, 'capacity')" tabindex="0" :aria-sort="sortAria(cabinets, 'capacity')" @keydown="onThSortKeydown($event, cabinets, 'capacity')">
+              <th class="sortable" :class="sortClass(cabinets, 'capacity')" @click="onThSort($event, cabinets, 'capacity')" tabindex="0" :aria-sort="sortAria(cabinets, 'capacity')" @keydown="onThSortKeydown($event, cabinets, 'capacity')">
                 {{ t("cabinet.capacity") }}
               </th>
-              <th class="col-center">{{ t("cabinet.power") }}</th>
-              <th class="col-center">{{ t("cabinet.power_supply") }}</th>
-              <th class="col-center">{{ t("cabinet.position_count") }}</th>
-              <th>{{ t("common.description") }}</th>
-              <th class="sortable col-center" :class="sortClass(cabinets, 'created_at')" @click="onThSort($event, cabinets, 'created_at')" tabindex="0" :aria-sort="sortAria(cabinets, 'created_at')" @keydown="onThSortKeydown($event, cabinets, 'created_at')">
+              <th>{{ t("cabinet.power") }}</th>
+              <th>{{ t("cabinet.power_supply") }}</th>
+              <th>{{ t("cabinet.position_count") }}</th>
+              <th class="col-left">{{ t("common.description") }}</th>
+              <th class="sortable" :class="sortClass(cabinets, 'created_at')" @click="onThSort($event, cabinets, 'created_at')" tabindex="0" :aria-sort="sortAria(cabinets, 'created_at')" @keydown="onThSortKeydown($event, cabinets, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
+              <th>
                 {{ t("common.actions") }}
               </th>
             </tr>
@@ -1026,18 +1026,18 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in cabinets.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(cabinets, index) }}</td>
+                <td>{{ seqIndex(cabinets, index) }}</td>
                 <td>{{ item.room_name || "-" }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ item.capacity ?? "-" }}</td>
+                <td>{{ item.capacity ?? "-" }}</td>
                 <!-- 当前功率：柜内机位关联设备功耗之和（固定以瓦显示） -->
-                <td class="col-center">{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
+                <td>{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
                 <!-- 电源功率：供电上限（未设置显示 "-"） -->
-                <td class="col-center">{{ formatPowerValue(item.total_power_watts, "W") }}</td>
-                <td class="col-center">{{ item.position_count ?? 0 }}</td>
-                <td>{{ item.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td>{{ formatPowerValue(item.total_power_watts, "W") }}</td>
+                <td>{{ item.position_count ?? 0 }}</td>
+                <td class="col-left">{{ item.description || "-" }}</td>
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
                     v-if="!readonly"
@@ -1091,11 +1091,11 @@ watch(readonly, (value) => {
         <table id="devices-table" class="data-table" :aria-label="t('resources.devices')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(devices, 'name')" @click="onThSort($event, devices, 'name')" tabindex="0" :aria-sort="sortAria(devices, 'name')" @keydown="onThSortKeydown($event, devices, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(devices, 'device_type')" @click="onThSort($event, devices, 'device_type')" tabindex="0" :aria-sort="sortAria(devices, 'device_type')" @keydown="onThSortKeydown($event, devices, 'device_type')">
+              <th class="sortable" :class="sortClass(devices, 'device_type')" @click="onThSort($event, devices, 'device_type')" tabindex="0" :aria-sort="sortAria(devices, 'device_type')" @keydown="onThSortKeydown($event, devices, 'device_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable" :class="sortClass(devices, 'brand')" @click="onThSort($event, devices, 'brand')" tabindex="0" :aria-sort="sortAria(devices, 'brand')" @keydown="onThSortKeydown($event, devices, 'brand')">
@@ -1104,9 +1104,9 @@ watch(readonly, (value) => {
               <th class="sortable" :class="sortClass(devices, 'model')" @click="onThSort($event, devices, 'model')" tabindex="0" :aria-sort="sortAria(devices, 'model')" @keydown="onThSortKeydown($event, devices, 'model')">
                 {{ t("device.model") }}
               </th>
-              <th class="col-center">{{ t("device.power_watts") }}</th>
+              <th>{{ t("device.power_watts") }}</th>
               <th>{{ t("device.location") }}</th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -1118,14 +1118,14 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in devices.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(devices, index) }}</td>
+                <td>{{ seqIndex(devices, index) }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ getDeviceTypeName(t, item.device_type) }}</td>
+                <td>{{ getDeviceTypeName(t, item.device_type) }}</td>
                 <td>{{ item.brand || "-" }}</td>
                 <td>{{ item.model || "-" }}</td>
-                <td class="col-center">{{ item.power_watts ?? "-" }}</td>
+                <td>{{ item.power_watts ?? "-" }}</td>
                 <td>{{ deviceLocationText(item) }}</td>
-                <td class="col-center">
+                <td>
                   <button
                     type="button"
                     v-if="!readonly"
@@ -1170,12 +1170,12 @@ watch(readonly, (value) => {
         <table id="cable-links-table" class="data-table" :aria-label="t('resources.cable_links')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
-              <th class="col-center">{{ t("cable_link.a_endpoint_type") }}</th>
+              <th>{{ t("common.index") }}</th>
+              <th>{{ t("cable_link.a_endpoint_type") }}</th>
               <th>{{ t("cable_link.a_endpoint_no") }}</th>
-              <th class="col-center">{{ t("cable_link.b_endpoint_type") }}</th>
+              <th>{{ t("cable_link.b_endpoint_type") }}</th>
               <th>{{ t("cable_link.b_endpoint_no") }}</th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'link_type')" @click="onThSort($event, cableLinks, 'link_type')" tabindex="0" :aria-sort="sortAria(cableLinks, 'link_type')" @keydown="onThSortKeydown($event, cableLinks, 'link_type')">
+              <th class="sortable" :class="sortClass(cableLinks, 'link_type')" @click="onThSort($event, cableLinks, 'link_type')" tabindex="0" :aria-sort="sortAria(cableLinks, 'link_type')" @keydown="onThSortKeydown($event, cableLinks, 'link_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable th-inline-action" :class="sortClass(cableLinks, 'cable_label')" @click="onThSort($event, cableLinks, 'cable_label')" tabindex="0" :aria-sort="sortAria(cableLinks, 'cable_label')" @keydown="onThSortKeydown($event, cableLinks, 'cable_label')">
@@ -1191,13 +1191,13 @@ watch(readonly, (value) => {
                   <NavIcon name="printer" />
                 </button>
               </th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'length_m')" @click="onThSort($event, cableLinks, 'length_m')" tabindex="0" :aria-sort="sortAria(cableLinks, 'length_m')" @keydown="onThSortKeydown($event, cableLinks, 'length_m')">
+              <th class="sortable" :class="sortClass(cableLinks, 'length_m')" @click="onThSort($event, cableLinks, 'length_m')" tabindex="0" :aria-sort="sortAria(cableLinks, 'length_m')" @keydown="onThSortKeydown($event, cableLinks, 'length_m')">
                 {{ t("cable_link.length_m") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'tested')" @click="onThSort($event, cableLinks, 'tested')" tabindex="0" :aria-sort="sortAria(cableLinks, 'tested')" @keydown="onThSortKeydown($event, cableLinks, 'tested')">
+              <th class="sortable" :class="sortClass(cableLinks, 'tested')" @click="onThSort($event, cableLinks, 'tested')" tabindex="0" :aria-sort="sortAria(cableLinks, 'tested')" @keydown="onThSortKeydown($event, cableLinks, 'tested')">
                 {{ t("cable_link.tested") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -1209,16 +1209,16 @@ watch(readonly, (value) => {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in cableLinks.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(cableLinks, index) }}</td>
-                <td class="col-center">{{ endpointTypeLabel(item.a_endpoint_type) }}</td>
+                <td>{{ seqIndex(cableLinks, index) }}</td>
+                <td>{{ endpointTypeLabel(item.a_endpoint_type) }}</td>
                 <td>{{ item.a_endpoint_label || "-" }}</td>
-                <td class="col-center">{{ endpointTypeLabel(item.b_endpoint_type) }}</td>
+                <td>{{ endpointTypeLabel(item.b_endpoint_type) }}</td>
                 <td>{{ item.b_endpoint_label || "-" }}</td>
-                <td class="col-center">{{ linkTypeLabel(item.link_type) }}</td>
+                <td>{{ linkTypeLabel(item.link_type) }}</td>
                 <td>{{ item.cable_label || "-" }}</td>
-                <td class="col-center">{{ item.length_m != null ? `${item.length_m}m` : "-" }}</td>
-                <td class="col-center">{{ item.tested ? t("cable_link.tested_yes") : t("cable_link.tested_no") }}</td>
-                <td class="col-center">
+                <td>{{ item.length_m != null ? `${item.length_m}m` : "-" }}</td>
+                <td>{{ item.tested ? t("cable_link.tested_yes") : t("cable_link.tested_no") }}</td>
+                <td>
                   <button
                     type="button"
                     v-if="!readonly"

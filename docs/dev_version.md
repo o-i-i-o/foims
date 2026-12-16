@@ -1273,3 +1273,13 @@ v0.136.1
 6. Cargo.lock 随根 manifest 0.33.71 重新生成：HEAD 锁文件残留 0.33.72/0.2.22/0.1.44/0.2.1 等与各 Cargo.toml 不一致的陈旧版本条目。
 验证：cargo fmt --all --check、cargo build --workspace、cargo clippy --release --workspace --all-targets -- -D warnings（Finished 无警告）均通过；前端 npm run typecheck 通过；bash da-scripts/gen-ts-types.sh 退出码 0 且 generated 无漂移。未执行 cargo test 全量、pak.sh、真实 PostgreSQL 升级与设备端到端验证。
 版本：仅 dev_version z+1（v0.136.0→v0.136.1），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.2
+2026121616372001
+表格对齐体系统一（前端样式重构，z 段 +1）：
+1. 基础对齐内建：`tables.css` 在 `.data-table td`/`.data-table th` 上直接声明 `text-align: center`，删除上一版引入的 `.table-center` 整表变体与历史 `.col-center`（约 209 处）、`.index-column`（约 36 处）共三组对齐规则——列居中由逐列 opt-in 的附加类改为表格默认行为，消除同一对齐意图的三套实现。
+2. 例外改为反向类：新增 `.col-left`（`.data-table th.col-left`/`td.col-left`）单列左对齐，含义为「整表居中、本列长文本例外」。
+3. 其他表族同口径：`device-modals.css` 的 `.mac-group-table`、`.lldp-table` 基础规则补 `text-align: center`，并删除 `lldp-col-index`/`lldp-index` 的重复居中声明，LLDP 描述列 `.lldp-desc` 与实体分组标题行 `.entity-group-cell` 例外左对齐；`visualization.css` 的 `.topology-detail-table` 表头由左改居中并补单元格居中；`system.css` 的 `.recipients-table` 由左改居中（首列姓名/邮箱例外左对齐），删除 SNMP Trap 通道表在基础居中后变冗余的 th/td 居中声明；`agents.css` 为仅作对齐用途、本身无样式基类的 `.agent-nets-table` 补居中声明。
+4. 模板清理：29 个 SFC 中 `col-center`/`index-column`/`table-center` 类名全部移除（仅剩该类的 class 属性整体删除，其余类保留）；长文本列改为 `.col-left`：`ResourcesPage` 网络区域/房间/机柜描述列、`LogsPage` 登录日志 UA 与错误信息、运行日志消息、通知内容、`NotificationTab` SMTP 主机与发件人、Webhook 目标名、`TaskLogsModal` 执行明细、`SnmpEventsModal` 事件详情、`DebugModal` MIB 描述、`UnknownDevicesModal` sysDescr。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；grep 确认全仓无 `col-center`/`index-column`/`table-center` 残留与空 class 属性；本机无 biome/oxlint 可执行文件，CSS/JS 静态检查未运行；未做浏览器端视觉验收。
+版本：仅 dev_version z+1（v0.136.1→v0.136.2），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。

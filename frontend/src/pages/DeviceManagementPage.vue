@@ -462,7 +462,7 @@ function onNetworkChanged(): void {
       <table id="device-management-table" class="data-table" :aria-label="t('nav.device_management')">
         <thead>
           <tr>
-            <th class="index-column">{{ t("common.index") }}</th>
+            <th>{{ t("common.index") }}</th>
             <th
               class="sortable th-searchable"
               :class="sortClass(list, 'status')"
@@ -543,12 +543,12 @@ function onNetworkChanged(): void {
                 </select>
               </span>
             </th>
-            <th class="col-center">{{ t("agents.col_cpu") }}</th>
-            <th class="col-center">{{ t("agents.col_memory") }}</th>
-            <th class="col-center">{{ t("agents.col_disk") }}</th>
-            <th class="col-center">{{ t("agents.col_temp") }}</th>
+            <th>{{ t("agents.col_cpu") }}</th>
+            <th>{{ t("agents.col_memory") }}</th>
+            <th>{{ t("agents.col_disk") }}</th>
+            <th>{{ t("agents.col_temp") }}</th>
             <th
-              class="sortable col-center"
+              class="sortable"
               :class="sortClass(list, 'last_activity_at')"
               :aria-sort="sortAria(list, 'last_activity_at')"
               tabindex="0"
@@ -557,7 +557,7 @@ function onNetworkChanged(): void {
             >
               {{ t("devices_management.last_activity") }}
             </th>
-            <th class="col-center">{{ t("common.actions") }}</th>
+            <th>{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -568,8 +568,8 @@ function onNetworkChanged(): void {
             <td colspan="12" class="text-center">{{ t("agents.no_data") }}</td>
           </tr>
           <tr v-for="(row, index) in list.items" v-else :key="rowKey(row)">
-            <td class="index-column">{{ seqIndex(list, index) }}</td>
-            <td class="col-center">
+            <td>{{ seqIndex(list, index) }}</td>
+            <td>
               <span class="agent-status-wrap">
                 <span class="agent-status-dot" :class="statusDot(row)" aria-hidden="true"></span>
                 {{ statusText(row) }}
@@ -588,15 +588,15 @@ function onNetworkChanged(): void {
               <small class="device-secondary-text">{{ row.primary_mac || "-" }}</small>
             </td>
             <td>{{ locationText(row) }}</td>
-            <td class="col-center">
+            <td>
               {{ row.device_type ? getDeviceTypeName(t, row.device_type) : t("devices_management.unregistered") }}
             </td>
             <td><AgentUsageBar :value="canViewMonitoring ? liveCpu(row) : null" /></td>
             <td><AgentUsageBar :value="canViewMonitoring ? liveMem(row) : null" /></td>
             <td><AgentUsageBar :value="canViewMonitoring ? liveDisk(row) : null" /></td>
-            <td class="col-center">{{ canViewMonitoring ? formatTemp(liveTemp(row)) : "-" }}</td>
-            <td class="col-center">{{ lastSeen(row) ? formatTime(lastSeen(row)) : "-" }}</td>
-            <td class="col-center">
+            <td>{{ canViewMonitoring ? formatTemp(liveTemp(row)) : "-" }}</td>
+            <td>{{ lastSeen(row) ? formatTime(lastSeen(row)) : "-" }}</td>
+            <td>
               <button
                 type="button"
                 class="icon-btn btn-info"

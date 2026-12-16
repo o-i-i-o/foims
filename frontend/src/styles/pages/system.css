@@ -237,11 +237,6 @@
 
   .snmp-trap-channels-container td {
     word-break: break-all;
-    text-align: center;
-  }
-
-  .snmp-trap-channels-container th {
-    text-align: center;
   }
 
   /* 操作列按钮横排居中不换行（td 设为 flex 后 text-align 不生效） */
@@ -780,7 +775,7 @@
     padding: 0.6rem 0.75rem;
     border-bottom: 1px solid var(--color-border);
     color: var(--color-text);
-    text-align: left;
+    text-align: center;
   }
 
   .recipients-table th {
@@ -799,8 +794,10 @@
     background: var(--glass-hover);
   }
 
+  /* 首列姓名/邮箱为长文本，例外左对齐（其余列随表格默认居中） */
   .recipients-table td:first-child {
     min-width: 12rem;
+    text-align: left;
   }
 
   /* 收件人通知语言/邮件服务器下拉：限制宽度避免撑宽表格列 */

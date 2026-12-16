@@ -641,7 +641,8 @@
     border-top: 1px solid var(--color-border-light);
   }
 
-  /* 拓扑详情表格：模态框内轻量表格（与 .data-table 场景不同，无卡片容器） */
+  /* 拓扑详情表格：模态框内轻量表格（与 .data-table 场景不同，无卡片容器）；
+     表头与单元格默认水平居中，与全站表格基础对齐同口径 */
   .topology-detail-table {
     width: 100%;
     border-collapse: collapse;
@@ -649,7 +650,7 @@
   }
 
   .topology-detail-table th {
-    text-align: left;
+    text-align: center;
     padding: 8px 12px;
     background: var(--color-bg-secondary);
     border-bottom: 2px solid var(--color-border);
@@ -660,6 +661,7 @@
 
   .topology-detail-table td {
     padding: 6px 12px;
+    text-align: center;
     border-bottom: 1px solid var(--color-border);
     color: var(--color-text);
   }
