@@ -9,7 +9,6 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use jsonwebtoken::errors::ErrorKind;
 use uuid::Uuid;
 
@@ -45,7 +44,7 @@ pub async fn auth_middleware<P: AuthProvider>(
             .into_response();
     };
 
-    let claims = match state.jwt_utils().validate_token(&token) {
+    let mut claims = match state.jwt_utils().validate_token(&token) {
         Ok(claims) => claims,
         Err(err) => {
             let error_key = match err.kind() {
@@ -84,10 +83,10 @@ pub async fn auth_middleware<P: AuthProvider>(
                     .into_response();
             }
             Ok(false) => {
-                // 用户状态与令牌吊销点检查（同一中间件内完成，不延迟到 refresh）：
+                // 用户状态与会话版本检查（同一中间件内完成，不延迟到 refresh）：
                 //   1. 账户被禁用 → 直接拒绝；
-                //   2. 令牌签发时间不晚于 tokens_invalidated_at（密码重置/权限变更
-                //      吊销点，含恰好落在吊销秒上）→ 已被吊销，旧 access 令牌立即失效
+                //   2. JWT sv 必须等于当前 security_version，安全更新后旧令牌立即失效。
+                // 不再比较秒级 iat 与微秒级 tokens_invalidated_at，避免误伤同秒新登录。
                 let user_id = match Uuid::parse_str(&claims.sub) {
                     Ok(id) => id,
                     Err(_) => {
@@ -100,14 +99,14 @@ pub async fn auth_middleware<P: AuthProvider>(
                             .into_response();
                     }
                 };
-                match sqlx::query_as::<_, (bool, chrono::DateTime<Utc>)>(
-                    "SELECT enabled, tokens_invalidated_at FROM users WHERE id = $1",
+                match sqlx::query_as::<_, (bool, String, i64)>(
+                    "SELECT enabled, role, security_version FROM users WHERE id = $1",
                 )
                 .bind(user_id)
                 .fetch_optional(&pool.get_conn())
                 .await
                 {
-                    Ok(Some((enabled, invalidated_at))) => {
+                    Ok(Some((enabled, current_role, security_version))) => {
                         if !enabled {
                             return (
                                 StatusCode::UNAUTHORIZED,
@@ -117,7 +116,7 @@ pub async fn auth_middleware<P: AuthProvider>(
                             )
                                 .into_response();
                         }
-                        if (claims.iat as i64) <= invalidated_at.timestamp() {
+                        if !claims.security_version_matches(security_version) {
                             return (
                                 StatusCode::UNAUTHORIZED,
                                 Json(foims_common::ApiResponse::<()>::error(msg(
@@ -126,6 +125,9 @@ pub async fn auth_middleware<P: AuthProvider>(
                             )
                                 .into_response();
                         }
+                        // 不增加查询：直接以数据库当前角色覆盖令牌角色，
+                        // 降权后的下一次请求即按新权限鉴权。
+                        claims.role = current_role;
                     }
                     // 用户已被删除：令牌随之为失效
                     Ok(None) => {

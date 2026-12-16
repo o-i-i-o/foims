@@ -30,7 +30,10 @@ use foims_common::ok_json;
 use serde_json::json;
 use sqlx::Connection;
 
-use locks::{lock_imported_device_parents, lock_imported_devices, lock_imported_rooms};
+use locks::{
+    lock_imported_cable_link_endpoints, lock_imported_device_parents, lock_imported_devices,
+    lock_imported_rooms,
+};
 use organization::{validate_org_type_path, validate_template_levels};
 use power::{validate_cabinet_power_batch, validate_devices_power, validate_room_power_batch};
 use row_resolve::resolve_row;
@@ -181,12 +184,39 @@ pub async fn import_csv<P: DataProvider>(
             }
 
             let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
+            // 线路先解析完整批端点，再统一排序加锁；主循环直接复用结果。
+            let mut resolved_cable_links: HashMap<usize, ResolvedValues> = HashMap::new();
+            if *table == "cable_links" {
+                for row in &ordered {
+                    let mut values =
+                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    normalize_row_key(table, &mut values);
+                    if !seen_keys.insert(key_tuple(spec, &values)) {
+                        return Err(DataError::Validation(
+                            msg("server.import_export.duplicate_key")
+                                .with("table", table)
+                                .with("row", row.row_no),
+                        ));
+                    }
+                    resolved_cable_links.insert(row.row_no, values);
+                }
+                lock_imported_cable_link_endpoints(&mut tx, resolved_cable_links.values()).await?;
+            }
+
             let mut imported_device_ids: Vec<String> = Vec::new();
             let mut power_limit_ids: Vec<(String, i32)> = Vec::new();
             let mut location_room_cache: HashMap<String, Option<bool>> = HashMap::new();
             for row in &ordered {
                 let mut values = if *table == "devices" {
                     resolved_devices.remove(&row.row_no).ok_or_else(|| {
+                        DataError::Internal(
+                            msg("server.import_export.spec_missing")
+                                .with("table", table)
+                                .with("row", row.row_no),
+                        )
+                    })?
+                } else if *table == "cable_links" {
+                    resolved_cable_links.remove(&row.row_no).ok_or_else(|| {
                         DataError::Internal(
                             msg("server.import_export.spec_missing")
                                 .with("table", table)
@@ -219,7 +249,7 @@ pub async fn import_csv<P: DataProvider>(
                     }
                     _ => {}
                 }
-                if !seen_keys.insert(key_tuple(spec, &values)) {
+                if *table != "cable_links" && !seen_keys.insert(key_tuple(spec, &values)) {
                     return Err(DataError::Validation(
                         msg("server.import_export.duplicate_key")
                             .with("table", table)

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::encode::bucket_metrics_json;
 use super::json::{META_AGG, META_WRITES, merge_stored_metrics, round4};
 use super::state::{Bucket, MetricAcc, PendingWrite};
-use super::write::take_expired;
+use super::write::{MARK_FRAMES_AGGREGATED_SQL, take_expired};
 use super::{FlushMode, HostBuckets, MetricsAggregator, RETRY_MAX_PER_HOST};
 
 fn at(secs: i64) -> DateTime<Utc> {
@@ -20,7 +20,7 @@ fn cpu_bucket(samples: &[(i64, f64)]) -> Bucket {
     for (ts, value) in samples {
         let metrics = json!({"cpu": value});
         let obj = metrics.as_object().unwrap();
-        bucket.push(*ts, format!("{ts}:{value}"), obj);
+        bucket.push(*ts, format!("{ts}:{value}"), obj, None);
     }
     bucket
 }
@@ -224,6 +224,81 @@ fn 失败重试积压有上限且保留最新失败桶() {
 }
 
 #[test]
+fn 重试容量满时优先淘汰无哈希批次并保留agent() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let mut hb = HostBuckets::default();
+    for ts in 0..RETRY_MAX_PER_HOST as i64 {
+        let mut bucket = Bucket::new();
+        bucket.frame_hashes = vec![format!("agent-{ts}").into_bytes()];
+        hb.retry.push_back(PendingWrite::new(host, ts, bucket));
+    }
+    // 队尾放一个无哈希 SNMP 批次，验证不是简单弹出最旧 Agent。
+    hb.retry
+        .push_back(PendingWrite::new(host, 9_999, Bucket::new()));
+    let overflow_agent = PendingWrite::new(host, 10_000, {
+        let mut bucket = Bucket::new();
+        bucket.frame_hashes = vec![b"overflow-agent".to_vec()];
+        bucket
+    });
+    agg.hosts.insert(host, hb);
+
+    agg.requeue_failed(
+        host,
+        std::slice::from_ref(&overflow_agent),
+        1_000,
+        FlushMode::Scheduled,
+    );
+    let hb = agg.hosts.get(&host).unwrap();
+    assert_eq!(hb.retry.len(), RETRY_MAX_PER_HOST + 1);
+    assert!(
+        hb.retry
+            .iter()
+            .any(|write| write.write_id == overflow_agent.write_id)
+    );
+    assert!(!hb.retry.iter().any(|write| write.bucket_ts == 9_999));
+    assert!(hb.retry.iter().all(|write| !write.frame_hashes.is_empty()));
+}
+
+#[test]
+fn 全agent队列满时允许超限且不丢弃含哈希当前批次() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let mut hb = HostBuckets::default();
+    for ts in 0..RETRY_MAX_PER_HOST as i64 {
+        let mut bucket = Bucket::new();
+        bucket.frame_hashes = vec![format!("agent-{ts}").into_bytes()];
+        hb.retry.push_back(PendingWrite::new(host, ts, bucket));
+    }
+    let overflow_agent = PendingWrite::new(host, 20_000, {
+        let mut bucket = Bucket::new();
+        bucket.frame_hashes = vec![b"must-keep".to_vec()];
+        bucket
+    });
+    let overflow_snmp = PendingWrite::new(host, 20_001, Bucket::new());
+    agg.hosts.insert(host, hb);
+
+    agg.requeue_failed(
+        host,
+        &[overflow_agent.clone(), overflow_snmp],
+        1_000,
+        FlushMode::Scheduled,
+    );
+    let hb = agg.hosts.get(&host).unwrap();
+    assert_eq!(hb.retry.len(), RETRY_MAX_PER_HOST + 1);
+    assert!(
+        hb.retry
+            .iter()
+            .any(|write| write.write_id == overflow_agent.write_id)
+    );
+    assert!(!hb.retry.iter().any(|write| write.bucket_ts == 20_001));
+    assert_eq!(
+        hb.retry.back().unwrap().bucket_ts,
+        RETRY_MAX_PER_HOST as i64 - 1
+    );
+}
+
+#[test]
 fn 失败重试期间迟到样本独立且同桶不并发() {
     let agg = MetricsAggregator::new();
     let host = Uuid::nil();
@@ -279,6 +354,15 @@ fn 失败重试期间迟到样本独立且同桶不并发() {
 
     // 旧批次成功；新增量仍保留，下一轮以新 ID 单独写出。
     agg.complete_writes(host, &retry);
+    assert!(agg.hosts.get(&host).is_some_and(|hb| {
+        let bucket = &hb.buckets[&300];
+        bucket.dirty && bucket.seen.len() == 2 && bucket.accs["cpu"].cnt == 1
+    }));
+    // complete 后同帧重放仍被保留的 seen 吸收，不增加既有迟到增量。
+    agg.ingest(host, at(350), &json!({"cpu": 3.0}));
+    assert!(agg.hosts.get(&host).is_some_and(|hb| {
+        hb.buckets[&300].accs["cpu"].cnt == 1 && hb.buckets[&300].seen.len() == 2
+    }));
     let mut next = Vec::new();
     {
         let mut hb = agg.hosts.get_mut(&host).unwrap();
@@ -288,6 +372,211 @@ fn 失败重试期间迟到样本独立且同桶不并发() {
     assert_ne!(next[0].write_id, original_id);
     assert_eq!(next[0].bucket.accs["cpu"].cnt, 1);
     assert!((next[0].bucket.accs["cpu"].sum - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn agent帧哈希随写批次冻结且successor不继承() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let metrics = json!({"cpu": 10.0});
+    agg.ingest_agent_frame(host, at(400), &metrics, b"frame-a".to_vec());
+    agg.ingest_agent_frame(host, at(400), &metrics, b"frame-a".to_vec());
+    agg.ingest_agent_frame(host, at(400), &metrics, b"frame-b".to_vec());
+
+    let mut writes = Vec::new();
+    {
+        let mut hb = agg.hosts.get_mut(&host).unwrap();
+        take_expired(
+            &mut hb,
+            host,
+            300,
+            500,
+            FlushMode::Shutdown,
+            500,
+            &mut writes,
+        );
+        let successor = &hb.buckets[&300];
+        assert!(
+            successor.frame_hashes.is_empty(),
+            "successor 不继承已取出哈希"
+        );
+        assert_eq!(successor.seen.len(), 2, "两个不同帧哈希各有独立指纹");
+        assert!(successor.seen.iter().all(|(ts, _)| *ts == 400));
+    }
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].bucket.accs["cpu"].cnt, 2);
+    assert_eq!(
+        writes[0].frame_hashes,
+        vec![b"frame-a".to_vec(), b"frame-b".to_vec()]
+    );
+
+    // 冻结快照不受后续 retry clone 影响；无哈希的 SNMP/IPMI 批次保持空。
+    let retry = writes[0].clone();
+    assert_eq!(retry.frame_hashes, writes[0].frame_hashes);
+    let snmp = PendingWrite::new(host, 600, Bucket::new());
+    assert!(snmp.frame_hashes.is_empty());
+}
+
+#[test]
+fn complete后agent同帧再喂不增加cnt和hash() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let metrics = json!({"cpu": 10.0});
+    agg.ingest_agent_frame(host, at(400), &metrics, b"frame-a".to_vec());
+    let mut writes = Vec::new();
+    {
+        let mut hb = agg.hosts.get_mut(&host).unwrap();
+        take_expired(
+            &mut hb,
+            host,
+            300,
+            500,
+            FlushMode::Shutdown,
+            500,
+            &mut writes,
+        );
+    }
+    agg.complete_writes(host, &writes);
+    agg.ingest_agent_frame(host, at(400), &metrics, b"frame-a".to_vec());
+
+    let hb = agg.hosts.get(&host).unwrap();
+    let bucket = &hb.buckets[&300];
+    assert!(!bucket.dirty);
+    assert!(bucket.frame_hashes.is_empty());
+    assert_eq!(bucket.seen.len(), 1);
+    assert_eq!(writes[0].bucket.accs["cpu"].cnt, 1);
+}
+
+#[test]
+fn 过期清理删除已确认空壳但保留未确认桶() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let old_ts = 0;
+    let fresh_ts = 2 * 86_400 - 300;
+    let mut hb = HostBuckets::default();
+    hb.buckets.insert(old_ts, Bucket::successor(HashSet::new()));
+    hb.buckets.insert(fresh_ts, Bucket::successor(HashSet::new()));
+    let mut pending = Bucket::successor(HashSet::new());
+    pending.dirty = true;
+    hb.buckets.insert(300, pending);
+    let retry_write = PendingWrite::new(host, 600, Bucket::new());
+    hb.retry.push_back(retry_write);
+    hb.buckets.insert(600, Bucket::successor(HashSet::new()));
+    agg.hosts.insert(host, hb);
+
+    let now = at(2 * 86_400);
+    agg.reclaim_idle(now);
+    let hb = agg.hosts.get(&host).unwrap();
+    assert!(!hb.buckets.contains_key(&0), "两天前的已确认桶应清理");
+    assert!(hb.buckets.contains_key(&fresh_ts), "未过保留期的桶保留");
+    assert!(hb.buckets.contains_key(&300), "dirty 桶不能清理");
+    assert!(hb.buckets.contains_key(&600), "retry 对应桶不能清理");
+}
+
+#[test]
+fn 帧状态更新与指标提交共用写事务() {
+    assert!(MARK_FRAMES_AGGREGATED_SQL.contains("UPDATE agent_report_frames"));
+    assert!(MARK_FRAMES_AGGREGATED_SQL.contains("aggregated = TRUE"));
+    assert!(MARK_FRAMES_AGGREGATED_SQL.contains("frame_hash = ANY($2::bytea[])"));
+    // insert_batch 中该调用位于 tx.commit 之前；这里固定关键调用顺序，
+    // 防止以后把帧确认重新挪到进入内存或独立连接上提前提交。
+    let source = include_str!("write.rs");
+    let mark = source.find("mark_frames_aggregated(&mut tx, writes)");
+    let commit = source.find("tx.commit().await");
+    assert!(mark.is_some() && commit.is_some());
+    assert!(mark < commit);
+}
+
+#[test]
+fn 删除主机后迟到agent与普通读数均不重建状态() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::new_v4();
+    let metrics = json!({"cpu": 10.0});
+    agg.ingest_agent_frame(host, at(400), &metrics, b"before-delete".to_vec());
+    let mut writes = Vec::new();
+    {
+        let mut hb = agg.hosts.get_mut(&host).unwrap();
+        take_expired(
+            &mut hb,
+            host,
+            300,
+            500,
+            FlushMode::Shutdown,
+            500,
+            &mut writes,
+        );
+    }
+    agg.requeue_failed(host, &writes, 500, FlushMode::Scheduled);
+    assert!(agg.has_pending_writes(), "删除前存在失败重试批次");
+
+    agg.remove_host(host);
+    assert!(!agg.has_pending_writes(), "旧桶/inflight/retry 一并清空");
+    assert!(agg.retired.contains_key(&host));
+
+    agg.ingest_agent_frame(host, at(401), &metrics, b"late-agent".to_vec());
+    agg.ingest(host, at(402), &metrics);
+    assert!(agg.hosts.get(&host).is_none(), "迟到帧不能重建 hosts 状态");
+    assert!(!agg.has_pending_writes());
+
+    // 墓碑到期后回收；正常未删除主机的空闲回收逻辑不变。
+    agg.reclaim_idle(Utc::now() + chrono::Duration::hours(25));
+    assert!(!agg.retired.contains_key(&host));
+}
+
+#[test]
+fn 未写状态覆盖脏桶在途和失败重试() {
+    let agg = MetricsAggregator::new();
+    let host = Uuid::nil();
+    assert!(!agg.has_pending_writes());
+    agg.ingest(host, at(400), &json!({"cpu": 10.0}));
+    assert!(agg.has_pending_writes(), "脏桶尚未写出");
+
+    let mut writes = Vec::new();
+    {
+        let mut hb = agg.hosts.get_mut(&host).unwrap();
+        take_expired(
+            &mut hb,
+            host,
+            300,
+            500,
+            FlushMode::Shutdown,
+            500,
+            &mut writes,
+        );
+    }
+    assert!(agg.has_pending_writes(), "在途批次尚未确认");
+    agg.complete_writes(host, &writes);
+    assert!(!agg.has_pending_writes(), "确认后无 dirty/inflight/retry");
+    assert!(
+        agg.hosts
+            .get(&host)
+            .is_some_and(|hb| hb.buckets.contains_key(&300)),
+        "complete 后保留 seen 空壳"
+    );
+
+    let failed = vec![PendingWrite::new(host, 600, Bucket::new())];
+    agg.requeue_failed(host, &failed, 500, FlushMode::Shutdown);
+    assert!(agg.has_pending_writes(), "失败重试队列未排空");
+}
+
+#[tokio::test]
+async fn 空聚合器排空立即成功且故障库在deadline返回未完成() {
+    let options = "postgres://127.0.0.1:1/foims_test"
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(30))
+        .connect_lazy_with(options);
+    let empty = MetricsAggregator::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert!(empty.drain_until(&pool, deadline).await);
+
+    let agg = MetricsAggregator::new();
+    agg.ingest(Uuid::nil(), at(400), &json!({"cpu": 10.0}));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    assert!(!agg.drain_until(&pool, deadline).await);
+    assert!(agg.has_pending_writes());
+    pool.close().await;
 }
 
 #[tokio::test]

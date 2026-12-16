@@ -1,6 +1,7 @@
 //! 5 分钟趋势编排：流量、交换分区、负载、磁盘 IO 与状态推进。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_snmp::{Client, Value as SnmpValue, transport::UdpHandle};
 use chrono::{DateTime, Utc};
@@ -21,8 +22,11 @@ pub async fn collect(
 ) -> SnmpSnapshot {
     let now_unix = now.timestamp();
     // 上一轮状态切片注入流量差值编排（首轮 prev=None，差值指标为 None）
-    let empty_ifaces = BTreeMap::new();
-    let empty_status = BTreeMap::new();
+    let empty_ifaces = Arc::new(BTreeMap::new());
+    let empty_status = Arc::new(BTreeMap::new());
+    let prev_ifaces = prev.map_or_else(|| Arc::clone(&empty_ifaces), |p| Arc::new(p.ifaces.clone()));
+    let prev_status = prev.map_or_else(|| Arc::clone(&empty_status), |p| Arc::new(p.if_status.clone()));
+    let prev_admin = prev.map_or_else(|| Arc::clone(&empty_status), |p| Arc::new(p.if_admin.clone()));
     let cores = resources.cores.take();
     // 三组采集互不依赖：并发下发，避免串行 RTT 叠加；核数已随 CPU 候选取得。
     let (swap, nets_state, load, disk_io) = tokio::join!(
@@ -30,18 +34,18 @@ pub async fn collect(
         traffic::collect_nets(
             client,
             prev.map(|p| p.ts),
-            prev.map_or(&empty_ifaces, |p| &p.ifaces),
-            prev.map_or(&empty_status, |p| &p.if_status),
-            prev.map_or(&empty_status, |p| &p.if_admin),
+            &prev_ifaces,
+            &prev_status,
+            &prev_admin,
             now_unix,
         ),
         collect_load(client),
         collect_disk_io(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
-    let state_ifaces = state_ifaces.into_owned();
-    let state_if_status = state_if_status.into_owned();
-    let state_if_admin = state_if_admin.into_owned();
+    let state_ifaces = Arc::try_unwrap(state_ifaces).unwrap_or_else(|arc| (*arc).clone());
+    let state_if_status = Arc::try_unwrap(state_if_status).unwrap_or_else(|arc| (*arc).clone());
+    let state_if_admin = Arc::try_unwrap(state_if_admin).unwrap_or_else(|arc| (*arc).clone());
     // 磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
     // 状态始终写本轮全量计数，下一轮差值不依赖本轮匹配结果
     let prev_disk_io = prev.map(|p| &p.disk_io);

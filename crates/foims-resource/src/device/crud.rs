@@ -1005,7 +1005,11 @@ pub async fn update_device<P: DbProvider>(
     .bind(req.model.is_some())
     .bind(req.model.as_ref().and_then(|value| value.as_deref()))
     .bind(req.serial_number.is_some())
-    .bind(req.serial_number.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.serial_number
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.workstation_id.is_some())
     .bind(resolved_workstation_id)
     .bind(req.position_id.is_some())
@@ -1019,24 +1023,44 @@ pub async fn update_device<P: DbProvider>(
     .bind(req.snmp_community.is_some())
     .bind(&encrypted_community)
     .bind(req.snmp_username.is_some())
-    .bind(req.snmp_username.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.snmp_username
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.snmp_auth_protocol.is_some())
-    .bind(req.snmp_auth_protocol.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.snmp_auth_protocol
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.snmp_auth_password.is_some())
     .bind(&encrypted_auth_password)
     .bind(req.snmp_priv_protocol.is_some())
-    .bind(req.snmp_priv_protocol.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.snmp_priv_protocol
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.snmp_priv_password.is_some())
     .bind(&encrypted_priv_password)
     .bind(req.snmp_port)
     .bind(req.ipmi_username.is_some())
-    .bind(req.ipmi_username.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.ipmi_username
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.ipmi_password.is_some())
     .bind(&encrypted_ipmi_password)
     .bind(req.ipmi_port.is_some())
     .bind(req.ipmi_port.flatten())
     .bind(req.ipmi_auth_algo.is_some())
-    .bind(req.ipmi_auth_algo.as_ref().and_then(|value| value.as_deref()))
+    .bind(
+        req.ipmi_auth_algo
+            .as_ref()
+            .and_then(|value| value.as_deref()),
+    )
     .bind(req.power_watts.is_some())
     .bind(req.power_watts.flatten())
     .bind(req.description.is_some())

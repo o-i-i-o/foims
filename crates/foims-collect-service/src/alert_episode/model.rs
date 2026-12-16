@@ -112,6 +112,7 @@ pub(super) struct EpisodeRow {
     pub(super) threshold: i16,
     pub(super) exceed_count: i64,
     pub(super) notify_ids: String,
+    pub(super) resolved_notify_pending: bool,
 }
 
 impl EpisodeRow {
@@ -136,8 +137,7 @@ impl EpisodeRow {
             threshold,
             exceed_count: self.exceed_count,
             notify_ids: split_ids(&self.notify_ids),
-            // 待重试标记只在当前进程内存中保留，重启后无法从 DB 推断。
-            resolved_notify_pending: false,
+            resolved_notify_pending: self.resolved_notify_pending,
             persisted: true,
             dirty: false,
         })

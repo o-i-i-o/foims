@@ -211,6 +211,7 @@ pub(crate) async fn serve_until_shutdown(
 pub(crate) async fn shutdown_background_services(
     shutdown: &ShutdownSignal,
     scheduler: Option<Arc<foims_scheduler::RunningScheduler>>,
+    metrics_flush_handle: Option<tokio::task::JoinHandle<()>>,
     app_state: Arc<AppState>,
     force_shutdown_handle: tokio::task::JoinHandle<()>,
 ) {
@@ -230,6 +231,15 @@ pub(crate) async fn shutdown_background_services(
         && let Err(error) = tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown()).await
     {
         foims_common::log_warn!("system.scheduler_shutdown_timeout", error = error);
+    }
+    if let Some(handle) = metrics_flush_handle {
+        match tokio::time::timeout(Duration::from_secs(15), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                foims_common::log_warn!("system.metrics_flush_task_failed", error = error);
+            }
+            Err(_) => foims_common::log_warn!("system.metrics_flush_shutdown_timeout"),
+        }
     }
     drop(app_state);
 

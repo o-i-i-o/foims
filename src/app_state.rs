@@ -46,6 +46,8 @@ pub struct AppState {
     pub ipmi_live_registry: Arc<foims_collect_service::IpmiLiveRegistry>,
     /// Agent 上报实时快照注册表（按 machine_id 键，ingest 入库成功后写入）。
     pub agent_live_registry: Arc<foims_collect_service::AgentLiveRegistry>,
+    /// 与上报/采集路径共享的趋势聚合器；删除主机时清理其内存桶。
+    pub metrics: Arc<foims_collect_service::MetricsAggregator>,
     /// 告警 episode 运行时（阈值缓存 + 状态机 + 落库通知）：初始化模式无
     /// 连接池时为 None，告警评估与配置补扫随之缺席。
     pub alerts: Option<Arc<foims_collect_service::AlertRuntime>>,
@@ -78,6 +80,7 @@ impl AppState {
         live_registry: Arc<foims_collect_service::LiveRegistry>,
         ipmi_live_registry: Arc<foims_collect_service::IpmiLiveRegistry>,
         agent_live_registry: Arc<foims_collect_service::AgentLiveRegistry>,
+        metrics: Arc<foims_collect_service::MetricsAggregator>,
         alerts: Option<Arc<foims_collect_service::AlertRuntime>>,
         live_interest: Arc<foims_collect_service::LiveInterest>,
         shutdown: ShutdownSignal,
@@ -96,6 +99,7 @@ impl AppState {
             live_registry,
             ipmi_live_registry,
             agent_live_registry,
+            metrics,
             alerts,
             live_interest,
             shutdown,
@@ -143,6 +147,12 @@ impl DbProvider for AppState {
 impl foims_common::ConfigProvider for AppState {
     fn config(&self) -> Arc<Config> {
         self.config_snapshot()
+    }
+}
+
+impl foims_collect_service::MetricsProvider for AppState {
+    fn metrics_aggregator(&self) -> Arc<foims_collect_service::MetricsAggregator> {
+        Arc::clone(&self.metrics)
     }
 }
 

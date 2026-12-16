@@ -30,6 +30,15 @@ pub(super) fn get_required_index_definition_markers()
         TOPOLOGY_PHYSICAL_INDEX,
         TOPOLOGY_PHYSICAL_DEFINITION_MARKERS,
     );
+    markers.insert(
+        "uq_users_oidc_identity",
+        &[
+            "oidc_issuer",
+            "oidc_subject",
+            "NULLS NOT DISTINCT",
+            "WHERE oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL",
+        ],
+    );
     markers
 }
 
@@ -212,6 +221,7 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         ("uq_devices_position_id", "devices", true),
         ("uq_users_lower_username", "users", true),
         ("uq_users_lower_email", "users", true),
+        ("uq_users_oidc_identity", "users", true),
         ("idx_task_logs_start_time", "task_logs", false),
         ("idx_task_logs_name_start_time", "task_logs", false),
         // 统一到期派发按 enabled + next_run_at 扫描，部分索引只包含启用任务。
@@ -256,6 +266,12 @@ pub fn get_required_indexes() -> Vec<(&'static str, &'static str, bool)> {
         (
             "idx_host_metrics_history_granularity_time",
             "host_metrics_history",
+            false,
+        ),
+        // pending 趋势补偿按认领时间扫描，部分索引只包含未聚合帧。
+        (
+            "idx_agent_report_frames_pending",
+            "agent_report_frames",
             false,
         ),
         ("idx_device_stp_ports_device_id", "device_stp_ports", false),

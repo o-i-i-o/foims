@@ -174,7 +174,7 @@ const {
   connected: liveConnected,
   connecting: liveConnecting
 } = useLiveAgents(
-  !auth.hiddenSections.includes("agents"),
+  computed(() => !auth.hiddenSections.includes("agents")),
   { scope: "agents", deviceIds: watchedDeviceIds }
 );
 const liveBySourceDevice = computed(() => {

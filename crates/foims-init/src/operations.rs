@@ -429,25 +429,49 @@ pub async fn create_database(config: &DatabaseConfig) -> Result<(), AppMessage> 
     Ok(())
 }
 
+/// 按 FOIMS 结构清单规划 public 清理；任何未知关系都会中止，且不返回
+/// 可执行的 DROP 列表，保证调用方在预检阶段不会删掉部分表。
+fn plan_foims_cleanup(
+    relations: &[(String, String)],
+    known_tables: &[&str],
+    known_views: &[&str],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let tables = known_tables
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let views = known_views
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut unknown = Vec::new();
+    let mut tables_to_drop = Vec::new();
+    let mut views_to_drop = Vec::new();
+
+    for (name, kind) in relations {
+        match kind.as_str() {
+            "r" | "p" if tables.contains(name.as_str()) => tables_to_drop.push(name.clone()),
+            "v" if views.contains(name.as_str()) => views_to_drop.push(name.clone()),
+            _ => unknown.push(format!("{name}({kind})")),
+        }
+    }
+
+    if unknown.is_empty() {
+        Ok((tables_to_drop, views_to_drop))
+    } else {
+        Err(format!(
+            "检测到 public 中不在 FOIMS 结构清单内的表、视图或外部关系：{}；未执行任何 DROP，请先备份并人工确认",
+            unknown.join(", ")
+        ))
+    }
+}
+
 pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     // 整段在同一连接上顺序执行：SET session_replication_role 是会话级设置，
     // 若每条语句各自从池中取连接，DROP 可能落在未 SET 的连接上因 FK 失败，
     // 恢复 'origin' 也可能落在别的连接，使池内残留 replica 模式连接、
     // 触发器/FK 对该连接静默失效（security-review D-1）
     let mut conn = pool.acquire().await?;
-
-    let tables: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT c.relname
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public'
-          AND c.relkind IN ('r', 'p')
-        ORDER BY c.relname
-        "#,
-    )
-    .fetch_all(&mut *conn)
-    .await?;
 
     // 清库接口的历史契约是清空 FOIMS 的 public 表，而不是删除同库其他应用
     // 或扩展（如 cron.job）的 schema/成员表。发现其他用户 schema 中的关系时
@@ -473,7 +497,27 @@ pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         ));
     }
 
-    if !tables.is_empty() {
+    let relations: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT c.relname, c.relkind::text
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        ORDER BY c.relname
+        "#,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    // 直接复用结构校验的必需表/视图清单，避免清库另维护一份易漂移名单。
+    let (tables, views) = plan_foims_cleanup(
+        &relations,
+        &crate::check::get_required_tables(),
+        &crate::check::get_required_views(),
+    )
+    .map_err(sqlx::Error::Protocol)?;
+
+    if !tables.is_empty() || !views.is_empty() {
         // 会话级 SET 失败降级继续而非中止：session_replication_role 仅
         // 超级用户可设置，应用账号（非超管）清库时该语句恒定失败，
         // 直接中止会让清库不可用；DROP 带 CASCADE 仍能正常完成，
@@ -493,9 +537,18 @@ pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         // 再归还连接，避免任一 DROP 失败时连接以 replica 状态回到池中，
         // 后续借用该连接的语句静默跳过 FK 与触发器
         let drop_result: Result<(), sqlx::Error> = async {
+            // 先删已知视图，再删表；表上的 CASCADE 也会清掉依赖对象。
+            for view in &views {
+                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP VIEW IF EXISTS public.")
+                    .push(quote_ident(view))
+                    .push(" CASCADE")
+                    .build()
+                    .execute(&mut *conn)
+                    .await?;
+            }
             for table in &tables {
-                // 表名来自系统目录，quote_ident 加固后经 QueryBuilder 拼接；
-                // 仅限 public schema，DROP TABLE 不支持参数绑定。
+                // 表名只可能来自 FOIMS 白名单，quote_ident 后经 QueryBuilder
+                // 拼接；DROP TABLE 不支持参数绑定。
                 sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TABLE IF EXISTS public.")
                     .push(quote_ident(table))
                     .push(" CASCADE")
@@ -709,6 +762,42 @@ mod tests {
     }
 
     /// CREATE DATABASE 失败文本按标准消息样本归类
+    #[test]
+    fn 清库规划只接受白名单表和视图() {
+        let relations = vec![
+            ("users".to_string(), "r".to_string()),
+            ("devices_with_details".to_string(), "v".to_string()),
+        ];
+        let (tables, views) = plan_foims_cleanup(
+            &relations,
+            &crate::check::get_required_tables(),
+            &crate::check::get_required_views(),
+        )
+        .unwrap_or_else(|e| panic!("FOIMS 自身关系应允许清理: {e}"));
+        assert_eq!(tables, vec!["users"]);
+        assert_eq!(views, vec!["devices_with_details"]);
+
+        for unknown in [
+            ("cron_job", "r"),
+            ("foreign_partition", "p"),
+            ("external_table", "f"),
+            ("materialized_view", "m"),
+        ] {
+            let relations = vec![
+                ("users".to_string(), "r".to_string()),
+                (unknown.0.to_string(), unknown.1.to_string()),
+            ];
+            let error = plan_foims_cleanup(
+                &relations,
+                &crate::check::get_required_tables(),
+                &crate::check::get_required_views(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("未知关系 {} 必须拒绝", unknown.0));
+            assert!(error.contains(unknown.0), "错误应指出未知关系: {error}");
+        }
+    }
+
     #[test]
     fn 建库错误分类_标准消息样本() {
         let io_err = std::io::Error::other("ERROR: permission denied to create database");

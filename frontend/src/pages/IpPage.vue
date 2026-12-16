@@ -14,6 +14,7 @@ import { formatDateTime, getStatusText } from "../utils/formatter";
 import { getDeviceTypeName } from "../config/deviceOptions";
 import { onThSort, onThSortKeydown, seqIndex, sortAria, sortClass, usePagedList } from "../composables/usePagedList";
 import { queryKeys } from "../utils/queryKeys";
+import { useAuthStore } from "../stores/auth";
 import type { IpDetailWithNames } from "../types/api/generated/IpDetailWithNames";
 import Pagination from "../components/Pagination.vue";
 import ThSearch from "../components/ThSearch.vue";
@@ -25,6 +26,9 @@ type IpRow = IpDetailWithNames;
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+const auth = useAuthStore();
+// POST /api/resources/ip/pull 经资源写守卫，仅 admin/user；未知角色也不显示。
+const canPullMac = computed(() => auth.role === "admin" || auth.role === "user");
 
 /** 表格列数（状态列后无操作列，仅空态/错误行 colspan 使用） */
 const columnCount = 10;
@@ -105,6 +109,14 @@ watch(ipFilters, () => {
 
 const pullMacOpen = ref(false);
 
+watch(canPullMac, (allowed) => {
+  if (!allowed) pullMacOpen.value = false;
+});
+
+function openPullMac(): void {
+  if (canPullMac.value) pullMacOpen.value = true;
+}
+
 function onPullSaved() {
   queryClient.invalidateQueries({ queryKey: queryKeys.ip });
 }
@@ -114,7 +126,7 @@ function onPullSaved() {
 <template>
   <section id="ip" class="content-section active" :aria-label="t('nav.ip_detail')">
     <PageActions>
-      <button type="button" class="btn btn-secondary btn-sm" @click="pullMacOpen = true">
+      <button v-if="canPullMac" type="button" class="btn btn-secondary btn-sm" @click="openPullMac">
         {{ t("ip.pull_short") }}
       </button>
     </PageActions>

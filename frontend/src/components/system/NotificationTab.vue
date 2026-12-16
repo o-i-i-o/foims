@@ -22,6 +22,7 @@ import {
 import { listUsersForPicker } from "../../api/users";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import SmtpServerModal from "./SmtpServerModal.vue";
@@ -55,16 +56,16 @@ const smtpQuery = useQuery({
   },
   enabled: computed(() => props.active)
 });
-// 配置未成功加载前禁止写操作，避免用空列表覆盖服务端已有配置
-const smtpReady = computed(() => smtpQuery.isSuccess.value === true);
+// isSuccess 不代表当前 data 已执行过本地水合；缓存命中时 watch immediate 也必须完成回填。
+const smtpHydrated = ref(false);
 
 watch(
   () => smtpQuery.data.value,
   (config) => {
-    if (!config) {
+    if (!config || !Array.isArray(config.servers)) {
       return;
     }
-    smtpServers.value = (config.servers ?? []).map((server) => ({
+    smtpServers.value = config.servers.map((server) => ({
       id: server.id,
       name: server.name,
       host: server.host,
@@ -75,19 +76,26 @@ watch(
       from: server.from,
       tlsMode: server.tls_mode
     }));
-  }
+    smtpHydrated.value = true;
+  },
+  { immediate: true }
 );
+
+// 配置未成功加载且完成水合前禁止写操作，避免用空列表覆盖服务端已有配置。
+const smtpReady = computed(() => smtpQuery.isSuccess.value && smtpHydrated.value);
 
 // 新增/编辑弹窗：editingServerIndex = -1 表示新增，>=0 表示编辑对应行草稿
 const showServerModal = ref(false);
 const editingServerIndex = ref(-1);
 
 function openAddServer(): void {
+  if (!smtpReady.value) return;
   editingServerIndex.value = -1;
   showServerModal.value = true;
 }
 
 function openEditServer(index: number): void {
+  if (!smtpReady.value) return;
   editingServerIndex.value = index;
   showServerModal.value = true;
 }
@@ -128,7 +136,7 @@ async function handleServerConfirm(result: SmtpServerFormResult): Promise<void> 
 const deleteServerIndex = ref<number | null>(null);
 
 function requestRemoveServer(index: number): void {
-  if (persistingSmtp.value) {
+  if (persistingSmtp.value || !smtpReady.value) {
     return;
   }
   deleteServerIndex.value = index;
@@ -152,7 +160,7 @@ async function persistSmtpServers(
   servers: SmtpServerDraft[],
   action: "save" | "delete"
 ): Promise<boolean> {
-  if (persistingSmtp.value) {
+  if (persistingSmtp.value || !smtpReady.value) {
     return false;
   }
   persistingSmtp.value = true;
@@ -230,15 +238,15 @@ const webhookQuery = useQuery({
   },
   enabled: computed(() => props.active)
 });
-const webhookReady = computed(() => webhookQuery.isSuccess.value === true);
+const webhookHydrated = ref(false);
 
 watch(
   () => webhookQuery.data.value,
   (config) => {
-    if (!config) {
+    if (!config || !Array.isArray(config.targets)) {
       return;
     }
-    webhookTargets.value = (config.targets ?? []).map((target) => ({
+    webhookTargets.value = config.targets.map((target) => ({
       id: target.id,
       name: target.name,
       channel: target.channel,
@@ -251,19 +259,25 @@ watch(
       agentAlert: target.agent_alert !== false,
       snmpEvent: target.snmp_event !== false
     }));
-  }
+    webhookHydrated.value = true;
+  },
+  { immediate: true }
 );
+
+const webhookReady = computed(() => webhookQuery.isSuccess.value && webhookHydrated.value);
 
 // 新增/编辑弹窗：editingIndex = -1 表示新增，>=0 表示编辑对应行草稿
 const showTargetModal = ref(false);
 const editingTargetIndex = ref(-1);
 
 function openAddTarget(): void {
+  if (!webhookReady.value) return;
   editingTargetIndex.value = -1;
   showTargetModal.value = true;
 }
 
 function openEditTarget(index: number): void {
+  if (!webhookReady.value) return;
   editingTargetIndex.value = index;
   showTargetModal.value = true;
 }
@@ -304,7 +318,7 @@ async function handleTargetConfirm(result: WebhookTargetFormResult): Promise<voi
 const deleteTargetIndex = ref<number | null>(null);
 
 function requestRemoveTarget(index: number): void {
-  if (persisting.value) {
+  if (persisting.value || !webhookReady.value) {
     return;
   }
   deleteTargetIndex.value = index;
@@ -343,7 +357,7 @@ async function persistWebhookTargets(
   targets: WebhookTargetDraft[],
   action: "save" | "delete"
 ): Promise<boolean> {
-  if (persisting.value) {
+  if (persisting.value || !webhookReady.value) {
     return false;
   }
   persisting.value = true;
@@ -403,39 +417,38 @@ type ScopeField = "ip_change" | "agent_alert" | "snmp_event";
 
 const recipients = ref<MailRecipient[]>([]);
 
-const recipientsQuery = useQuery({
+const recipientsQuery = useQuery<NotificationRecipients>({
   queryKey: ["notification-recipients"],
   queryFn: async () => {
     const result = await getNotificationRecipients();
-    if (!result.success) {
+    if (!result.success || !result.data) {
       throw new Error(result.message || t("common.load_failed"));
     }
     return result.data;
   },
   enabled: computed(() => props.active)
 });
-const recipientsReady = computed(() => recipientsQuery.isSuccess.value === true);
-
-watch(
-  () => recipientsQuery.data.value,
-  (data) => {
-    recipients.value = data?.recipients ?? [];
+const recipientDraft = useDirtyDraft<NotificationRecipients>({
+  data: recipientsQuery.data,
+  isSuccess: recipientsQuery.isSuccess,
+  inputs: [recipients],
+  hydrate: (data) => {
+    if (!Array.isArray(data.recipients)) return false;
+    recipients.value = data.recipients;
+    return true;
   }
-);
+});
 
 const usersQuery = useQuery({
   queryKey: ["notification-users"],
-  queryFn: async () => {
-    const result = await listUsersForPicker();
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data;
-  },
+  queryFn: ({ signal }) => listUsersForPicker(signal),
   enabled: computed(() => props.active)
 });
 
 const notifyUsers = computed<User[]>(() => usersQuery.data.value?.items ?? []);
+const usersTruncated = computed(() => usersQuery.data.value?.truncated ?? false);
+// 保存载荷以已水合的收件人行为准；用户候选只决定展示哪些可编辑行。
+const recipientsReady = computed(() => recipientDraft.canSave.value);
 
 /** 用户的订阅范围：未出现在收件人列表中视为全不订阅（不接收），语言按中文、
  * 服务器按默认（空）起底 */
@@ -482,9 +495,10 @@ function setSmtpServer(userId: string, value: string): void {
 const savingRecipients = ref(false);
 
 async function saveRecipients(): Promise<void> {
-  if (savingRecipients.value) {
+  if (savingRecipients.value || !recipientsReady.value) {
     return;
   }
+  const savedRevision = recipientDraft.revision.value;
   // 三类全不勾 = 不接收，不作为收件人保存
   const selected = recipients.value.filter((r) => r.ip_change || r.agent_alert || r.snmp_event);
   // 邮件服务器不做默认占位，保存前必须为每个收件人手动选择
@@ -497,8 +511,9 @@ async function saveRecipients(): Promise<void> {
     const payload: NotificationRecipients = { recipients: selected };
     const result = await updateNotificationRecipients(payload);
     if (result.success) {
+      const refreshed = await recipientsQuery.refetch();
+      if (refreshed.isSuccess) recipientDraft.markSaved(savedRevision);
       showToast(t("notification.save_success"), "success");
-      queryClient.invalidateQueries({ queryKey: ["notification-recipients"] });
     } else {
       showErrorWithDetail(t("notification.save_failed"), result.message);
     }
@@ -671,6 +686,12 @@ async function saveRecipients(): Promise<void> {
         </tbody>
       </table>
       </div>
+      <p v-if="usersTruncated" class="form-hint" role="alert">
+        {{ t("common.options_truncated_no_search", {
+          loaded: usersQuery.data.value?.items.length ?? 0,
+          total: usersQuery.data.value?.total ?? 0
+        }) }}
+      </p>
       <div class="form-hint">{{ t("notification.recipients_hint") }}</div>
       </SystemSectionCard>
 

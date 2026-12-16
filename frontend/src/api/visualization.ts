@@ -154,7 +154,7 @@ export function getLinkCandidates(status?: string): Promise<ApiResult<TopologyLi
 /** 手动重新生成链路候选 */
 export function generateLinkCandidates(): Promise<ApiResult<LinkCandidateGenerateResult>> {
   return apiPost<LinkCandidateGenerateResult, Record<string, never>>(
-    "/api/resources/topology/link-candidates/generate",
+    "/api/resources/topology/link-candidates",
     {},
   );
 }

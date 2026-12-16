@@ -19,6 +19,7 @@ type TokenCacheValue = (JwtClaims, chrono::DateTime<Utc>);
 mod issue;
 mod request;
 
+pub use issue::TokenSubject;
 pub(crate) use request::resolve_valid_user_id;
 pub use request::{
     cleanup_expired_revoked_tokens, extract_cookie_from_parts, extract_token_from_parts,
@@ -57,9 +58,12 @@ impl RememberMe {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct JwtClaims {
-    pub sub: String,                        // 用户 ID
-    pub username: String,                   // 用户名
-    pub role: String,                       // 用户角色
+    pub sub: String,      // 用户 ID
+    pub username: String, // 用户名
+    pub role: String,     // 用户角色
+    /// 签发时的 users.security_version；缺失或与数据库不一致即拒绝。
+    /// 不设 serde(default)：v1 前旧令牌缺少该字段时直接验签失败。
+    pub sv: i64,
     pub exp: usize,                         // 过期时间戳（秒）
     pub iat: usize,                         // 签发时间戳（秒）
     pub iss: String,                        // 签发者
@@ -73,6 +77,14 @@ pub struct JwtClaims {
     /// 存量 refresh 令牌未携带该 claim 时按非持久会话处理。
     #[serde(default)]
     pub remember_me: Option<bool>,
+}
+
+impl JwtClaims {
+    /// 安全版本是令牌有效性的权威依据；iat 不参与吊销比较。
+    #[must_use]
+    pub fn security_version_matches(&self, current: i64) -> bool {
+        self.sv == current
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -247,12 +259,12 @@ impl JwtUtils {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{Header, encode};
     use foims_common::config::{
         Config, DatabaseConfig, InitConfig, JwtConfig as FileJwtConfig, ListenConfig,
         RateLimitConfig, ServerConfig, SnmpConfig,
     };
     use foims_common::crypto::hash_password;
+    use jsonwebtoken::{Header, encode};
 
     /// 测试专用密钥（满足 32 字符下限）
     const TEST_SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";
@@ -317,6 +329,7 @@ mod tests {
             sub: Uuid::new_v4().to_string(),
             username: "admin".to_string(),
             role: "admin".to_string(),
+            sv: 0,
             exp,
             iat,
             iss: "foims-server".to_string(),
@@ -360,9 +373,12 @@ mod tests {
         let user_id = Uuid::new_v4();
         let token = utils
             .generate_access_token(
-                &user_id,
-                "alice",
-                "user",
+                TokenSubject {
+                    id: &user_id,
+                    username: "alice",
+                    role: "user",
+                    security_version: 7,
+                },
                 Some("fp-123"),
                 Some("192.168.1.10"),
             )
@@ -374,6 +390,7 @@ mod tests {
         assert_eq!(claims.sub, user_id.to_string());
         assert_eq!(claims.username, "alice");
         assert_eq!(claims.role, "user");
+        assert_eq!(claims.sv, 7);
         assert_eq!(claims.iss, "foims-server");
         assert_eq!(claims.aud, "foims-client");
         assert_eq!(claims.token_type, "access");
@@ -390,7 +407,17 @@ mod tests {
         let utils = make_jwt_utils();
         let user_id = Uuid::new_v4();
         let token = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, RememberMe::Enabled)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Enabled,
+            )
             .unwrap_or_else(|e| panic!("刷新令牌签发失败: {e}"));
 
         let claims = utils
@@ -510,6 +537,7 @@ mod tests {
             sub: "00000000-0000-0000-0000-000000000001".to_string(),
             username: "中文用户".to_string(),
             role: "user".to_string(),
+            sv: 4,
             exp: now,
             iat: now - 1,
             iss: "foims-server".to_string(),
@@ -539,16 +567,71 @@ mod tests {
         let user_id = Uuid::new_v4();
         // 勾选保持登录：claim 显式为 Some(true)
         let remembered = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, RememberMe::Enabled)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Enabled,
+            )
             .and_then(|token| utils.validate_token(&token))
             .unwrap_or_else(|e| panic!("刷新令牌签发/验签失败: {e}"));
         assert_eq!(remembered.remember_me, Some(true));
         // 未勾选：claim 显式为 Some(false)（与「claim 缺失」可区分）
         let not_remembered = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, RememberMe::Disabled)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Disabled,
+            )
             .and_then(|token| utils.validate_token(&token))
             .unwrap_or_else(|e| panic!("刷新令牌签发/验签失败: {e}"));
         assert_eq!(not_remembered.remember_me, Some(false));
+    }
+
+    #[test]
+    fn 安全版本拒绝旧令牌且同秒当前版本可用() {
+        let now = Utc::now().timestamp() as usize;
+        let mut claims = make_claims(now + 600, now);
+        claims.sv = 7;
+
+        assert!(
+            !claims.security_version_matches(6),
+            "安全更新前签发的旧版本必须拒绝"
+        );
+        assert!(
+            claims.security_version_matches(7),
+            "iat 与吊销时刻同秒时，只要 sv 相同就必须通过版本检查"
+        );
+        claims.sv = 8;
+        assert!(!claims.security_version_matches(7));
+    }
+
+    #[test]
+    fn 缺少安全版本的_v1_前令牌直接验签失败() {
+        let utils = make_jwt_utils();
+        let now = Utc::now().timestamp() as usize;
+        let claims = make_claims(now + 600, now);
+        let mut payload = serde_json::to_value(&claims).expect("序列化 claims");
+        payload
+            .as_object_mut()
+            .expect("claims 为 JSON 对象")
+            .remove("sv");
+        let encoding_key =
+            EncodingKey::from_secret(TEST_SECRET.as_bytes()).expect("测试密钥构建失败");
+        let token = encode(&Header::new(Algorithm::HS256), &payload, &encoding_key)
+            .expect("签发旧格式令牌");
+        assert!(utils.validate_token(&token).is_err());
     }
 
     #[test]
@@ -557,7 +640,7 @@ mod tests {
         // 续期逻辑按非持久会话处理
         let now = Utc::now().timestamp() as usize;
         let payload = format!(
-            r#"{{"sub":"{}","username":"bob","role":"admin","exp":{},"iat":{},"iss":"foims-server","jti":"{}","aud":"foims-client","token_type":"refresh","device_fingerprint":null,"ip_address":null}}"#,
+            r#"{{"sub":"{}","username":"bob","role":"admin","sv":0,"exp":{},"iat":{},"iss":"foims-server","jti":"{}","aud":"foims-client","token_type":"refresh","device_fingerprint":null,"ip_address":null}}"#,
             Uuid::new_v4(),
             now + 600,
             now,

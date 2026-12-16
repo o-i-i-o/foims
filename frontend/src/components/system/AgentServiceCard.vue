@@ -5,13 +5,14 @@
  * 不在本卡片配置。与会话设置共用 ["system-config"]
  * （保存仅替换 agent 段并带回其余字段）。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { downloadAgentConfigPackage, getEnrollmentToken, regenerateEnrollmentToken } from "../../api/agents";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import ConfirmModal from "../ConfirmModal.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import { downloadBlobResult } from "../../utils/download";
@@ -90,13 +91,13 @@ const configQuery = useQuery({
   enabled: computed(() => props.active)
 });
 
-watch(
-  () => configQuery.data.value,
-  (config) => {
-    const agent = config?.agent;
-    if (!agent) {
-      return;
-    }
+const agentDraft = useDirtyDraft<AgentConfigPayload>({
+  data: configQuery.data,
+  isSuccess: configQuery.isSuccess,
+  inputs: [agentEnabled, agentBindHost, agentBindPort, agentUsePublicUrl, agentReportOverride],
+  hydrate: (config) => {
+    const agent = config.agent;
+    if (!agent) return false;
     agentBase = {
       max_report_bytes: agent.max_report_bytes,
       archive_retention_days: agent.archive_retention_days,
@@ -111,16 +112,17 @@ watch(
     agentReportOverride.value = agent.report_url_override || "";
     agentEffectiveBind.value = agent.effective_bind || "";
     agentReloadStatus.value = agent.reload_status || "";
-  },
-  { immediate: true }
-);
+    return true;
+  }
+});
 
 const savingAgent = ref(false);
 
 async function saveAgentConfig(): Promise<void> {
-  if (savingAgent.value) {
+  if (savingAgent.value || !agentDraft.canSave.value) {
     return;
   }
+  const savedRevision = agentDraft.revision.value;
   const bindHost = agentBindHost.value.trim();
   const bindPort = Number.parseInt(agentBindPort.value, 10);
   // 地址与端口分开校验、分别提示（先地址后端口，命中即提示并终止）
@@ -160,8 +162,9 @@ async function saveAgentConfig(): Promise<void> {
     };
     const result = await updateSystemConfig({ agent });
     if (result.success) {
+      await queryClient.invalidateQueries({ queryKey: ["system-config"] });
+      if (configQuery.isSuccess.value) agentDraft.markSaved(savedRevision);
       showToast(t("agent_service.save_success"), "success");
-      queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
       showErrorWithDetail(t("agent_service.save_failed"), result.message);
     }
@@ -251,9 +254,9 @@ async function regenerateToken(): Promise<void> {
       <div v-if="!readonly" class="card-header-actions">
         <label class="form-switch" for="agent-service-enabled">
           <span>{{ t("agent_service.enabled") }}</span>
-          <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :aria-label="t('agent_service.enabled')">
+          <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.enabled')">
         </label>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="savingAgent" @click="saveAgentConfig">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="savingAgent || !agentDraft.canSave.value" @click="saveAgentConfig">
           {{ t("common.save") }}
         </button>
       </div>
@@ -270,11 +273,11 @@ async function regenerateToken(): Promise<void> {
     <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="agent-service-bind-addr">{{ t("agent_service.bind_addr") }}</label>
-        <input id="agent-service-bind-addr" v-model="agentBindHost" type="text" :placeholder="t('agent_service.bind_addr_placeholder')" autocomplete="off" :aria-label="t('agent_service.bind_addr')">
+        <input id="agent-service-bind-addr" v-model="agentBindHost" type="text" :disabled="readonly || !agentDraft.canSave.value" :placeholder="t('agent_service.bind_addr_placeholder')" autocomplete="off" :aria-label="t('agent_service.bind_addr')">
       </div>
       <div class="form-group">
         <label for="agent-service-bind-port">{{ t("agent_service.bind_port") }}</label>
-        <input id="agent-service-bind-port" v-model="agentBindPort" type="number" min="1025" max="65534" placeholder="9100" :aria-label="t('agent_service.bind_port')">
+        <input id="agent-service-bind-port" v-model="agentBindPort" type="number" min="1025" max="65534" :disabled="readonly || !agentDraft.canSave.value" placeholder="9100" :aria-label="t('agent_service.bind_port')">
       </div>
     </div>
 
@@ -283,13 +286,13 @@ async function regenerateToken(): Promise<void> {
       <h3>{{ t("agent_service.section_agent") }}</h3>
       <label class="form-switch" for="agent-use-public-url">
         <span>{{ t("agent_service.use_public_url") }}</span>
-        <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" :aria-label="t('agent_service.use_public_url')">
+        <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.use_public_url')">
       </label>
     </div>
     <div v-show="!agentUsePublicUrl" class="form-row form-row-2col">
       <div class="form-group">
         <label for="agent-report-url-override">{{ t("agent_service.report_url_override") }}</label>
-        <input id="agent-report-url-override" v-model="agentReportOverride" type="text" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
+        <input id="agent-report-url-override" v-model="agentReportOverride" type="text" :disabled="readonly || !agentDraft.canSave.value" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
       </div>
     </div>
     <!-- 注册令牌：系统页通用双栏布局，字段与重新生成动作各占一栏 -->

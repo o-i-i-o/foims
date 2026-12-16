@@ -189,7 +189,7 @@ const hostMetricsQuery = useQuery({
 });
 
 const { devices: liveDevices, connected: liveConnected } = useLiveAgents(
-  !auth.hiddenSections.includes("agents"),
+  computed(() => !auth.hiddenSections.includes("agents")),
   { scope: "dashboard" }
 );
 const hostMetricActive = ref<HostMetricKey>("cpu");

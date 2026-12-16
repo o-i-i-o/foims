@@ -40,26 +40,22 @@ impl Default for PasswordPolicy {
     }
 }
 
-/// 从 system_configs 读取策略；未配置或解析失败时回落默认值。
+/// 配置页读取：数据库不可用时展示默认策略。改密安全决策必须用
+/// [`load_strict`]，不能把读取失败当成默认历史条数继续执行。
 pub async fn load(pool: &PgPool) -> PasswordPolicy {
-    match sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => parse_policy_rows(rows),
-        Err(_) => PasswordPolicy::default(),
-    }
+    load_strict(pool).await.unwrap_or_default()
 }
 
-/// 在事务连接上加载策略，保证密码历史校验与后续写入使用同一数据库快照。
-async fn load_from_connection(conn: &mut sqlx::PgConnection) -> PasswordPolicy {
-    match sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
-        .fetch_all(&mut *conn)
-        .await
-    {
-        Ok(rows) => parse_policy_rows(rows),
-        Err(_) => PasswordPolicy::default(),
-    }
+/// 严格读取策略：未配置的键使用默认值，数据库错误原样向上传播。
+pub async fn load_strict<'e, E>(executor: E) -> Result<PasswordPolicy, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows =
+        sqlx::query("SELECT key, value FROM system_configs WHERE config_type = 'password_policy'")
+            .fetch_all(executor)
+            .await?;
+    Ok(parse_policy_rows(rows))
 }
 
 fn parse_policy_rows(rows: Vec<sqlx::postgres::PgRow>) -> PasswordPolicy {
@@ -162,9 +158,12 @@ pub fn check_complexity(policy: &PasswordPolicy, password: &str) -> Result<(), A
     }
 }
 
-/// 校验密码复杂度（加载当前策略）
-pub async fn validate_complexity(pool: &PgPool, password: &str) -> Result<(), AppError> {
-    let policy = load(pool).await;
+/// 在调用方事务连接上校验密码复杂度；策略读取失败时拒绝继续改密/建户。
+pub async fn validate_complexity(
+    conn: &mut sqlx::PgConnection,
+    password: &str,
+) -> Result<(), AppError> {
+    let policy = load_strict(&mut *conn).await?;
     check_complexity(&policy, password)
 }
 
@@ -181,7 +180,7 @@ pub async fn validate_password(
         .bind(user_id)
         .execute(&mut *executor)
         .await?;
-    let policy = load_from_connection(executor).await;
+    let policy = load_strict(&mut *executor).await?;
     check_complexity(&policy, password)?;
 
     if policy.history_count > 0 {
@@ -221,12 +220,13 @@ pub async fn validate_password(
 /// 写入在调用方传入的事务连接上执行：与密码变更同事务提交/回滚，
 /// 保证「新密码生效 ⇔ 历史已记录」，失败时整体回滚并向上传播。
 pub async fn record_history(
-    pool: &PgPool,
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<(), sqlx::Error> {
-    let policy = load(pool).await;
+) -> Result<(), AppError> {
+    let policy = load_strict(&mut *conn).await?;
+    // history_count=0 表示不检查历史；仍保留一条当前密码镜像供后续启用
+    // 历史检查时比对，因此裁剪下限为 1 而不是 0。
     let keep = (policy.history_count.max(1) as i64) * 2;
 
     sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
@@ -325,7 +325,7 @@ async fn disable_user(pool: &PgPool, user_id: Uuid) -> Result<bool, AppError> {
         }
     }
     let result = sqlx::query(
-        "UPDATE users SET enabled = FALSE, tokens_invalidated_at = NOW(), updated_at = NOW()
+        "UPDATE users SET enabled = FALSE, tokens_invalidated_at = clock_timestamp(), updated_at = clock_timestamp(), security_version = security_version + 1
          WHERE id = $1 AND enabled = TRUE",
     )
     .bind(user_id)
@@ -393,6 +393,82 @@ mod tests {
         policy.require_special = true;
         assert!(check_complexity(&policy, "Abcdef12!").is_ok());
         assert!(check_complexity(&policy, "Abcdef12").is_err());
+    }
+
+    #[tokio::test]
+    async fn 数据库自定义历史条数控制事务内裁剪() {
+        let Some(db) = crate::test_db::TestDb::connect("history_keep").await else {
+            return;
+        };
+        db.create_user_tables().await;
+        db.set_history_count(2).await;
+        let user_id = Uuid::new_v4();
+        db.insert_user(user_id).await;
+
+        // 可重复读事务在外部把策略改为 20 前建立快照。record_history 必须
+        // 使用该事务连接看到的 history_count=2；若另取池连接会保留 40 条。
+        let mut tx = db.pool().begin().await.expect("开启事务");
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await
+            .expect("设置可重复读");
+        sqlx::query("SELECT 1")
+            .execute(&mut *tx)
+            .await
+            .expect("建立事务快照");
+        db.set_history_count(20).await;
+        for index in 0..5 {
+            // 预先放入 5 条；同一事务内时间戳相同不影响只断言保留数量。
+            sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
+                .bind(user_id)
+                .bind(format!("old-{index}"))
+                .execute(&mut *tx)
+                .await
+                .expect("插入历史");
+        }
+        record_history(&mut tx, user_id, "new-hash")
+            .await
+            .expect("同事务记录并裁剪历史");
+        tx.commit().await.expect("提交事务");
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_history WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(db.pool())
+                .await
+                .expect("统计历史");
+        assert_eq!(count, 4, "history_count=2 时应保留最近 4 条");
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn 数据库策略读取错误向上传播且不写入历史() {
+        let Some(db) = crate::test_db::TestDb::connect("history_error").await else {
+            return;
+        };
+        db.create_user_tables().await;
+        let user_id = Uuid::new_v4();
+        db.insert_user(user_id).await;
+        sqlx::query("DROP TABLE system_configs")
+            .execute(db.pool())
+            .await
+            .expect("删除策略表制造 SQL 错误");
+
+        let mut tx = db.pool().begin().await.expect("开启事务");
+        let result = record_history(&mut tx, user_id, "must-not-persist").await;
+        assert!(
+            matches!(result, Err(AppError::Database(_))),
+            "策略表读取失败必须返回数据库错误，实际为 {result:?}"
+        );
+        tx.rollback().await.expect("回滚事务");
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_history WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(db.pool())
+                .await
+                .expect("统计历史");
+        assert_eq!(count, 0, "读取策略失败后不得继续插入历史");
+        db.cleanup().await;
     }
 
     #[test]

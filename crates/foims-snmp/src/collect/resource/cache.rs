@@ -28,11 +28,11 @@ pub(crate) enum RowMeta {
 
 /// 表行完整索引弧。普通 MIB 表只有一个 ifIndex/hrStorageIndex，华为
 /// hwFanStatusTable 等厂商表含多个索引列，必须保留完整后缀才能定向 GET。
-pub(super) type SelectionRows = BTreeMap<RowIndex, RowMeta>;
+pub(crate) type SelectionRows = BTreeMap<RowIndex, RowMeta>;
 
 /// 单族已选候选：候选下标 + 行索引 → 元数据。
 #[derive(Debug, Clone)]
-pub(super) struct FamilySelection {
+pub(crate) struct FamilySelection {
     pub candidate: usize,
     pub rows: BTreeMap<RowIndex, RowMeta>,
 }
@@ -59,7 +59,7 @@ pub struct IndexCache {
 
 /// ENTITY-SENSOR 同轮共享样本：读数与定向采样所需行元数据。
 #[derive(Debug)]
-pub(super) struct EntitySensorSample {
+pub(crate) struct EntitySensorSample {
     pub readings: Vec<SensorReading>,
     pub rows: SelectionRows,
 }
@@ -85,7 +85,7 @@ impl IndexCache {
             .insert((family, candidate), Arc::new(selection));
     }
 
-    fn drop_candidate(&self, family: Family, candidate: usize) {
+    pub(crate) fn drop_candidate(&self, family: Family, candidate: usize) {
         self.lock_families().remove(&(family, candidate));
     }
 
@@ -120,21 +120,21 @@ impl IndexCache {
     }
 
     /// 读取本轮已采集的 hrProcessorLoad 有效行数。
-    fn hr_processor_cores(&self) -> Option<u64> {
+    pub(crate) fn hr_processor_cores(&self) -> Option<u64> {
         *self
             .hr_processor_cores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn mark_hr_processor_attempted(&self) {
+    pub(crate) fn mark_hr_processor_attempted(&self) {
         *self
             .hr_processor_attempted
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
     }
 
-    fn hr_processor_attempted(&self) -> bool {
+    pub(crate) fn hr_processor_attempted(&self) -> bool {
         *self
             .hr_processor_attempted
             .lock()

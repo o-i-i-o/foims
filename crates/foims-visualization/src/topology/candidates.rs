@@ -508,6 +508,11 @@ pub async fn accept_link_candidate(
     } else {
         (peer, local)
     };
+    let mut endpoints = [
+        ("device_interface", a_endpoint_id),
+        ("device_interface", b_endpoint_id),
+    ];
+    foims_common::db::lock_cable_link_endpoints(&mut tx, &mut endpoints).await?;
     // 已有同端点连线（uq_cable_links_endpoint_pair）时容忍重复接受
     sqlx::query(
         "INSERT INTO cable_links (a_endpoint_type, a_endpoint_id, b_endpoint_type, b_endpoint_id, link_type)

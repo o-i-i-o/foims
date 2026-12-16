@@ -23,6 +23,9 @@ pub struct SnmpTrapUsmUser {
 /// `username` 为可选备注名（仅前端表格展示，不参与接收鉴权）。
 #[derive(Debug, Deserialize, Clone, PartialEq, Serialize)]
 pub struct SnmpTrapCommunity {
+    /// 配置行稳定标识：掩码回传后按它还原团体字，不能用可编辑备注或行下标。
+    #[serde(default)]
+    pub id: String,
     pub community: String,
     #[serde(default)]
     pub username: String,

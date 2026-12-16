@@ -1,5 +1,5 @@
-use super::*;
 use super::nodes::build_tree;
+use super::*;
 
 #[test]
 fn test_build_tree_empty() {

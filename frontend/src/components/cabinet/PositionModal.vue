@@ -11,8 +11,8 @@ import { useQuery } from "@tanstack/vue-query";
 import type { CabinetPosition } from "../../types/api/generated/CabinetPosition";
 import type { CabinetPositionCreate } from "../../types/api/generated/CabinetPositionCreate";
 import type { CabinetWithNetworks } from "../../types/api/generated/CabinetWithNetworks";
-import type { Paged } from "../../types/api";
 import { apiGet, apiPost, apiPut } from "../../api/client";
+import { fetchAllPagedItems } from "../../composables/usePagedList";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 
@@ -44,22 +44,17 @@ const form = reactive<{
   description: props.position?.description ?? ""
 });
 
-// 房间选项从机柜数据源只读去重派生（page_size=1000 后端上限，
-// 默认 20/页会把第 21 个及之后的机柜静默截断）
+// 房间选项从机柜数据源只读去重派生；按 total_pages 翻页，达到聚合上限会明确标记。
 const cabinetsSourceQuery = useQuery({
   queryKey: ["options", "cabinet-room-source"],
-  queryFn: async (): Promise<CabinetWithNetworks[]> => {
-    const result = await apiGet<Paged<CabinetWithNetworks>>("/api/resources/cabinets?page_size=1000");
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data?.items ?? [];
-  }
+  queryFn: ({ signal }) => fetchAllPagedItems<CabinetWithNetworks>("/api/resources/cabinets", { signal })
 });
+
+const roomsTruncated = computed(() => cabinetsSourceQuery.data.value?.truncated ?? false);
 
 const roomOptions = computed<Array<{ id: string; name: string }>>(() => {
   const roomMap = new Map<string, string>();
-  for (const cabinet of cabinetsSourceQuery.data.value ?? []) {
+  for (const cabinet of cabinetsSourceQuery.data.value?.items ?? []) {
     if (cabinet.room_id && cabinet.room_name && !roomMap.has(cabinet.room_id)) {
       roomMap.set(cabinet.room_id, cabinet.room_name);
     }
@@ -68,22 +63,34 @@ const roomOptions = computed<Array<{ id: string; name: string }>>(() => {
 });
 
 const roomCabinetsQuery = useQuery({
-  queryKey: ["options", "room-cabinets", () => form.roomId],
-  queryFn: async (): Promise<CabinetWithNetworks[]> => {
-    const result = await apiGet<Paged<CabinetWithNetworks>>(`/api/resources/cabinets?room_id=${encodeURIComponent(form.roomId)}&page_size=1000`);
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data?.items ?? [];
+  // queryKey 必须直接依赖响应式 roomId：放在数组里的函数不会被 Vue 自动解包。
+  queryKey: computed(() => ["options", "room-cabinets", form.roomId]),
+  queryFn: async ({ signal }) => {
+    const roomId = form.roomId;
+    const result = await fetchAllPagedItems<CabinetWithNetworks>(
+      `/api/resources/cabinets?room_id=${encodeURIComponent(roomId)}`,
+      { signal }
+    );
+    return { roomId, ...result };
   },
   enabled: computed(() => Boolean(form.roomId))
 });
 
-const cabinetOptions = computed<CabinetWithNetworks[]>(
-  () => roomCabinetsQuery.data.value ?? []
-);
+// 即使 TanStack 在 key 切换时短暂保留旧 data，也不能把旧房间机柜显示出来。
+const cabinetOptions = computed<CabinetWithNetworks[]>(() => {
+  const data = roomCabinetsQuery.data.value;
+  return data?.roomId === form.roomId ? data.items : [];
+});
+
+const roomCabinetsTruncated = computed(() => {
+  const data = roomCabinetsQuery.data.value;
+  return data?.roomId === form.roomId && data.truncated;
+});
+
+let roomTouched = false;
 
 function onRoomChange() {
+  roomTouched = true;
   form.cabinetId = "";
 }
 
@@ -162,7 +169,8 @@ onMounted(() => {
   void (async () => {
     try {
       const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${cabinetId}`);
-      if (result.success && result.data?.room_id) {
+      if (result.success && result.data?.room_id && !roomTouched && !form.roomId) {
+        // 用户已手动改选时，旧详情不得覆盖其选择。
         form.roomId = result.data.room_id;
       }
     } catch (error) {
@@ -192,6 +200,12 @@ onMounted(() => {
               {{ room.name }}
             </option>
           </select>
+          <small v-if="roomsTruncated && cabinetsSourceQuery.data.value" class="hint-text" role="alert">
+            {{ t("common.options_truncated_no_search", {
+              loaded: cabinetsSourceQuery.data.value.items.length,
+              total: cabinetsSourceQuery.data.value.total
+            }) }}
+          </small>
         </div>
       </div>
       <div class="form-row">
@@ -207,6 +221,12 @@ onMounted(() => {
               {{ cabinet.name }}
             </option>
           </select>
+          <small v-if="roomCabinetsTruncated && roomCabinetsQuery.data.value" class="hint-text" role="alert">
+            {{ t("common.options_truncated_no_search", {
+              loaded: roomCabinetsQuery.data.value.items.length,
+              total: roomCabinetsQuery.data.value.total
+            }) }}
+          </small>
         </div>
       </div>
       <div class="form-row">

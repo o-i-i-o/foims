@@ -30,16 +30,14 @@ pub async fn logout<P: AuthProvider>(
     RefreshToken(refresh_token): RefreshToken,
     secure_flag: SecureFlag,
 ) -> Result<Response, AppError> {
+    let mut conn = state.pool()?.get_conn().acquire().await?;
     if let Some(access_token) = access_token
         && let Ok(claims) = state.jwt_utils().validate_token(&access_token)
     {
         let user_id = Uuid::parse_str(&claims.sub).ok();
         let expiry = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
             .unwrap_or(chrono::Utc::now() + chrono::Duration::hours(1));
-        if let Err(e) =
-            crate::jwt::revoke_token(&state.pool()?.get_conn(), &access_token, user_id, expiry)
-                .await
-        {
+        if let Err(e) = crate::jwt::revoke_token(&mut conn, &access_token, user_id, expiry).await {
             // 唯一冲突 = 令牌已撤销（重复登出），幂等处理不计失败
             let already_revoked = e
                 .as_database_error()
@@ -62,10 +60,7 @@ pub async fn logout<P: AuthProvider>(
         let user_id = Uuid::parse_str(&claims.sub).ok();
         let expiry = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
             .unwrap_or(chrono::Utc::now() + chrono::Duration::days(7));
-        if let Err(e) =
-            crate::jwt::revoke_token(&state.pool()?.get_conn(), &refresh_token, user_id, expiry)
-                .await
-        {
+        if let Err(e) = crate::jwt::revoke_token(&mut conn, &refresh_token, user_id, expiry).await {
             // 唯一冲突 = 令牌已撤销（重复登出/并发登出），幂等放行
             let already_revoked = e
                 .as_database_error()
@@ -145,39 +140,64 @@ pub async fn refresh_token<P: AuthProvider>(
     let user_id = Uuid::parse_str(&claims.sub)
         .map_err(|e| AppError::Internal(msg("server.auth.user_id_invalid").with("error", e)))?;
 
-    // 重新校验用户当前状态与角色（防止禁用/降权/删除后旧令牌仍可刷新），
-    // 并强制在 tokens_invalidated_at 之后签发的令牌才能刷新（密码重置/权限变更后吊销历史令牌）
-    let user_state = sqlx::query_as::<_, (String, bool, chrono::DateTime<chrono::Utc>)>(
-        "SELECT role, enabled, tokens_invalidated_at FROM users WHERE id = $1",
+    // 等保密码有效期：保留即时到期禁用；下面的用户行锁内还会再查一次，
+    // 覆盖检查后、锁等待期间发生的密码/有效期安全变更。
+    if crate::password_policy::is_expired(&conn, user_id).await? {
+        return Err(AppError::Unauthorized(msg("server.auth.password_expired")));
+    }
+
+    // 与降权、禁用、改密共用同一把 users 行锁。安全更新先取得锁时，本事务
+    // 在锁等待结束后读到新版本；刷新先取得锁时，安全更新必须等令牌轮换和
+    // 事务提交完成，随后递增的 security_version 会使刚签发的令牌立即失效。
+    let mut tx = conn.begin().await?;
+    let user_state = sqlx::query_as::<_, (String, bool, i64, i32, chrono::DateTime<chrono::Utc>)>(
+        "SELECT role, enabled, security_version, password_expiry_days, password_changed_at \
+         FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
-    .fetch_optional(&conn)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(msg("server.db.operation_failed").with("error", e)))?;
 
-    let current_role = match user_state {
-        Some((role, enabled, invalidated_at)) => {
+    // 锁内复查撤销表：并发轮换的胜者可能在预检后、本事务取得行锁前提交。
+    if crate::jwt::is_token_revoked(&mut *tx, &token)
+        .await
+        .map_err(|e| AppError::Database(msg("server.db.operation_failed").with("error", e)))?
+    {
+        return Err(AppError::Unauthorized(msg("server.auth.token_revoked")));
+    }
+
+    let (current_role, security_version) = match user_state {
+        Some((role, enabled, security_version, expiry_days, password_changed_at)) => {
             if !enabled {
                 return Err(AppError::Unauthorized(msg("server.auth.account_disabled")));
             }
-            // 令牌签发时间不晚于吊销时间点 → 已被吊销。
-            // 与 auth_middleware 的比较口径一致（<=）：恰落在吊销秒上
-            // 签发的令牌不允许「中间件拒绝但可刷新」的缝隙
-            if (claims.iat as i64) <= invalidated_at.timestamp() {
+            if !claims.security_version_matches(security_version) {
                 return Err(AppError::Unauthorized(msg(
                     "server.auth.token_invalidated_relogin",
                 )));
             }
-            role
+            let password_expired = expiry_days > 0
+                && Utc::now() > password_changed_at + chrono::Duration::days(expiry_days as i64);
+            if password_expired {
+                // 与登录路径一致：最后一个启用 admin/secadmin 不被过期策略锁死。
+                let other_admins: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM users \
+                     WHERE role IN ('admin', 'secadmin') AND enabled = TRUE AND id <> $1",
+                )
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let last_privileged =
+                    matches!(role.as_str(), "admin" | "secadmin") && other_admins == 0;
+                if !last_privileged {
+                    return Err(AppError::Unauthorized(msg("server.auth.password_expired")));
+                }
+            }
+            (role, security_version)
         }
         None => return Err(AppError::Unauthorized(msg("server.auth.account_not_found"))),
     };
-
-    // 等保密码有效期：密码过期用户禁止续期，防止持有未过期 refresh
-    // Cookie 绕过各登录路径的过期检查无限续期
-    if crate::password_policy::is_expired(&conn, user_id).await? {
-        return Err(AppError::Unauthorized(msg("server.auth.password_expired")));
-    }
 
     let token_expiry =
         chrono::DateTime::from_timestamp(claims.exp as i64, 0).unwrap_or_else(Utc::now);
@@ -186,7 +206,7 @@ pub async fn refresh_token<P: AuthProvider>(
     // revoked_tokens.token_hash 唯一冲突既可能是并发正常轮换，也可能是旧令牌
     // 事后重放。此处只拒绝本次刷新并留痕，不把无法区分的竞争直接扩大为全用户
     // 会话吊销；已撤销令牌本身仍不可再次使用，审计可据日志进一步处置。
-    if let Err(e) = crate::jwt::revoke_token(&conn, &token, Some(user_id), token_expiry).await {
+    if let Err(e) = crate::jwt::revoke_token(&mut tx, &token, Some(user_id), token_expiry).await {
         let already_revoked = e
             .as_database_error()
             .is_some_and(sqlx::error::DatabaseError::is_unique_violation);
@@ -205,9 +225,12 @@ pub async fn refresh_token<P: AuthProvider>(
 
     let access_token = jwt_utils
         .generate_access_token(
-            &user_id,
-            &claims.username,
-            &current_role,
+            crate::jwt::TokenSubject {
+                id: &user_id,
+                username: &claims.username,
+                role: &current_role,
+                security_version,
+            },
             Some(&current_fingerprint),
             Some(ip_address),
         )
@@ -216,9 +239,12 @@ pub async fn refresh_token<P: AuthProvider>(
         })?;
     let new_refresh_token = jwt_utils
         .generate_refresh_token(
-            &user_id,
-            &claims.username,
-            &current_role,
+            crate::jwt::TokenSubject {
+                id: &user_id,
+                username: &claims.username,
+                role: &current_role,
+                security_version,
+            },
             Some(&current_fingerprint),
             Some(ip_address),
             remember_me,
@@ -229,6 +255,9 @@ pub async fn refresh_token<P: AuthProvider>(
 
     let access_token_expiry = jwt_utils.get_access_token_expiry();
     let refresh_token_expiry = jwt_utils.get_actual_refresh_token_expiry(remember_me);
+
+    // 令牌在提交前生成没有外部副作用；提交失败则响应失败，不会交付未生效会话。
+    tx.commit().await?;
 
     foims_common::log_debug!("log.login.token_refreshed", username = claims.username);
 
@@ -332,14 +361,19 @@ pub(crate) async fn issue_external_login_tokens<P: AuthProvider>(
     let device_fingerprint =
         JwtUtils::generate_device_fingerprint(&meta.user_agent, &meta.ip_address);
     let login_tokens = generate_login_tokens(
+        &conn,
         state.jwt_utils(),
-        &external.id,
-        &external.username,
-        &external.role,
+        crate::jwt::TokenSubject {
+            id: &external.id,
+            username: &external.username,
+            role: &external.role,
+            security_version: external.security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     if let Err(e) = log_login(
         &conn,
@@ -359,20 +393,39 @@ pub(crate) async fn issue_external_login_tokens<P: AuthProvider>(
     Ok(login_tokens)
 }
 
-pub(crate) fn generate_login_tokens(
+pub(crate) async fn generate_login_tokens(
+    conn: &sqlx::PgPool,
     jwt_utils: &JwtUtils,
-    id: &Uuid,
-    username: &str,
-    role: &str,
+    subject: crate::jwt::TokenSubject<'_>,
     device_fingerprint: &str,
     ip_address: &str,
     remember_me: RememberMe,
 ) -> Result<LoginTokens, AppError> {
+    // 首次读取用户行与签发之间可能发生改密/禁用/角色更新；以签发前最后
+    // 一次读取为准，版本已变化则要求重新认证，避免签发必然立即失效的旧票。
+    let current = sqlx::query_as::<_, (bool, String, i64)>(
+        "SELECT enabled, role, security_version FROM users WHERE id = $1",
+    )
+    .bind(subject.id)
+    .fetch_optional(conn)
+    .await?;
+    let (enabled, current_role, current_version) =
+        current.ok_or_else(|| AppError::Unauthorized(msg("server.auth.account_not_found")))?;
+    if !enabled {
+        return Err(AppError::Unauthorized(msg("server.auth.account_disabled")));
+    }
+    if current_version != subject.security_version {
+        return Err(AppError::Unauthorized(msg(
+            "server.auth.token_invalidated_relogin",
+        )));
+    }
+    let role = current_role;
     let access_token = jwt_utils
         .generate_access_token(
-            id,
-            username,
-            role,
+            crate::jwt::TokenSubject {
+                role: &role,
+                ..subject
+            },
             Some(device_fingerprint),
             Some(ip_address),
         )
@@ -381,9 +434,10 @@ pub(crate) fn generate_login_tokens(
         })?;
     let refresh_token = jwt_utils
         .generate_refresh_token(
-            id,
-            username,
-            role,
+            crate::jwt::TokenSubject {
+                role: &role,
+                ..subject
+            },
             Some(device_fingerprint),
             Some(ip_address),
             remember_me,

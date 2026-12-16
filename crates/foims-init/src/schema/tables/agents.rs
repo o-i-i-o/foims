@@ -115,9 +115,33 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             threshold SMALLINT NOT NULL,
             exceed_count BIGINT NOT NULL DEFAULT 0,
             notify_ids TEXT NOT NULL DEFAULT '',
+            resolved_notify_pending BOOLEAN NOT NULL DEFAULT FALSE,
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             PRIMARY KEY (host_id, metric)
         )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r"CREATE TABLE IF NOT EXISTS agent_report_frames (
+            host_id UUID NOT NULL REFERENCES monitored_hosts(id) ON DELETE CASCADE,
+            frame_hash BYTEA NOT NULL,
+            report JSONB NOT NULL,
+            collected_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            aggregated BOOLEAN NOT NULL DEFAULT FALSE,
+            received_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (host_id, frame_hash)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // 崩溃遗留的待补偿帧只占未聚合部分；按认领时间顺序批量恢复。
+    sqlx::query(
+        r"CREATE INDEX IF NOT EXISTS idx_agent_report_frames_pending
+            ON agent_report_frames (received_at)
+            WHERE NOT aggregated",
     )
     .execute(pool)
     .await?;

@@ -10,6 +10,7 @@ import { useQueryClient } from "@tanstack/vue-query";
 import { deleteUser, usersUrl } from "../../api/users";
 import { formatDateTime } from "../../utils/formatter";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
+import { useAuthStore } from "../../stores/auth";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { onThSort, seqIndex, sortClass, usePagedList } from "../../composables/usePagedList";
 import { queryKeys } from "../../utils/queryKeys";
@@ -26,8 +27,11 @@ const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false 
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+const auth = useAuthStore();
 
-const readonly = isSectionReadonly("system");
+const readonly = computed(() => isSectionReadonly("system", auth.role));
+// PUT /api/system/password-policy 使用 SecAdminUser：仅 admin/secadmin。
+const canManagePasswordPolicy = computed(() => auth.role === "admin" || auth.role === "secadmin");
 
 const list = usePagedList<User>({
   tag: queryKeys.users,
@@ -98,7 +102,7 @@ async function doDelete(id: string): Promise<void> {
 <template>
   <div class="tab-content system-list-tab" :class="{ active: props.active }">
     <PageActions v-if="props.active">
-      <button type="button" class="btn btn-secondary btn-sm" @click="showPasswordPolicy = true">
+      <button v-if="canManagePasswordPolicy" type="button" class="btn btn-secondary btn-sm" @click="showPasswordPolicy = true">
         {{ t("config.password_policy") }}
       </button>
     </PageActions>

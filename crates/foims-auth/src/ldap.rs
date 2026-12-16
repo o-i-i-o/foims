@@ -521,6 +521,10 @@ pub struct UpdateLdapConfigRequest {
         function = "foims_models::validate_role",
         message = "server.user.validation.role_invalid"
     ))]
+    #[validate(custom(
+        function = "foims_common::validation::validate_external_role_not_admin",
+        message = "server.user.admin_role_admin_only"
+    ))]
     pub default_role: String,
 }
 
@@ -722,6 +726,26 @@ mod tests {
             resolve_bind_password("", None, "cn=svc,dc=example,dc=com").is_err(),
             "首次服务账号配置缺少密码应拒绝"
         );
+    }
+
+    #[test]
+    fn 更新配置的请求拒绝_admin默认角色() -> Result<(), serde_json::Error> {
+        let mut value = serde_json::json!({
+            "enabled": true,
+            "url": "ldaps://ldap.example.com",
+            "bind_dn": "",
+            "bind_password": "",
+            "base_dn": "dc=example,dc=com",
+            "user_filter": "(&(objectClass=person)(uid=%s))",
+            "default_role": "admin"
+        });
+        let admin: UpdateLdapConfigRequest = serde_json::from_value(value.clone())?;
+        assert!(admin.validate().is_err());
+
+        value["default_role"] = serde_json::json!("auditor");
+        let auditor: UpdateLdapConfigRequest = serde_json::from_value(value)?;
+        assert!(auditor.validate().is_ok());
+        Ok(())
     }
 
     #[test]

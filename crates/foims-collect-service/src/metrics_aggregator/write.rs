@@ -1,8 +1,10 @@
 //! 到期桶选取、事务内批量写入与失败重试。
 
+use std::collections::BTreeMap;
+
 use chrono::DateTime;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::encode::bucket_metrics_json;
@@ -14,6 +16,33 @@ pub(super) const FLUSH_RETRY_BACKOFF_SECS: i64 = 30;
 
 /// 单条 INSERT 的最大 host-bucket 行数（每行 4 个绑定参数）。
 pub(super) const FLUSH_INSERT_BATCH_ROWS: usize = 200;
+
+/// 指标与 Agent 帧确认共用同一事务；测试也据此常量核对更新确实在写事务内。
+pub(super) const MARK_FRAMES_AGGREGATED_SQL: &str = "UPDATE agent_report_frames SET aggregated = TRUE \
+     WHERE host_id = $1 AND frame_hash = ANY($2::bytea[])";
+
+async fn mark_frames_aggregated(
+    tx: &mut PgConnection,
+    writes: &[PendingWrite],
+) -> Result<(), sqlx::Error> {
+    let mut by_host: BTreeMap<Uuid, Vec<Vec<u8>>> = BTreeMap::new();
+    for write in writes {
+        if !write.frame_hashes.is_empty() {
+            by_host
+                .entry(write.host_id)
+                .or_default()
+                .extend(write.frame_hashes.iter().cloned());
+        }
+    }
+    for (host_id, hashes) in by_host {
+        sqlx::query(MARK_FRAMES_AGGREGATED_SQL)
+            .bind(host_id)
+            .bind(hashes)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
 
 /// 多行写入。新行直接插入；冲突行在事务内锁定后合并增量。每行记录最近
 /// 合并的批次 ID：若前一次实际上已提交、只是响应失败，重试不会重复累加。
@@ -99,6 +128,9 @@ pub(super) async fn insert_batch(
         .execute(&mut *tx)
         .await?;
     }
+    // 与指标/ dirty 同事务：提交成功才允许 complete_writes 清除内存 pending。
+    // 重试同一批次时哈希更新幂等；无哈希的 SNMP/IPMI 批次不执行任何更新。
+    mark_frames_aggregated(&mut tx, writes).await?;
     tx.commit().await
 }
 

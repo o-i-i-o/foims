@@ -316,6 +316,20 @@ pub async fn import(
     ))
 }
 
+/// 在配置/证书生命周期写锁内执行完整操作。删除的 nginx 引用检查与文件
+/// 删除、apply 的配置改写及特权 helper 调用都必须整体处于临界区。
+async fn with_certificate_write_lock<T, F, Fut>(
+    lock: &tokio::sync::Mutex<()>,
+    operation: F,
+) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let _guard = lock.lock().await;
+    operation().await
+}
+
 /// DELETE /api/system/certificate/{kind}/{file_stem}：删除证书对（系统管理员；
 /// kind 非法 400，文件不存在 404）。
 pub async fn delete(
@@ -327,7 +341,10 @@ pub async fn delete(
     let cert_kind = CertKind::parse(&kind)
         .ok_or_else(|| AppError::Validation(msg("server.certificate.kind_invalid")))?;
 
-    delete_certificate(cert_kind, &file_stem).await?;
+    with_certificate_write_lock(&state.config_write_lock, || {
+        delete_certificate(cert_kind, &file_stem)
+    })
+    .await?;
 
     let details = serde_json::json!({ "kind": kind, "file_stem": file_stem });
     log_op_best_effort(
@@ -393,17 +410,21 @@ pub async fn apply(
         .ok_or_else(|| AppError::Validation(msg("server.certificate.kind_invalid")))?;
 
     foims_x509_management::validate_stem(&file_stem)?;
-    let _apply_lock = state.config_write_lock.lock().await;
-    let updated = if std::env::var_os("FOIMS_NGINX_APPLY_HELPER").is_some() {
-        apply_via_privileged_helper(cert_kind, &file_stem).await?
-    } else {
-        let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
-        result
-            .updated
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
-    };
+    let updated = with_certificate_write_lock(&state.config_write_lock, || async {
+        if std::env::var_os("FOIMS_NGINX_APPLY_HELPER").is_some() {
+            apply_via_privileged_helper(cert_kind, &file_stem).await
+        } else {
+            let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
+            Ok::<Vec<String>, AppError>(
+                result
+                    .updated
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            )
+        }
+    })
+    .await?;
     let details = serde_json::json!({
         "kind": kind,
         "file_stem": file_stem,
@@ -423,4 +444,46 @@ pub async fn apply(
         (),
         "server.certificate.apply_succeeded",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_certificate_write_lock;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Mutex, oneshot};
+
+    #[tokio::test]
+    async fn 证书写锁_后一操作等待前一操作完整结束() {
+        let lock = Arc::new(Mutex::new(()));
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let first_lock = Arc::clone(&lock);
+        let first = tokio::spawn(async move {
+            with_certificate_write_lock(&first_lock, || async {
+                first_started_tx.send(()).unwrap_or(());
+                release_rx.await.unwrap_or(());
+            })
+            .await;
+        });
+        first_started_rx.await.unwrap_or(());
+
+        let second_lock = Arc::clone(&lock);
+        let second_entered = Arc::new(AtomicBool::new(false));
+        let entered = Arc::clone(&second_entered);
+        let second = tokio::spawn(async move {
+            with_certificate_write_lock(&second_lock, || async {
+                entered.store(true, Ordering::SeqCst);
+            })
+            .await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!second_entered.load(Ordering::SeqCst));
+
+        release_tx.send(()).unwrap_or(());
+        first.await.unwrap_or(());
+        second.await.unwrap_or(());
+        assert!(second_entered.load(Ordering::SeqCst));
+    }
 }

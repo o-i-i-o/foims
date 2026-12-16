@@ -41,6 +41,8 @@ pub struct AlertRuntime {
     policy: RwLock<Option<CachedPolicy>>,
     /// 配置保存后置位：下一轮评估强制重载阈值与收件人
     policy_stale: AtomicBool,
+    /// 首次成功恢复后完成；失败自动保持未初始化，由 sweeper 周期重试。
+    hydrated: tokio::sync::OnceCell<()>,
     /// SNMP 主机的指标覆盖来源：实时路径负责 cpu/mem/temp 时，兜底扫描保留
     /// source='snmp' 行但只投影 disk_pct，避免旧快照干扰实时指标，同时让
     /// 没有秒级来源的磁盘告警继续由 5 分钟快照维护。
@@ -62,6 +64,7 @@ impl AlertRuntime {
             episode_locks: DashMap::new(),
             policy: RwLock::new(None),
             policy_stale: AtomicBool::new(true),
+            hydrated: tokio::sync::OnceCell::new(),
             snmp_coverage,
             ipmi_coverage,
         }
@@ -72,36 +75,60 @@ impl AlertRuntime {
         self.policy_stale.store(true, Ordering::Relaxed);
     }
 
-    /// 启动时恢复既有 episode（进程重启不重复告警）。失败仅记日志：
-    /// 内存态为空时最坏结果是一次重复通知，不影响采集与展示主流程。
+    /// 启动时恢复既有 episode；失败由 sweeper 下一轮重试，不阻塞采集启动。
     pub async fn hydrate(&self) {
-        let rows = sqlx::query_as::<_, EpisodeRow>(
-            "SELECT host_id, metric, status, started_at, opened_at, resolved_at, \
-                    last_exceed_at, last_notified_at, last_value, threshold, \
-                    exceed_count, notify_ids \
-             FROM host_alert_episodes",
-        )
-        .fetch_all(&self.pool)
-        .await;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(e) => {
-                foims_common::log_error!("log.agent.episode_hydrate_failed", error = e);
-                return;
-            }
-        };
-        let mut loaded = 0usize;
-        for row in rows {
-            let Some(episode) = row.into_episode() else {
-                continue;
-            };
-            self.episodes
-                .insert((episode.host_id, episode.metric), episode);
-            loaded += 1;
+        if let Err(error) = self.try_hydrate().await {
+            foims_common::log_error!("log.agent.episode_hydrate_failed", error = error);
         }
-        if loaded > 0 {
-            foims_common::log_info!("log.agent.episode_hydrated", episodes = loaded);
-        }
+    }
+
+    /// 实际恢复尝试：成功后不再全量覆盖运行中的内存状态，失败保持未完成。
+    pub(super) async fn try_hydrate(&self) -> Result<(), sqlx::Error> {
+        self.hydrate_with(|| {
+            sqlx::query_as::<_, EpisodeRow>(
+                "SELECT host_id, metric, status, started_at, opened_at, resolved_at, \
+                        last_exceed_at, last_notified_at, last_value, threshold, \
+                        exceed_count, notify_ids, resolved_notify_pending \
+                 FROM host_alert_episodes",
+            )
+            .fetch_all(&self.pool)
+        })
+        .await
+    }
+
+    /// 加载函数可注入，用于在无真实 PostgreSQL 时验证失败重试状态机。
+    pub(super) async fn hydrate_with<F, Fut>(&self, load: F) -> Result<(), sqlx::Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<EpisodeRow>, sqlx::Error>>,
+    {
+        self.hydrated
+            .get_or_try_init(|| async {
+                let rows = load().await?;
+                let mut loaded = 0usize;
+                for row in rows {
+                    let Some(episode) = row.into_episode() else {
+                        continue;
+                    };
+                    let key = (episode.host_id, episode.metric);
+                    // 失败重试窗口内可能已有新状态；vacant 插入不覆盖它。
+                    if let dashmap::mapref::entry::Entry::Vacant(entry) = self.episodes.entry(key)
+                    {
+                        entry.insert(episode);
+                        loaded += 1;
+                    }
+                }
+                if loaded > 0 {
+                    foims_common::log_info!("log.agent.episode_hydrated", episodes = loaded);
+                }
+                Ok::<(), sqlx::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn hydration_pending(&self) -> bool {
+        !self.hydrated.initialized()
     }
 
     /// 取评估策略：缓存有效期内直接复用；阈值或收件人查询失败返回 Err，
@@ -132,6 +159,11 @@ impl AlertRuntime {
     /// 单台主机一轮评估（实时与上报路径入口）。DB 错误记录后跳过本轮，
     /// 不向上影响指标采集与上报响应。
     pub async fn evaluate_host(&self, host: &HostRef, values: MetricValues) {
+        // 首次 hydrate 失败时内存不是完整事实源，直接评估可能重开已通知的
+        // episode。恢复成功前只跳过告警，不影响采集、快照与趋势聚合。
+        if self.hydration_pending() {
+            return;
+        }
         let policy = match self.policy().await {
             Ok(policy) => policy,
             Err(e) => {
@@ -241,7 +273,7 @@ impl AlertRuntime {
 
     /// 执行 [`Effects`]：发通知 + 落盘。任一步失败只记日志并保持「未通知」态，
     /// 由下一轮观测重试（宁可重复，不遗漏告警）。
-    async fn apply_effects(
+    pub(super) async fn apply_effects(
         &self,
         episode: &mut Episode,
         effects: Effects,
@@ -273,6 +305,16 @@ impl AlertRuntime {
         }
 
         if effects.notify_resolved {
+            // 先把 pending=true 落库再发送；若进程在发送/清除之间退出，
+            // hydrate 后仍可补偿。首次落库失败则不发送，等待下轮重试。
+            if let Err(e) = self.upsert(episode).await {
+                episode.persisted = false;
+                episode.dirty = true;
+                foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+                return;
+            }
+            episode.persisted = true;
+            episode.dirty = false;
             let content = alert_content(ev.host, episode, ev.resolved_key);
             match self
                 .notify(ev.host, episode, &content, None, recipients)
@@ -282,12 +324,16 @@ impl AlertRuntime {
                     episode.notify_ids.clear();
                     episode.resolved_notify_pending = false;
                 }
-                // 保留内存 pending 标记：episode 已是 Resolved，后续评估在
-                // 该分支继续产生 notify_resolved；不新增 DB 列，重启不补偿。
+                // 保留 pending=true，后续评估与 sweep 继续重试。
                 Err(e) => foims_common::log_error!("log.agent.alert_notify_failed", error = e),
             }
             if let Err(e) = self.upsert(episode).await {
+                // 通知可能已成功但 pending 清除未提交；保留 dirty，重启前由
+                // 周期刷盘补发清除，崩溃后则按至少一次语义允许重复通知。
+                episode.dirty = true;
                 foims_common::log_error!("log.agent.episode_persist_failed", error = e);
+            } else {
+                episode.dirty = false;
             }
             return;
         }

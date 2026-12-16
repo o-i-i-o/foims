@@ -76,7 +76,7 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            &[(col_oid(COL_VALUE), true)],
+            &[(&col_oid(COL_VALUE), true)],
             selection.rows.keys().cloned(),
         )
         .await?;
@@ -370,7 +370,7 @@ mod tests {
             identity.plan,
             identity.caps,
             None,
-            false,
+            super::super::CpuSeeding::SkipWithoutPrevious,
             &cache,
         );
 

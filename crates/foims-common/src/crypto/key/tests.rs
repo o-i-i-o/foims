@@ -59,8 +59,12 @@ fn test_load_key_material_reuses_existing_key() {
         .unwrap_or_else(|e| panic!("已有密钥加载应成功: {e}"));
     assert!(!generated, "复用既有密钥不应标记新生成");
     assert_eq!(key, existing);
-    // 加载成功后备份应被同步刷新
+    // 加载成功后备份应被同步刷新；再次加载已一致的主备副本也应正常。
     assert_eq!(fs::read(&backup_path).unwrap_or_default(), existing);
+    let (again, generated_again) = load_key_material(&key_path, &backup_path)
+        .unwrap_or_else(|e| panic!("主备一致时再次加载应成功: {e}"));
+    assert!(!generated_again);
+    assert_eq!(again, existing);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -86,6 +90,45 @@ fn test_load_key_material_refuses_to_overwrite_mismatched_backup() {
     }
     assert_eq!(fs::read(&key_path).unwrap_or_default(), main_key);
     assert_eq!(fs::read(&backup_path).unwrap_or_default(), backup_key);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_existing_key_fails_closed_when_missing_backup_cannot_be_created() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_dir("backup-create-fail");
+    let (key_path, backup_path) = key_paths_in(&base);
+    let existing = vec![0x44u8; 32];
+    write_key_file(&key_path, &existing).unwrap_or_else(|e| panic!("预置主密钥失败: {e}"));
+    // 悬空符号链接使 fs::read 得到 NotFound，但创建/截断备份因目标父目录
+    // 不存在而失败；不依赖 chmod，root 下结果同样确定。
+    symlink(base.join("missing-parent/key"), &backup_path)
+        .unwrap_or_else(|e| panic!("构造悬空备份链接失败: {e}"));
+
+    match load_key_material(&key_path, &backup_path) {
+        Err(CryptoKeyError::BackupKeyWriteFailed(_)) => {}
+        other => panic!("备份不存在且创建失败必须拒绝启动，实际: {other:?}"),
+    }
+    assert_eq!(fs::read(&key_path).unwrap_or_default(), existing);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_new_key_fails_when_backup_write_fails() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_dir("new-backup-fail");
+    let (key_path, backup_path) = key_paths_in(&base);
+    symlink(base.join("missing-parent/key"), &backup_path)
+        .unwrap_or_else(|e| panic!("构造悬空备份链接失败: {e}"));
+
+    match load_key_material(&key_path, &backup_path) {
+        Err(CryptoKeyError::BackupKeyWriteFailed(_)) => {}
+        other => panic!("新密钥备份失败必须返回启动错误，实际: {other:?}"),
+    }
     let _ = fs::remove_dir_all(&base);
 }
 

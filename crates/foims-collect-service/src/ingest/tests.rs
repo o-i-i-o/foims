@@ -1,11 +1,15 @@
 use chrono::Utc;
 use foims_common::report::AgentReport;
 
-use super::parse_frames;
 use super::report::{
-    MAX_CLOCK_SKEW_SECS, check_text_field, disk_usage_pct, max_temp, mem_usage_pct, pct_in_range,
-    validate_collected_at, validate_report,
+    MAX_CLOCK_SKEW_SECS, check_text_field, disk_usage_pct, frame_fingerprint, max_temp,
+    mem_usage_pct, pct_in_range, validate_collected_at, validate_report,
 };
+use super::{
+    FRAME_DEDUP_RETENTION_DAYS, PRUNE_FRAME_HASHES_SQL, RECOVER_PENDING_SQL, aggregate_frame,
+    decode_pending_report, frame_metric_snapshot, normalized_report, parse_frames,
+};
+use crate::metrics_aggregator::MetricsAggregator;
 
 #[test]
 fn collected_at_合法时间通过并返回解析值() {
@@ -187,23 +191,40 @@ fn 上报校验_传感器读数越界拒绝() {
         validate_report(&report, Utc::now()).is_ok(),
         "温度 250 应通过"
     );
-    // 非温度类型按 NUMERIC(5,1) 极值约束：±9999.9 合法，超出拒绝
+    // 非温度读数仅存 raw_metrics JSONB，不应套用 max_temp 的 NUMERIC(5,1)
     report.sensors[0].kind = "fan".to_string();
-    report.sensors[0].value = 1200.0;
+    report.sensors[0].value = 10_000.0;
     assert!(
         validate_report(&report, Utc::now()).is_ok(),
-        "风扇 1200 应通过"
+        "10000 RPM 风扇应通过"
     );
-    report.sensors[0].value = 10000.0;
+    report.sensors[0].value = 1_000_000_000_000.0;
+    assert!(
+        validate_report(&report, Utc::now()).is_ok(),
+        "协议防御上限边界应通过"
+    );
+    report.sensors[0].value = -1_000_000_000_001.0;
     assert!(
         validate_report(&report, Utc::now()).is_err(),
-        "非温度 10000 应拒绝"
+        "非温度异常巨值应拒绝"
     );
-    report.sensors[0].value = -20000.0;
-    assert!(
-        validate_report(&report, Utc::now()).is_err(),
-        "非温度 -20000 应拒绝"
-    );
+    report.sensors[0].value = f64::NAN;
+    assert!(validate_report(&report, Utc::now()).is_err());
+}
+
+#[test]
+fn 帧指纹_规范化时间与内容变化() {
+    let report = sample_report();
+    let collected_at = validate_collected_at(&report.collected_at, Utc::now()).unwrap();
+    let first = frame_fingerprint(&report, collected_at).unwrap();
+    let mut equivalent = report.clone();
+    equivalent.collected_at = collected_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert_eq!(frame_fingerprint(&equivalent, collected_at).unwrap(), first);
+
+    let mut changed = report;
+    changed.cpu.usage_pct += 1.0;
+    assert_ne!(frame_fingerprint(&changed, collected_at).unwrap(), first);
+    assert_eq!(first.len(), 32);
 }
 
 #[test]
@@ -278,6 +299,109 @@ fn 文本字段校验_判空与长度() {
     );
     assert!(check_text_field("arch", "a".repeat(33).as_str(), 32).is_err());
     assert!(check_text_field("arch", "a".repeat(32).as_str(), 32).is_ok());
+}
+
+#[test]
+fn pending载荷_保存规范化结果且可还原为相同趋势快照() {
+    let mut report = sample_report();
+    report.hostname = "  web-01  ".to_string();
+    report.system.os = " Ubuntu ".to_string();
+    let now = Utc::now();
+    let (collected_at, trimmed) = validate_report(&report, now).unwrap();
+    let stored = normalized_report(&report, collected_at, &trimmed);
+
+    assert_eq!(stored.hostname, "web-01");
+    assert_eq!(stored.system.os, "Ubuntu");
+    assert_eq!(
+        stored.collected_at,
+        collected_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    );
+
+    let json = serde_json::to_value(&stored).unwrap();
+    let decoded = decode_pending_report(json).expect("JSONB 载荷应可还原");
+    assert_eq!(
+        frame_metric_snapshot(&decoded),
+        frame_metric_snapshot(&report)
+    );
+}
+
+#[test]
+fn pending补偿_同一帧重复喂入由聚合器指纹去重() {
+    let report = sample_report();
+    let collected_at = validate_collected_at(&report.collected_at, Utc::now()).unwrap();
+    let metrics = MetricsAggregator::new();
+    let host_id = uuid::Uuid::new_v4();
+
+    aggregate_frame(
+        &metrics,
+        host_id,
+        collected_at,
+        &report,
+        b"frame-1".to_vec(),
+    );
+    aggregate_frame(
+        &metrics,
+        host_id,
+        collected_at,
+        &report,
+        b"frame-1".to_vec(),
+    );
+
+    assert_eq!(
+        metrics.metric_sample_count_for_test(host_id, "cpu"),
+        1,
+        "重放补偿不能重复计数"
+    );
+}
+
+#[test]
+fn pending恢复与清理sql_保留未聚合帧并跳过禁用主机() {
+    assert!(RECOVER_PENDING_SQL.contains("NOT f.aggregated"));
+    assert!(RECOVER_PENDING_SQL.contains("h.status <> 'disabled'"));
+    assert!(!RECOVER_PENDING_SQL.contains("FOR UPDATE"));
+    assert!(!RECOVER_PENDING_SQL.contains("SKIP LOCKED"));
+    assert!(RECOVER_PENDING_SQL.contains("LIMIT $1"));
+    assert!(PRUNE_FRAME_HASHES_SQL.contains("AND aggregated"));
+    assert!(!PRUNE_FRAME_HASHES_SQL.contains("NOT aggregated"));
+    assert!(!RECOVER_PENDING_SQL.contains("SET aggregated"));
+    assert_eq!(FRAME_DEDUP_RETENTION_DAYS, 2);
+}
+
+#[test]
+fn 重放与恢复_均在事务提交后补喂且不使用帧行锁() {
+    let source = include_str!("mod.rs");
+    assert!(!source.contains("FOR UPDATE"), "帧查询不得再取行锁");
+    assert!(!source.contains("commit_with_replayed"));
+
+    let recovery_start = source
+        .find("pub async fn recover_pending_frames")
+        .expect("应存在 pending 恢复函数");
+    let recovery_end = source[recovery_start..]
+        .find("/// 启动先扫一轮")
+        .map(|offset| recovery_start + offset)
+        .expect("恢复函数后应有调度函数");
+    let recovery = &source[recovery_start..recovery_end];
+    let commit = recovery.find("tx.commit().await").expect("应有事务提交");
+    let feed = recovery
+        .find("for (host_id, frame_hash, collected_at, report) in recovered")
+        .expect("提交后应统一补喂");
+    assert!(commit < feed, "恢复必须在事务结束后喂入");
+
+    let duplicate_start = source
+        .find("if new_frames.is_empty()")
+        .expect("纯重复批次应有独立响应分支");
+    let duplicate_end = source[duplicate_start..]
+        .find("valid = new_frames")
+        .map(|offset| duplicate_start + offset)
+        .expect("重复分支后应恢复新帧集合");
+    let duplicate = &source[duplicate_start..duplicate_end];
+    let commit = duplicate
+        .find("tx.commit().await")
+        .expect("重复分支应先提交");
+    let feed = duplicate
+        .find("compensate_replayed_frames")
+        .expect("提交后应补喂 replay");
+    assert!(commit < feed, "replay 必须在 claim 事务提交后调用");
 }
 
 /// 最小合法上报样例（与 foims-common report 测试同构）

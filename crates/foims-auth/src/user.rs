@@ -179,16 +179,16 @@ pub async fn create_user<P: AuthProvider>(
         )));
     }
 
-    // 等保密码策略：复杂度校验（新用户无历史记录可查）
-    crate::password_policy::validate_complexity(&state.pool()?.get_conn(), &req.password).await?;
+    // 用户写入、策略读取与密码历史同事务：避免「用户已建但历史缺失」，
+    // 也保证建户复杂度决策不会读取事务外的策略。
+    let mut tx = conn.begin().await?;
+    crate::password_policy::validate_complexity(&mut tx, &req.password).await?;
 
     let hashed_password = hash_password(&req.password).await?;
 
     let id = Uuid::new_v4();
     let now = Utc::now();
-
-    // 用户写入与密码历史同事务：避免「用户已建但历史缺失」弱化重复使用检查
-    let mut tx = conn.begin().await?;
+    let enabled = req.is_enabled();
 
     let insert_result = sqlx::query(
         "INSERT INTO users (id, username, password_hash, email, phone, role, enabled, password_expiry_days, created_at, updated_at)
@@ -200,7 +200,7 @@ pub async fn create_user<P: AuthProvider>(
     .bind(&email)
     .bind(&phone)
     .bind(&req.role)
-    .bind(true)
+    .bind(enabled)
     .bind(req.password_expiry_days.unwrap_or(0))
     .bind(now)
     .bind(now)
@@ -228,18 +228,11 @@ pub async fn create_user<P: AuthProvider>(
     }
 
     // 等保密码策略：记录密码历史（供后续改密时的重复使用检查）
-    crate::password_policy::record_history(
-        &state.pool()?.get_conn(),
-        &mut tx,
-        id,
-        &hashed_password,
-    )
-    .await
-    .map_err(AppError::from)?;
+    crate::password_policy::record_history(&mut tx, id, &hashed_password).await?;
 
     tx.commit().await?;
 
-    let details = json!({"username": username, "email": email, "phone": phone, "role": req.role});
+    let details = json!({"username": username, "email": email, "phone": phone, "role": req.role, "enabled": enabled});
     log_op_best_effort(&conn, &meta, "create_user", "user", Some(&id), &details).await;
     log_info!("log.user.created", username = username, id = id);
 
@@ -249,7 +242,7 @@ pub async fn create_user<P: AuthProvider>(
         email,
         phone,
         role: req.role.clone(),
-        enabled: true,
+        enabled,
         password_expiry_days: req.password_expiry_days.unwrap_or(0),
         two_factor_enabled: false,
         two_factor_verified: false,
@@ -294,11 +287,7 @@ pub async fn update_user<P: AuthProvider>(
     }
     req.validate()?;
 
-    // 邮箱仅在本次提交时规范化；None 表示不修改。
-    let email = req.email.clone();
-
     // 手机号三态：字段缺失不修改 / null 清空 / 有值更新；空串规范化为 NULL
-    let phone_set = req.phone.is_some();
     let phone = normalize_phone(req.phone.clone().flatten());
     validate_phone(&phone)?;
 
@@ -314,7 +303,7 @@ pub async fn update_user<P: AuthProvider>(
         .await?;
 
     // 邮箱更新与创建使用同一 lower(email) 查重口径，排除目标自身。
-    if let Some(new_email) = email.as_deref() {
+    if let Some(new_email) = req.email.as_deref() {
         let duplicate = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM users WHERE lower(email) = $1 AND id <> $2",
         )
@@ -328,13 +317,20 @@ pub async fn update_user<P: AuthProvider>(
     }
 
     // 提权防护、启用防护与末位保护均以事务内锁定的当前值为准。
-    let (current_role, current_enabled, current_expiry_days, password_changed_at): (
+    let (
+        current_email,
+        current_role,
+        current_enabled,
+        current_expiry_days,
+        password_changed_at,
+    ): (
+        String,
         String,
         bool,
         i32,
         chrono::DateTime<Utc>,
     ) = sqlx::query_as(
-        "SELECT role, enabled, password_expiry_days, password_changed_at FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT email, role, enabled, password_expiry_days, password_changed_at FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -380,6 +376,13 @@ pub async fn update_user<P: AuthProvider>(
     }
 
     let role_changed = req.role.as_deref().is_some_and(|r| r != current_role);
+    let email_changed = req
+        .email
+        .as_deref()
+        .is_some_and(|new_email| new_email != current_email);
+    let enabled_changed = req
+        .enabled
+        .is_some_and(|enabled| enabled != current_enabled);
     let disabling = req.enabled == Some(false) && current_enabled;
     let removing_admin = current_enabled
         && role_changed
@@ -389,11 +392,11 @@ pub async fn update_user<P: AuthProvider>(
             .as_deref()
             .is_some_and(|role| !matches!(role, "admin" | "secadmin"));
     let disabling_admin = disabling && matches!(current_role.as_str(), "admin" | "secadmin");
-    if (removing_admin || disabling_admin) && !has_other_admin(&mut tx, id, AdminPopulation::EnabledAccounts).await? {
+    if (removing_admin || disabling_admin)
+        && !has_other_admin(&mut tx, id, AdminPopulation::EnabledAccounts).await?
+    {
         return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
     }
-
-    let now = Utc::now();
 
     // 管理员重置密码：在已锁定用户行的同一事务连接上加载策略、读取当前
     // 密码与历史，避免事务外旧读取及两个并发改密同时通过历史检查。
@@ -410,53 +413,26 @@ pub async fn update_user<P: AuthProvider>(
     // 判定会每次编辑都吊销——管理员编辑自己的邮箱/密码有效期时会把
     // 自己踢下线，后续请求 401 且 refresh 同样被拒，表现为强制跳登录页
     let password_reset = new_password_hash.is_some();
+    // 邮箱是找回/重置入口，实际变更同样使现有会话失效；相同邮箱重复提交不递增。
+    let invalidate_sessions = role_changed || enabled_changed || password_reset || email_changed;
 
-    // 权限/启用状态/有效期/密码单语句完成：状态或角色变更时同语句吊销
-    // 历史令牌（强制重新登录）；拆成两条语句时第二条失败会导致降权已
-    // 生效但旧令牌未被强制下线（D-2）。
+    // 权限/启用状态/邮箱/密码单语句完成：安全变更时在同一 UPDATE 中递增
+    // security_version，避免拆成两条语句导致状态已生效但旧令牌仍可用（D-2）。
     // 用户信息更新与密码历史记录同事务：保证「新密码生效 ⇔ 历史已记录」，
     // 失败时整体回滚，避免出现未入历史的密码变更弱化重复使用检查
-    sqlx::query(
-        "UPDATE users SET
-         email = COALESCE($1, email),
-         role = COALESCE($2, role),
-         enabled = COALESCE($3, enabled),
-         password_expiry_days = COALESCE($4, password_expiry_days),
-         phone = CASE WHEN $5::BOOLEAN THEN $6 ELSE phone END,
-         password_hash = COALESCE($7, password_hash),
-         password_changed_at = COALESCE($8, password_changed_at),
-         tokens_invalidated_at = CASE WHEN $9::BOOLEAN THEN NOW() ELSE tokens_invalidated_at END,
-         updated_at = $10
-         WHERE id = $11",
+    update_user_row(
+        &mut tx,
+        id,
+        &req,
+        &phone,
+        &new_password_hash,
+        password_reset,
+        invalidate_sessions,
     )
-    .bind(&email)
-    .bind(&req.role)
-    .bind(req.enabled)
-    .bind(req.password_expiry_days)
-    .bind(phone_set)
-    .bind(&phone)
-    .bind(&new_password_hash)
-    .bind(password_reset.then_some(now))
-    .bind(role_changed || disabling || password_reset)
-    .bind(now)
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        // 并发同邮箱的 TOCTOU 兜底：预检（create_user 同款）不可覆盖编辑路径
-        // 撞 users.email 唯一约束（23505），映射为 409 而非 500
-        if let Some(db_err) = e.as_database_error()
-            && db_err.is_unique_violation()
-        {
-            return AppError::Conflict(msg("server.user.email_exists"));
-        }
-        AppError::from(e)
-    })?;
+    .await?;
 
     if let Some(hashed) = &new_password_hash {
-        crate::password_policy::record_history(&conn, &mut tx, id, hashed)
-            .await
-            .map_err(AppError::from)?;
+        crate::password_policy::record_history(&mut tx, id, hashed).await?;
     }
 
     tx.commit().await?;
@@ -473,6 +449,55 @@ pub async fn update_user<P: AuthProvider>(
     .await?;
 
     Ok(foims_common::ok_json(user, "server.user.updated"))
+}
+
+/// 管理员更新的唯一 users UPDATE；安全版本与字段变更在同一语句完成。
+async fn update_user_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    update: &UserUpdate,
+    phone: &Option<String>,
+    password_hash: &Option<String>,
+    password_reset: bool,
+    invalidate_sessions: bool,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE users SET
+         email = COALESCE($1, email),
+         role = COALESCE($2, role),
+         enabled = COALESCE($3, enabled),
+         password_expiry_days = COALESCE($4, password_expiry_days),
+         phone = CASE WHEN $5::BOOLEAN THEN $6 ELSE phone END,
+         password_hash = COALESCE($7, password_hash),
+         password_changed_at = CASE WHEN $8::BOOLEAN THEN clock_timestamp() ELSE password_changed_at END,
+         tokens_invalidated_at = CASE WHEN $9::BOOLEAN THEN clock_timestamp() ELSE tokens_invalidated_at END,
+         security_version = CASE WHEN $9::BOOLEAN THEN security_version + 1 ELSE security_version END,
+         updated_at = clock_timestamp()
+         WHERE id = $10",
+    )
+    .bind(&update.email)
+    .bind(&update.role)
+    .bind(update.enabled)
+    .bind(update.password_expiry_days)
+    .bind(update.phone.is_some())
+    .bind(phone)
+    .bind(password_hash)
+    .bind(password_reset)
+    .bind(invalidate_sessions)
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|e| {
+        // 并发同邮箱的 TOCTOU 兜底：预检（create_user 同款）不可覆盖编辑路径
+        // 撞 users.email 唯一约束（23505），映射为 409 而非 500
+        if let Some(db_err) = e.as_database_error()
+            && db_err.is_unique_violation()
+        {
+            return AppError::Conflict(msg("server.user.email_exists"));
+        }
+        AppError::from(e)
+    })
 }
 
 /// 末位管理员保护的统计范围：禁用/降权只看启用账户，删除看全部账户。
@@ -585,4 +610,73 @@ pub async fn delete_user<P: AuthProvider>(
     log_info!("log.user.deleted", id = id);
 
     Ok(foims_common::ok_json((), "server.user.deleted"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn security_version(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT security_version FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .expect("读取事务内 security_version")
+    }
+
+    fn user_update() -> UserUpdate {
+        UserUpdate {
+            email: None,
+            phone: None,
+            role: None,
+            enabled: None,
+            password_expiry_days: None,
+            password: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn 数据库用户安全更新递增版本而普通资料更新不递增() {
+        let Some(db) = crate::test_db::TestDb::connect("user_security_version").await else {
+            return;
+        };
+        db.create_user_tables().await;
+        let user_id = Uuid::new_v4();
+        db.insert_user(user_id).await;
+
+        let mut tx = db.pool().begin().await.expect("开启更新事务");
+        let mut req = user_update();
+        req.password_expiry_days = Some(30);
+        update_user_row(&mut tx, user_id, &req, &None, &None, false, false)
+            .await
+            .expect("普通资料更新");
+        assert_eq!(security_version(&mut tx, user_id).await, 0);
+
+        req.role = Some("auditor".to_string());
+        update_user_row(&mut tx, user_id, &req, &None, &None, false, true)
+            .await
+            .expect("角色更新");
+        assert_eq!(security_version(&mut tx, user_id).await, 1);
+
+        req.enabled = Some(false);
+        update_user_row(&mut tx, user_id, &req, &None, &None, false, true)
+            .await
+            .expect("禁用更新");
+        assert_eq!(security_version(&mut tx, user_id).await, 2);
+
+        let password_hash = Some("new-password-hash".to_string());
+        update_user_row(&mut tx, user_id, &req, &None, &password_hash, true, true)
+            .await
+            .expect("密码重置");
+        assert_eq!(security_version(&mut tx, user_id).await, 3);
+
+        req.email = Some("changed@example.invalid".to_string());
+        update_user_row(&mut tx, user_id, &req, &None, &None, false, true)
+            .await
+            .expect("邮箱变更");
+        assert_eq!(security_version(&mut tx, user_id).await, 4);
+
+        tx.commit().await.expect("提交更新事务");
+        db.cleanup().await;
+    }
 }

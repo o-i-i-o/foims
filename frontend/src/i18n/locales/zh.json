@@ -59,6 +59,7 @@
     "select_search_placeholder": "请输入关键字筛选",
     "select_search_no_match": "无匹配项",
     "options_truncated": "已加载 {loaded} / {total} 项；当前列表不完整，可输入关键字搜索。",
+    "options_truncated_no_search": "已加载 {loaded} / {total} 项；当前列表不完整。",
     "readonly_badge": "只读",
     "confirm": "确认",
     "help": "帮助",

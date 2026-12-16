@@ -318,7 +318,7 @@ pub async fn restore_config(
         new_config.agent.enrollment_token =
             std::mem::take(&mut current_config.agent.enrollment_token);
     }
-    // trap USM 密码掩码由 save_trap 按用户名还原为 DB 现值（唯一还原点）
+    // trap community/USM 掩码由 save_trap 分别按稳定行 ID、用户名还原为 DB 现值
 
     // 备份文件来源不可控（可能缺校验字段或被篡改），必须过落盘校验
     validate_config_for_save(&new_config)?;

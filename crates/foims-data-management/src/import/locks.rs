@@ -289,6 +289,41 @@ pub(super) async fn lock_imported_device_parents<'a>(
     Ok(())
 }
 
+/// 在本批 cable_links 的任何 UPSERT 前锁定全部已解析端点。
+///
+/// 必须汇总整批后一次排序去重，不能逐行加锁；否则反向的两批 CSV 会
+/// 互相等待。缺失或尚未解析的字段留给正常行校验报告，不在这里改错误口径。
+pub(super) async fn lock_imported_cable_link_endpoints<'a>(
+    conn: &mut PgConnection,
+    values: impl IntoIterator<Item = &'a ResolvedValues>,
+) -> DataResult<()> {
+    let mut endpoints = Vec::new();
+    for values in values {
+        for prefix in ["a", "b"] {
+            let kind = values
+                .get(&format!("{prefix}_endpoint_type"))
+                .and_then(|value| value.as_deref());
+            let id = values
+                .get(&format!("{prefix}_endpoint_id"))
+                .and_then(|value| value.as_deref());
+            let (Some(kind), Some(id)) = (kind, id) else {
+                continue;
+            };
+            let id = uuid::Uuid::parse_str(id).map_err(|_| {
+                DataError::Internal(
+                    msg("server.import_export.spec_missing")
+                        .with("table", "cable_links")
+                        .with("column", format!("{prefix}_endpoint_id")),
+                )
+            })?;
+            endpoints.push((kind, id));
+        }
+    }
+    foims_common::db::lock_cable_link_endpoints(conn, &mut endpoints)
+        .await
+        .map_err(DataError::from)
+}
+
 /// 按 devices 业务键 `(room_id, name)` 读取当前旧挂载点。
 async fn load_old_device_parents(
     conn: &mut PgConnection,

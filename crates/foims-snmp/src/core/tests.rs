@@ -1,4 +1,5 @@
 use super::*;
+use super::device::normalize_blank;
 use async_snmp::message::SecurityLevel;
 use async_snmp::v3::{AuthProtocol, PrivProtocol};
 use async_snmp::{Auth, ResponseMetadata};

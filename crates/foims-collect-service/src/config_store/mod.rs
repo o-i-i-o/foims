@@ -17,7 +17,9 @@
 
 use sqlx::PgPool;
 
-use foims_common::config::{AgentConfig, Config, SnmpTrapConfig, SnmpTrapUsmUser};
+use foims_common::config::{AgentConfig, Config, SnmpTrapConfig};
+#[cfg(test)]
+use foims_common::config::SnmpTrapUsmUser;
 use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
 use foims_common::net::{generate_enrollment_token, valid_enrollment_token};
 use foims_common::{AppError, log_info, msg};
@@ -95,7 +97,22 @@ async fn read_trap(pool: &PgPool) -> Result<Option<SnmpTrapConfig>, AppError> {
     let stored: StoredTrapConfig = serde_json::from_str(&raw).map_err(|e| {
         AppError::Internal(msg("server.system.config_load_failed").with("error", e))
     })?;
-    Ok(Some(stored.into_config().await?))
+    let mut trap = stored.into_config().await?;
+
+    // 旧 JSON 没有通道 ID：一次性补齐并回写，之后掩码始终按 ID 还原。
+    if trap.communities.iter().any(|row| row.id.is_empty()) {
+        for row in &mut trap.communities {
+            if row.id.is_empty() {
+                row.id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        let stored = StoredTrapConfig::from_config(&trap).await?;
+        let value = serde_json::to_string(&stored).map_err(|e| {
+            AppError::Internal(msg("server.system.serialize_failed").with("error", e))
+        })?;
+        upsert_value(pool, TRAP_TYPE, TRAP_KEY, &value).await?;
+    }
+    Ok(Some(trap))
 }
 
 /// 读取 Agent 配置（`None` 表示 DB 行尚不存在；不含注册令牌）。
@@ -115,8 +132,13 @@ async fn read_agent(pool: &PgPool) -> Result<Option<AgentConfig>, AppError> {
 /// （密码为 `***`）会让运行中的监听器按掩码串重建认证凭据。
 pub async fn save_trap(pool: &PgPool, config: &SnmpTrapConfig) -> Result<SnmpTrapConfig, AppError> {
     let mut resolved = config.clone();
+    for community in &mut resolved.communities {
+        if community.id.is_empty() {
+            community.id = uuid::Uuid::new_v4().to_string();
+        }
+    }
     if let Some(current) = read_trap(pool).await? {
-        restore_trap_secrets(&mut resolved.users, &current.users);
+        restore_trap_secrets(&mut resolved, &current);
     }
 
     // 通信凭据还原后必须完整：掩码未命中（改名/删除后新增）会留下空密码
@@ -273,11 +295,19 @@ where
     })?
 }
 
-/// 脱敏 Trap USM 密码（非空替换为掩码，空保持空），用于配置读取/备份响应。
-/// v1/v2c 团体字不脱敏：它在 UI 中同时承担通道标识，且掩码后无法在编辑/
-/// 删除/重排时可靠还原（备注可空），误还原会把 A 通道写成 B 的团体字。
+/// 脱敏 Trap community 与 USM 密码（非空替换为掩码，空保持空），用于配置
+/// 读取/备份响应。community 所属行的稳定 ID 保留，供保存时逐行还原。
 pub fn mask_trap_secrets(config: &mut Config) {
-    for user in &mut config.snmp.trap.users {
+    mask_trap_secrets_in_place(&mut config.snmp.trap);
+}
+
+fn mask_trap_secrets_in_place(trap: &mut SnmpTrapConfig) {
+    for community in &mut trap.communities {
+        if !community.community.is_empty() {
+            community.community = SECRET_MASK.to_string();
+        }
+    }
+    for user in &mut trap.users {
         if !user.auth_password.is_empty() {
             user.auth_password = SECRET_MASK.to_string();
         }
@@ -287,21 +317,32 @@ pub fn mask_trap_secrets(config: &mut Config) {
     }
 }
 
-/// 将请求/备份中携带掩码的 USM 密码还原为 DB 现值（按用户名匹配）。
+/// 将请求/备份中携带掩码的 community 与 USM 密码还原为 DB 现值。
 ///
-/// 只还原 `***`：空串是「该用户未配置认证/加密密码」的合法语义（noAuth/
-/// noPriv），把空串也还原会让管理员无法清空已配置的密码。DB 中无同名用户
-/// 时置空——新增用户不应携带掩码，由 [`ensure_trap_secrets_resolved`] 拒绝。
-pub fn restore_trap_secrets(incoming: &mut [SnmpTrapUsmUser], stored: &[SnmpTrapUsmUser]) {
-    for user in incoming {
+/// community 按稳定行 ID、USM 按用户名匹配，避免删除/重排后通道错位。
+/// 只还原 `***`：空串是 USM「未配置密码」的合法语义。未命中时置空，
+/// 由 [`ensure_trap_secrets_resolved`] 拒绝，绝不把掩码写入数据库。
+pub fn restore_trap_secrets(incoming: &mut SnmpTrapConfig, stored: &SnmpTrapConfig) {
+    for community in &mut incoming.communities {
+        if community.community == SECRET_MASK {
+            community.community = stored
+                .communities
+                .iter()
+                .find(|row| row.id == community.id)
+                .map_or_else(String::new, |row| row.community.clone());
+        }
+    }
+    for user in &mut incoming.users {
         if user.auth_password == SECRET_MASK {
             user.auth_password = stored
+                .users
                 .iter()
                 .find(|d| d.username == user.username)
                 .map_or_else(String::new, |d| d.auth_password.clone());
         }
         if user.priv_password == SECRET_MASK {
             user.priv_password = stored
+                .users
                 .iter()
                 .find(|d| d.username == user.username)
                 .map_or_else(String::new, |d| d.priv_password.clone());
@@ -312,6 +353,59 @@ pub fn restore_trap_secrets(incoming: &mut [SnmpTrapUsmUser], stored: &[SnmpTrap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trap_with_communities(
+        communities: Vec<foims_common::config::SnmpTrapCommunity>,
+    ) -> SnmpTrapConfig {
+        SnmpTrapConfig {
+            communities,
+            ..SnmpTrapConfig::default()
+        }
+    }
+
+    fn trap_with_users(users: Vec<SnmpTrapUsmUser>) -> SnmpTrapConfig {
+        SnmpTrapConfig {
+            users,
+            ..SnmpTrapConfig::default()
+        }
+    }
+
+    fn community(id: &str, name: &str) -> foims_common::config::SnmpTrapCommunity {
+        foims_common::config::SnmpTrapCommunity {
+            id: id.to_string(),
+            community: name.to_string(),
+            username: String::new(),
+        }
+    }
+
+    #[test]
+    fn community按稳定id还原_删除重排不会串到其他通道() {
+        let stored = trap_with_communities(vec![
+            community("row-a", "secret-a"),
+            community("row-b", "secret-b"),
+        ]);
+        let mut incoming = trap_with_communities(vec![
+            community("row-b", SECRET_MASK),
+            community("row-a", SECRET_MASK),
+            community("missing", SECRET_MASK),
+        ]);
+        restore_trap_secrets(&mut incoming, &stored);
+        assert_eq!(incoming.communities[0].community, "secret-b");
+        assert_eq!(incoming.communities[1].community, "secret-a");
+        assert_eq!(incoming.communities[2].community, "");
+        assert!(ensure_trap_secrets_resolved(&incoming).is_err());
+    }
+
+    #[test]
+    fn trap脱敏保留id且不改变备注() {
+        let mut trap = trap_with_communities(vec![community("row-a", "secret-a")]);
+        for user in &mut trap.users {
+            user.auth_password = "auth-secret".to_string();
+        }
+        mask_trap_secrets_in_place(&mut trap);
+        assert_eq!(trap.communities[0].id, "row-a");
+        assert_eq!(trap.communities[0].community, SECRET_MASK);
+    }
 
     fn user(name: &str, auth: &str, priv_pass: &str) -> SnmpTrapUsmUser {
         SnmpTrapUsmUser {
@@ -326,11 +420,14 @@ mod tests {
     #[test]
     fn 掩码按用户名还原_未命中置空() {
         let stored = vec![user("trapuser", "authpass", "privpass")];
-        let mut incoming = vec![
+        let incoming = vec![
             user("trapuser", SECRET_MASK, SECRET_MASK),
             user("newuser", SECRET_MASK, "newpriv"),
         ];
+        let mut incoming = trap_with_users(incoming);
+        let stored = trap_with_users(stored);
         restore_trap_secrets(&mut incoming, &stored);
+        let incoming = incoming.users;
         assert_eq!(incoming[0].auth_password, "authpass");
         assert_eq!(incoming[0].priv_password, "privpass");
         assert_eq!(incoming[1].auth_password, "", "未命中的掩码应置空");
@@ -339,11 +436,11 @@ mod tests {
 
     #[test]
     fn 空密码不参与还原_no_auth用户可清空() {
-        let stored = vec![user("trapuser", "authpass", "privpass")];
-        let mut incoming = vec![user("trapuser", "", "")];
+        let stored = trap_with_users(vec![user("trapuser", "authpass", "privpass")]);
+        let mut incoming = trap_with_users(vec![user("trapuser", "", "")]);
         restore_trap_secrets(&mut incoming, &stored);
-        assert_eq!(incoming[0].auth_password, "");
-        assert_eq!(incoming[0].priv_password, "");
+        assert_eq!(incoming.users[0].auth_password, "");
+        assert_eq!(incoming.users[0].priv_password, "");
     }
 
     #[test]

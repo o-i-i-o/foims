@@ -21,6 +21,14 @@ use foims_common::pagination::{Pagination, paged_response};
 use foims_common::provider::ConfigProvider;
 use foims_common::{ApiResponse, AppError, msg};
 
+use crate::live_api::LiveProvider;
+use crate::metrics_aggregator::MetricsAggregator;
+
+/// 删除 Agent 时清理其趋势聚合状态（避免迟到帧重建已删除主机的重试队列）。
+pub trait MetricsProvider {
+    fn metrics_aggregator(&self) -> Arc<MetricsAggregator>;
+}
+
 /// 曲线数据抽样上限：超过该点数按均匀步长抽取，避免前端渲染卡顿
 ///（8760h=1 年窗口的 1h 桶层最坏 8760 点，抽样后 600 点仍可分辨趋势）
 const HISTORY_MAX_POINTS: usize = 600;
@@ -593,7 +601,7 @@ pub async fn get_agent_history<S: ConfigProvider>(
 
 /// PATCH /api/agents/{id}：更新备注（trim 后 ≤100 字符）与状态（白名单
 /// active|disabled）；取值越界或两者皆缺返回 400，行不存在返回 404。
-pub async fn patch_agent<S: ConfigProvider>(
+pub async fn patch_agent<S: ConfigProvider + LiveProvider>(
     State(state): State<Arc<S>>,
     _user: AdminOrSecAdminUser,
     Path(id): Path<Uuid>,
@@ -643,6 +651,9 @@ pub async fn patch_agent<S: ConfigProvider>(
     let Some((id, label, status)) = updated else {
         return Err(AppError::NotFound(msg("server.agent.not_found")));
     };
+    if status == "disabled" {
+        state.agent_live_registry().remove_host(id);
+    }
 
     Ok((
         StatusCode::OK,
@@ -656,7 +667,7 @@ pub async fn patch_agent<S: ConfigProvider>(
 
 /// DELETE /api/agents/{id}：删除 Agent（history 经 FK CASCADE 级联删除），
 /// 行不存在返回 404。
-pub async fn delete_agent<S: ConfigProvider>(
+pub async fn delete_agent<S: ConfigProvider + LiveProvider + MetricsProvider>(
     State(state): State<Arc<S>>,
     _user: AdminOrSecAdminUser,
     Path(id): Path<Uuid>,
@@ -669,6 +680,9 @@ pub async fn delete_agent<S: ConfigProvider>(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(msg("server.agent.not_found")));
     }
+    // 仅清理 Agent 来源；SNMP/IPMI 实时快照由各自设备 worker/reconcile 管理。
+    state.agent_live_registry().remove_host(id);
+    state.metrics_aggregator().remove_host(id);
     Ok((
         StatusCode::OK,
         Json(ApiResponse::<()>::success((), msg("server.agent.deleted"))),

@@ -2,8 +2,8 @@
 //! 写盘前校验并注入只读生效状态。
 
 use crate::app_state::AppState;
-use foims_common::AppError;
 use config::ConfigError;
+use foims_common::AppError;
 use foims_common::config::Config;
 use foims_common::{log_error, log_info, msg};
 
@@ -252,8 +252,7 @@ pub(super) async fn save_config_to_file(config: &Config) -> Result<(), ConfigErr
     let config_path = foims_common::config::get_config_file_path();
     log_info!("log.config.save_start", path = config_path);
 
-    let toml_str = serialize_config_file(config)
-        .map_err(|e| ConfigError::Foreign(Box::new(e)))?;
+    let toml_str = serialize_config_file(config).map_err(|e| ConfigError::Foreign(Box::new(e)))?;
     log_info!("log.config.toml_length", count = toml_str.len());
 
     let write_path = config_path.clone();

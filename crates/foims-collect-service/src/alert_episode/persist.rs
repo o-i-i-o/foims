@@ -1,6 +1,6 @@
 //! episode 落盘、刷盘、兜底扫描与常驻调度。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +13,9 @@ use super::consts::{
     ACTIVE_HOST_SQL, EpisodeKey, FLUSH_INTERVAL_SECS, RESOLVED_KEEP_SECS, SWEEP_INTERVAL_SECS,
     SWEEP_SQL_PREFIX,
 };
-use super::model::SweepHost;
+use super::model::{MetricEvaluation, SweepHost};
 use super::runtime::AlertRuntime;
-use super::state::{Episode, EpisodeStatus};
+use super::state::{Effects, Episode, EpisodeStatus};
 
 impl AlertRuntime {
     /// 静默窗口内累计：就地改写同一批通知的文案（不新增行、不改时间，
@@ -47,8 +47,8 @@ impl AlertRuntime {
             r"INSERT INTO host_alert_episodes (host_id, metric, status, started_at, opened_at,
                                                resolved_at, last_exceed_at, last_notified_at,
                                                last_value, threshold, exceed_count, notify_ids,
-                                               updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                                               resolved_notify_pending, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
                ON CONFLICT (host_id, metric) DO UPDATE SET
                    status = EXCLUDED.status,
                    started_at = EXCLUDED.started_at,
@@ -60,6 +60,7 @@ impl AlertRuntime {
                    threshold = EXCLUDED.threshold,
                    exceed_count = EXCLUDED.exceed_count,
                    notify_ids = EXCLUDED.notify_ids,
+                   resolved_notify_pending = EXCLUDED.resolved_notify_pending,
                    updated_at = NOW()",
         )
         .bind(episode.host_id)
@@ -74,6 +75,7 @@ impl AlertRuntime {
         .bind(i16::from(episode.threshold))
         .bind(episode.exceed_count)
         .bind(notify_ids)
+        .bind(episode.resolved_notify_pending)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -116,6 +118,12 @@ impl AlertRuntime {
     /// 兜底扫描：用 monitored_hosts 快照列评估一轮（复位停止上报的主机告警），
     /// 清理主机已不在 active 集合的 episode，回收过期 resolved，最后刷盘。
     pub async fn sweep_once(&self) {
+        // 启动恢复失败时不能只扫空内存：先重试 hydrate，成功后才执行常规
+        // sweep。成功标记后此调用立即返回，不会每轮全量覆盖内存状态。
+        if let Err(e) = self.try_hydrate().await {
+            foims_common::log_error!("log.agent.episode_hydrate_failed", error = e);
+            return;
+        }
         let policy = match self.policy().await {
             Ok(policy) => policy,
             Err(e) => {
@@ -140,9 +148,99 @@ impl AlertRuntime {
                 .await;
             }
         }
+        // 阈值停用或对应指标取消后，已确认恢复但未发出的通知仍须补偿；
+        // 仅处理本轮仍存在的活动主机，删除/禁用沿用静默清理策略。
+        self.retry_resolved_notifications(&hosts, &policy).await;
         self.cleanup_missing().await;
         self.purge_resolved().await;
         self.flush_dirty().await;
+    }
+
+    /// 补偿已停用指标的恢复通知。启用指标已在上面的正常评估中重试，
+    /// 这里跳过以免同一轮重复发送；无读数/阈值关闭都不能吞掉 pending。
+    async fn retry_resolved_notifications(
+        &self,
+        hosts: &[SweepHost],
+        policy: &super::model::CachedPolicy,
+    ) {
+        let pending: Vec<EpisodeKey> = self
+            .episodes
+            .iter()
+            .filter(|entry| entry.value().resolved_notify_pending)
+            .map(|entry| *entry.key())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        // 正常评估已尝试过的键不重复发送；未启用指标、全局停用和未纳入
+        // 本轮扫描的来源（如实时 IPMI）都在下面补偿。
+        let mut attempted = HashSet::new();
+        if policy.thresholds.enabled {
+            for host in hosts {
+                for metric in ["cpu", "mem", "disk", "temp"] {
+                    if crate::alerts::threshold_for_metric(&policy.thresholds, metric).is_some() {
+                        attempted.insert((host.id, metric));
+                    }
+                }
+            }
+        }
+        let rows = sqlx::query_as::<_, (Uuid, Option<String>, Option<String>)>(
+            "SELECT id, hostname, ip FROM monitored_hosts WHERE status = 'active'",
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let hosts: HashMap<Uuid, super::model::HostRef> = match rows {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, hostname, ip)| {
+                    (
+                        id,
+                        super::model::HostRef {
+                            id,
+                            hostname: hostname.unwrap_or_else(|| "-".to_string()),
+                            ip: ip.unwrap_or_else(|| "-".to_string()),
+                        },
+                    )
+                })
+                .collect(),
+            Err(e) => {
+                foims_common::log_error!("log.agent.episode_sweep_load_failed", error = e);
+                return;
+            }
+        };
+        for key in pending {
+            if attempted.contains(&key) {
+                continue;
+            }
+            let Some(host) = hosts.get(&key.0) else {
+                continue;
+            };
+            let lock = self.episode_lock(key);
+            let _guard = lock.lock().await;
+            let Some(mut episode) = self.episodes.get(&key).map(|entry| entry.clone()) else {
+                continue;
+            };
+            if !episode.resolved_notify_pending {
+                continue;
+            }
+            let (body_key, resolved_key) = crate::alerts::message_keys(episode.metric);
+            let evaluation = MetricEvaluation {
+                host,
+                metric: episode.metric,
+                threshold: episode.threshold,
+                value: None,
+                body_key,
+                resolved_key,
+                now: Utc::now(),
+            };
+            let effects = Effects {
+                notify_resolved: true,
+                ..Effects::default()
+            };
+            self.apply_effects(&mut episode, effects, &evaluation, &policy.recipients)
+                .await;
+            self.episodes.insert(key, episode);
+        }
     }
 
     async fn load_hosts(&self) -> Result<Vec<SweepHost>, sqlx::Error> {
@@ -206,6 +304,7 @@ impl AlertRuntime {
         });
         let result = sqlx::query(
             "DELETE FROM host_alert_episodes WHERE status = 'resolved' \
+             AND NOT resolved_notify_pending \
              AND resolved_at < NOW() - make_interval(secs => $1)",
         )
         .bind(RESOLVED_KEEP_SECS as f64)
@@ -228,7 +327,11 @@ impl AlertRuntime {
                     _ = tokio::time::sleep(Duration::from_secs(FLUSH_INTERVAL_SECS)) => {}
                 }
                 ticks += 1;
-                if ticks.is_multiple_of(sweeps_per_tick) {
+                if self.hydration_pending() {
+                    // 首次 hydrate 失败后每个刷盘节拍都重试；失败时跳过
+                    // flush/sweep，避免把尚未恢复的旧状态误清理或覆盖。
+                    self.sweep_once().await;
+                } else if ticks.is_multiple_of(sweeps_per_tick) {
                     self.sweep_once().await;
                 } else {
                     self.flush_dirty().await;

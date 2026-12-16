@@ -89,7 +89,8 @@ fn agent注册表_同机覆盖且代数推进() {
     };
     assert!(registry.is_empty());
     let base = Utc::now();
-    registry.upsert(mk(Uuid::new_v4(), base));
+    let old_host = Uuid::new_v4();
+    registry.upsert(mk(old_host, base));
     assert_eq!(registry.len(), 1);
     assert!(registry.revision() >= 1);
     // 删除主机后同机重注册：host_id 更新、条目数不变
@@ -107,6 +108,8 @@ fn agent注册表_同机覆盖且代数推进() {
         base + chrono::Duration::seconds(5)
     );
     assert_eq!(registry.revision(), revision);
-    registry.remove(machine_id);
+    registry.remove_host(old_host);
+    assert_eq!(registry.len(), 1, "不得误删同机重注册后的新 host 快照");
+    registry.remove_host(new_host);
     assert!(registry.is_empty());
 }

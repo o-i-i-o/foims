@@ -20,6 +20,7 @@ import {
 } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import CertificateCard from "./CertificateCard.vue";
 import ServicesCard from "./ServicesCard.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
@@ -64,25 +65,27 @@ const configQuery = useQuery({
   enabled: computed(() => props.active)
 });
 
-watch(
-  () => configQuery.data.value,
-  (config) => {
-    if (!config?.server) {
-      return;
-    }
-    serverBase = config.server;
-    pageTimeout.value = String(config.server.page_timeout || 30);
-    publicUrl.value = config.server.public_url || "";
-  },
-  { immediate: true }
-);
+const serverDraft = useDirtyDraft<ServerConfigPayload>({
+  data: configQuery.data,
+  isSuccess: configQuery.isSuccess,
+  inputs: [pageTimeout, publicUrl],
+  hydrate: (config) => {
+    const server = config.server;
+    if (!server) return false;
+    serverBase = server;
+    pageTimeout.value = String(server.page_timeout || 30);
+    publicUrl.value = server.public_url || "";
+    return true;
+  }
+});
 
 const savingConfig = ref(false);
 
 async function saveSystemConfig(): Promise<void> {
-  if (savingConfig.value) {
+  if (savingConfig.value || !serverDraft.canSave.value) {
     return;
   }
+  const savedRevision = serverDraft.revision.value;
   savingConfig.value = true;
   try {
     const server = {
@@ -92,10 +95,12 @@ async function saveSystemConfig(): Promise<void> {
     };
     const result = await updateSystemConfig({ server });
     if (result.success) {
+      // 等待共享配置刷新完成；保存期间若有新编辑，markSaved 会跳过本次水合
+      await queryClient.invalidateQueries({ queryKey: ["system-config"] });
+      if (configQuery.isSuccess.value) serverDraft.markSaved(savedRevision);
       showToast(t("system.config_save_success"), "success");
       // 部分配置需重启生效：保存即提示
       showToast(t("system.config_saved_restart_needed"), "warning");
-      queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
       showErrorWithDetail(t("system.config_save_failed"), result.message);
     }
@@ -283,18 +288,18 @@ async function testSsoConnection(): Promise<void> {
       <!-- 会话设置 -->
       <SystemSectionCard icon="lock" :title="t('config.session_settings')">
         <template #actions>
-          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingConfig" @click="saveSystemConfig">
+          <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingConfig || !serverDraft.canSave.value" @click="saveSystemConfig">
             {{ t("common.save") }}
           </button>
         </template>
       <div class="form-row">
         <div class="form-group">
           <label for="page-timeout">{{ t("config.page_timeout") }}</label>
-          <input id="page-timeout" v-model="pageTimeout" type="number" min="1" max="1440" placeholder="30" :aria-label="t('config.page_timeout')">
+          <input id="page-timeout" v-model="pageTimeout" type="number" min="1" max="1440" placeholder="30" :disabled="readonly || !serverDraft.canSave.value" :aria-label="t('config.page_timeout')">
         </div>
         <div class="form-group">
           <label for="public-url">{{ t("config.public_url") }}</label>
-          <input id="public-url" v-model="publicUrl" type="url" placeholder="https://example.com" :aria-label="t('config.public_url')">
+          <input id="public-url" v-model="publicUrl" type="url" placeholder="https://example.com" :disabled="readonly || !serverDraft.canSave.value" :aria-label="t('config.public_url')">
         </div>
         </div>
       </SystemSectionCard>

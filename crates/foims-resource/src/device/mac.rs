@@ -489,12 +489,8 @@ mod tests {
 
     #[test]
     fn 归属_lldp_证据优先于_fdb() {
-        let result = decide_local_attribution(
-            Some(5),
-            &[3, 7],
-            Some(100),
-            NeighborDiscoverySource::Arp,
-        );
+        let result =
+            decide_local_attribution(Some(5), &[3, 7], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(5));
         assert_eq!(result.local_source, "lldp");
         assert_eq!(result.local_port_count, 0);
@@ -502,12 +498,8 @@ mod tests {
 
     #[test]
     fn 归属_fdb_主端口取_ifindex_最小() {
-        let result = decide_local_attribution(
-            None,
-            &[7, 3, 5],
-            Some(100),
-            NeighborDiscoverySource::Arp,
-        );
+        let result =
+            decide_local_attribution(None, &[7, 3, 5], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(3));
         assert_eq!(result.local_source, "fdb");
         assert_eq!(result.local_port_count, 3);
@@ -515,8 +507,7 @@ mod tests {
 
     #[test]
     fn 归属_无证据时降级_arp() {
-        let result =
-            decide_local_attribution(None, &[], Some(100), NeighborDiscoverySource::Arp);
+        let result = decide_local_attribution(None, &[], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(100));
         assert_eq!(result.local_source, "arp");
 

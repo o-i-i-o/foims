@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::jwt::RememberMe;
 use crate::login::{
     ChallengeSource, ExternalUser, TwoFactorStatus, append_cookie_to_response,
-    claim_two_factor_challenge, create_auth_cookie, find_or_create_external_user,
+    claim_two_factor_challenge, create_auth_cookie, find_or_create_oidc_user,
     issue_external_login_tokens, issue_two_factor_challenge, peek_two_factor_challenge,
     verify_external_totp,
 };
@@ -239,12 +239,15 @@ async fn sso_callback_inner<P: AuthProvider>(
                     .and_then(|e| e.split('@').next())
                     .map(String::from)
             })
-            .unwrap_or(subject),
+            .unwrap_or_else(|| subject.clone()),
     );
 
-    let external = find_or_create_external_user(
+    // 以保存时规范化后的 issuer 作为命名空间；sub 单独不具备跨 IdP 唯一性。
+    let issuer = config.issuer_url.trim_end_matches('/');
+    let external = find_or_create_oidc_user(
         &conn,
-        "sso",
+        issuer,
+        &subject,
         &username,
         email.as_deref(),
         &config.default_role,
@@ -470,11 +473,12 @@ async fn load_sso_challenge_user(
             bool,
             bool,
             String,
+            i64,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at \
+        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, auth_provider, security_version, created_at, updated_at \
          FROM users WHERE id = $1",
     )
     .bind(lease)
@@ -489,6 +493,7 @@ async fn load_sso_challenge_user(
         enabled,
         two_factor_enabled,
         auth_provider,
+        security_version,
         created_at,
         updated_at,
     )) = row
@@ -505,6 +510,7 @@ async fn load_sso_challenge_user(
         phone,
         role,
         enabled,
+        security_version,
         two_factor_enabled,
         created_at,
         updated_at,

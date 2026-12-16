@@ -205,15 +205,14 @@ pub async fn generate_ca(req: GenerateCaRequest) -> Result<PathBuf, CertManagerE
         )
     })?;
 
-    let generation = tokio::task::spawn_blocking(move || {
-        sync::generate_root_ca(req, validity_days)
-    })
-    .await
-    .map_err(|e| {
-        CertManagerError::Internal(
-            msg("server.certificate.generate_failed").with("error", e.to_string()),
-        )
-    })??;
+    let generation =
+        tokio::task::spawn_blocking(move || sync::generate_root_ca(req, validity_days))
+            .await
+            .map_err(|e| {
+                CertManagerError::Internal(
+                    msg("server.certificate.generate_failed").with("error", e.to_string()),
+                )
+            })??;
 
     // 先写证书后写私钥：create_new 独占创建使并发生成/已存在直接
     // Conflict；私钥写失败至多留下"仅证书不可签发"的一致状态

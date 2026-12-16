@@ -59,6 +59,7 @@
     "select_search_placeholder": "Type to filter options...",
     "select_search_no_match": "No matching options",
     "options_truncated": "Loaded {loaded} of {total} items; the list is incomplete. Enter a keyword to search.",
+    "options_truncated_no_search": "Loaded {loaded} of {total} items; the list is incomplete.",
     "readonly_badge": "Read-only",
     "confirm": "Confirm",
     "help": "Help",

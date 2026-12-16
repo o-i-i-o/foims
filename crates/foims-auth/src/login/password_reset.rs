@@ -122,7 +122,7 @@ pub async fn reset_password<P: AuthProvider>(
             let hashed_password = hash_password(&req.new_password).await?;
 
             sqlx::query(
-                "UPDATE users SET password_hash = $1, reset_token = NULL, reset_token_expiry = NULL, tokens_invalidated_at = NOW(), password_changed_at = NOW() WHERE id = $2",
+                "UPDATE users SET password_hash = $1, reset_token = NULL, reset_token_expiry = NULL, tokens_invalidated_at = clock_timestamp(), password_changed_at = clock_timestamp(), security_version = security_version + 1 WHERE id = $2",
             )
             .bind(&hashed_password)
             .bind(user_id)
@@ -130,14 +130,7 @@ pub async fn reset_password<P: AuthProvider>(
             .await?;
 
             // 密码写入与历史记录同事务提交，避免「密码已生效但历史缺失」
-            crate::password_policy::record_history(
-                &state.pool()?.get_conn(),
-                &mut tx,
-                user_id,
-                &hashed_password,
-            )
-            .await
-            .map_err(AppError::from)?;
+            crate::password_policy::record_history(&mut tx, user_id, &hashed_password).await?;
 
             tx.commit().await?;
 
@@ -221,16 +214,14 @@ pub async fn change_password<P: AuthProvider>(
     crate::password_policy::validate_password(&mut tx, user_id, &req.new_password).await?;
 
     sqlx::query(
-        "UPDATE users SET password_hash = $1, tokens_invalidated_at = NOW(), password_changed_at = NOW(), updated_at = NOW() WHERE id = $2",
+        "UPDATE users SET password_hash = $1, tokens_invalidated_at = clock_timestamp(), password_changed_at = clock_timestamp(), updated_at = clock_timestamp(), security_version = security_version + 1 WHERE id = $2",
     )
     .bind(&hashed_password)
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
 
-    crate::password_policy::record_history(&conn, &mut tx, user_id, &hashed_password)
-        .await
-        .map_err(AppError::from)?;
+    crate::password_policy::record_history(&mut tx, user_id, &hashed_password).await?;
 
     tx.commit().await?;
 

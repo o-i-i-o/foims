@@ -159,6 +159,7 @@ fn 重建指纹_仅冷却窗口变化不触发重建() {
     let base = SnmpTrapConfig {
         enabled: true,
         communities: vec![SnmpTrapCommunity {
+            id: "community-1".to_string(),
             community: "public".to_string(),
             username: "核心交换机".to_string(),
         }],

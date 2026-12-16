@@ -9,7 +9,9 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use super::acquire_database_operation_lock;
+use super::{
+    acquire_database_operation_lock, run_database_operation, spawn_database_operation,
+};
 use crate::check::{has_application_data, validate_table_columns};
 use crate::connection::ensure_database_and_schema;
 use crate::context::InitContext;
@@ -146,13 +148,15 @@ pub async fn create_database_api(
         return Err(InitError::Validation(e));
     }
 
-    // 验证码消费后再等待锁：等待期间不持有验证码相关资源；守卫绑定到
-    // 函数作用域，覆盖备份、删建库、建表及结构校验，helper 不得提前释放。
-    let _database_operation_guard = acquire_database_operation_lock().await;
-
-    let backup_file = backup_and_drop_for_rebuild(&ctx).await?;
-
-    recreate_database_with_tables(&ctx).await?;
+    // 验证码消费后再排队；整个备份、删建库、建表及校验在独立任务中持锁，
+    // HTTP 取消不会提前释放操作权。
+    let operation_ctx = Arc::clone(&ctx);
+    let (backup_file, ()) = run_database_operation(move || async move {
+        let backup_file = backup_and_drop_for_rebuild(&operation_ctx).await?;
+        recreate_database_with_tables(&operation_ctx).await?;
+        Ok((backup_file, ()))
+    })
+    .await?;
 
     foims_common::log_info!("log.init.db.database_created");
     Ok(ok_json(
@@ -217,10 +221,6 @@ pub async fn import_database_from_file(
     let mut verification_code: Option<String> = None;
     // 守卫先占位：任何提前返回（校验失败/字段缺失）都不遗留临时文件
     let mut temp_file: Option<TempSqlFile> = None;
-    // 锁存放在外层，确保内层数据库流程结束后仍覆盖临时文件清理，
-    // 与重构前“守卫存活到处理函数返回”的作用域一致。
-    let mut database_operation_guard = None;
-
     let result = async {
         tokio::fs::create_dir_all("/tmp/foims_import")
             .await
@@ -309,47 +309,58 @@ pub async fn import_database_from_file(
             return Err(InitError::Validation(e));
         }
 
-        // 从备份、删库到 psql 导入和导入后校验结束全程互斥；临时文件由
-        // 独立守卫清理，数据库锁只在本处理函数返回时释放。
-        database_operation_guard = Some(acquire_database_operation_lock().await);
-
-        let backup_file = backup_and_drop_for_rebuild(&ctx).await?;
-
-        let db_config = ctx.db_config();
-        if let Err(e) = create_database(&db_config).await {
-            return Err(InitError::Internal(e));
+        // 锁在 HTTP future 中获取；取得后立即移交后台任务，等待锁期间
+        // 取消不会排队执行。操作开始后取消只断开结果接收端。
+        let guard = acquire_database_operation_lock().await;
+        // 上传文件同步移交后台守卫，避免原 handler 被取消时提前删除 SQL。
+        let cleanup_path = sql_path.clone();
+        if let Some(temp) = temp_file.as_mut() {
+            temp.path = None;
         }
+        let operation_ctx = Arc::clone(&ctx);
+        let receiver = spawn_database_operation(guard, move || async move {
+            let _temp_guard = TempSqlFile {
+                path: Some(cleanup_path),
+            };
+            let backup_file = backup_and_drop_for_rebuild(&operation_ctx).await?;
 
-        // db_config 需在任务闭包外继续使用（建池验证导入结构），
-        // 克隆一份交由阻塞任务独占
-        let db_config_for_task = db_config.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            super::import_sync::run_psql_import(&db_config_for_task, &sql_path)
-        })
-        .await
-        .map_err(|e| {
-            InitError::Internal(msg("server.init.db.psql_task_failed").with("error", e))
-        })??;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(InitError::Internal(
-                msg("server.init.db.sql_import_failed").with("error", stderr),
-            ));
-        }
-
-        let pool = match ensure_database_and_schema(&db_config).await {
-            Ok(p) => p,
-            Err(e) => {
+            let db_config = operation_ctx.db_config();
+            if let Err(e) = create_database(&db_config).await {
                 return Err(InitError::Internal(e));
             }
-        };
 
-        if let Err(e) = validate_table_columns(&pool).await {
-            return Err(InitError::Validation(e));
-        }
+            // db_config 需在任务闭包外继续使用（建池验证导入结构），
+            // 克隆一份交由阻塞任务独占。
+            let db_config_for_task = db_config.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                super::import_sync::run_psql_import(&db_config_for_task, &sql_path)
+            })
+            .await
+            .map_err(|e| {
+                InitError::Internal(msg("server.init.db.psql_task_failed").with("error", e))
+            })??;
 
-        foims_common::log_info!("log.init.db.imported_from_file");
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(InitError::Internal(
+                    msg("server.init.db.sql_import_failed").with("error", stderr),
+                ));
+            }
+
+            let pool = ensure_database_and_schema(&db_config)
+                .await
+                .map_err(InitError::Internal)?;
+            validate_table_columns(&pool)
+                .await
+                .map_err(InitError::Validation)?;
+
+            foims_common::log_info!("log.init.db.imported_from_file");
+            Ok(backup_file)
+        });
+        let backup_file = receiver.await.map_err(|error| {
+            InitError::Internal(msg("server.init.db.psql_task_failed").with("error", error))
+        })??;
+
         Ok(ok_json(
             CreateDatabaseResponse {
                 backup_file,
@@ -365,8 +376,6 @@ pub async fn import_database_from_file(
     if let Some(temp) = temp_file.as_mut() {
         temp.cleanup().await;
     }
-    drop(database_operation_guard);
-
     result
 }
 
@@ -392,36 +401,32 @@ pub async fn clear_database(
         return Err(InitError::Validation(e));
     }
 
-    // 备份与 DROP TABLE 期间阻止建库、导入和补表并发修改同一结构。
-    let _database_operation_guard = acquire_database_operation_lock().await;
+    // 备份与 DROP TABLE 在独立任务中全程持锁，HTTP 断开不释放操作权。
+    let operation_ctx = Arc::clone(&ctx);
+    run_database_operation(move || async move {
+        let db_config = operation_ctx.db_config();
+        let pool = ensure_database_and_schema(&db_config)
+            .await
+            .map_err(InitError::Internal)?;
 
-    let db_config = ctx.db_config();
-    let pool = match ensure_database_and_schema(&db_config).await {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(InitError::Internal(e));
+        // 已有业务数据时先自动备份再清空；查询失败必须中止而非当作无数据。
+        let has_data = has_application_data(&pool).await?;
+        if has_data {
+            foims_common::log_info!("log.init.db.not_empty_backing_up");
+            backup_database(&db_config)
+                .await
+                .map_err(InitError::Internal)?;
+            foims_common::log_info!("log.init.db.backup_done_dropping");
         }
-    };
 
-    // 与其他重建路径（backup_and_drop_for_rebuild）口径一致：
-    // 已有业务数据时先自动备份再清空，且查询失败必须中止而非当作
-    // "无数据"跳过备份；备份失败同样中止，保留可恢复手段
-    let has_data = has_application_data(&pool).await?;
-    if has_data {
-        foims_common::log_info!("log.init.db.not_empty_backing_up");
-        if let Err(e) = backup_database(&db_config).await {
-            return Err(InitError::Internal(e));
-        }
-        foims_common::log_info!("log.init.db.backup_done_dropping");
-    }
+        foims_common::log_info!("log.init.db.clearing");
+        drop_all_tables(&pool).await.map_err(|e| {
+            InitError::Internal(msg("server.init.db.clear_failed").with("error", e))
+        })?;
+        foims_common::log_info!("log.init.db.cleared");
+        Ok(())
+    })
+    .await?;
 
-    foims_common::log_info!("log.init.db.clearing");
-    if let Err(e) = drop_all_tables(&pool).await {
-        return Err(InitError::Internal(
-            msg("server.init.db.clear_failed").with("error", e),
-        ));
-    }
-
-    foims_common::log_info!("log.init.db.cleared");
     Ok(ok_json((), "server.init.db.cleared"))
 }

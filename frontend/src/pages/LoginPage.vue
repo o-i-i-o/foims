@@ -1032,7 +1032,10 @@ onMounted(async () => {
   const ssoUsername = ssoHash.get("sso_username") ?? "";
   cleanUrlParams();
 
-  await checkLoginStatus();
+  // 重置邮件链接必须优先于已登录会话跳转，否则用户无法在当前浏览器改密。
+  if (!resetToken.value) {
+    await checkLoginStatus();
+  }
   await setupAuthMethods();
   setupCaDownload();
 

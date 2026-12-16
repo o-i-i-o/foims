@@ -21,6 +21,9 @@ pub mod provider;
 pub mod sso;
 pub mod user;
 
+#[cfg(test)]
+pub(crate) mod test_db;
+
 // 供主程序直接引用的常用提取器（完整集合见 extractor 模块）
 pub use extractor::AccountAdminUser;
 pub use extractor::AdminOrAuditorUser;

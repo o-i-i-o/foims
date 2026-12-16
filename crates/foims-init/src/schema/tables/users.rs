@@ -12,7 +12,10 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
                 CONSTRAINT chk_users_role
                 CHECK (role IN ('admin', 'sysadmin', 'secadmin', 'auditor', 'user')),
             enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            security_version BIGINT NOT NULL DEFAULT 0,
             auth_provider VARCHAR(20) NOT NULL DEFAULT 'local',
+            oidc_issuer TEXT,
+            oidc_subject TEXT,
             reset_token VARCHAR(255),
             reset_token_expiry TIMESTAMP WITH TIME ZONE,
             two_factor_secret VARCHAR(255),
@@ -39,6 +42,14 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_email ON users(lower(email))")
         .execute(pool)
         .await?;
+    // 仅已绑定的 OIDC 身份参与唯一约束；本地/LDAP 账户的双 NULL 不互相冲突。
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_oidc_identity \
+         ON users (oidc_issuer, oidc_subject) NULLS NOT DISTINCT \
+         WHERE oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
 
     // 等保密码策略：历史密码哈希（改密时校验不得重复使用）
     sqlx::query(

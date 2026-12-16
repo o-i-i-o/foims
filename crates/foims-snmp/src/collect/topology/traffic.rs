@@ -18,7 +18,8 @@ use async_snmp::value::Value as SnmpValue;
 use async_snmp::{Client, oid, transport::UdpHandle};
 
 use crate::core::counter::{
-    CounterDelta, CounterWidth, bytes_per_sec_from_bps, counter_delta, max_pps_from_bps,
+    CounterDelta, CounterWidth, bytes_per_sec_from_bps, counter_delta, low_rate_counter_delta,
+    max_pps_from_bps,
 };
 use crate::core::speed::normalize_if_speed_bps;
 
@@ -304,24 +305,13 @@ pub(crate) async fn collect_nets(
             ),
             _ => (None, None),
         };
-        // 错误/丢弃本轮增量：Counter32 包计数，按最小帧包率做物理预算，
-        // 清零/回绕不可恢复/超预算一律不产出增量；
+        // 错误/丢弃本轮增量：Counter32 包计数走低速校正，高速口不会因
+        // 字节预算覆盖 2^32 被误判；清零/超预算不产出增量；
         // 上一轮无该字段时 None
         let prev_c = prev_ifaces.get(&name);
         let err_delta = |prev_v: Option<u64>, cur_v: Option<u64>| -> Option<u64> {
             match (prev_v, cur_v) {
-                (Some(pv), Some(cv)) if elapsed >= MIN_RATE_ELAPSED_SECS => {
-                    match counter_delta(
-                        pv,
-                        cv,
-                        CounterWidth::Bits32,
-                        elapsed,
-                        max_pps_from_bps(cap_bps),
-                    ) {
-                        CounterDelta::Value(delta) => Some(delta),
-                        _ => None,
-                    }
-                }
+                (Some(pv), Some(cv)) => packet_counter_delta(pv, cv, elapsed, cap_bps),
                 _ => None,
             }
         };
@@ -426,6 +416,26 @@ pub(crate) async fn collect_nets(
 }
 
 // 纯函数与采集原语（单测覆盖）
+
+/// Counter32 包计数（错误/丢弃/单播组播广播/未知协议）差值。
+///
+/// 这些计数即使达到线速包率也远低于字节数增长率，故不能因高速口的字节预算
+/// 覆盖 2^32 而整轮放弃；统一走低速回绕校正。间隔过短、清零或异常超预算
+/// 时返回 None，由调用方以下一轮读数重建基线。
+pub(crate) fn packet_counter_delta(
+    prev: u64,
+    cur: u64,
+    elapsed_secs: i64,
+    cap_bps: u64,
+) -> Option<u64> {
+    if elapsed_secs < MIN_RATE_ELAPSED_SECS {
+        return None;
+    }
+    match low_rate_counter_delta(prev, cur, elapsed_secs, max_pps_from_bps(cap_bps)) {
+        CounterDelta::Value(delta) => Some(delta),
+        CounterDelta::Reset | CounterDelta::Ambiguous | CounterDelta::Implausible => None,
+    }
+}
 
 /// 网卡速率（bit/s）：Δbytes×8/elapsed，差值判定统一走
 /// [`crate::core::counter::counter_delta`]（位宽分道、多次回绕判不可恢复、
@@ -606,6 +616,27 @@ mod tests {
         );
         assert_eq!(iface_rate_bps(0, W64, 100, W64, 0, 1_000_000_000), None);
         assert_eq!(iface_rate_bps(0, W64, 100, W64, -5, 1_000_000_000), None);
+    }
+
+    #[test]
+    fn 高速口32位包计数正常增量与回绕可计算() {
+        // 10G 口 300s 的字节预算远大于 2^32，标准 counter_delta 会判
+        // Ambiguous；错误/丢包/包速率仍应得到正常小增量。
+        assert_eq!(
+            packet_counter_delta(1_000_000, 1_000_042, 300, 10_000_000_000),
+            Some(42)
+        );
+        assert_eq!(
+            packet_counter_delta(u64::from(u32::MAX) - 19, 22, 300, 10_000_000_000),
+            Some(42),
+            "单次回绕应校正为 42"
+        );
+        assert_eq!(packet_counter_delta(100, 110, 29, 10_000_000_000), None);
+        assert_eq!(
+            packet_counter_delta(400_000_000, 100, 300, 1_000_000_000),
+            None,
+            "预算小于计数空间时，设备重启式下降不能伪装成巨大回绕增量"
+        );
     }
 
     #[test]

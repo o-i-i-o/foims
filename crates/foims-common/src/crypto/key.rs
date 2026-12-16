@@ -40,6 +40,8 @@ pub enum CryptoKeyError {
     BackupSyncReadFailed(String),
     #[error("保存加密密钥失败: {0}")]
     KeyWriteFailed(String),
+    #[error("创建或同步备份密钥失败: {0}；为避免唯一密钥副本未受保护，拒绝继续启动")]
+    BackupKeyWriteFailed(String),
     #[error("收紧加密密钥文件权限失败: {0}")]
     KeyPermissionFailed(String),
 }
@@ -80,13 +82,11 @@ fn write_key_file(path: &str, key: &[u8]) -> std::io::Result<()> {
     file.write_all(key)
 }
 
-/// 尽力写入密钥文件：失败仅告警（用于备份等非关键副本）
-fn write_key_file_atomic(path: &str, key: &[u8]) {
-    if let Err(e) = write_key_file(path, key) {
-        log_warn!("log.crypto.backup_create_failed", error = e);
-    } else {
-        log_info!("log.crypto.key_backed_up", path = path);
-    }
+/// 备份是密钥恢复的最后手段，创建/同步失败必须由启动流程 fail-closed。
+fn write_key_backup(path: &str, key: &[u8]) -> Result<(), CryptoKeyError> {
+    write_key_file(path, key).map_err(|e| CryptoKeyError::BackupKeyWriteFailed(e.to_string()))?;
+    log_info!("log.crypto.key_backed_up", path = path);
+    Ok(())
 }
 
 /// 由主密钥文件路径推导备份文件路径（同名 + `.backup` 后缀）。
@@ -132,8 +132,8 @@ fn load_key_material(
             Ok(key) if key.len() == 32 => {
                 // 主密钥长度合法不等于内容正确。覆盖备份前必须比对现有备份：
                 // 不一致时两个文件都可能是唯一正确副本，禁止任何一方覆盖另一方。
-                match fs::read(key_backup_path) {
-                    Ok(backup) if backup == key => {}
+                let backup_matches = match fs::read(key_backup_path) {
+                    Ok(backup) if backup == key => true,
                     Ok(_) => {
                         log_error!(
                             "log.crypto.backup_mismatch_refuse_overwrite",
@@ -145,10 +145,13 @@ fn load_key_material(
                             backup_path: key_backup_path.to_string(),
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                     Err(e) => return Err(CryptoKeyError::BackupSyncReadFailed(e.to_string())),
+                };
+                // 已一致的备份无需重写；缺失备份必须成功补齐，不能只告警。
+                if !backup_matches {
+                    write_key_backup(key_backup_path, &key)?;
                 }
-                write_key_file_atomic(key_backup_path, &key);
                 return Ok((key, false));
             }
             Ok(key) => {
@@ -161,7 +164,9 @@ fn load_key_material(
                     match fs::read(key_backup_path) {
                         Ok(key) if key.len() == 32 => {
                             log_info!("log.crypto.key_restored");
-                            write_key_file_atomic(key_path, &key);
+                            write_key_file(key_path, &key).map_err(|e| {
+                                CryptoKeyError::KeyWriteFailed(e.to_string())
+                            })?;
                             return Ok((key, false));
                         }
                         Ok(key) => {
@@ -182,7 +187,8 @@ fn load_key_material(
         match fs::read(key_backup_path) {
             Ok(key) if key.len() == 32 => {
                 log_info!("log.crypto.key_restored");
-                write_key_file_atomic(key_path, &key);
+                write_key_file(key_path, &key)
+                    .map_err(|e| CryptoKeyError::KeyWriteFailed(e.to_string()))?;
                 return Ok((key, false));
             }
             // fail-closed：主密钥缺失且备份不可用（读取失败/长度非法）时
@@ -202,7 +208,7 @@ fn load_key_material(
 
     // 新密钥必须成功落盘：否则下次启动会再生成新密钥，历史密文全部无法解密
     write_key_file(key_path, &key).map_err(|e| CryptoKeyError::KeyWriteFailed(e.to_string()))?;
-    write_key_file_atomic(key_backup_path, &key);
+    write_key_backup(key_backup_path, &key)?;
 
     log_info!("log.crypto.key_generated", path = key_path);
     Ok((key, true))

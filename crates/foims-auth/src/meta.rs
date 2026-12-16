@@ -235,6 +235,7 @@ mod tests {
             sub: sub.to_string(),
             username: "tester".to_string(),
             role: "admin".to_string(),
+            sv: 0,
             exp: 4_102_444_800,
             iat: 1_700_000_000,
             iss: "foims".to_string(),

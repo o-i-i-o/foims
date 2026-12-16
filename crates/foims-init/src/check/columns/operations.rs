@@ -186,7 +186,20 @@ pub(super) fn insert_columns(columns: &mut HashMap<&'static str, Vec<&'static st
             "threshold",
             "exceed_count",
             "notify_ids",
+            "resolved_notify_pending",
             "updated_at",
+        ],
+    );
+
+    columns.insert(
+        "agent_report_frames",
+        vec![
+            "host_id",
+            "frame_hash",
+            "report",
+            "collected_at",
+            "aggregated",
+            "received_at",
         ],
     );
 }

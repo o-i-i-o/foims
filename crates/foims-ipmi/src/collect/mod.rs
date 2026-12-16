@@ -78,7 +78,17 @@ impl IpmiReading {
     }
 }
 
-/// 温度类传感器聚合：取最高读数，空列表为 `None`（无温度传感器的 BMC）。
+/// 温度读数统一转摄氏；无法识别单位时返回 None，不能把 °F/K 误当 ℃。
+fn temperature_to_celsius(value: f64, unit: &str) -> Option<f64> {
+    match unit.trim() {
+        "°C" => Some(value),
+        "°F" => Some((value - 32.0) * 5.0 / 9.0),
+        "K" => Some(value - 273.15),
+        _ => None,
+    }
+}
+
+/// 温度类传感器聚合：调用方入库前已统一为摄氏，取最高读数，空列表为 None。
 pub fn max_of_temps(temps: &[SensorValue]) -> Option<f64> {
     temps.iter().map(|t| t.value).reduce(f64::max)
 }
@@ -184,15 +194,26 @@ async fn read_sensors(
                 let value = calc_sensor_reading(raw, &full) as f64;
                 let unit =
                     ruipmi::sensor_unit_string(full.common.sensor_units_2 & 0x0F).to_string();
-                let sensor = SensorValue {
-                    name: full.name.clone(),
-                    value,
-                    unit,
-                };
-                match kind {
-                    SENSOR_TYPE_TEMPERATURE => temps.push(sensor),
-                    SENSOR_TYPE_FAN => fans.push(sensor),
-                    _ => volts.push(sensor),
+                if kind == SENSOR_TYPE_TEMPERATURE {
+                    let Some(celsius) = temperature_to_celsius(value, &unit) else {
+                        continue;
+                    };
+                    temps.push(SensorValue {
+                        name: full.name.clone(),
+                        value: celsius,
+                        unit: "°C".to_string(),
+                    });
+                } else {
+                    let sensor = SensorValue {
+                        name: full.name.clone(),
+                        value,
+                        unit,
+                    };
+                    if kind == SENSOR_TYPE_FAN {
+                        fans.push(sensor);
+                    } else {
+                        volts.push(sensor);
+                    }
                 }
             }
             SdrRecord::Compact(_) | SdrRecord::Unknown(_) => {}
@@ -348,6 +369,30 @@ mod tests {
             sensor("SB", 30.0, "°C"),
         ];
         assert_eq!(max_of_temps(&temps), Some(62.5));
+    }
+
+    #[test]
+    fn 温度单位统一转换为摄氏() {
+        assert_eq!(temperature_to_celsius(45.0, "°C"), Some(45.0));
+        assert!((temperature_to_celsius(122.0, "°F").unwrap_or_default() - 50.0).abs() < 1e-9);
+        assert!((temperature_to_celsius(323.15, "K").unwrap_or_default() - 50.0).abs() < 1e-9);
+        assert_eq!(temperature_to_celsius(50.0, ""), None);
+        assert_eq!(temperature_to_celsius(50.0, "RPM"), None);
+
+        let temps = vec![
+            sensor("CPU", 122.0, "°F"),
+            sensor("INLET", 323.15, "K"),
+            sensor("SB", 45.0, "°C"),
+        ];
+        let converted: Vec<_> = temps
+            .into_iter()
+            .filter_map(|sensor| {
+                temperature_to_celsius(sensor.value, &sensor.unit)
+                    .map(|value| (sensor.name, value))
+            })
+            .collect();
+        assert_eq!(converted.len(), 3);
+        assert_eq!(max_of_temps(&[sensor("CPU", 50.0, "°C")]), Some(50.0));
     }
 
     #[test]

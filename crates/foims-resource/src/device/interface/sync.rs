@@ -64,9 +64,12 @@ pub async fn sync_ports_from_snmp_inner(
     let mut mgmt_interface_id: Option<Uuid> = None;
 
     if !ports.is_empty() {
-        let sync_guard =
-            crate::device::sync::lock_fresh_sync(device_id, crate::device::sync::INTERFACE_SYNC_KIND, generation)
-                .await?;
+        let sync_guard = crate::device::sync::lock_fresh_sync(
+            device_id,
+            crate::device::sync::INTERFACE_SYNC_KIND,
+            generation,
+        )
+        .await?;
         let mut tx = pool.begin().await?;
         // 同一事务稍后会写自身 IP；网络锁必须先于端口行锁与房间锁，
         // 与人工 IP/网段变更保持“网络→房间→设备”的统一顺序。
@@ -492,7 +495,11 @@ pub async fn sync_ports_from_snmp_inner(
         crate::device::host_monitor::sync_snmp_host_ip(&mut tx, device_id).await?;
 
         tx.commit().await?;
-        crate::device::sync::mark_sync_applied(device_id, crate::device::sync::INTERFACE_SYNC_KIND, generation);
+        crate::device::sync::mark_sync_applied(
+            device_id,
+            crate::device::sync::INTERFACE_SYNC_KIND,
+            generation,
+        );
         drop(sync_guard);
     }
 

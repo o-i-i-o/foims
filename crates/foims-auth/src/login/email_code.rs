@@ -172,11 +172,12 @@ pub async fn login_with_email_code<P: AuthProvider>(
             Option<String>,
             Option<DateTime<Utc>>,
             String,
+            i64,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, created_at, updated_at FROM users WHERE lower(email) = $1",
+        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, security_version, created_at, updated_at FROM users WHERE lower(email) = $1",
     )
     .bind(&email)
     .fetch_optional(&conn)
@@ -208,6 +209,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
         code,
         expiry,
         auth_provider,
+        security_version,
         created_at,
         updated_at,
     ) = user_row;
@@ -334,14 +336,19 @@ pub async fn login_with_email_code<P: AuthProvider>(
 
     let remember_me = RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
+        &conn,
         jwt_utils,
-        &id,
-        &username,
-        &role,
+        crate::jwt::TokenSubject {
+            id: &id,
+            username: &username,
+            role: &role,
+            security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     let user = User {
         id,

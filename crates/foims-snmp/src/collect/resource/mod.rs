@@ -21,14 +21,14 @@ pub(crate) use protocol::{CandidateFailure, ExecArgs, ExecOutput};
 pub use types::{CpuReading, MemReading, SensorReading, TempReading};
 pub(crate) type RowIndex = types::RowIndex;
 
-pub(crate) use io::{
-    child_oid, exec_value_column, get_one, get_one_checked, get_rows, row_index_text,
-    walk_indexed_column, walk_indexed_column_checked,
-};
 #[cfg(test)]
 pub(crate) use driver::aggregate;
 #[cfg(test)]
 pub(crate) use io::index_after;
+pub(crate) use io::{
+    child_oid, exec_value_column, get_one, get_one_checked, get_rows, row_index_text,
+    walk_indexed_column, walk_indexed_column_checked,
+};
 pub(crate) use protocol::{numeric, numeric_u64, varbind_text, varbind_value};
 
 #[cfg(test)]

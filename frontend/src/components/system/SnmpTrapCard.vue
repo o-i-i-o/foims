@@ -4,12 +4,13 @@
  * 新增按钮统一放表头末列，版本在弹窗内下拉选择，统一落库由"保存"承担。
  * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useQuery } from "@tanstack/vue-query";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import SnmpTrapChannelModal from "./SnmpTrapChannelModal.vue";
 import {
@@ -66,12 +67,15 @@ interface ChannelRow {
 
 /** v1/v2c 团体行：username 为备注名，随团体字一并保存 */
 interface CommunityRow {
+  /** 后端稳定行 ID；掩码团体字按它还原，新增行保存前为空 */
+  id: string;
   community: string;
   username: string;
 }
 
 /** GET 配置中的 trap 段 community 条目（后端未生成 ts-rs 类型） */
 interface TrapCommunityConfig {
+  id?: string | null;
   community: string;
   username?: string | null;
 }
@@ -79,7 +83,6 @@ interface TrapCommunityConfig {
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
 
 const { t } = useI18n();
-const queryClient = useQueryClient();
 
 const readonly = isSectionReadonly("system");
 
@@ -137,13 +140,14 @@ function buildRow(user: TrapUserConfig | null): TrapUserRow {
   };
 }
 
-watch(
-  () => configQuery.data.value,
-  (data) => {
-    if (!data?.snmp) {
-      return;
-    }
+const trapDraft = useDirtyDraft<SnmpConfigPayload>({
+  data: configQuery.data,
+  isSuccess: configQuery.isSuccess,
+  // 通道新增、编辑、删除直接修改本地行，同样属于必须防止刷新覆盖的用户编辑
+  inputs: [trapEnabled, bindHost, bindPort, cooldown, communityRows, trapUsers],
+  hydrate: (data) => {
     const snmp = data.snmp;
+    if (!snmp) return false;
     snmpBase = {
       timeout_secs: snmp.timeout_secs ?? 5,
       retries: snmp.retries ?? 3,
@@ -158,13 +162,14 @@ watch(
     trapEffectiveBind.value = trap.effective_bind || "";
     trapReloadStatus.value = trap.reload_status || "";
     communityRows.value = (trap.communities || []).map((row) => ({
+      id: row.id ?? "",
       community: row.community,
       username: row.username ?? ""
     }));
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
-  },
-  { immediate: true }
-);
+    return true;
+  }
+});
 
 // 合并展示：先列 v1/v2c 团体名（团体名显示在认证密码列，用户名列仅前端值），
 // 再列 v3 用户
@@ -250,7 +255,7 @@ const existingCommunities = computed<string[]>(() => {
   return communityRows.value
     .filter((_, index) => !(state?.kind === "community" && index === state.index))
     .map((row) => row.community.trim())
-    .filter(Boolean);
+    .filter((community) => community !== "" && community !== SNMP_TRAP_PASSWORD_MASK);
 });
 
 function handleChannelConfirm(result: TrapChannelResult): void {
@@ -260,7 +265,11 @@ function handleChannelConfirm(result: TrapChannelResult): void {
   }
   channelModal.value = null;
   if (result.kind === "community") {
-    const row: CommunityRow = { community: result.name, username: result.username ?? "" };
+    const row: CommunityRow = {
+      id: state.index >= 0 ? (communityRows.value[state.index]?.id ?? "") : "",
+      community: result.name,
+      username: result.username ?? ""
+    };
     if (state.index < 0) {
       communityRows.value.push(row);
     } else {
@@ -361,9 +370,10 @@ function collectUsers(): TrapUserPayload[] | null {
 const saving = ref(false);
 
 async function saveSnmpTrapConfig(): Promise<void> {
-  if (saving.value) {
+  if (saving.value || !trapDraft.canSave.value) {
     return;
   }
+  const savedRevision = trapDraft.revision.value;
   const host = bindHost.value.trim();
   const port = Number.parseInt(bindPort.value, 10);
   // 地址与端口分开校验、分别提示（先地址后端口，命中即提示并终止）
@@ -396,7 +406,11 @@ async function saveSnmpTrapConfig(): Promise<void> {
           bind_addr: host,
           port,
           communities: communityRows.value
-            .map((row) => ({ community: row.community.trim(), username: row.username.trim() }))
+            .map((row) => ({
+              id: row.id,
+              community: row.community.trim(),
+              username: row.username.trim()
+            }))
             .filter((row) => row.community !== ""),
           users,
           cooldown_secs: cooldownSecs
@@ -405,9 +419,10 @@ async function saveSnmpTrapConfig(): Promise<void> {
     };
     const result = await updateSystemConfig(payload);
     if (result.success) {
+      // 重新加载以刷新密码占位符（后端对新密码返回 ***）；仅当期间没有新编辑时水合
+      const refreshed = await configQuery.refetch();
+      if (refreshed.isSuccess) trapDraft.markSaved(savedRevision);
       showToast(t("snmp_trap.save_success"), "success");
-      // 重新加载以刷新密码占位符（后端对新密码返回 ***）
-      queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
       showErrorWithDetail(t("snmp_trap.save_failed"), result.message);
     }
@@ -423,9 +438,9 @@ async function saveSnmpTrapConfig(): Promise<void> {
       <div v-if="!readonly" class="card-header-actions">
         <label class="form-switch" for="snmp-trap-enabled">
           <span>{{ t("snmp_trap.enabled") }}</span>
-          <input id="snmp-trap-enabled" v-model="trapEnabled" type="checkbox" :aria-label="t('snmp_trap.enabled')">
+          <input id="snmp-trap-enabled" v-model="trapEnabled" type="checkbox" :disabled="!trapDraft.canSave.value" :aria-label="t('snmp_trap.enabled')">
         </label>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSnmpTrapConfig">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="saving || !trapDraft.canSave.value" @click="saveSnmpTrapConfig">
           {{ t("common.save") }}
         </button>
       </div>
@@ -440,15 +455,15 @@ async function saveSnmpTrapConfig(): Promise<void> {
     <div class="form-row">
       <div class="form-group">
         <label for="snmp-trap-bind-addr">{{ t("snmp_trap.bind_addr") }}</label>
-        <input id="snmp-trap-bind-addr" v-model="bindHost" type="text" placeholder="0.0.0.0" autocomplete="off">
+        <input id="snmp-trap-bind-addr" v-model="bindHost" type="text" :disabled="readonly || !trapDraft.canSave.value" placeholder="0.0.0.0" autocomplete="off">
       </div>
       <div class="form-group">
         <label for="snmp-trap-bind-port">{{ t("snmp_trap.bind_port") }}</label>
-        <input id="snmp-trap-bind-port" v-model="bindPort" type="number" min="162" max="65534" placeholder="162">
+        <input id="snmp-trap-bind-port" v-model="bindPort" type="number" min="162" max="65534" :disabled="readonly || !trapDraft.canSave.value" placeholder="162">
       </div>
       <div class="form-group">
         <label for="snmp-trap-cooldown">{{ t("snmp_trap.cooldown_secs") }}</label>
-        <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" placeholder="30">
+        <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" :disabled="readonly || !trapDraft.canSave.value" placeholder="30">
       </div>
     </div>
 
@@ -467,7 +482,7 @@ async function saveSnmpTrapConfig(): Promise<void> {
             <th>{{ t("snmp_trap.priv_protocol") }}</th>
             <th>{{ t("snmp_trap.priv_password") }}</th>
             <th v-if="!readonly" class="th-inline-action">
-              <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="!trapDraft.canSave.value" @click="openAddChannel">
                 {{ t("snmp_trap.add_channel") }}
               </button>
             </th>
@@ -485,10 +500,10 @@ async function saveSnmpTrapConfig(): Promise<void> {
             <td>{{ row.privProtocol }}</td>
             <td>{{ row.privPassword }}</td>
             <td v-if="!readonly" class="channel-actions-cell">
-              <button type="button" class="btn btn-secondary btn-sm" @click="openEditChannel(row)">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="!trapDraft.canSave.value" @click="openEditChannel(row)">
                 {{ t("common.edit") }}
               </button>
-              <button type="button" class="btn btn-danger btn-sm" @click="removeChannel(row)">
+              <button type="button" class="btn btn-danger btn-sm" :disabled="!trapDraft.canSave.value" @click="removeChannel(row)">
                 {{ t("common.delete") }}
               </button>
             </td>

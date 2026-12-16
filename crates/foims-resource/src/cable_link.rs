@@ -41,7 +41,7 @@ use foims_models::{CableLinkCreate, CableLinkUpdate, CableLinkWithDetails, Cable
 
 /// 合法的端点资源类型。
 /// 合法端点类型，与 cable_links 的 a/b_endpoint_type DB CHECK 同集。
-const VALID_ENDPOINT_TYPES: [&str; 3] = ["net_outlet", "device_interface", "patch_panel"];
+const VALID_ENDPOINT_TYPES: [&str; 3] = foims_common::db::CABLE_LINK_ENDPOINT_TYPES;
 /// 合法链路介质，与 cable_links.link_type 的 DB CHECK 同集（列缺省 ethernet）。
 const VALID_LINK_TYPES: [&str; 3] = ["ethernet", "fiber", "console"];
 /// `cable_links_with_details` 视图与 `CableLinkWithDetails` 映射对应的列清单。
@@ -157,20 +157,6 @@ async fn ensure_interfaces_on_different_devices(
         )));
     }
     Ok(())
-}
-
-/// 端点类型对应的物理表。表名只来自本白名单，禁止拼接外部输入。
-fn endpoint_table(endpoint_type: &str) -> Result<&'static str, AppError> {
-    match endpoint_type {
-        "net_outlet" => Ok("net_outlets"),
-        "device_interface" => Ok("device_interfaces"),
-        "patch_panel" => Ok("patch_panels"),
-        // validate_endpoint_type 已在入口拦截非法类型，此分支仅为白名单完备
-        _ => Err(AppError::Validation(
-            msg("server.cable_link.invalid_endpoint_type")
-                .with("types", VALID_ENDPOINT_TYPES.join(", ")),
-        )),
-    }
 }
 
 /// 获取单条物理链路详情。

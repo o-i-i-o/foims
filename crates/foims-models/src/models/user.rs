@@ -67,6 +67,9 @@ pub struct UserCreate {
         message = "server.user.validation.role_invalid"
     ))]
     pub role: String,
+    /// 账户启用状态；缺省按启用处理，显式 false 创建禁用账户
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// 单独密码有效期（天），缺省或 0 表示不启用
     #[serde(default)]
     #[validate(range(
@@ -75,6 +78,14 @@ pub struct UserCreate {
         message = "server.user.validation.password_expiry_range"
     ))]
     pub password_expiry_days: Option<i32>,
+}
+
+impl UserCreate {
+    /// 创建语义的唯一入口：字段缺省（None）即启用，显式 false 保留禁用。
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
@@ -272,6 +283,25 @@ mod tests {
         assert!(req.validate().is_ok(), "合法输入应通过校验");
         assert_eq!(req.username, "alice");
         assert_eq!(req.role, "admin");
+        Ok(())
+    }
+
+    #[test]
+    fn 创建请求的启用状态缺省为_none由处理器按_true落库() -> Result<(), serde_json::Error> {
+        let req: UserCreate = serde_json::from_value(valid_user_create_json())?;
+        assert_eq!(req.enabled, None);
+        assert!(req.is_enabled());
+
+        let disabled: UserCreate = serde_json::from_value(serde_json::json!({
+            "username": "alice",
+            "password": "password123",
+            "email": "alice@example.com",
+            "role": "user",
+            "enabled": false
+        }))?;
+        assert_eq!(disabled.enabled, Some(false));
+        assert!(!disabled.is_enabled());
+        assert!(disabled.validate().is_ok());
         Ok(())
     }
 

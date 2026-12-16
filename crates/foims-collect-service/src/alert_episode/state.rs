@@ -130,9 +130,8 @@ pub struct Episode {
     pub exceed_count: i64,
     /// 当前累计通知的行 ID（就地刷新文案用；恢复后清空）
     pub notify_ids: Vec<Uuid>,
-    /// 恢复通知尚未成功发送：仅内存态，不新增 DB 列。进程重启后该标记
-    /// 丢失（最多漏发重启前的一次恢复通知），但同一进程内后续评估会持续
-    /// 重试；通知采用至少一次语义，崩溃窗口内也可能重复。
+    /// 恢复通知尚未成功发送：与 host_alert_episodes 同列持久化，hydrate
+    /// 后继续补偿；通知采用至少一次语义，崩溃窗口内也可能重复。
     pub resolved_notify_pending: bool,
     /// 行是否已落库（未落库的 Pending 消散无需 DELETE，省掉无效写）
     pub persisted: bool,

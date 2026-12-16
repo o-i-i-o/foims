@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::Response;
+use openidconnect::IssuerUrl;
+use openidconnect::core::CoreProviderMetadata;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use openidconnect::core::CoreProviderMetadata;
-use openidconnect::IssuerUrl;
 use validator::Validate;
 
 use crate::provider::AuthProvider;
@@ -181,6 +181,10 @@ pub struct UpdateSsoConfigRequest {
     #[validate(custom(
         function = "foims_models::validate_role",
         message = "server.user.validation.role_invalid"
+    ))]
+    #[validate(custom(
+        function = "foims_common::validation::validate_external_role_not_admin",
+        message = "server.user.admin_role_admin_only"
     ))]
     pub default_role: String,
 }

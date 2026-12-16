@@ -2,6 +2,7 @@
 
 use super::oidc::{resolve_redirect_uri, validate_issuer_scheme};
 use super::*;
+use validator::Validate;
 
 #[test]
 fn issuer_https_校验通过() {
@@ -41,6 +42,25 @@ fn redirect_uri_去除空白与拒绝空值() {
         ..SsoConfig::default()
     };
     assert!(resolve_redirect_uri(&blank).is_err());
+}
+
+#[test]
+fn 更新配置的请求拒绝_admin默认角色() -> Result<(), serde_json::Error> {
+    let mut value = serde_json::json!({
+        "enabled": true,
+        "issuer_url": "https://idp.example.com",
+        "client_id": "foims",
+        "client_secret": "secret",
+        "redirect_uri": "https://foims.example.com/api/auth/sso/callback",
+        "default_role": "admin"
+    });
+    let admin: UpdateSsoConfigRequest = serde_json::from_value(value.clone())?;
+    assert!(admin.validate().is_err());
+
+    value["default_role"] = serde_json::json!("user");
+    let user: UpdateSsoConfigRequest = serde_json::from_value(value)?;
+    assert!(user.validate().is_ok());
+    Ok(())
 }
 
 #[test]

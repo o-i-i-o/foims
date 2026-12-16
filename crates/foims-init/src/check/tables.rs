@@ -68,5 +68,6 @@ pub fn get_required_tables() -> Vec<&'static str> {
         "monitored_hosts",
         "host_metrics_history",
         "host_alert_episodes",
+        "agent_report_frames",
     ]
 }

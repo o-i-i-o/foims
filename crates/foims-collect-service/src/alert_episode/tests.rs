@@ -239,11 +239,23 @@ fn 行映射_未知指标与状态跳过() {
         threshold: 80,
         exceed_count: 7,
         notify_ids: String::new(),
+        resolved_notify_pending: false,
     };
     let episode = base.clone().into_episode().expect("合法行应还原");
     assert_eq!(episode.status, EpisodeStatus::Active);
     assert_eq!(episode.metric, "cpu");
     assert!(episode.persisted);
+
+    let mut pending = base.clone();
+    pending.status = "resolved".to_string();
+    pending.resolved_notify_pending = true;
+    assert!(
+        pending
+            .into_episode()
+            .expect("pending 行应还原")
+            .resolved_notify_pending,
+        "重启后必须继续补偿恢复通知"
+    );
 
     let mut bad_metric = base.clone();
     bad_metric.metric = "gpu".to_string();
@@ -326,4 +338,98 @@ fn 指标名白名单还原() {
     assert_eq!(alerts::metric_of("cpu"), Some(alerts::METRIC_CPU));
     assert_eq!(alerts::metric_of("temp"), Some(alerts::METRIC_TEMP));
     assert_eq!(alerts::metric_of("gpu"), None);
+}
+
+fn test_runtime() -> AlertRuntime {
+    // 惰性连接池只构造配置，不会建立网络连接；注入加载函数后测试不访问 DB。
+    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/foims-test")
+        .expect("惰性连接池应可构造");
+    AlertRuntime::new(
+        pool,
+        SnmpAlertCoverage::PollingSnapshot,
+        IpmiAlertCoverage::PollingSnapshot,
+    )
+}
+
+fn hydrated_row(host_id: Uuid, status: &str, pending: bool) -> EpisodeRow {
+    EpisodeRow {
+        host_id,
+        metric: "cpu".to_string(),
+        status: status.to_string(),
+        started_at: at(0),
+        opened_at: Some(at(1)),
+        resolved_at: (status == "resolved").then_some(at(2)),
+        last_exceed_at: at(2),
+        last_notified_at: Some(at(3)),
+        last_value: Some(91.0),
+        threshold: 80,
+        exceed_count: 3,
+        notify_ids: String::new(),
+        resolved_notify_pending: pending,
+    }
+}
+
+#[tokio::test]
+async fn 首次恢复失败后下一次重试成功且不再重复加载() {
+    let runtime = test_runtime();
+    let host_id = Uuid::new_v4();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    runtime
+        .hydrate_with(|| async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(sqlx::Error::RowNotFound)
+        })
+        .await
+        .expect_err("首次加载应失败");
+    assert!(runtime.hydration_pending(), "失败后必须允许重试");
+    assert!(runtime.episodes.is_empty());
+
+    runtime
+        .hydrate_with(|| async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![hydrated_row(host_id, "resolved", true)])
+        })
+        .await
+        .expect("第二次加载应成功");
+    assert!(!runtime.hydration_pending());
+    let key = (host_id, alerts::METRIC_CPU);
+    assert!(
+        runtime
+            .episodes
+            .get(&key)
+            .is_some_and(|entry| entry.resolved_notify_pending)
+    );
+
+    runtime
+        .hydrate_with(|| async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+        .await
+        .expect("成功后的调用应直接返回");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        runtime.episodes.contains_key(&key),
+        "成功后的空结果不能清空已恢复状态"
+    );
+}
+
+#[tokio::test]
+async fn 延迟恢复不覆盖失败窗口内产生的新状态() {
+    let runtime = test_runtime();
+    let host_id = Uuid::new_v4();
+    let key = (host_id, alerts::METRIC_CPU);
+    let mut current = episode(at(100));
+    current.host_id = host_id;
+    current.exceed_count = 42;
+    runtime.episodes.insert(key, current);
+
+    runtime
+        .hydrate_with(|| async { Ok(vec![hydrated_row(host_id, "active", false)]) })
+        .await
+        .expect("恢复应成功");
+    let restored = runtime.episodes.get(&key).expect("现有状态应保留");
+    assert_eq!(restored.exceed_count, 42);
+    assert_eq!(restored.started_at, at(100));
 }

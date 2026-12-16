@@ -175,37 +175,43 @@ pub(crate) struct MetricSpec {
     pub(crate) resolved_key: &'static str,
 }
 
+/// 指标对应的告警/恢复正文 i18n key。
+pub(crate) fn message_keys(metric: &str) -> (&'static str, &'static str) {
+    match metric {
+        METRIC_CPU => (BODY_KEY_CPU, RESOLVED_KEY_CPU),
+        METRIC_MEM => (BODY_KEY_MEM, RESOLVED_KEY_MEM),
+        METRIC_DISK => (BODY_KEY_DISK, RESOLVED_KEY_DISK),
+        _ => (BODY_KEY_TEMP, RESOLVED_KEY_TEMP),
+    }
+}
+
+/// 指标当前阈值；None 表示该指标已停用。
+pub(crate) fn threshold_for_metric(thresholds: &AlertThresholds, metric: &str) -> Option<u8> {
+    match metric {
+        METRIC_CPU => thresholds.cpu_pct,
+        METRIC_MEM => thresholds.mem_pct,
+        METRIC_DISK => thresholds.disk_pct,
+        _ => thresholds.temp_c,
+    }
+}
+
 /// 按固定顺序组装四个指标的评估口径；阈值为 None 的指标由调用方跳过。
 pub(crate) fn metric_specs(thresholds: &AlertThresholds, values: MetricValues) -> [MetricSpec; 4] {
+    let spec = |metric, value| {
+        let (body_key, resolved_key) = message_keys(metric);
+        MetricSpec {
+            metric,
+            threshold: threshold_for_metric(thresholds, metric),
+            value,
+            body_key,
+            resolved_key,
+        }
+    };
     [
-        MetricSpec {
-            metric: METRIC_CPU,
-            threshold: thresholds.cpu_pct,
-            value: values.cpu_pct,
-            body_key: BODY_KEY_CPU,
-            resolved_key: RESOLVED_KEY_CPU,
-        },
-        MetricSpec {
-            metric: METRIC_MEM,
-            threshold: thresholds.mem_pct,
-            value: values.mem_pct,
-            body_key: BODY_KEY_MEM,
-            resolved_key: RESOLVED_KEY_MEM,
-        },
-        MetricSpec {
-            metric: METRIC_DISK,
-            threshold: thresholds.disk_pct,
-            value: values.disk_pct,
-            body_key: BODY_KEY_DISK,
-            resolved_key: RESOLVED_KEY_DISK,
-        },
-        MetricSpec {
-            metric: METRIC_TEMP,
-            threshold: thresholds.temp_c,
-            value: values.temp_c,
-            body_key: BODY_KEY_TEMP,
-            resolved_key: RESOLVED_KEY_TEMP,
-        },
+        spec(METRIC_CPU, values.cpu_pct),
+        spec(METRIC_MEM, values.mem_pct),
+        spec(METRIC_DISK, values.disk_pct),
+        spec(METRIC_TEMP, values.temp_c),
     ]
 }
 

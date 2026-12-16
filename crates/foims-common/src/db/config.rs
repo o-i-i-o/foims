@@ -33,8 +33,10 @@ impl Default for PoolConfig {
 
 impl PoolConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_connections == 0 {
-            return Err("max_connections must be greater than 0".to_string());
+        if self.max_connections < 2 {
+            // 初始化/导入任务可能持有一条连接等待独立操作，至少保留第二条
+            // 供状态查询与锁等待使用，避免 max_connections=1 自行锁死。
+            return Err("max_connections must be at least 2".to_string());
         }
         if self.min_connections > self.max_connections {
             return Err(format!(

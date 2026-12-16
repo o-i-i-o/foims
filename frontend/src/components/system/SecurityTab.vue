@@ -4,12 +4,13 @@
  * 限流设置（共享 ["system-config"] 查询键）/ 应用层 Fail2ban。
  * 等保密码策略已迁至用户管理页头的密码策略弹窗。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import Fail2banCard from "./Fail2banCard.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 
@@ -55,13 +56,13 @@ const rateWindow = ref("60");
 const rateEmailLimit = ref("5");
 const rateEmailWindow = ref("3600");
 
-watch(
-  () => configQuery.data.value,
-  (data) => {
-    const rateLimit = data?.rate_limit;
-    if (!rateLimit) {
-      return;
-    }
+const rateDraft = useDirtyDraft<RateLimitConfigPayload>({
+  data: configQuery.data,
+  isSuccess: configQuery.isSuccess,
+  inputs: [rateEnabled, rateIpLimit, rateUserLimit, rateLoginLimit, rateWindow, rateEmailLimit, rateEmailWindow],
+  hydrate: (data) => {
+    const rateLimit = data.rate_limit;
+    if (!rateLimit) return false;
     // enabled 缺省视为开启（与后端 serde 默认值一致）
     rateEnabled.value = rateLimit.enabled !== false;
     rateIpLimit.value = String(rateLimit.ip_limit || 100);
@@ -70,16 +71,17 @@ watch(
     rateWindow.value = String(rateLimit.window_secs || 60);
     rateEmailLimit.value = String(rateLimit.email_limit || 5);
     rateEmailWindow.value = String(rateLimit.email_window_secs || 3600);
-  },
-  { immediate: true }
-);
+    return true;
+  }
+});
 
 const savingRateLimit = ref(false);
 
 async function saveRateLimitConfig(): Promise<void> {
-  if (savingRateLimit.value) {
+  if (savingRateLimit.value || !rateDraft.canSave.value) {
     return;
   }
+  const savedRevision = rateDraft.revision.value;
   savingRateLimit.value = true;
   try {
     const payload: { rate_limit: RateLimitSection } = {
@@ -95,6 +97,8 @@ async function saveRateLimitConfig(): Promise<void> {
     };
     const result = await updateSystemConfig(payload);
     if (result.success) {
+      const refreshed = await configQuery.refetch();
+      if (refreshed.isSuccess) rateDraft.markSaved(savedRevision);
       showToast(t("config.rate_limit_saved"), "success");
     } else {
       showToast(result.message || t("common.save_failed"), "error");
@@ -114,9 +118,9 @@ async function saveRateLimitConfig(): Promise<void> {
           <div class="card-header-actions">
             <label class="form-switch" for="rate-limit-enabled">
               <span>{{ t("config.rate_limit_enabled") }}</span>
-              <input id="rate-limit-enabled" v-model="rateEnabled" type="checkbox" :disabled="readonly" :aria-label="t('config.rate_limit_enabled')">
+              <input id="rate-limit-enabled" v-model="rateEnabled" type="checkbox" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_enabled')">
             </label>
-            <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRateLimit" @click="saveRateLimitConfig">
+            <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" :disabled="savingRateLimit || !rateDraft.canSave.value" @click="saveRateLimitConfig">
               {{ t("common.save") }}
             </button>
           </div>
@@ -129,15 +133,15 @@ async function saveRateLimitConfig(): Promise<void> {
         <div class="form-row">
           <div class="form-group">
             <label for="rate-limit-ip">{{ t("config.rate_limit_ip") }}</label>
-            <input id="rate-limit-ip" v-model="rateIpLimit" type="number" min="1" max="10000" :disabled="readonly" :aria-label="t('config.rate_limit_ip')">
+            <input id="rate-limit-ip" v-model="rateIpLimit" type="number" min="1" max="10000" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_ip')">
           </div>
           <div class="form-group">
             <label for="rate-limit-user">{{ t("config.rate_limit_user") }}</label>
-            <input id="rate-limit-user" v-model="rateUserLimit" type="number" min="1" max="10000" :disabled="readonly" :aria-label="t('config.rate_limit_user')">
+            <input id="rate-limit-user" v-model="rateUserLimit" type="number" min="1" max="10000" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_user')">
           </div>
           <div class="form-group">
             <label for="rate-limit-window">{{ t("config.rate_limit_window") }}</label>
-            <input id="rate-limit-window" v-model="rateWindow" type="number" min="10" max="3600" :disabled="readonly" :aria-label="t('config.rate_limit_window')">
+            <input id="rate-limit-window" v-model="rateWindow" type="number" min="10" max="3600" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_window')">
           </div>
         </div>
 
@@ -148,7 +152,7 @@ async function saveRateLimitConfig(): Promise<void> {
         <div class="form-row">
           <div class="form-group">
             <label for="rate-limit-login">{{ t("config.rate_limit_login") }}</label>
-            <input id="rate-limit-login" v-model="rateLoginLimit" type="number" min="1" max="100" :disabled="readonly" :aria-label="t('config.rate_limit_login')">
+            <input id="rate-limit-login" v-model="rateLoginLimit" type="number" min="1" max="100" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_login')">
           </div>
         </div>
 
@@ -159,11 +163,11 @@ async function saveRateLimitConfig(): Promise<void> {
         <div class="form-row">
           <div class="form-group">
             <label for="rate-limit-email">{{ t("config.rate_limit_email") }}</label>
-            <input id="rate-limit-email" v-model="rateEmailLimit" type="number" min="1" max="100" :disabled="readonly" :aria-label="t('config.rate_limit_email')">
+            <input id="rate-limit-email" v-model="rateEmailLimit" type="number" min="1" max="100" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_email')">
           </div>
           <div class="form-group">
             <label for="rate-limit-email-window">{{ t("config.rate_limit_email_window") }}</label>
-            <input id="rate-limit-email-window" v-model="rateEmailWindow" type="number" min="60" max="86400" :disabled="readonly" :aria-label="t('config.rate_limit_email_window')">
+            <input id="rate-limit-email-window" v-model="rateEmailWindow" type="number" min="60" max="86400" :disabled="readonly || !rateDraft.canSave.value" :aria-label="t('config.rate_limit_email_window')">
           </div>
         </div>
       </SystemSectionCard>

@@ -16,6 +16,7 @@ import { DEVICE_TYPE_OPTIONS, getDeviceTypeName } from "../../config/deviceOptio
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
+import type { DeviceTemplate } from "../../types/api/generated/DeviceTemplate";
 import type { DeviceTemplateSummary } from "../../types/api/generated/DeviceTemplateSummary";
 import type { UpdateDeviceTemplateRequest } from "../../types/api/generated/UpdateDeviceTemplateRequest";
 
@@ -24,8 +25,7 @@ const emit = defineEmits<{ close: []; changed: [] }>();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
-/** 列表行：后端 DeviceTemplateSummary 不返回 description，行内编辑的描述框恒为空（原行为保留） */
-type TemplateRow = DeviceTemplateSummary & { description?: string | null };
+type TemplateRow = DeviceTemplateSummary;
 
 const templatesQuery = useQuery({
   queryKey: ["device-templates"],
@@ -43,13 +43,19 @@ const templates = computed(() => templatesQuery.data.value ?? []);
 const editingId = ref("");
 const editForm = reactive({ name: "", deviceType: "other", brand: "", model: "", description: "" });
 
-function openEditor(tmpl: TemplateRow): void {
-  editingId.value = tmpl.id;
-  editForm.name = tmpl.name || "";
-  editForm.deviceType = tmpl.device_type || "other";
-  editForm.brand = tmpl.brand || "";
-  editForm.model = tmpl.model || "";
-  editForm.description = tmpl.description || "";
+async function openEditor(tmpl: TemplateRow): Promise<void> {
+  const result = await apiGet<DeviceTemplate>(`/api/resources/device-templates/${tmpl.id}`);
+  if (!result.success || !result.data) {
+    showErrorWithDetail(t("common.load_failed"), result.message);
+    return;
+  }
+  const detail = result.data;
+  editingId.value = detail.id;
+  editForm.name = detail.name || "";
+  editForm.deviceType = detail.device_type || "other";
+  editForm.brand = detail.brand || "";
+  editForm.model = detail.model || "";
+  editForm.description = detail.description || "";
 }
 
 function cancelEdit(): void {

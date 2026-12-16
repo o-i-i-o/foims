@@ -70,6 +70,9 @@ impl ReportContext {
 /// 重建失败后的重试间隔（与 Trap 监督任务同口径）。
 const REBUILD_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// 运行期 SAN/CA/证书寿命检查间隔：无变化时只读取少量证书文件，不重签。
+const CERT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+
 /// 触发 QUIC 端点重建的配置指纹：只有监听开关/地址/端口会重建，
 /// payload 上限、令牌、上报地址等字段保持每请求读取。
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +118,9 @@ pub fn spawn_report_server_task(
     metrics: Arc<crate::metrics_aggregator::MetricsAggregator>,
     shutdown: ShutdownReceiver<()>,
 ) {
+    // 与 Agent 端口是否启用无关：启动恢复崩溃前遗留的 pending 趋势帧，
+    // 并在运行中周期补偿标记失败或进程异常退出留下的记录。
+    ingest::spawn_frame_recovery(pool.clone(), Arc::clone(&metrics), shutdown.resubscribe());
     tokio::spawn(async move {
         let ctx = ReportContext {
             pool,
@@ -138,6 +144,7 @@ async fn supervise(
     let mut active: Option<ActiveEndpoint> = None;
     let mut material: Option<Arc<AgentCertMaterial>> = None;
     let mut retry_at: Option<Instant> = None;
+    let mut last_cert_check = Instant::now();
 
     loop {
         let agent = ctx.config.load().agent.clone();
@@ -161,6 +168,29 @@ async fn supervise(
         }
 
         let key = AgentEndpointKey::of(&agent);
+        // 运行期低频检查 SAN/CA/有效期；ensure 内部仅在复用条件不满足时
+        // 重签。证书 PEM 未变时保持现有 QUIC 端点，避免每轮重建。
+        if active.is_some() && last_cert_check.elapsed() >= CERT_RECHECK_INTERVAL {
+            last_cert_check = Instant::now();
+            match crate::cert::ensure_agent_certs().await {
+                Ok(prepared) => {
+                    let server_cert_changed = material
+                        .as_ref()
+                        .is_none_or(|current| current.server_cert_pem != prepared.server_cert_pem);
+                    material = Some(Arc::new(prepared));
+                    if server_cert_changed && let Some(previous) = active.take() {
+                        previous
+                            .endpoint
+                            .close(VarInt::from_u32(0), b"certificate reload");
+                        log_info!("log.agent.certs_issued", dir = crate::cert::AGENT_CERT_DIR);
+                    }
+                }
+                Err(e) => {
+                    // 检查失败不拆除仍在服务的旧证书，下个周期再试。
+                    log_warn!("log.agent.cert_prepare_failed", error = e);
+                }
+            }
+        }
         if active.as_ref().is_none_or(|active| active.key != key) {
             if let Some(at) = retry_at
                 && Instant::now() < at

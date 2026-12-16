@@ -96,11 +96,12 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             Option<String>,
             Option<String>,
             Option<DateTime<Utc>>,
+            i64,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, two_factor_email_code, two_factor_email_code_expiry, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
+        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, two_factor_email_code, two_factor_email_code_expiry, security_version, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
     .bind(&login_identifier)
     .bind(&normalized_email)
@@ -138,6 +139,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         secret,
         email_code,
         email_code_expiry,
+        security_version,
         created_at,
         updated_at,
     ) = user_row;
@@ -382,14 +384,19 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         JwtUtils::generate_device_fingerprint(&meta.user_agent, &meta.ip_address);
     let remember_me = RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
+        &conn,
         jwt_utils,
-        &id,
-        &username,
-        &role,
+        crate::jwt::TokenSubject {
+            id: &id,
+            username: &username,
+            role: &role,
+            security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     let user = User {
         id,

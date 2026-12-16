@@ -50,6 +50,8 @@ const PEM_CERT_HEADER: &str = "-----BEGIN CERTIFICATE-----";
 pub struct AgentCertMaterial {
     pub server_cert_path: String,
     pub server_key_path: String,
+    /// 当前 server 证书 PEM；监督任务据此判断 SAN 自愈后是否需要重建监听。
+    pub server_cert_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
 }
@@ -285,6 +287,7 @@ async fn try_reuse_material(dir: &Path, ca_fingerprint: &str) -> Option<AgentCer
     Some(AgentCertMaterial {
         server_cert_path: server_cert_path.display().to_string(),
         server_key_path: server_key_path.display().to_string(),
+        server_cert_pem: server_cert,
         client_cert_pem: client_cert,
         client_key_pem: client_key,
     })
@@ -357,6 +360,7 @@ async fn ensure_agent_certs_in(
     Ok(AgentCertMaterial {
         server_cert_path: dir.join(SERVER_CERT).display().to_string(),
         server_key_path: dir.join(SERVER_KEY).display().to_string(),
+        server_cert_pem: server_pem,
         client_cert_pem: client_pem,
         client_key_pem,
     })

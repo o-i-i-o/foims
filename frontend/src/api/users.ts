@@ -4,7 +4,8 @@
  * 职责边界：只组装 URL 与请求体并返回 ApiResult，不做 toast / i18n / 状态管理。
  */
 import { apiDelete, apiGet, apiPost, apiPut } from "./client";
-import type { ApiResult, Paged } from "../types/api";
+import { fetchAllPagedItems, type PagedItemsResult } from "../composables/usePagedList";
+import type { ApiResult } from "../types/api";
 import type { TwoFactorDisableRequest } from "../types/api/generated/TwoFactorDisableRequest";
 import type { TwoFactorEnableRequest } from "../types/api/generated/TwoFactorEnableRequest";
 import type { TwoFactorInitRequest } from "../types/api/generated/TwoFactorInitRequest";
@@ -33,11 +34,11 @@ export function usersUrl(page: number, pageSize: number, sortBy: string, sortOrd
 }
 
 /**
- * 收件人候选清单：page_size=1000（后端上限）。
- * 默认 20/页会漏掉第 21 个及之后的可选收件人。
+ * 收件人候选清单：复用受限页大小的全量分页聚合，避免单页 1000 之后静默漏人。
+ * 达到聚合上限时由调用方根据 truncated/total 显示不完整提示。
  */
-export function listUsersForPicker(): Promise<ApiResult<Paged<User>>> {
-  return apiGet<Paged<User>>("/api/users?page_size=1000");
+export function listUsersForPicker(signal?: AbortSignal): Promise<PagedItemsResult<User>> {
+  return fetchAllPagedItems<User>("/api/users", { signal });
 }
 
 export function getUser(id: string): Promise<ApiResult<User>> {

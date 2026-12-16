@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use foims_common::report::AgentReport;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// 采集时刻超前服务端时钟允许的最大偏差（秒：时钟漂移防护）
@@ -12,8 +13,9 @@ const MAX_PAST_AGE_SECS: i64 = 86_400;
 /// 温度读数业务范围（℃）：越界视为明显异常，且会溢出 max_temp 的 NUMERIC(5,1)
 const TEMP_MIN_C: f64 = -100.0;
 const TEMP_MAX_C: f64 = 250.0;
-/// 非温度传感器读数上限：NUMERIC(5,1) 可表示的极值（超出会导致数据库写入 500）
-const SENSOR_VALUE_LIMIT: f64 = 9999.9;
+/// 非温度传感器读数绝对值上限：这些值只进入 raw_metrics JSONB，不写入
+/// max_temp 的 NUMERIC(5,1)；取宽松协议防御边界，避免误伤高转速风扇与功率读数。
+const NON_TEMP_SENSOR_ABS_LIMIT: f64 = 1_000_000_000_000.0;
 /// 上报文本字段长度上限（trim 后按字符数计）
 const MAX_MACHINE_ID_LEN: usize = 128;
 const MAX_HOSTNAME_LEN: usize = 255;
@@ -94,10 +96,26 @@ pub(super) fn agent_live_snapshot(
     }
 }
 
+/// 帧内容指纹：序列化协议结构覆盖采集时刻与全部读数，同一帧重放稳定；
+/// 数据库另存规范化上报，供提交后聚合失败时补偿。
+pub(super) fn frame_fingerprint(
+    report: &AgentReport,
+    collected_at: DateTime<Utc>,
+) -> Result<Vec<u8>, String> {
+    let mut normalized = report.clone();
+    normalized.collected_at = collected_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+    let canonical =
+        serde_json::to_vec(&normalized).map_err(|e| format!("计算上报帧指纹失败: {e}"))?;
+    Ok(Sha256::digest(canonical).to_vec())
+}
+
 /// 校验采集时刻：RFC 3339 可解析；未来方向偏差 ≤5 分钟（时钟漂移防护），
 /// 过去方向放宽至 24 小时（容纳断网恢复后批量补报的历史帧）。
 /// 解析失败/超差返回 Err（纯函数，now 注入便于单测）。
-pub(super) fn validate_collected_at(collected_at: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+pub(super) fn validate_collected_at(
+    collected_at: &str,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, String> {
     let parsed = DateTime::parse_from_rfc3339(collected_at)
         .map_err(|e| format!("collected_at 非法（RFC 3339）: {e}"))?
         .with_timezone(&Utc);
@@ -149,9 +167,9 @@ pub(super) fn validate_report(
                     sensor.label, sensor.value
                 ));
             }
-        } else if !(-SENSOR_VALUE_LIMIT..=SENSOR_VALUE_LIMIT).contains(&sensor.value) {
+        } else if sensor.value.abs() > NON_TEMP_SENSOR_ABS_LIMIT {
             return Err(format!(
-                "sensor {} 读数越界: {}（|value| ≤ {SENSOR_VALUE_LIMIT}）",
+                "sensor {} 读数越界: {}（|value| ≤ {NON_TEMP_SENSOR_ABS_LIMIT}）",
                 sensor.label, sensor.value
             ));
         }

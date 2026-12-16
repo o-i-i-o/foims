@@ -131,43 +131,159 @@ pub(crate) async fn ensure_not_referenced_by_nginx(
     Ok(())
 }
 
+/// 一行已识别的证书指令。`trailing` 包含分号后的空白与行尾注释。
+struct CertificateDirective<'a> {
+    name: &'a str,
+    argument: String,
+    indent: &'a str,
+    trailing: &'a str,
+}
+
+/// 找出引号外的行尾注释起点；反斜杠转义的 `#` 不是注释。
+fn line_comment_start(line: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            '"' | '\'' if quote == Some(ch) => quote = None,
+            '#' if quote.is_none() => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 按 nginx 词法还原一个路径参数：支持单/双引号与反斜杠转义。
+fn parse_path_argument(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut token_started = false;
+    let mut token_closed = false;
+    let mut separated = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            out.push(match ch {
+                't' => '\t',
+                'r' => '\r',
+                'n' => '\n',
+                other => other,
+            });
+            escaped = false;
+            token_started = true;
+            continue;
+        }
+        if ch == '\\' && !token_closed {
+            escaped = true;
+            token_started = true;
+            continue;
+        }
+        if token_closed {
+            if ch.is_whitespace() {
+                separated = true;
+                continue;
+            }
+            if separated {
+                return None;
+            }
+            return None;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+                token_closed = true;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if token_started {
+                return None;
+            }
+            quote = Some(ch);
+            token_started = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if token_started {
+                separated = true;
+            }
+            continue;
+        }
+        if separated {
+            return None;
+        }
+        out.push(ch);
+        token_started = true;
+    }
+
+    (token_started && !escaped && quote.is_none() && !out.is_empty()).then_some(out)
+}
+
+/// 解析一行中的 ssl_certificate / ssl_certificate_key 指令。
+/// 注释行、其他指令及多余参数均不匹配；分号必须位于行尾注释之前。
+fn parse_certificate_directive(line: &str) -> Option<CertificateDirective<'_>> {
+    let comment = line_comment_start(line).unwrap_or(line.len());
+    let code = &line[..comment];
+    let trimmed_end = code.trim_end();
+    let before_semicolon = trimmed_end.strip_suffix(';')?;
+    let body = before_semicolon.trim_start();
+    let indent = &before_semicolon[..before_semicolon.len() - body.len()];
+    let name_end = body.find(char::is_whitespace)?;
+    let name = &body[..name_end];
+    if !matches!(name, "ssl_certificate" | "ssl_certificate_key") {
+        return None;
+    }
+    let argument = parse_path_argument(body[name_end..].trim())?;
+    Some(CertificateDirective {
+        name,
+        argument,
+        indent,
+        // 从原行分号后截取，保留分号后的空格与行尾注释。
+        trailing: &line[trimmed_end.len()..],
+    })
+}
+
 /// 判断一行证书指令是否精确引用目标路径；注释行不参与判断。
 fn certificate_directive_references(line: &str, target: &Path) -> bool {
-    let trimmed = line.trim_start();
-    let (directive, rest) = if let Some(rest) = trimmed.strip_prefix("ssl_certificate_key") {
-        ("ssl_certificate_key", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("ssl_certificate") {
-        ("ssl_certificate", rest)
-    } else {
-        return false;
-    };
-    if !rest.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let value = rest.trim().trim_end_matches(';').trim();
-    !directive.is_empty() && Path::new(value) == target
+    parse_certificate_directive(line)
+        .is_some_and(|directive| Path::new(&directive.argument) == target)
 }
 
 /// 逐行替换 ssl_certificate / ssl_certificate_key 指令的路径参数，
-/// 返回（新内容, 命中指令数）。保留行首缩进，路径整体替换为目标
-/// 路径；注释行（# 开头）与注释内嵌的指令不受影响，指令行原有的
-/// 路径与行尾注释不保留。ssl_certificate_key 须先于 ssl_certificate
-/// 判断（后者是前者的前缀）。
+/// 返回（新内容, 命中指令数）。保留行首缩进、分号后的空白和行尾注释；
+/// 注释行、其他指令及无法完整解析的行保持原样。
 fn replace_cert_directives(content: &str, cert_path: &Path, key_path: &Path) -> (String, usize) {
     let mut count = 0usize;
     let mut lines = Vec::with_capacity(content.lines().count());
     for line in content.lines() {
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        let directive = if trimmed.starts_with("ssl_certificate_key") {
-            format!("ssl_certificate_key {}", key_path.display())
-        } else if trimmed.starts_with("ssl_certificate") {
-            format!("ssl_certificate {}", cert_path.display())
-        } else {
+        let Some(directive) = parse_certificate_directive(line) else {
             lines.push(line.to_string());
             continue;
         };
-        lines.push(format!("{indent}{directive};"));
+        let path = if directive.name == "ssl_certificate_key" {
+            key_path
+        } else {
+            cert_path
+        };
+        lines.push(format!(
+            "{}{} {};{}",
+            directive.indent,
+            directive.name,
+            path.display(),
+            directive.trailing
+        ));
         count += 1;
     }
     let mut out = lines.join("\n");
@@ -260,5 +376,63 @@ mod tests {
         let (out, count) = replace_cert_directives(content, Path::new(CERT), Path::new(KEY));
         assert_eq!(count, 0);
         assert_eq!(out, content);
+    }
+
+    #[test]
+    fn 引用识别_支持单双引号与行尾注释() {
+        let double = Path::new("/etc/ssl/my site/a.pem");
+        let single = Path::new("/etc/ssl/it's/a.key");
+        assert!(certificate_directive_references(
+            "  ssl_certificate \"/etc/ssl/my site/a.pem\"; # 证书 ; 注释",
+            double
+        ));
+        assert!(certificate_directive_references(
+            r"ssl_certificate_key '/etc/ssl/it\'s/a.key';#行尾注释",
+            single
+        ));
+        assert!(!certificate_directive_references(
+            "# ssl_certificate \"/etc/ssl/my site/a.pem\";",
+            double
+        ));
+        assert!(!certificate_directive_references(
+            "ssl_certificate \"/etc/ssl/my site/other.pem\";",
+            double
+        ));
+    }
+
+    #[test]
+    fn 引用识别_支持转义空格引号井号和反斜杠() {
+        assert!(certificate_directive_references(
+            r"ssl_certificate /etc/ssl/my\ site/a.pem;",
+            Path::new("/etc/ssl/my site/a.pem")
+        ));
+        assert!(certificate_directive_references(
+            r#"ssl_certificate "/etc/ssl/a\"b.pem";"#,
+            Path::new("/etc/ssl/a\"b.pem")
+        ));
+        assert!(certificate_directive_references(
+            r"ssl_certificate /etc/ssl/a\#b.pem; # 行尾注释",
+            Path::new("/etc/ssl/a#b.pem")
+        ));
+        assert!(certificate_directive_references(
+            r"ssl_certificate 'C:\\ssl\\a.pem';",
+            Path::new(r"C:\ssl\a.pem")
+        ));
+    }
+
+    #[test]
+    fn 替换_保留行尾注释与缩进并忽略无效指令() {
+        let content = "  ssl_certificate \"/old/a.pem\"; # 保留 ; 注释\n\
+                       ssl_certificate_key '/old/a.key' ;\n\
+                       # ssl_certificate /old/comment.pem;\n\
+                       ssl_certificate /old/extra.pem unexpected;\n";
+        let (out, count) = replace_cert_directives(content, Path::new(CERT), Path::new(KEY));
+        assert_eq!(count, 2);
+        assert!(out.contains(&format!("  ssl_certificate {CERT}; # 保留 ; 注释")));
+        assert!(out.contains(&format!("ssl_certificate_key {KEY};")));
+        assert!(out.contains("# ssl_certificate /old/comment.pem;"));
+        assert!(out.contains("ssl_certificate /old/extra.pem unexpected;"));
+        assert!(!out.contains("/old/a.pem"));
+        assert!(!out.contains("/old/a.key"));
     }
 }

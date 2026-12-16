@@ -131,6 +131,7 @@ async fn main() -> std::io::Result<()> {
     let collect = start_collect_runtime(&config, pool.as_ref(), &shutdown).await;
 
     let task_registry = build_task_registry(&shared_config, &collect.metrics);
+    let mut metrics_flush_handle = None;
     let mut running_scheduler = None;
     if let Some(db_pool) = pool.as_ref() {
         running_scheduler =
@@ -138,14 +139,14 @@ async fn main() -> std::io::Result<()> {
     }
 
     let rate_limiter = RateLimiter::new(
-config.rate_limit.ip_limit,
-config.rate_limit.user_limit,
-config.rate_limit.login_limit,
-config.rate_limit.window_secs,
+        config.rate_limit.ip_limit,
+        config.rate_limit.user_limit,
+        config.rate_limit.login_limit,
+        config.rate_limit.window_secs,
     )
     .with_email_limit(
-config.rate_limit.email_limit,
-config.rate_limit.email_window_secs,
+        config.rate_limit.email_limit,
+        config.rate_limit.email_window_secs,
     );
     let rate_limit_enabled = config.rate_limit.enabled;
 
@@ -194,6 +195,7 @@ config.rate_limit.email_window_secs,
             collect.live_registry,
             collect.ipmi_live_registry,
             Arc::clone(&collect.agent_live_registry),
+            Arc::clone(&collect.metrics),
             collect.alerts,
             collect.live_interest,
             shutdown.clone(),
@@ -221,11 +223,11 @@ config.rate_limit.email_window_secs,
         );
 
         // 5 分钟桶落库：30 秒节拍冲刷到期桶，关闭时先冲刷一次再退出。
-        tokio::spawn(foims_collect_service::run_metrics_flush_loop(
-            collect.metrics,
+        metrics_flush_handle = Some(tokio::spawn(foims_collect_service::run_metrics_flush_loop(
+            Arc::clone(&collect.metrics),
             db_pool.get_conn(),
             shutdown.subscribe(),
-        ));
+        )));
     }
 
     let rate_limit_mode = if rate_limit_enabled {
@@ -245,6 +247,7 @@ config.rate_limit.email_window_secs,
     shutdown_background_services(
         &shutdown,
         running_scheduler,
+        metrics_flush_handle,
         app_state,
         force_shutdown_handle,
     )

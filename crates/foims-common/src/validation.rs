@@ -21,6 +21,16 @@ pub fn validate_role(role: &str) -> Result<(), validator::ValidationError> {
     }
 }
 
+/// LDAP/SSO 默认角色的附加限制；角色白名单由 `validate_role` 先行校验。
+pub fn validate_external_role_not_admin(role: &str) -> Result<(), validator::ValidationError> {
+    if role == "admin" {
+        return Err(validator::ValidationError::new(
+            "server.user.admin_role_admin_only",
+        ));
+    }
+    Ok(())
+}
+
 /// validator 入口：密码字节长度上限，口径见 [`PASSWORD_MAX_BYTES`]
 pub fn validate_password_max_bytes(password: &str) -> Result<(), validator::ValidationError> {
     if password.len() <= PASSWORD_MAX_BYTES {
@@ -81,6 +91,24 @@ mod tests {
         let m = validation_errors_to_message(&errors_with_message(None));
         assert_eq!(m.key(), "server.error.validation");
         assert!(m.params().is_empty());
+    }
+
+    #[test]
+    fn 外部默认角色拒绝_admin并保留其他合法角色() {
+        assert_eq!(
+            validate_external_role_not_admin("admin")
+                .expect_err("admin 不得作为外部建户默认角色")
+                .code,
+            "server.user.admin_role_admin_only"
+        );
+        for role in ["user", "auditor", "secadmin", "sysadmin"] {
+            assert!(
+                validate_external_role_not_admin(role).is_ok(),
+                "非 admin 合法角色应保留: {role}"
+            );
+        }
+        assert!(validate_external_role_not_admin("guest").is_ok());
+        assert!(validate_role("guest").is_err());
     }
 
     #[test]

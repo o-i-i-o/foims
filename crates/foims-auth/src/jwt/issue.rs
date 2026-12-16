@@ -6,12 +6,18 @@ use uuid::Uuid;
 
 use super::{JwtClaims, JwtUtils, RememberMe};
 
+#[derive(Clone, Copy)]
+pub struct TokenSubject<'a> {
+    pub id: &'a Uuid,
+    pub username: &'a str,
+    pub role: &'a str,
+    pub security_version: i64,
+}
+
 impl JwtUtils {
     pub fn generate_access_token(
         &self,
-        user_id: &Uuid,
-        username: &str,
-        role: &str,
+        subject: TokenSubject<'_>,
         device_fingerprint: Option<&str>,
         ip_address: Option<&str>,
     ) -> Result<String, jsonwebtoken::errors::Error> {
@@ -22,9 +28,10 @@ impl JwtUtils {
         let jti = Uuid::new_v4().to_string();
 
         let claims = JwtClaims {
-            sub: user_id.to_string(),
-            username: username.to_string(),
-            role: role.to_string(),
+            sub: subject.id.to_string(),
+            username: subject.username.to_string(),
+            role: subject.role.to_string(),
+            sv: subject.security_version,
             exp,
             iat,
             iss: self.config.issuer.clone(),
@@ -46,9 +53,7 @@ impl JwtUtils {
 
     pub fn generate_refresh_token(
         &self,
-        user_id: &Uuid,
-        username: &str,
-        role: &str,
+        subject: TokenSubject<'_>,
         device_fingerprint: Option<&str>,
         ip_address: Option<&str>,
         remember_me: RememberMe,
@@ -69,9 +74,10 @@ impl JwtUtils {
         let jti = Uuid::new_v4().to_string();
 
         let claims = JwtClaims {
-            sub: user_id.to_string(),
-            username: username.to_string(),
-            role: role.to_string(),
+            sub: subject.id.to_string(),
+            username: subject.username.to_string(),
+            role: subject.role.to_string(),
+            sv: subject.security_version,
             exp,
             iat,
             iss: self.config.issuer.clone(),

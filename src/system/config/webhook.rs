@@ -43,8 +43,11 @@ pub struct WebhookConfigResponse {
 /// GET /api/system/webhook/config：读取 Webhook 目标列表。
 pub async fn get_webhook_config(
     State(state): State<Arc<AppState>>,
-    _user: foims_auth::extractor::AuthUser,
+    user: foims_auth::extractor::AuthUser,
 ) -> Result<Response, AppError> {
+    // 低权限只读用户不应看到 URL 内嵌 token/userinfo；管理员与系统管理员
+    // 需要完整地址编辑，保存时仍按目标 ID 识别原样回传的掩码。
+    let can_view_full_url = matches!(user.role.as_str(), "admin" | "sysadmin");
     // 解析失败向上报错：配置展示若降级为空列表，管理员保存会把全部目标覆盖丢失
     let targets = webhook::load_webhook_targets_raw(&state.pool()?.get_conn())
         .await
@@ -60,7 +63,11 @@ pub async fn get_webhook_config(
                     id: t.id,
                     name: t.name,
                     channel: t.channel,
-                    url: t.url,
+                    url: if can_view_full_url {
+                        t.url
+                    } else {
+                        webhook::mask_webhook_url(&t.url)
+                    },
                     has_secret: !t.secret.is_empty(),
                     language: t.language,
                     template: t.template,
@@ -129,14 +136,60 @@ fn validate_webhook_url(field: &str, raw: &str) -> Result<(), AppError> {
     ))
 }
 
+/// 按目标 ID 还原掩码 URL；返回 `Err` 表示新目标使用掩码，或明文修改后
+/// 仍残留掩码片段。未知 ID 的普通新地址原样保留。
+fn resolve_submitted_url(
+    id: &str,
+    incoming: &str,
+    existing: &[webhook::WebhookTarget],
+) -> Result<String, AppError> {
+    let Some(stored_url) = existing
+        .iter()
+        .find(|stored| stored.id == id)
+        .map(|stored| stored.url.as_str())
+    else {
+        if incoming == webhook::WEBHOOK_URL_MASK {
+            return Err(AppError::Validation(
+                msg("server.webhook.validation.url_scheme").with("field", "url"),
+            ));
+        }
+        return Ok(incoming.to_string());
+    };
+
+    if incoming == stored_url {
+        return Ok(incoming.to_string());
+    }
+    if incoming == webhook::WEBHOOK_URL_MASK || incoming == webhook::mask_webhook_url(stored_url) {
+        return Ok(webhook::restore_masked_webhook_url(incoming, stored_url));
+    }
+    if incoming.contains(webhook::WEBHOOK_URL_MASK) {
+        return Err(AppError::Validation(
+            msg("server.webhook.validation.url_scheme").with("field", "url"),
+        ));
+    }
+    Ok(incoming.to_string())
+}
+
 /// PUT /api/system/webhook/config：保存 Webhook 目标列表（全量替换）；
 /// 加签密钥留空表示保留已存密钥，目标 ID 必须唯一。
 pub async fn update_webhook_config(
     State(state): State<Arc<AppState>>,
     _sysadmin: foims_auth::extractor::SysAdminUser,
-    AppJson(req): AppJson<UpdateWebhookConfigRequest>,
+    AppJson(mut req): AppJson<UpdateWebhookConfigRequest>,
 ) -> Result<Response, AppError> {
     req.validate()?;
+
+    // 掩码不是合法 URL：校验前按目标 ID 从 DB 还原，避免管理员未改 URL
+    // 直接保存时把 "***" 写入数据库。新增目标携带掩码则明确拒绝。
+    let existing = webhook::load_webhook_targets_raw(&state.pool()?.get_conn())
+        .await
+        .map_err(|e| {
+            AppError::Internal(msg("server.webhook.config_query_failed").with("error", e))
+        })?;
+    for target in &mut req.targets {
+        target.url = resolve_submitted_url(&target.id, &target.url, &existing)?;
+    }
+
     // validator 不递归校验 Vec 内元素，逐条显式校验并检查 ID 唯一性
     let mut seen_ids = std::collections::HashSet::with_capacity(req.targets.len());
     for target in &req.targets {
@@ -204,4 +257,51 @@ pub async fn test_webhook(
     req.validate()?;
     webhook::test_webhook_target(&state.pool()?.get_conn(), &req.target_id).await?;
     Ok(foims_common::ok_json((), "server.webhook.test_success"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foims_notify::NotifyScope;
+    use foims_notify::webhook::WebhookChannel;
+
+    fn stored_target(id: &str, url: &str) -> webhook::WebhookTarget {
+        webhook::WebhookTarget {
+            id: id.to_string(),
+            name: "target".to_string(),
+            channel: WebhookChannel::Generic,
+            url: url.to_string(),
+            secret: String::new(),
+            language: Default::default(),
+            template: String::new(),
+            scope: NotifyScope::default(),
+        }
+    }
+
+    #[test]
+    fn 提交掩码按id还原且不影响其他目标() {
+        let existing = vec![
+            stored_target("a", "https://a/hook?token=secret-a"),
+            stored_target("b", "https://b/hook?token=secret-b"),
+        ];
+        let masked_a = webhook::mask_webhook_url(&existing[0].url);
+        assert_eq!(
+            resolve_submitted_url("a", &masked_a, &existing).unwrap_or_default(),
+            existing[0].url
+        );
+        assert_eq!(
+            resolve_submitted_url("a", webhook::WEBHOOK_URL_MASK, &existing).unwrap_or_default(),
+            existing[0].url
+        );
+        assert_eq!(
+            resolve_submitted_url("b", &existing[1].url, &existing).unwrap_or_default(),
+            existing[1].url
+        );
+        assert!(resolve_submitted_url("new", webhook::WEBHOOK_URL_MASK, &existing).is_err());
+        assert!(resolve_submitted_url("a", "https://a/hook?token=***&x=2", &existing).is_err());
+        assert_eq!(
+            resolve_submitted_url("new", "https://host/hook?x=1", &existing).unwrap_or_default(),
+            "https://host/hook?x=1"
+        );
+    }
 }

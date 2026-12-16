@@ -204,7 +204,7 @@ pub async fn enable_two_factor<P: AuthProvider>(
     }
 
     sqlx::query(
-        "UPDATE users SET two_factor_enabled = true, two_factor_verified = true WHERE id = $1",
+        "UPDATE users SET two_factor_enabled = true, two_factor_verified = true, security_version = security_version + 1 WHERE id = $1",
     )
     .bind(target_user_id)
     .execute(&conn)
@@ -306,7 +306,7 @@ pub async fn disable_two_factor<P: AuthProvider>(
     }
 
     sqlx::query(
-        "UPDATE users SET two_factor_enabled = false, two_factor_secret = NULL, two_factor_verified = false WHERE id = $1"
+        "UPDATE users SET two_factor_enabled = false, two_factor_secret = NULL, two_factor_verified = false, security_version = security_version + 1 WHERE id = $1"
     )
     .bind(target_user_id)
     .execute(&conn)

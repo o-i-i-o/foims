@@ -7,7 +7,9 @@
 //! - `email_code`：邮箱验证码登录与邮件频控
 
 mod challenge;
+mod cookies;
 mod email_code;
+mod external_user;
 mod middleware;
 mod password_reset;
 mod token;
@@ -17,14 +19,16 @@ pub(crate) use challenge::{
     ChallengeSource, claim as claim_two_factor_challenge, cleanup_expired as cleanup_challenges,
     peek as peek_two_factor_challenge,
 };
+pub(crate) use cookies::{append_cookie_to_response, create_auth_cookie};
 pub(crate) use email_code::cleanup_email_send_records;
 pub use email_code::{EmailCodeLoginRequest, login_with_email_code, send_login_code};
+pub(crate) use external_user::{
+    ExternalUser, TwoFactorStatus, find_or_create_external_user, find_or_create_oidc_user,
+};
 pub use middleware::{auth_middleware, localhost_only_middleware};
 pub use password_reset::{ChangePasswordRequest, change_password, forgot_password, reset_password};
 pub(crate) use token::{
-    ExternalUser, LoginTokens, TwoFactorStatus, append_cookie_to_response, build_login_response,
-    create_auth_cookie, find_or_create_external_user, generate_login_tokens,
-    issue_external_login_tokens,
+    LoginTokens, build_login_response, generate_login_tokens, issue_external_login_tokens,
 };
 pub use token::{get_current_user, logout, refresh_token};
 pub use two_factor::{
@@ -107,11 +111,12 @@ pub async fn login<P: AuthProvider>(
             bool,
             bool,
             String,
+            i64,
             chrono::DateTime<Utc>,
             chrono::DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, auth_provider, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
+        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, auth_provider, security_version, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
     .bind(login_identifier)
     .bind(&normalized_email)
@@ -144,6 +149,7 @@ pub async fn login<P: AuthProvider>(
         enabled,
         two_factor_enabled,
         auth_provider,
+        security_version,
         created_at,
         updated_at,
     ) = user_row;
@@ -268,14 +274,19 @@ pub async fn login<P: AuthProvider>(
 
     let remember_me = crate::jwt::RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
+        &conn,
         jwt_utils,
-        &id,
-        &username,
-        &role,
+        crate::jwt::TokenSubject {
+            id: &id,
+            username: &username,
+            role: &role,
+            security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     let user = User {
         id,

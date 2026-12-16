@@ -64,6 +64,7 @@ pub use live_poll::{
     AgentLiveDeviceSnapshot, AgentLiveRegistry, AgentLiveSnapshot, IpmiLiveDeviceSnapshot,
     IpmiLiveRegistry, LiveDeviceSnapshot, LiveRegistry, start_ipmi_live_poller, start_live_poller,
 };
+pub use agents_api::MetricsProvider;
 pub use metrics_aggregator::{MetricsAggregator, run_metrics_flush_loop};
 pub use reload_status::ServiceReloadStatus;
 pub use trap::start_trap_receiver;

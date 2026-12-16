@@ -7,7 +7,7 @@
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
-import { apiGet } from "../../api/client";
+import { fetchAllPagedItems } from "../../composables/usePagedList";
 import {
   createScheduledTask,
   getTaskTypes,
@@ -16,7 +16,6 @@ import {
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import CronExamplesModal from "./CronExamplesModal.vue";
-import type { Paged } from "../../types/api";
 import type { JsonValue } from "../../types/api/generated/serde_json/JsonValue";
 import type { ScheduledTask } from "../../types/api/generated/ScheduledTask";
 import type { ScheduledTaskCreate } from "../../types/api/generated/ScheduledTaskCreate";
@@ -178,8 +177,10 @@ function validateCronFields(): string | null {
   if (!allValid) {
     return null;
   }
-  // 后端同时接受五段和六段；统一规范化为六段，明确秒位，避免二次编辑歧义。
-  return isSystem.value ? parts.join(" ") : `0 ${parts.join(" ")}`;
+  // 五段输入补秒；六段（含普通任务再次编辑）原样提交，不能重复补秒。
+  return !isSystem.value && !sixFieldCron.value && parts.length === 5
+    ? `0 ${parts.join(" ")}`
+    : parts.join(" ");
 }
 
 function clearCronInvalid(index: number): void {
@@ -188,13 +189,7 @@ function clearCronInvalid(index: number): void {
 
 const devicesQuery = useQuery({
   queryKey: ["st-devices"],
-  queryFn: async () => {
-    const result = await apiGet<Paged<DeviceRow>>("/api/resources/devices?page_size=1000");
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data;
-  },
+  queryFn: ({ signal }) => fetchAllPagedItems<DeviceRow>("/api/resources/devices", { signal }),
   enabled: computed(() => currentTypeInfo.value?.config_form === "mac_sync")
 });
 
@@ -205,13 +200,7 @@ const snmpDevices = computed<DeviceRow[]>(() => {
 
 const networksQuery = useQuery({
   queryKey: ["st-networks"],
-  queryFn: async () => {
-    const result = await apiGet<Paged<Network>>("/api/resources/networks");
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data;
-  },
+  queryFn: ({ signal }) => fetchAllPagedItems<Network>("/api/resources/networks", { signal }),
   enabled: computed(() => currentTypeInfo.value?.config_form === "mac_sync")
 });
 
@@ -461,6 +450,12 @@ const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_
       <div v-if="currentTypeInfo?.config_form === 'mac_sync'" class="form-row">
         <div class="form-group form-group-block">
           <span class="group-label"><span>{{ t("scheduled_tasks.config_fields.device") }}</span><span class="required">*</span></span>
+          <p v-if="devicesQuery.data.value?.truncated" class="form-hint" role="alert">
+            {{ t("common.options_truncated_no_search", {
+              loaded: devicesQuery.data.value.items.length,
+              total: devicesQuery.data.value.total
+            }) }}
+          </p>
           <div class="users-checkbox-list">
             <div v-if="devicesQuery.isError.value" class="user-checkbox-item">{{ t("ip.load_failed_short") }}</div>
             <div v-else-if="snmpDevices.length === 0" class="user-checkbox-item">{{ t("ip.no_snmp_device") }}</div>
@@ -480,6 +475,12 @@ const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_
         </div>
         <div class="form-group form-group-block">
           <label for="scheduled-task-subnet-id"><span>{{ t("scheduled_tasks.config_fields.network") }}</span></label>
+          <p v-if="networksQuery.data.value?.truncated" class="form-hint" role="alert">
+            {{ t("common.options_truncated_no_search", {
+              loaded: networksQuery.data.value.items.length,
+              total: networksQuery.data.value.total
+            }) }}
+          </p>
           <select id="scheduled-task-subnet-id" v-model="subnetId">
             <option value="">{{ t("scheduled_tasks.config_fields.all_networks") }}</option>
             <option v-for="net in networks" :key="net.id" :value="net.id">{{ net.name || net.id }}</option>

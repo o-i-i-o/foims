@@ -8,11 +8,70 @@ pub use config::PoolConfig;
 pub use metrics::{PoolMetrics, PoolMetricsSnapshot, RequestMetricGuard, RequestOutcome};
 pub use pool::{DbPool, PoolStatus};
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, QueryBuilder};
 use uuid::Uuid;
 
 use crate::config::DatabaseConfig;
-use crate::{AppMessage, msg};
+use crate::{AppError, AppMessage, msg};
+
+/// 多态链路端点白名单，与 cable_links 的数据库 CHECK 约束一致。
+pub const CABLE_LINK_ENDPOINT_TYPES: [&str; 3] = ["net_outlet", "device_interface", "patch_panel"];
+
+/// 排序并原地去重端点，返回前缀中唯一端点的数量。
+fn normalize_cable_endpoints(endpoints: &mut [(&str, Uuid)]) -> usize {
+    endpoints.sort_unstable();
+    let mut unique = 0usize;
+    for index in 0..endpoints.len() {
+        if unique == 0 || endpoints[unique - 1] != endpoints[index] {
+            endpoints[unique] = endpoints[index];
+            unique += 1;
+        }
+    }
+    unique
+}
+
+/// 在调用方事务连接上按 `(类型, UUID)` 顺序锁定全部链路端点。
+///
+/// 普通建线、CSV 和候选接受共用此入口；必须在对应 UPSERT/INSERT 前调用，
+/// 不能从连接池另取连接，否则行锁不在写入事务内，也无法与端点删除互斥。
+pub async fn lock_cable_link_endpoints(
+    conn: &mut PgConnection,
+    endpoints: &mut [(&str, Uuid)],
+) -> Result<(), AppError> {
+    let unique = normalize_cable_endpoints(endpoints);
+    for (endpoint_type, endpoint_id) in &endpoints[..unique] {
+        let table = match *endpoint_type {
+            "net_outlet" => "net_outlets",
+            "device_interface" => "device_interfaces",
+            "patch_panel" => "patch_panels",
+            _ => {
+                return Err(AppError::Validation(
+                    msg("server.cable_link.invalid_endpoint_type")
+                        .with("types", CABLE_LINK_ENDPOINT_TYPES.join(", ")),
+                ));
+            }
+        };
+        // 表名来自上面的固定白名单，端点 ID 始终使用绑定参数。
+        let mut builder = QueryBuilder::new("SELECT id FROM ");
+        builder.push(table);
+        builder.push(" WHERE id = ");
+        builder.push_bind(*endpoint_id);
+        builder.push(" FOR UPDATE");
+        let locked: Option<Uuid> = builder
+            .build_query_scalar()
+            .persistent(false)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if locked.is_none() {
+            return Err(AppError::Validation(
+                msg("server.cable_link.endpoint_not_found")
+                    .with("type", *endpoint_type)
+                    .with("id", *endpoint_id),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// 对 PostgreSQL URL 中的用户信息与路径组件做百分号编码。
 pub fn url_encode_component(s: &str) -> String {
@@ -218,11 +277,21 @@ mod tests {
         let valid_config = PoolConfig::default();
         assert!(valid_config.validate().is_ok());
 
-        let invalid_config = PoolConfig {
-            max_connections: 0,
+        for max_connections in [0, 1] {
+            let invalid_config = PoolConfig {
+                max_connections,
+                min_connections: 0,
+                ..Default::default()
+            };
+            assert!(invalid_config.validate().is_err());
+        }
+
+        let minimum_config = PoolConfig {
+            max_connections: 2,
+            min_connections: 1,
             ..Default::default()
         };
-        assert!(invalid_config.validate().is_err());
+        assert!(minimum_config.validate().is_ok());
 
         let invalid_config2 = PoolConfig {
             min_connections: 100,
@@ -322,6 +391,33 @@ mod tests {
         assert!(parse_task_days_config(&serde_json::Value::Null).is_err());
         assert!(parse_task_days_config(&serde_json::json!(30)).is_err());
         assert!(parse_task_days_config(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn 链路端点_按类型与id排序并原地去重() {
+        let id_a = Uuid::from_u128(1);
+        let id_b = Uuid::from_u128(2);
+        let mut endpoints = [
+            ("patch_panel", id_b),
+            ("device_interface", id_b),
+            ("net_outlet", id_a),
+            ("patch_panel", id_b),
+            ("device_interface", id_a),
+            ("device_interface", id_b),
+        ];
+
+        let unique = normalize_cable_endpoints(&mut endpoints);
+
+        assert_eq!(unique, 4);
+        assert_eq!(
+            &endpoints[..unique],
+            &[
+                ("device_interface", id_a),
+                ("device_interface", id_b),
+                ("net_outlet", id_a),
+                ("patch_panel", id_b),
+            ]
+        );
     }
 
     #[test]

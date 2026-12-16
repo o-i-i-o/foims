@@ -85,6 +85,8 @@ const readonly = computed(() => isSectionReadonly("resources", auth.role));
 
 /** 最后一次删除预检优先：旧响应不得覆盖新选择的资源或重新打开弹窗。 */
 let deleteGuardSeq = 0;
+/** 三类编辑详情共用代次：连续点击不同资源时只打开最后一次请求。 */
+let editDetailSeq = 0;
 
 const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_resources",
@@ -333,6 +335,7 @@ function deleteCabinet(cabinet: CabinetWithNetworks): void {
 
 function openCreateDevice(): void {
   if (readonly.value) return;
+  editDetailSeq += 1;
   deviceModal.device = null;
   deviceModal.open = true;
 }
@@ -365,12 +368,14 @@ function openNetworkModal(network: Network | null = null): void {
 
 function openRoomModal(room: RoomBrief | null = null): void {
   if (readonly.value) return;
+  if (!room) editDetailSeq += 1;
   roomModal.room = room;
   roomModal.open = true;
 }
 
 function openCabinetModal(cabinet: CabinetWithNetworks | null = null): void {
   if (readonly.value) return;
+  if (!cabinet) editDetailSeq += 1;
   cabinetModal.cabinet = cabinet;
   cabinetModal.open = true;
 }
@@ -378,8 +383,10 @@ function openCabinetModal(cabinet: CabinetWithNetworks | null = null): void {
 // 编辑设备：先取完整详情（含 cards 与 snmp_configured/ipmi_configured），成功后打开弹窗回显
 async function editDevice(id: string): Promise<void> {
   if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<DeviceEditData>(`/api/resources/devices/${id}`);
-  if (!readonly.value && result.success && result.data) {
+  if (seq !== editDetailSeq || readonly.value) return;
+  if (result.success && result.data) {
     deviceModal.device = result.data;
     deviceModal.open = true;
     return;
@@ -418,7 +425,9 @@ function openCableLabelPrintModal(): void {
 // 编辑房间：先取轻量 brief（一次并行查询取齐基础字段与子项），成功后打开弹窗
 async function editRoom(id: string): Promise<void> {
   if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<RoomBrief>(`/api/resources/rooms/${id}/brief`);
+  if (seq !== editDetailSeq || readonly.value) return;
   if (!result.success || !result.data) {
     showErrorWithDetail(t("room.fetch_failed"), result.message);
     return;
@@ -429,7 +438,9 @@ async function editRoom(id: string): Promise<void> {
 // 编辑机柜：完整详情含机位/配线架子项，成功后打开弹窗
 async function editCabinet(id: string): Promise<void> {
   if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${id}`);
+  if (seq !== editDetailSeq || readonly.value) return;
   if (!result.success || !result.data) {
     showErrorWithDetail(t("cabinet.load_failed"), result.message);
     return;

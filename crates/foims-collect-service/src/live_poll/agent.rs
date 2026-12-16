@@ -108,6 +108,20 @@ impl AgentLiveRegistry {
         }
     }
 
+    /// 按 monitored_hosts.id 清理旧主机条目；同机删除后重新注册会使用新
+    /// host_id，不能误删新主机刚写入的快照。
+    pub fn remove_host(&self, host_id: Uuid) {
+        let mut removed = false;
+        self.hosts.retain(|_, snapshot| {
+            let keep = snapshot.host_id != host_id;
+            removed |= !keep;
+            keep
+        });
+        if removed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// 清理采集时刻早于 cutoff 的条目；有删除时推进一次写代数。
     pub fn retain_fresh(&self, cutoff: DateTime<Utc>) {
         let before = self.hosts.len();

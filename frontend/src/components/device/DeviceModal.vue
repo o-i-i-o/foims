@@ -181,8 +181,8 @@ function editor(): InstanceType<typeof NetworkCardEditor> {
 const templateOptions = ref<DeviceTemplateSummary[]>([]);
 
 async function loadTemplateOptions(): Promise<void> {
-  const result = await apiGet<DeviceTemplateSummary[]>("/api/resources/device-templates");
-  templateOptions.value = result.success && Array.isArray(result.data) ? result.data : [];
+  const result = await apiGet<{ items?: DeviceTemplateSummary[] }>("/api/resources/device-templates");
+  templateOptions.value = result.success && Array.isArray(result.data?.items) ? result.data.items : [];
 }
 
 // 组织树展平为带缩进深度的列表（下拉展示用）

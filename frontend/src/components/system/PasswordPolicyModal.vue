@@ -3,11 +3,11 @@
  * 密码策略弹窗：从用户管理页头打开，配置最小长度、历史次数与复杂度要求。
  * 原「安全」页签的等保密码策略卡片整体迁入此弹窗，接口与查询键保持不变。
  */
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { getPasswordPolicy, updatePasswordPolicy } from "../../api/system";
-import { isSectionReadonly } from "../../utils/roleCapabilities";
+import { useAuthStore } from "../../stores/auth";
 import { showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
 import type { PasswordPolicy } from "../../types/api/generated/PasswordPolicy";
@@ -16,7 +16,9 @@ const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
 
-const readonly = isSectionReadonly("system");
+const auth = useAuthStore();
+// 与 PUT /api/system/password-policy 的 SecAdminUser 完全一致。
+const readonly = computed(() => auth.role !== "admin" && auth.role !== "secadmin");
 
 const policyQuery = useQuery({
   queryKey: ["password-policy"],
@@ -55,7 +57,7 @@ watch(
 const saving = ref(false);
 
 async function save(): Promise<void> {
-  if (saving.value || readonly) {
+  if (saving.value || readonly.value) {
     return;
   }
   saving.value = true;

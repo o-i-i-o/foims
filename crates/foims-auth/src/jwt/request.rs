@@ -55,14 +55,17 @@ pub fn get_client_info_from_parts(parts: &axum::http::request::Parts) -> (String
 
 // Token 黑名单
 
-pub async fn is_token_revoked(pool: &sqlx::PgPool, token: &str) -> Result<bool, sqlx::Error> {
+pub async fn is_token_revoked<'e, E>(executor: E, token: &str) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let token_hash = foims_common::net::generate_token_hash(token);
 
     let count = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM revoked_tokens WHERE token_hash = $1 AND expiry > NOW()",
     )
     .bind(&token_hash)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(count > 0)
@@ -70,14 +73,17 @@ pub async fn is_token_revoked(pool: &sqlx::PgPool, token: &str) -> Result<bool, 
 
 /// 校验用户存在性：存在返回 Some(uid)，不存在/未提供返回 None
 ///（撤销令牌与操作日志写入共用，避免引用已删除用户导致 FK 报错）
-pub(crate) async fn resolve_valid_user_id(
-    pool: &sqlx::PgPool,
+pub(crate) async fn resolve_valid_user_id<'e, E>(
+    executor: E,
     user_id: Option<Uuid>,
-) -> Result<Option<Uuid>, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     if let Some(uid) = user_id {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
             .bind(uid)
-            .fetch_one(pool)
+            .fetch_one(executor)
             .await?;
         if exists { Ok(Some(uid)) } else { Ok(None) }
     } else {
@@ -86,19 +92,19 @@ pub(crate) async fn resolve_valid_user_id(
 }
 
 pub async fn revoke_token(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     token: &str,
     user_id: Option<Uuid>,
     expiry: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), sqlx::Error> {
     let token_hash = foims_common::net::generate_token_hash(token);
-    let valid_user_id = resolve_valid_user_id(pool, user_id).await?;
+    let valid_user_id = resolve_valid_user_id(&mut *conn, user_id).await?;
 
     sqlx::query("INSERT INTO revoked_tokens (token_hash, user_id, expiry) VALUES ($1, $2, $3)")
         .bind(&token_hash)
         .bind(valid_user_id)
         .bind(expiry)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
     Ok(())

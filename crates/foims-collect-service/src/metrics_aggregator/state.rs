@@ -64,6 +64,8 @@ impl MetricAcc {
 pub(super) struct Bucket {
     pub(super) accs: BTreeMap<String, MetricAcc>,
     pub(super) seen: HashSet<(i64, String)>,
+    /// 尚未随写批次确认的 agent 帧哈希；与内容指纹独立，重复内容也须标记。
+    pub(super) frame_hashes: Vec<Vec<u8>>,
     /// 是否有尚未交给写批次的新帧；仅保留旧指纹的空壳不会被再次取出。
     pub(super) dirty: bool,
 }
@@ -73,23 +75,36 @@ impl Bucket {
         Self {
             accs: BTreeMap::new(),
             seen: HashSet::new(),
+            frame_hashes: Vec::new(),
             // 新建后马上会 push 首帧；空壳仅由 successor 显式创建。
             dirty: true,
         }
     }
 
-    /// 取出旧批次后保留指纹空壳，迟到样本与重放仍可据此去重。
+    /// 取出旧批次后保留指纹空壳；写完成后也不清除 seen，直到桶过期清理。
     pub(super) fn successor(seen: HashSet<(i64, String)>) -> Self {
         Self {
             accs: BTreeMap::new(),
             seen,
+            // 已取出的哈希属于冻结写批次；successor 只继承内容 seen。
+            frame_hashes: Vec::new(),
             dirty: false,
         }
     }
 
-    pub(super) fn push(&mut self, ts: i64, fingerprint: String, obj: &Map<String, Value>) {
+    pub(super) fn push(
+        &mut self,
+        ts: i64,
+        fingerprint: String,
+        obj: &Map<String, Value>,
+        frame_hash: Option<Vec<u8>>,
+    ) {
         if !self.seen.insert((ts, fingerprint)) {
+            // 重复帧不产生指标 delta，也不把已冻结的哈希挂到新批次。
             return;
+        }
+        if let Some(frame_hash) = frame_hash {
+            self.frame_hashes.push(frame_hash);
         }
         self.dirty = true;
         for (key, value) in obj {
@@ -145,6 +160,8 @@ pub(super) struct PendingWrite {
     pub(super) bucket_ts: i64,
     pub(super) write_id: Uuid,
     pub(super) bucket: Arc<Bucket>,
+    /// 从 Bucket 冻结的 agent 帧哈希；重试和成功确认都以该快照为准。
+    pub(super) frame_hashes: Vec<Vec<u8>>,
 }
 
 impl PendingWrite {
@@ -153,6 +170,7 @@ impl PendingWrite {
             host_id,
             bucket_ts,
             write_id: Uuid::new_v4(),
+            frame_hashes: bucket.frame_hashes.clone(),
             bucket: Arc::new(bucket),
         }
     }

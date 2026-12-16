@@ -9,7 +9,9 @@
 //!
 //! 内存与落库口径：
 //! - 桶内去重：不再使用主机全局水位，乱序、跨桶晚到与同秒样本均可进入
-//!   对应桶；同一桶内以 collected_at + 内容指纹识别重复重放；
+//!   对应桶；同一桶内以 collected_at + 内容指纹识别重复重放。seen 在写批次
+//!   完成后仍保留两天，覆盖迟到 replay/recover 代喂；这依赖 UDS 单实例前提，
+//!   不是跨进程去重。崩溃恢复由 DB pending 帧与指标/aggregated 同事务负责；
 //! - 指标键集变化：不同顶层键（含 null 值键）合并在同一桶 JSONB 中，
 //!   不再因口径切换拆出同一时间点的多行而被唯一索引丢弃；
 //! - 迟到吸收：桶时间窗结束后再滞留 [`BUCKET_LINGER_SECS`] 才落库，
@@ -48,18 +50,28 @@ const BUCKET_SPAN_SECS: i64 = 300;
 const BUCKET_LINGER_SECS: i64 = 600;
 /// flush 循环节拍（秒）。
 const FLUSH_TICK_SECS: u64 = 30;
+/// 关闭时总排空预算：包含数据库调用与失败重试，超时仍有未写出批次则记录。
+const SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 10;
+/// 关闭排空期间的失败重试间隔，避免故障库被无间隔重打。
+const SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 每轮最多取出的桶数，防止 DB 恢复后单轮无限堆积和长时间占用内存。
 const FLUSH_MAX_BUCKETS: usize = 500;
 /// 单主机失败重试积压上限；超出后丢弃最旧失败桶并记录错误，避免无限增长。
 const RETRY_MAX_PER_HOST: usize = 1_000;
+/// 已写桶的 seen/空壳保留期：与 DB 帧去重记录一致，覆盖迟到补喂窗口。
+const BUCKET_SEEN_RETENTION_SECS: i64 = 2 * 86_400;
 /// 主机状态空闲回收时长：足够覆盖 24h 补报窗口之外的常规迟到。
 const HOST_IDLE_RECLAIM_SECS: i64 = 86_400;
+/// 删除主机后的迟到上报抑制窗口；覆盖在途请求与数据库删除竞态，之后允许同 ID 重用。
+const RETIRED_HOST_TTL_SECS: i64 = 86_400;
 
 /// 降采样聚合器：host_id → 分桶状态。采集路径同步喂入，flush 循环异步落库。
 #[derive(Debug, Default)]
 pub struct MetricsAggregator {
     hosts: DashMap<Uuid, HostBuckets>,
+    /// 已删除主机的短期墓碑：迟到帧不得重建桶或失败重试队列。
+    retired: DashMap<Uuid, DateTime<Utc>>,
     /// 串行化 flush，避免并发轮次把同一桶的新增量与旧重试同时写出；
     /// future 被取消时，已选批次仍留在 HostBuckets::inflight 中供下轮恢复。
     flush_lock: tokio::sync::Mutex<()>,
@@ -70,8 +82,29 @@ impl MetricsAggregator {
         Self::default()
     }
 
-    /// 喂入一次原始读数（同步、纯内存）：采集路径构造快照后就地调用。
+    /// 喂入一次无帧记录的采集读数（SNMP/IPMI）。
     pub fn ingest(&self, host_id: Uuid, collected_at: DateTime<Utc>, metrics: &Value) {
+        self.push_frame(host_id, collected_at, metrics, None);
+    }
+
+    /// 喂入一帧 Agent 趋势；frame_hash 随写批次落库后确认 aggregated。
+    pub fn ingest_agent_frame(
+        &self,
+        host_id: Uuid,
+        collected_at: DateTime<Utc>,
+        metrics: &Value,
+        frame_hash: Vec<u8>,
+    ) {
+        self.push_frame(host_id, collected_at, metrics, Some(frame_hash));
+    }
+
+    fn push_frame(
+        &self,
+        host_id: Uuid,
+        collected_at: DateTime<Utc>,
+        metrics: &Value,
+        frame_hash: Option<Vec<u8>>,
+    ) {
         let Value::Object(obj) = metrics else {
             return;
         };
@@ -80,22 +113,54 @@ impl MetricsAggregator {
         // 顺序不同导致同一帧得到不同指纹。
         let mut fields: Vec<_> = obj.iter().collect();
         fields.sort_by_key(|(key, _)| *key);
-        let Ok(fingerprint) = serde_json::to_string(&fields) else {
+        let Ok(mut fingerprint) = serde_json::to_string(&fields) else {
             return;
         };
+        if let Some(frame_hash) = &frame_hash {
+            // Agent 每个帧哈希代表一次独立上报：即使趋势值完全相同，也要各计
+            // 一次样本并随同一 delta 确认。SNMP/IPMI 无帧哈希，口径不变。
+            fingerprint.push_str(
+                &frame_hash
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            );
+        }
         let bucket_ts = ts.div_euclid(BUCKET_SPAN_SECS) * BUCKET_SPAN_SECS;
         let now = Utc::now();
-        let mut hb = self
-            .hosts
-            .entry(host_id)
-            .or_insert_with(|| HostBuckets::new(now));
-        hb.last_seen = now;
-        // 旧批次取出时会把已接受指纹留给同桶的后续增量，因此网络重试期间
-        // 重复上报不会再次计数；真正的新晚到样本仍正常进入新增量。
-        hb.buckets
-            .entry(bucket_ts)
-            .or_insert_with(Bucket::new)
-            .push(ts, fingerprint, obj);
+        // 先持有 host entry 再查墓碑；remove_host 不持有该 entry 调 remove，
+        // 因而不会形成 DashMap 同分片重入死锁。
+        let retired = {
+            let mut hb = self
+                .hosts
+                .entry(host_id)
+                .or_insert_with(|| HostBuckets::new(now));
+            if self.retired.contains_key(&host_id) {
+                true
+            } else {
+                hb.last_seen = now;
+                // 旧批次取出时会把已接受指纹留给同桶的后续增量，因此网络重试期间
+                // 重复上报不会再次计数；真正的新晚到样本仍正常进入新增量。
+                hb.buckets
+                    .entry(bucket_ts)
+                    .or_insert_with(Bucket::new)
+                    .push(ts, fingerprint, obj, frame_hash);
+                false
+            }
+        };
+        if retired {
+            // 释放 entry 后再删除，避免 DashMap 同分片重入。墓碑若刚好过期，
+            // 不能误删其间新建的非空状态，只移除没有任何桶的空壳。
+            self.hosts.remove_if(&host_id, |_, hb| {
+                hb.buckets.is_empty() && hb.inflight.is_empty() && hb.retry.is_empty()
+            });
+        }
+    }
+
+    /// 删除主机后立即丢弃全部未确认桶，并抑制短期迟到上报。
+    pub fn remove_host(&self, host_id: Uuid) {
+        self.retired.insert(host_id, Utc::now());
+        self.hosts.remove(&host_id);
     }
 
     /// 落库到期桶与失败重试桶（flush 循环节拍调用，滞留期内桶不动）。
@@ -195,16 +260,9 @@ impl MetricsAggregator {
                 continue;
             }
             hb.inflight.remove(&write.bucket_ts);
-            if let Some(bucket) = hb.buckets.get_mut(&write.bucket_ts) {
-                // 旧批次已确认落库，其指纹不再需要占位；只保留等待下一轮的
-                // 新增量指纹，避免连续迟到时 seen 随历史批次无限增长。
-                bucket
-                    .seen
-                    .retain(|fingerprint| !write.bucket.seen.contains(fingerprint));
-                if !bucket.dirty {
-                    hb.buckets.remove(&write.bucket_ts);
-                }
-            }
+            // 保留 successor 及其全部 seen，即使没有新增量也不删除空壳。
+            // 单进程内 T1 首喂、T2 replay/recover 代喂及 flush 完成后的再次
+            // 重放都会被同一指纹吸收；空壳由两天保留期清理。
         }
     }
 
@@ -224,37 +282,132 @@ impl MetricsAggregator {
                 hb.inflight.remove(&write.bucket_ts);
             }
             if hb.retry.len() >= RETRY_MAX_PER_HOST {
-                // 只淘汰最旧失败批次；其对应的迟到增量仍留在 buckets，
-                // 队列中不再有该时间桶后，下一轮可将增量作为新批次写出。
-                let dropped = hb.retry.pop_front();
-                if let Some(dropped) = &dropped
-                    && hb
-                        .buckets
-                        .get(&dropped.bucket_ts)
-                        .is_none_or(|bucket| !bucket.dirty)
-                {
-                    // 没有迟到增量时移除指纹空壳，避免阻止主机状态回收。
-                    hb.buckets.remove(&dropped.bucket_ts);
+                // 优先淘汰最旧的 SNMP/IPMI 批次。Agent 批次携带尚未确认的
+                // 帧哈希，淘汰会同时丢失指标与恢复依据，不能作为容量牺牲品。
+                let victim = hb
+                    .retry
+                    .iter()
+                    .position(|queued| queued.frame_hashes.is_empty());
+                if let Some(position) = victim {
+                    let dropped = hb.retry.remove(position);
+                    if let Some(dropped) = &dropped {
+                        Self::cleanup_dropped_retry_bucket(&mut hb, dropped);
+                    }
+                    log_error!(
+                        "log.agent.metrics_retry_backlog_dropped",
+                        host_id = host_id,
+                        bucket_ts = dropped
+                            .as_ref()
+                            .map(|item| item.bucket_ts)
+                            .unwrap_or_default(),
+                        limit = RETRY_MAX_PER_HOST
+                    );
+                } else if write.frame_hashes.is_empty() {
+                    // 队列全是 Agent 批次时，只允许丢弃当前无哈希的非 Agent 批次。
+                    Self::cleanup_dropped_retry_bucket(&mut hb, write);
+                    log_error!(
+                        "log.agent.metrics_retry_backlog_dropped",
+                        host_id = host_id,
+                        bucket_ts = write.bucket_ts,
+                        limit = RETRY_MAX_PER_HOST
+                    );
+                    continue;
+                } else {
+                    // Agent 数据优先于内存上限：临时超限也必须保留并显式报错。
+                    log_error!(
+                        "log.agent.metrics_flush_failed",
+                        error = "agent retry queue exceeds limit; retaining frame hashes",
+                        host_id = host_id,
+                        limit = RETRY_MAX_PER_HOST
+                    );
                 }
-                log_error!(
-                    "log.agent.metrics_retry_backlog_dropped",
-                    host_id = host_id,
-                    bucket_ts = dropped
-                        .as_ref()
-                        .map(|item| item.bucket_ts)
-                        .unwrap_or_default(),
-                    limit = RETRY_MAX_PER_HOST
-                );
             }
             // 逆序头插可保持原取出顺序；克隆只增加 Arc 引用，批次 ID 保持不变。
             hb.retry.push_front(write.clone());
         }
     }
 
-    /// 仅回收既无在途桶也无失败积压的长期空闲主机；删除主机的联动清理由
-    /// 调用方负责，本方法不按数据库活动主机误删短期间歇上报的状态。
+    /// 被淘汰批次没有迟到增量时移除空桶；seen 空壳可继续保留到统一过期清理。
+    fn cleanup_dropped_retry_bucket(hb: &mut HostBuckets, dropped: &PendingWrite) {
+        if hb
+            .buckets
+            .get(&dropped.bucket_ts)
+            .is_some_and(|bucket| !bucket.dirty)
+            && !hb.inflight.contains_key(&dropped.bucket_ts)
+            && !hb
+                .retry
+                .iter()
+                .any(|write| write.bucket_ts == dropped.bucket_ts)
+        {
+            hb.buckets.remove(&dropped.bucket_ts);
+        }
+    }
+
+    /// 测试读取指定指标已接受的样本数（跨当前内存桶求和）。
+    #[cfg(test)]
+    pub(crate) fn metric_sample_count_for_test(&self, host_id: Uuid, metric: &str) -> u64 {
+        self.hosts
+            .get(&host_id)
+            .map(|host| {
+                host.buckets
+                    .values()
+                    .filter_map(|bucket| bucket.accs.get(metric))
+                    .map(|acc| acc.cnt)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 是否还有未确认写入：新增量、在途批次或失败重试队列。
+    pub fn has_pending_writes(&self) -> bool {
+        self.hosts.iter().any(|hb| {
+            !(hb.inflight.is_empty()
+                && hb.retry.is_empty()
+                && !hb.buckets.values().any(|bucket| bucket.dirty))
+        })
+    }
+
+    /// 关闭时在 deadline 前反复全量冲刷；每轮恢复取消遗留的 inflight，
+    /// Shutdown 模式忽略重试退避。返回是否已全部确认落库。
+    pub async fn drain_until(&self, pool: &PgPool, deadline: tokio::time::Instant) -> bool {
+        loop {
+            // 单次数据库调用也受总 deadline 约束；取消后批次留在 inflight，
+            // 不会从内存状态中凭空消失。
+            if tokio::time::timeout_at(deadline, self.flush_all(pool, Utc::now()))
+                .await
+                .is_err()
+            {
+                // 超时取消的 future 可能已完成最后一批；按实际状态如实汇报。
+                return !self.has_pending_writes();
+            }
+            if !self.has_pending_writes() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep(SHUTDOWN_RETRY_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    /// 回收过期删除墓碑，以及既无在途桶也无失败积压的长期空闲主机；
+    /// 不按数据库活动状态清理，避免误删短期间歇上报的内存分桶。
     fn reclaim_idle(&self, now: DateTime<Utc>) {
-        self.hosts.retain(|_, hb| {
+        self.retired.retain(|_, deleted_at| {
+            now - *deleted_at < chrono::Duration::seconds(RETIRED_HOST_TTL_SECS)
+        });
+        let seen_cutoff = now.timestamp() - BUCKET_SEEN_RETENTION_SECS;
+        self.hosts.retain(|host_id, hb| {
+            if self.retired.contains_key(host_id) {
+                return false;
+            }
+            hb.buckets.retain(|bucket_ts, bucket| {
+                let confirmed = !bucket.dirty
+                    && !hb.inflight.contains_key(bucket_ts)
+                    && !hb.retry.iter().any(|write| write.bucket_ts == *bucket_ts);
+                !confirmed || *bucket_ts > seen_cutoff
+            });
             let idle = (now - hb.last_seen).num_seconds() > HOST_IDLE_RECLAIM_SECS;
             !(idle && hb.buckets.is_empty() && hb.inflight.is_empty() && hb.retry.is_empty())
         });
@@ -276,7 +429,14 @@ pub async fn run_metrics_flush_loop(
             _ = tick.tick() => aggregator.flush(&pool, Utc::now()).await,
         }
     }
-    aggregator.flush_all(&pool, Utc::now()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(SHUTDOWN_DRAIN_TIMEOUT_SECS);
+    if !aggregator.drain_until(&pool, deadline).await {
+        log_error!(
+            "log.agent.metrics_flush_failed",
+            error = "shutdown drain deadline exceeded",
+            timeout_secs = SHUTDOWN_DRAIN_TIMEOUT_SECS
+        );
+    }
 }
 
 #[cfg(test)]

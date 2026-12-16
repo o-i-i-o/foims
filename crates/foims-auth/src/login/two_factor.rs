@@ -24,12 +24,12 @@ use totp_rs::{Algorithm, Builder, Secret};
 
 mod replay;
 
-use replay::{claim_totp_code, release_totp_code};
 use super::email_code::enforce_email_send_limit;
 use super::{
     ChallengeSource, ExternalUser, build_login_response, challenge, dummy_bcrypt_verify,
     generate_login_tokens, generate_six_digit_code, log_login, record_failed_login,
 };
+use replay::{claim_totp_code, release_totp_code};
 
 /// 密码 + TOTP 两步登录请求：在 foims-models 基础模型上扩展图形验证码字段
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -101,11 +101,12 @@ pub async fn login_with_two_factor<P: AuthProvider>(
             Option<String>,
             Option<String>,
             Option<DateTime<Utc>>,
+            i64,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, two_factor_email_code, two_factor_email_code_expiry, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
+        "SELECT id, username, password_hash, email, phone, role, enabled, two_factor_enabled, two_factor_secret, two_factor_email_code, two_factor_email_code_expiry, security_version, created_at, updated_at FROM users WHERE lower(username) = $1 OR lower(email) = $2",
     )
     .bind(&login_identifier)
     .bind(&normalized_email)
@@ -143,6 +144,7 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         secret,
         email_code,
         email_code_expiry,
+        security_version,
         created_at,
         updated_at,
     ) = user_row;
@@ -387,14 +389,19 @@ pub async fn login_with_two_factor<P: AuthProvider>(
         JwtUtils::generate_device_fingerprint(&meta.user_agent, &meta.ip_address);
     let remember_me = RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
+        &conn,
         jwt_utils,
-        &id,
-        &username,
-        &role,
+        crate::jwt::TokenSubject {
+            id: &id,
+            username: &username,
+            role: &role,
+            security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     let user = User {
         id,
@@ -736,7 +743,7 @@ pub async fn enable_two_factor<P: AuthProvider>(
     }
 
     sqlx::query(
-        "UPDATE users SET two_factor_enabled = true, two_factor_verified = true WHERE id = $1",
+        "UPDATE users SET two_factor_enabled = true, two_factor_verified = true, security_version = security_version + 1 WHERE id = $1",
     )
     .bind(target_user_id)
     .execute(&conn)
@@ -838,7 +845,7 @@ pub async fn disable_two_factor<P: AuthProvider>(
     }
 
     sqlx::query(
-        "UPDATE users SET two_factor_enabled = false, two_factor_secret = NULL, two_factor_verified = false WHERE id = $1"
+        "UPDATE users SET two_factor_enabled = false, two_factor_secret = NULL, two_factor_verified = false, security_version = security_version + 1 WHERE id = $1"
     )
     .bind(target_user_id)
     .execute(&conn)

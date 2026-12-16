@@ -46,6 +46,58 @@ export function translateServerMessage<T>(data: T): T {
 let isRedirecting = false;
 let refreshPromise: Promise<boolean> | null = null;
 
+const REFRESH_LOCK_NAME = "foims:auth-refresh";
+const REFRESH_RESULT_KEY = "foims:auth-refresh-result";
+const SESSION_RESTORED_KEY = "foims:session-restored-at";
+interface StoredRefreshResult {
+  id: number;
+  success: boolean;
+}
+
+/** 读取跨标签刷新结果；id 用来区分本次调用前已见的旧结果。 */
+function readRefreshResult(): StoredRefreshResult | null {
+  try {
+    const raw = localStorage.getItem(REFRESH_RESULT_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.id !== "number" || typeof record.success !== "boolean") return null;
+    return { id: record.id, success: record.success };
+  } catch {
+    return null;
+  }
+}
+
+function storeRefreshResult(id: number, success: boolean): void {
+  try {
+    const value: StoredRefreshResult = { id, success };
+    localStorage.setItem(REFRESH_RESULT_KEY, JSON.stringify(value));
+  } catch {
+    // 存储被禁用时仍有 Web Lock 内的本标签结果；退化为各标签自行刷新。
+  }
+}
+
+function dispatchSessionRestored(): void {
+  window.dispatchEvent(new CustomEvent("foims:session-restored"));
+}
+
+function announceSessionRestored(): void {
+  dispatchSessionRestored();
+  try {
+    // storage 事件只通知其他标签；随机后缀保证连续成功也会产生新值。
+    localStorage.setItem(SESSION_RESTORED_KEY, `${Date.now()}:${Math.random()}`);
+  } catch {
+    // 无 storage 时仅当前标签重建，不影响刷新本身。
+  }
+}
+
+window.addEventListener("storage", (event) => {
+  if (event.key === SESSION_RESTORED_KEY && event.newValue) {
+    dispatchSessionRestored();
+  }
+});
+
 /** 无会话也允许直接调用的公共端点（登录页/初始化向导） */
 export function isPublicAuthEndpoint(url: unknown): boolean {
   if (typeof url !== "string") {
@@ -70,36 +122,60 @@ export function isPublicAuthEndpoint(url: unknown): boolean {
   );
 }
 
-export async function refreshToken(): Promise<boolean> {
+async function performRefresh(): Promise<boolean> {
+  try {
+    const response = await fetch("/api/auth/refresh", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" }
+    });
+    if (!response.ok) {
+      return false;
+    }
+    const result: unknown = await response.json();
+    return (result as { success?: unknown }).success === true;
+  } catch (error) {
+    console.error("令牌刷新失败:", error);
+    return false;
+  }
+}
+
+/** 持锁者实际刷新；排队标签若发现调用后产生的新结果，直接复用。 */
+async function refreshAsLeader(seenResultId: number): Promise<boolean> {
+  const latest = readRefreshResult();
+  if (latest && latest.id > seenResultId) {
+    return latest.success;
+  }
+  const success = await performRefresh();
+  const nextId = (latest?.id ?? seenResultId) + 1;
+  storeRefreshResult(nextId, success);
+  if (success) {
+    // SSE 不走 fetch 拦截器；本标签立即重建，其他标签经 storage 事件重建。
+    announceSessionRestored();
+  }
+  return success;
+}
+
+export function refreshToken(): Promise<boolean> {
   if (refreshPromise) {
     return refreshPromise;
   }
+  const seenResultId = readRefreshResult()?.id ?? 0;
 
   refreshPromise = (async () => {
-    try {
-      const response = await fetch("/api/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" }
-      });
-      if (!response.ok) {
-        return false;
+    // Web Locks 在支持的同源标签间互斥；不支持/被权限策略禁用时退回
+    // 现有单标签 Promise，不引入 BroadcastChannel 的领导者选举与消息协议。
+    if (typeof navigator.locks?.request === "function") {
+      try {
+        return await navigator.locks.request(REFRESH_LOCK_NAME, () => refreshAsLeader(seenResultId));
+      } catch (error) {
+        console.warn("跨标签刷新锁不可用，改为本标签刷新:", error);
       }
-      const result: unknown = await response.json();
-      if ((result as { success?: unknown }).success === true) {
-        // 会话恢复后广播信号：EventSource 等 SSE 通道不走 fetch 拦截器，
-        // 401 后只能等浏览器默认约 3s 的自动重连节奏；监听此信号可立即重建连接
-        window.dispatchEvent(new CustomEvent("foims:session-restored"));
-        return true;
-      }
-      return false;
-    } catch (error) {
-      console.error("令牌刷新失败:", error);
-      return false;
-    } finally {
-      refreshPromise = null;
     }
-  })();
+    return refreshAsLeader(seenResultId);
+  })().finally(() => {
+    refreshPromise = null;
+  });
 
   return refreshPromise;
 }

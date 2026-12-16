@@ -1,5 +1,8 @@
 //! 初始化 HTTP 接口。
 
+use foims_common::msg;
+
+use crate::InitError;
 mod database_ops;
 mod db_config;
 mod import_sync;
@@ -27,6 +30,46 @@ pub(super) async fn acquire_database_operation_lock() -> tokio::sync::MutexGuard
     DATABASE_OPERATION_LOCK.lock().await
 }
 
+/// 把已取得操作锁的破坏性流程移交独立任务。
+///
+/// HTTP handler 只等待结果；请求取消会放弃接收端，但不会中止已 detach 的
+/// 操作任务，因此备份、DROP/CREATE、psql 导入和结构校验不会在中途因断连
+/// 释放操作锁。调用方没有任务 ID/状态查询；重试会在锁上等待前一次操作结束。
+pub(super) fn spawn_database_operation<F, Fut, T>(
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    operation: F,
+) -> tokio::sync::oneshot::Receiver<Result<T, InitError>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, InitError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let result = operation().await;
+        // HTTP 已断开时接收端消失；结果无需投递，锁仍由本任务持有到结束。
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// 获取锁后在独立任务执行；等待锁期间 HTTP 取消仍可取消排队，不会留下
+/// 一个取消后才开始执行的破坏性请求。
+pub(super) async fn run_database_operation<F, Fut, T>(operation: F) -> Result<T, InitError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, InitError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let guard = acquire_database_operation_lock().await;
+    spawn_database_operation(guard, operation)
+        .await
+        .map_err(|error| {
+            InitError::Internal(msg("server.init.db.psql_task_failed").with("error", error))
+        })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +84,34 @@ mod tests {
 
         let guard = acquire_database_operation_lock().await;
         drop(guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http等待端取消不会提前释放操作锁() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        {
+            let operation = run_database_operation(move || async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            });
+            tokio::pin!(operation);
+            // 先让操作排队并取得锁，再离开作用域取消 HTTP 等待 future。
+            tokio::select! {
+                _ = &mut operation => {}
+                _ = started_rx => {}
+            }
+        }
+        assert!(DATABASE_OPERATION_LOCK.try_lock().is_err());
+
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            if DATABASE_OPERATION_LOCK.try_lock().is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("后台操作结束后锁应释放");
     }
 }

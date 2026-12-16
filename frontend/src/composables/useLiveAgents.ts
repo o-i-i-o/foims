@@ -11,7 +11,9 @@
  * - `agents`：只有 deviceIds 中的设备升级为 1s（只采资源组），摘要也只含
  *   这些设备；其余设备保持基线且不再随该连接下发。
  */
-import { isRef, onUnmounted, ref, watch, type Ref } from "vue";
+import { computed, isRef, onUnmounted, ref, shallowRef, watch, type Ref, type WatchStopHandle } from "vue";
+import { refreshToken } from "../api/client";
+import { cancelSseRecovery, noteSseOpen, recoverFatalSse } from "../utils/sseRecovery";
 import type { LiveDeviceDetail } from "../types/api/generated/LiveDeviceDetail";
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
 
@@ -62,11 +64,16 @@ function normalizeDeviceIds(ids: readonly string[] | undefined): string {
 // 会话恢复（401 → refresh 成功）后立即重建所有未连接的摘要通道：
 // EventSource 不走 fetch 拦截器，401 后只能等浏览器默认约 3s 的自动重连节奏，
 // 这里毫秒级重连，刷新页面（会话已过期）时连接状态不必迟到数秒
+function reopenSummarySource(channel: SummaryChannel): void {
+  cancelSseRecovery(channel);
+  channel.source?.close();
+  channel.source = openSummarySource(channel, channel.scope, channel.signature);
+}
+
 function handleSessionRestored(): void {
   for (const channel of summaryChannels.values()) {
     if (channel.source && !channel.connected.value) {
-      channel.source.close();
-      channel.source = openSummarySource(channel, channel.scope, channel.signature);
+      reopenSummarySource(channel);
     }
   }
 }
@@ -94,14 +101,24 @@ function openSummarySource(
     if (channel.source === source) {
       channel.connected.value = true;
       channel.connecting.value = false;
+      noteSseOpen(channel);
     }
   });
   source.addEventListener("error", () => {
     if (channel.source === source) {
       channel.connected.value = false;
-      // 网络类错误浏览器会自动重连（readyState=CONNECTING），保持「连接中」；
-      // 仅致命错误（CLOSED，如鉴权失败）才落到「未连接」
-      channel.connecting.value = source.readyState !== EventSource.CLOSED;
+      // 网络类错误浏览器会自动重连；CLOSED 通常是 401，刷新成功后主动重建。
+      const closed = source.readyState === EventSource.CLOSED;
+      channel.connecting.value = !closed;
+      if (closed) {
+        recoverFatalSse(
+          channel,
+          source,
+          () => reopenSummarySource(channel),
+          () => channel.source === source,
+          refreshToken
+        );
+      }
     }
   });
   source.addEventListener("summary", (event: MessageEvent) => {
@@ -162,55 +179,67 @@ function updateDeviceSignature(
   }
   channel.signature = signature;
   // 保留上一帧数据，重连期间列表不会闪空；建连/连接态由 openSummarySource 重置
-  channel.source?.close();
-  channel.source = openSummarySource(channel, scope, signature);
+  reopenSummarySource(channel);
 }
 
-/**
- * 订阅实时摘要。`enabled=false`（角色无主机监控权限）时不建连接也不复用，
- * 返回空快照，避免 EventSource 对 403 无限重连。
- */
-export function useLiveAgents(enabled = true, options: LiveAgentsOptions = {}) {
-  if (!enabled) {
-    return {
-      devices: ref<LiveSummaryRow[]>([]),
-      connected: ref(false),
-      connecting: ref(false)
-    };
-  }
-  const scope = options.scope ?? "agents";
-  // 首建签名取当前值；Ref 的后续变化由下方 watch（immediate）对齐
-  const initialSignature = isRef(options.deviceIds)
-    ? normalizeDeviceIds(options.deviceIds.value)
-    : normalizeDeviceIds(options.deviceIds);
-  const channel = acquireSummaryChannel(scope, initialSignature);
+const EMPTY_LIVE_DEVICES: LiveSummaryRow[] = [];
 
-  if (options.deviceIds !== undefined) {
-    if (isRef(options.deviceIds)) {
-      watch(
-        options.deviceIds,
-        (ids) => updateDeviceSignature(channel, scope, ids),
-        { immediate: true }
-      );
-    } else {
-      updateDeviceSignature(channel, scope, options.deviceIds);
+/**
+ * 订阅实时摘要。enabled 支持 Ref：角色变化撤销权限时立即释放引用并断开，
+ * 恢复权限后重新取用共享通道；无权限期间返回空快照且不创建 EventSource。
+ */
+export function useLiveAgents(enabled: Ref<boolean> | boolean = true, options: LiveAgentsOptions = {}) {
+  const enabledRef = isRef(enabled) ? enabled : ref(enabled);
+  const scope = options.scope ?? "agents";
+  const channel = shallowRef<SummaryChannel | null>(null);
+  let stopDeviceWatch: WatchStopHandle | null = null;
+
+  function attach(): void {
+    if (channel.value) return;
+    // 首建签名取当前值；Ref 的后续变化由 watch（immediate）对齐。
+    const initialSignature = isRef(options.deviceIds)
+      ? normalizeDeviceIds(options.deviceIds.value)
+      : normalizeDeviceIds(options.deviceIds);
+    const acquired = acquireSummaryChannel(scope, initialSignature);
+    channel.value = acquired;
+
+    if (options.deviceIds !== undefined) {
+      if (isRef(options.deviceIds)) {
+        stopDeviceWatch = watch(
+          options.deviceIds,
+          (ids) => updateDeviceSignature(acquired, scope, ids),
+          { immediate: true }
+        );
+      } else {
+        updateDeviceSignature(acquired, scope, options.deviceIds);
+      }
     }
   }
 
-  onUnmounted(() => {
-    channel.refs -= 1;
-    if (channel.refs === 0) {
-      channel.source?.close();
-      // 仅当仍是当前共享实例时释放，避免误影响后来重建的通道
-      if (summaryChannels.get(scope) === channel) {
+  function detach(): void {
+    stopDeviceWatch?.();
+    stopDeviceWatch = null;
+    const current = channel.value;
+    channel.value = null;
+    if (!current) return;
+    current.refs -= 1;
+    if (current.refs === 0) {
+      cancelSseRecovery(current);
+      current.source?.close();
+      // 仅当仍是当前共享实例时释放，避免误影响后来重建的通道。
+      if (summaryChannels.get(scope) === current) {
         summaryChannels.delete(scope);
       }
     }
-  });
+  }
+
+  watch(enabledRef, (on) => (on ? attach() : detach()), { immediate: true });
+  onUnmounted(detach);
+
   return {
-    devices: channel.devices,
-    connected: channel.connected,
-    connecting: channel.connecting
+    devices: computed(() => channel.value?.devices.value ?? EMPTY_LIVE_DEVICES),
+    connected: computed(() => channel.value?.connected.value ?? false),
+    connecting: computed(() => channel.value?.connecting.value ?? false)
   };
 }
 
@@ -228,8 +257,10 @@ export function useLiveDevicePorts(
   const idRef = isRef(deviceId) ? deviceId : ref(deviceId);
   const enabledRef = isRef(enabled) ? enabled : ref(enabled);
   let source: EventSource | null = null;
+  const recoveryKey = {};
 
   function close(): void {
+    cancelSseRecovery(recoveryKey);
     source?.close();
     source = null;
   }
@@ -238,6 +269,22 @@ export function useLiveDevicePorts(
     const current = new EventSource(
       `${LIVE_STREAM_URL}?device_id=${encodeURIComponent(id)}`
     );
+    current.addEventListener("open", () => {
+      if (source === current) noteSseOpen(recoveryKey);
+    });
+    current.addEventListener("error", () => {
+      if (source !== current || current.readyState !== EventSource.CLOSED) return;
+      recoverFatalSse(
+        recoveryKey,
+        current,
+        () => {
+          close();
+          openFor(idRef.value);
+        },
+        () => source === current && enabledRef.value && idRef.value === id,
+        refreshToken
+      );
+    });
     current.addEventListener("device", (event: MessageEvent) => {
       // 只有当前连接能写回：切换设备后旧连接的迟到事件直接丢弃
       if (source !== current) {
