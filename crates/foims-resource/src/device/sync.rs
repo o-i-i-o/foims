@@ -286,10 +286,12 @@ mod tests {
             Some(name.key().to_string()),
             Some("server.device.interface.name_exists".to_string())
         );
-        assert!(interface_unique_conflict(
-            &sqlx::Error::Protocol("not a unique violation".to_string()),
-            None
-        )
-        .is_none());
+        assert!(
+            interface_unique_conflict(
+                &sqlx::Error::Protocol("not a unique violation".to_string()),
+                None
+            )
+            .is_none()
+        );
     }
 }

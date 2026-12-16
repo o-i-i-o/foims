@@ -520,7 +520,7 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             Some(Value::Integer(60)),
             Some(Value::Integer(40)),
@@ -542,7 +542,7 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             None,
             Some(Value::Integer(40)),
@@ -564,7 +564,7 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             Some(Value::Integer(60)),
             None,
@@ -590,7 +590,7 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             Some(Value::OctetString(b"Processor".to_vec().into())),
             Some(Value::Integer(60)),
             Some(Value::Integer(40)),
@@ -616,7 +616,7 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
+        let values = [None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
         let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         assert!(compute_pool(&roles, &values).is_none());
     }

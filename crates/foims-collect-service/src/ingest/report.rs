@@ -97,7 +97,10 @@ pub(super) fn agent_live_snapshot(
 /// 校验采集时刻：RFC 3339 可解析；未来方向偏差 ≤5 分钟（时钟漂移防护），
 /// 过去方向放宽至 24 小时（容纳断网恢复后批量补报的历史帧）。
 /// 解析失败/超差返回 Err（纯函数，now 注入便于单测）。
-pub(super) fn validate_collected_at(collected_at: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+pub(super) fn validate_collected_at(
+    collected_at: &str,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, String> {
     let parsed = DateTime::parse_from_rfc3339(collected_at)
         .map_err(|e| format!("collected_at 非法（RFC 3339）: {e}"))?
         .with_timezone(&Utc);

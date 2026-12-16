@@ -247,12 +247,12 @@ impl JwtUtils {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{Header, encode};
     use foims_common::config::{
         Config, DatabaseConfig, InitConfig, JwtConfig as FileJwtConfig, ListenConfig,
         RateLimitConfig, ServerConfig, SnmpConfig,
     };
     use foims_common::crypto::hash_password;
+    use jsonwebtoken::{Header, encode};
 
     /// 测试专用密钥（满足 32 字符下限）
     const TEST_SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";

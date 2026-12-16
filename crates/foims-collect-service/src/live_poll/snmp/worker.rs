@@ -155,7 +155,11 @@ fn live_spec(demand: LiveDemand) -> LiveSampleSpec {
 }
 
 /// 执行一轮：按需建连/探测，再按 `spec` 采样并写入注册表；返回本轮是否成功。
-async fn run_cycle(context: &Arc<WorkerContext>, state: &mut WorkerState, spec: LiveSampleSpec) -> bool {
+async fn run_cycle(
+    context: &Arc<WorkerContext>,
+    state: &mut WorkerState,
+    spec: LiveSampleSpec,
+) -> bool {
     if state.client.is_none() {
         match connect_live(&context.params, state.timeout).await {
             Ok(client) => {

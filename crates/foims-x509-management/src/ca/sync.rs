@@ -6,8 +6,8 @@ use foims_common::msg;
 use rcgen::{BasicConstraints, IsCa, KeyPair, KeyUsagePurpose};
 
 use super::GenerateCaRequest;
-use crate::error::CertManagerError;
 use crate::ca::build_dn_fields;
+use crate::error::CertManagerError;
 
 /// 生成自签名根 CA 证书与私钥 PEM；有效期已由异步入口钳制。
 pub(super) fn generate_root_ca(

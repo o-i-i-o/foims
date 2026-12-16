@@ -479,9 +479,7 @@ mod tests {
         for task_type in USER_CREATABLE_TYPES {
             assert!(validate_task_type(task_type, TaskTypeScope::UserCreatable).is_ok());
         }
-        assert!(
-            validate_task_type("snmp_inventory_sync", TaskTypeScope::UserCreatable).is_err()
-        );
+        assert!(validate_task_type("snmp_inventory_sync", TaskTypeScope::UserCreatable).is_err());
         assert!(validate_task_type("snmp_inventory_sync", TaskTypeScope::AllRegistered).is_ok());
         assert!(validate_task_type("not_registered", TaskTypeScope::AllRegistered).is_err());
     }

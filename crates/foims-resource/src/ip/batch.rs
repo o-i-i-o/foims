@@ -173,13 +173,12 @@ pub async fn batch_create_ip_details<P: DbProvider>(
         }
 
         let requested = ip_req.device_interface_id;
-        let requested_match = if requested
-            .is_some_and(|iid| requested_interfaces.get(&iid) == Some(&device_id))
-        {
-            crate::helpers::RequestedInterfaceMatch::Matched
-        } else {
-            crate::helpers::RequestedInterfaceMatch::MissingOrForeign
-        };
+        let requested_match =
+            if requested.is_some_and(|iid| requested_interfaces.get(&iid) == Some(&device_id)) {
+                crate::helpers::RequestedInterfaceMatch::Matched
+            } else {
+                crate::helpers::RequestedInterfaceMatch::MissingOrForeign
+            };
         let Some(interface_id) = choose_device_interface(
             requested,
             requested_match,

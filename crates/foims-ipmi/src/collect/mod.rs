@@ -148,7 +148,15 @@ fn parse_power_status(data: &[u8]) -> Result<bool, IpmiErrorExt> {
 /// 对应的温度/风扇不取值（v1 限制，已在 crate 说明中记录）。
 async fn read_sensors(
     client: &mut IpmiClient,
-) -> Result<(Vec<SensorValue>, Vec<SensorValue>, Vec<SensorValue>, SdrScan), IpmiErrorExt> {
+) -> Result<
+    (
+        Vec<SensorValue>,
+        Vec<SensorValue>,
+        Vec<SensorValue>,
+        SdrScan,
+    ),
+    IpmiErrorExt,
+> {
     let reservation = reserve_sdr_repository(client).await?;
     let mut temps = Vec::new();
     let mut fans = Vec::new();

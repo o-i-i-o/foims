@@ -74,8 +74,5 @@ fn preferred_text(request: &Option<String>, device: Option<&str>) -> Option<Stri
 
 /// 凭据仅在请求未提供时取得解密结果的所有权，避免额外复制密码。
 fn preferred_secret(request: &Option<String>, decrypted: Option<String>) -> Option<String> {
-    request
-        .as_deref()
-        .map(str::to_string)
-        .or(decrypted)
+    request.as_deref().map(str::to_string).or(decrypted)
 }

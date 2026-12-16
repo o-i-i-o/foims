@@ -7,7 +7,9 @@
 //! - `email_code`：邮箱验证码登录与邮件频控
 
 mod challenge;
+mod cookies;
 mod email_code;
+mod external_user;
 mod middleware;
 mod password_reset;
 mod token;
@@ -17,14 +19,14 @@ pub(crate) use challenge::{
     ChallengeSource, claim as claim_two_factor_challenge, cleanup_expired as cleanup_challenges,
     peek as peek_two_factor_challenge,
 };
+pub(crate) use cookies::{append_cookie_to_response, create_auth_cookie};
 pub(crate) use email_code::cleanup_email_send_records;
 pub use email_code::{EmailCodeLoginRequest, login_with_email_code, send_login_code};
+pub(crate) use external_user::{ExternalUser, TwoFactorStatus, find_or_create_external_user};
 pub use middleware::{auth_middleware, localhost_only_middleware};
 pub use password_reset::{ChangePasswordRequest, change_password, forgot_password, reset_password};
 pub(crate) use token::{
-    ExternalUser, LoginTokens, TwoFactorStatus, append_cookie_to_response, build_login_response,
-    create_auth_cookie, find_or_create_external_user, generate_login_tokens,
-    issue_external_login_tokens,
+    LoginTokens, build_login_response, generate_login_tokens, issue_external_login_tokens,
 };
 pub use token::{get_current_user, logout, refresh_token};
 pub use two_factor::{

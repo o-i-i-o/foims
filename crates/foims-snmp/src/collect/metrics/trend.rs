@@ -39,9 +39,6 @@ pub async fn collect(
         collect_disk_io(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
-    let state_ifaces = state_ifaces.into_owned();
-    let state_if_status = state_if_status.into_owned();
-    let state_if_admin = state_if_admin.into_owned();
     // 磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
     // 状态始终写本轮全量计数，下一轮差值不依赖本轮匹配结果
     let prev_disk_io = prev.map(|p| &p.disk_io);

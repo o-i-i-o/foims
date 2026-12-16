@@ -138,14 +138,14 @@ async fn main() -> std::io::Result<()> {
     }
 
     let rate_limiter = RateLimiter::new(
-config.rate_limit.ip_limit,
-config.rate_limit.user_limit,
-config.rate_limit.login_limit,
-config.rate_limit.window_secs,
+        config.rate_limit.ip_limit,
+        config.rate_limit.user_limit,
+        config.rate_limit.login_limit,
+        config.rate_limit.window_secs,
     )
     .with_email_limit(
-config.rate_limit.email_limit,
-config.rate_limit.email_window_secs,
+        config.rate_limit.email_limit,
+        config.rate_limit.email_window_secs,
     );
     let rate_limit_enabled = config.rate_limit.enabled;
 

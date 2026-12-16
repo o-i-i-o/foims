@@ -24,12 +24,12 @@ use totp_rs::{Algorithm, Builder, Secret};
 
 mod replay;
 
-use replay::{claim_totp_code, release_totp_code};
 use super::email_code::enforce_email_send_limit;
 use super::{
     ChallengeSource, ExternalUser, build_login_response, challenge, dummy_bcrypt_verify,
     generate_login_tokens, generate_six_digit_code, log_login, record_failed_login,
 };
+use replay::{claim_totp_code, release_totp_code};
 
 /// 密码 + TOTP 两步登录请求：在 foims-models 基础模型上扩展图形验证码字段
 #[derive(Debug, Deserialize, ts_rs::TS)]

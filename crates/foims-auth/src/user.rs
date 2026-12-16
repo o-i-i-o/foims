@@ -389,7 +389,9 @@ pub async fn update_user<P: AuthProvider>(
             .as_deref()
             .is_some_and(|role| !matches!(role, "admin" | "secadmin"));
     let disabling_admin = disabling && matches!(current_role.as_str(), "admin" | "secadmin");
-    if (removing_admin || disabling_admin) && !has_other_admin(&mut tx, id, AdminPopulation::EnabledAccounts).await? {
+    if (removing_admin || disabling_admin)
+        && !has_other_admin(&mut tx, id, AdminPopulation::EnabledAccounts).await?
+    {
         return Err(AppError::Conflict(msg("server.user.last_admin_protected")));
     }
 

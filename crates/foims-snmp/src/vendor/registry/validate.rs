@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use super::super::model::{ALL_FAMILIES, CollectMode, OsProfile, ProfileKind};
+use super::GENERIC_ID;
 use super::audit::{
     MAX_CANDIDATES_PER_PROFILE, declared_candidate_count, duplicated_prefix_owners, is_site_source,
 };
 use super::error::RegistryError;
-use super::GENERIC_ID;
 
 pub(super) fn validate(profiles: &[OsProfile]) -> Result<(), RegistryError> {
     validate_body(profiles)

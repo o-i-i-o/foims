@@ -25,15 +25,13 @@ pub async fn update_config_enabled(
 ) -> Result<(), ConfigUpdateError> {
     let path = config_path.to_string();
     let path_for_write = path.clone();
-    let write_error = match tokio::task::spawn_blocking(move || {
-        sync::write_enabled(&path_for_write, mode)
-    })
-    .await
-    {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(error)) => error,
-        Err(error) => ConfigUpdateError::Join(error),
-    };
+    let write_error =
+        match tokio::task::spawn_blocking(move || sync::write_enabled(&path_for_write, mode)).await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(error) => ConfigUpdateError::Join(error),
+        };
 
     // rename 已成功但父目录 fsync 失败时，write_atomic 仍会返回 Err；
     // 原实现对写入任务 join 失败也执行同一回读。重新读盘确认目标值是否

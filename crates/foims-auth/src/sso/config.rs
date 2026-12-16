@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::Response;
+use openidconnect::IssuerUrl;
+use openidconnect::core::CoreProviderMetadata;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use openidconnect::core::CoreProviderMetadata;
-use openidconnect::IssuerUrl;
 use validator::Validate;
 
 use crate::provider::AuthProvider;

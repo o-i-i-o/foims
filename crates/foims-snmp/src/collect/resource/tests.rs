@@ -1,6 +1,6 @@
 use super::*;
-use async_snmp::Oid;
 use crate::vendor::model::Pick;
+use async_snmp::Oid;
 
 #[test]
 fn pick聚合_max_first() {

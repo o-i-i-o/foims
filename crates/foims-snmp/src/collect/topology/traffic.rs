@@ -12,7 +12,6 @@
 //! 留在趋势编排层，依赖方向保持 metrics → traffic 单向。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use async_snmp::value::Value as SnmpValue;
 use async_snmp::{Client, oid, transport::UdpHandle};
@@ -104,15 +103,15 @@ pub struct NetRate {
 pub(crate) async fn collect_nets(
     client: &Client<UdpHandle>,
     prev_ts: Option<i64>,
-    prev_ifaces: &Arc<BTreeMap<String, IfaceCounters>>,
-    prev_status: &Arc<BTreeMap<String, i32>>,
-    prev_admin: &Arc<BTreeMap<String, i32>>,
+    prev_ifaces: &BTreeMap<String, IfaceCounters>,
+    prev_status: &BTreeMap<String, i32>,
+    prev_admin: &BTreeMap<String, i32>,
     now_unix: i64,
 ) -> (
     Vec<NetRate>,
-    Arc<BTreeMap<String, IfaceCounters>>,
-    Arc<BTreeMap<String, i32>>,
-    Arc<BTreeMap<String, i32>>,
+    BTreeMap<String, IfaceCounters>,
+    BTreeMap<String, i32>,
+    BTreeMap<String, i32>,
     i64,
 ) {
     // ifTable（base 1.3.6.1.2.1.2.2.1 共 9 分量；col2 descr / col3 type /
@@ -156,9 +155,9 @@ pub(crate) async fn collect_nets(
             );
             return (
                 Vec::new(),
-                Arc::clone(prev_ifaces),
-                Arc::clone(prev_status),
-                Arc::clone(prev_admin),
+                prev_ifaces.clone(),
+                prev_status.clone(),
+                prev_admin.clone(),
                 prev_ts.unwrap_or(now_unix),
             );
         }
@@ -416,13 +415,7 @@ pub(crate) async fn collect_nets(
             if_admin.insert(name.clone(), *previous_admin);
         }
     }
-    (
-        nets,
-        Arc::new(state_ifaces),
-        Arc::new(if_status),
-        Arc::new(if_admin),
-        now_unix,
-    )
+    (nets, state_ifaces, if_status, if_admin, now_unix)
 }
 
 // 纯函数与采集原语（单测覆盖）

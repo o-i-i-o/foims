@@ -45,9 +45,7 @@ pub(super) fn run_psql_import(
         .arg(sql_path)
         .env("PGPASSFILE", pgpass.path())
         .output()
-        .map_err(|e| {
-            InitError::Internal(msg("server.init.db.psql_exec_failed").with("error", e))
-        })
+        .map_err(|e| InitError::Internal(msg("server.init.db.psql_exec_failed").with("error", e)))
 }
 
 /// 删除上传的 SQL 临时文件；文件已不存在视为正常，其余失败记录日志。
