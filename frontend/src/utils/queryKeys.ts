@@ -18,6 +18,7 @@ export const queryKeys = {
   rooms: ["rooms"],
   cabinets: ["cabinets"],
   devices: ["devices"],
+  deviceManagement: ["device-management"],
   cableLinks: ["cable-links"],
   ip: ["ip"],
   /** 组织树：组织页与房间/工位/机柜表单的组织选择器共用 */
@@ -44,6 +45,7 @@ export const queryKeys = {
  */
 const DEVICE_WRITE_KEYS = [
   queryKeys.devices,
+  queryKeys.deviceManagement,
   queryKeys.ip,
   queryKeys.cableLinks,
   queryKeys.rooms,

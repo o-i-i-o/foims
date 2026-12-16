@@ -1230,3 +1230,17 @@ v0.134.0
 4. 华为/智选 profile 增加 56813/2011 镜像的 hwEntityFanSpeed（.10.1.5）候选；依据 V200R/V600R MIB 文档按全速百分比展示，不再把所有 SNMP 风扇硬编码为 RPM。实时与趋势 sensors JSON 增加 unit，旧趋势记录缺 unit 时仍按 RPM/℃ 默认口径展示；详情 SNMP summary 优先使用详情 SSE 自身数据，避免同 IP 隐藏来源或共享列表未覆盖时误判不新鲜。
 验证：foims-snmp 162 项、foims-collect-service 117 项单测通过，含复合索引两轮 walk/GET、风扇与电压并存、fan 类型去重、默认 up 口及观察需求合并；release workspace clippy --all-targets -D warnings、npm typecheck/build、相关 Oxlint、git diff --check 通过，TS 生成类型无本次漂移。当前开发机位于 192.168.0.0/24，无法访问 192.168.10.1/.10 现场设备，未完成真实交换机端到端复测；未执行 pak.sh，未改数据库结构。
 版本：y 段 +1，根 Cargo.toml 0.33.69→0.33.70，foims-snmp 0.1.38→0.1.39、foims-collect-service 0.1.51→0.1.52；frontend/package.json 0.4.0→0.5.0 并同步 package-lock 顶层版本。
+
+v0.135.0
+2026121612213101
+设备台账与设备管理列表整合（功能优化，y 段 +1，前后端混合）：
+1. 资源管理“设备”页签更名“设备台账”，删除行内 SNMP 按钮与描述列，“位置”合并房间+工位或房间+机柜/U 位，表收敛为序号、名称、类型、品牌、型号、功率、位置、操作；设备 CRUD、分页和编辑逻辑不变。
+2. 新增 GET /api/resources/device-management 聚合接口与 DeviceManagementItem/DeviceMonitorSummary 模型。admin/secadmin 返回全部台账设备、已关联 device_id 的采集来源和未关联台账的独立主机，并带 CPU/内存/磁盘/温度与采集摘要；sysadmin/auditor/user 仅返回至少有一个 IP 的台账设备，查询不关联 monitored_hosts，也不返回独立主机与采集指标。device_id 按严格 UUID 解析，非法值 400；搜索、筛选、排序和总数均在分页前完成，响应仍为 items/total/page/page_size/total_pages。
+3. 主 IP 依次按 management 网口、本设备 SNMP 目标 IP、monitored 网口、非 loopback/虚拟网口、其他网口选择，同优先级按 sort_order/name/created_at/id 稳定排序；未关联台账的独立主机回退 monitored_hosts.ip。主 MAC 在有主 IP 时严格取该网口值，无 IP 时按 management、monitored、非 loopback/虚拟、sort_order/name 选择网口 MAC。一设备一行，全部 IP/MAC/网口进入详情；未新增数据库字段。
+4. 原“IP 地址管理”与“主机监控”两个一级入口合并为“设备管理”：主表为状态、设备名称、主 IP/MAC、位置、类型、CPU、内存、磁盘、温度、最近活动、操作，系统/架构/内核/Agent 版本只在详情“系统信息”显示。支持关键字（含该设备全部网口 IP/MAC）、状态、设备类型、排序、分页、30 秒刷新；admin/secadmin 经 /api/agents/live 实时更新指标。
+5. 详情下钻：有采集来源打开 AgentDetailModal 并挂载 DeviceNetworkPanel（固定 device_id 的 IP 分页，支持 network/IP/MAC 筛选）；仅有台账而无采集来源时打开只含网络面板的弹窗；?device_id 深链自动打开详情并清理参数。采集来源详情兄弟节点优先按相同 device_id 查找，仅独立主机回退相同 IP。
+6. SNMP 入口迁移至设备管理行内，仅资源写角色（admin/user）可见；DeviceSnmpModal 保留 readonly 组件契约（非资源写角色默认库内 MAC 表并隐藏同步、新增、编辑、删除），实时端口探测仍由后端守卫拒绝越权。删除与启停明确只作用于采集来源记录，不删除设备台账。
+7. DashboardPage、SystemInfoTab、UnifiedDevicePortsModal 改用新增的 utils/permissions.ts（canViewAgentMonitoring、canWriteResource）；角色菜单能力改为 device_management，移除 ip/agents 路由、IpPage 与旧页面名，图标和深链同步调整。用户手册更新两表分工、主 IP 规则、状态与最近活动口径、系统信息归属和 SNMP 入口迁移。
+8. 实施后按方案做预期偏离审计并补齐：主 MAC 无 IP 回退、单设备网络详情新增“拉取 MAC”（仅 admin/user，复用 /api/resources/ip/pull 单设备 device_ids）、行内 SNMP 入口收紧为 admin/user；审计确认 i18n 中英 3238 键一致、无旧路由残留、无数据库结构变更。未修口径：非监控角色的端口页签仅展示库内网口且无实时状态，页面未加“非实时”提示。
+验证：cargo fmt、release workspace clippy --all-targets -D warnings 通过；npm run typecheck、npm run build 通过（生成 DeviceManagementPage chunk）；真实 PostgreSQL 只读事务（REPEATABLE READ READ ONLY，结束 ROLLBACK）从 SQL 常量生成并执行 39 条检查，覆盖两角色 COUNT、关键字搜索、主网口 MAC CTE、admin 20 个排序分支、network 16 个可用分支和 device_id 精确过滤，并断言普通角色 SQL 不含 monitored_hosts；Biome 2.6.8 check frontend 通过（仓库配置仅覆盖样式目录，本次未改样式）；git diff --check 通过。未执行 pak.sh，未重启正在运行的旧服务，未做浏览器端到端验证（角色 403、SNMP 只读页签、深链与实时刷新待发布后复测）；Oxlint 因本机 Node 20.15.1 不满足版本要求未取得结果；AOCI 索引未核对。
+版本：y 段 +1，根 Cargo.toml 0.33.70→0.33.71，foims-resource 0.1.41→0.1.42、foims-models 0.2.35→0.2.36、foims-collect-service 0.1.52→0.1.53；frontend/package.json 0.5.0→0.6.0 并同步 package-lock 顶层版本。无数据库结构变更，未改 foims-init 与 upgrade。

@@ -318,15 +318,30 @@ pub async fn get_agent_detail<S: ConfigProvider>(
         return Err(AppError::NotFound(msg("server.agent.not_found")));
     };
 
-    let siblings = sqlx::query(
-        r#"SELECT id, source FROM monitored_hosts
-            WHERE ip IS NOT NULL AND ip = $1 AND id <> $2
-            ORDER BY source"#,
-    )
-    .bind(row.get::<Option<String>, _>("ip"))
-    .bind(id)
-    .fetch_all(&pool)
-    .await?;
+    // 已关联台账的来源按 device_id 归并：同设备 SNMP/IPMI/Agent 可能使用
+    // 不同管理地址，不能再仅靠相同 IP 寻找可切换来源。独立主机才回退同 IP。
+    let device_id = row.get::<Option<Uuid>, _>("device_id");
+    let siblings = if let Some(device_id) = device_id {
+        sqlx::query(
+            r#"SELECT id, source FROM monitored_hosts
+                WHERE device_id = $1 AND id <> $2
+                ORDER BY source"#,
+        )
+        .bind(device_id)
+        .bind(id)
+        .fetch_all(&pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"SELECT id, source FROM monitored_hosts
+                WHERE device_id IS NULL AND ip IS NOT NULL AND ip = $1 AND id <> $2
+                ORDER BY source"#,
+        )
+        .bind(row.get::<Option<String>, _>("ip"))
+        .bind(id)
+        .fetch_all(&pool)
+        .await?
+    };
 
     let body = json!({
         "id": row.get::<Uuid, _>("id"),

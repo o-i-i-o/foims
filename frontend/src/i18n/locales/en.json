@@ -26,9 +26,8 @@
     "breadcrumb": "Breadcrumb",
     "dashboard": "Dashboard",
     "resources": "Resources",
-    "ip_detail": "Device Details",
     "visualization": "Visualization",
-    "agents": "Host Monitoring",
+    "device_management": "Device Management",
     "logs": "Logs",
     "system": "System",
     "organization": "Organization",
@@ -746,7 +745,7 @@
     "network_segments": "Subnets",
     "cabinets": "Cabinets",
     "cable_links": "Cable Links",
-    "devices": "Devices"
+    "devices": "Device Inventory"
   },
   "network": {
     "name": "Subnet Name",
@@ -1331,8 +1330,19 @@
     "password_required": "User {username} has a protocol configured but no password",
     "password_too_short": "Password for user {username} must be at least 8 characters (RFC 3414)"
   },
+  "devices_management": {
+    "primary_ip_mac": "Primary IP / MAC",
+    "last_activity": "Last activity",
+    "unlinked_host": "Not in inventory",
+    "unregistered": "Unregistered host",
+    "ip_count": "{count} IPs",
+    "open_snmp": "Open SNMP observations",
+    "network_tab": "Network & IPs",
+    "network_detail_title": "Network & IP details",
+    "confirm_delete_source": "Delete the {source} collection record for \"{name}\"? The device inventory entry will not be deleted."
+  },
   "agents": {
-    "detail_title": "Host Details",
+    "detail_title": "Device Details",
     "filter_status": "Status filter",
     "search_placeholder": "Search hostname / IP / label...",
     "query": "Query",

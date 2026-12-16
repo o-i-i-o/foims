@@ -581,6 +581,10 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .delete(foims_resource::delete_cabinet_position::<AppState>),
         )
         .route(
+            "/api/resources/device-management",
+            get(foims_resource::device::get_device_management::<AppState>),
+        )
+        .route(
             "/api/resources/ip",
             get(foims_resource::get_ip_details::<AppState>),
         )

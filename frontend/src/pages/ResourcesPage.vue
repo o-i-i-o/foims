@@ -39,7 +39,6 @@ import ThSearch from "../components/ThSearch.vue";
 import SimpleListModal from "../components/SimpleListModal.vue";
 import NetworkModal from "../components/network/NetworkModal.vue";
 import NetworkRegionModal from "../components/network/NetworkRegionModal.vue";
-import DeviceSnmpModal from "../components/device/DeviceSnmpModal.vue";
 import CableLabelPrintModal from "../components/cable/CableLabelPrintModal.vue";
 import CablePrintArea from "../components/cable/CablePrintArea.vue";
 import type { RoomBrief } from "../types/api/contracts";
@@ -246,10 +245,6 @@ onMounted(async () => {
     await router.replace({ query: { ...route.query, edit_device: undefined } });
   }
 });
-// 设备 SNMP 汇聚弹窗：原设备行的端口/MAC表/LLDP/硬件清单/VLAN/CDP/LAG/PoE/
-// 观测事件 9 个 SNMP 入口收敛为单按钮唤起，弹窗内以标签切换（deviceId +
-// deviceName 供标题与各子功能接口调用）
-const snmpHub = reactive({ open: false, deviceId: "", deviceName: "" });
 // 线路弹窗：linkId 为 "" = 新增，非空 = 编辑（弹窗内取详情回填）
 const cableLinkModal = reactive({ open: false, linkId: "" });
 // 标签打印弹窗：items 取当前页列表数据（行内单行打印直接经 CablePrintArea）
@@ -556,17 +551,26 @@ function linkTypeLabel(type: string): string {
   return labels[type] || type;
 }
 
-/** 设备位置列：工位优先，其次机柜+U 区间（两者皆有才显示区间） */
+/** 设备位置列：房间（工位）或房间（机柜 + U 区间）；仅绑定房间时显示房间 */
 function deviceLocationText(item: DeviceWithDetails): string {
+  if (!item.room_name) {
+    return "-";
+  }
   if (item.workstation_name) {
-    return `${t("device.workstation")}: ${item.workstation_name}`;
+    return t("ip.location_with_workstation", {
+      room: item.room_name,
+      workstation: item.workstation_name
+    });
   }
   if (item.cabinet_name) {
     const uRange =
       item.start_u != null && item.end_u != null ? ` ${item.start_u}-${item.end_u}U` : "";
-    return `${t("device.position")}: ${item.cabinet_name}${uRange}`;
+    return t("ip.location_with_position", {
+      room: item.room_name,
+      position: `${item.cabinet_name}${uRange}`
+    });
   }
-  return "-";
+  return item.room_name;
 }
 
 /** 排序列头公共类绑定与表头排序守卫：共享 composable（usePagedList.js） */
@@ -1021,19 +1025,15 @@ function deviceLocationText(item: DeviceWithDetails): string {
               </th>
               <th class="col-center">{{ t("device.power_watts") }}</th>
               <th>{{ t("device.location") }}</th>
-              <th class="sortable" :class="sortClass(devices, 'room_name')" @click="onThSort($event, devices, 'room_name')" tabindex="0" :aria-sort="sortAria(devices, 'room_name')" @keydown="onThSortKeydown($event, devices, 'room_name')">
-                {{ t("device.room") }}
-              </th>
-              <th>{{ t("common.description") }}</th>
               <th class="col-center">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="devices.isError">
-              <td colspan="10" class="text-center">{{ devices.errorMessage }}</td>
+              <td colspan="8" class="text-center">{{ devices.errorMessage }}</td>
             </tr>
             <tr v-else-if="devices.items.length === 0">
-              <td colspan="10" class="text-center">{{ t("common.no_data") }}</td>
+              <td colspan="8" class="text-center">{{ t("common.no_data") }}</td>
             </tr>
             <template v-else>
               <tr v-for="(item, index) in devices.items" :key="item.id">
@@ -1044,8 +1044,6 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td>{{ item.model || "-" }}</td>
                 <td class="col-center">{{ item.power_watts ?? "-" }}</td>
                 <td>{{ deviceLocationText(item) }}</td>
-                <td>{{ item.room_name || "-" }}</td>
-                <td>{{ item.description || "-" }}</td>
                 <td class="col-center">
                   <button
                     type="button"
@@ -1055,15 +1053,6 @@ function deviceLocationText(item: DeviceWithDetails): string {
                     @click="editDevice(item.id)"
                   >
                     <NavIcon name="edit" />
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn btn-secondary"
-                    :data-tooltip="t('device.snmp_hub.title')"
-                    :aria-label="t('device.snmp_hub.title')"
-                    @click="snmpHub.deviceId = item.id; snmpHub.deviceName = item.name || ''; snmpHub.open = true"
-                  >
-                    <NavIcon name="snmp" />
                   </button>
                   <button
                     type="button"
@@ -1269,12 +1258,6 @@ function deviceLocationText(item: DeviceWithDetails): string {
       :device="deviceModal.device"
       @close="deviceModal.open = false"
       @saved="invalidateDeviceWrite(queryClient)"
-    />
-    <DeviceSnmpModal
-      v-if="snmpHub.open"
-      :device-id="snmpHub.deviceId"
-      :device-name="snmpHub.deviceName"
-      @close="snmpHub.open = false"
     />
     <!-- 线路编辑弹窗：保存后仅 emit("saved")，需在此关闭并失效列表 -->
     <CableLinkModal

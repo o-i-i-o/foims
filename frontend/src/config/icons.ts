@@ -87,10 +87,6 @@ export const ICONS: Record<string, IconShape[]> = {
     { tag: "line", x1: "7", y1: "7", x2: "7.01", y2: "7" },
     { tag: "line", x1: "7", y1: "17", x2: "7.01", y2: "17" }
   ),
-  ip: icon(
-    { tag: "circle", cx: "11", cy: "11", r: "8" },
-    { tag: "line", x1: "21", y1: "21", x2: "16.65", y2: "16.65" }
-  ),
   visualization: icon(
     {
       tag: "path",

@@ -26,9 +26,8 @@
     "breadcrumb": "面包屑导航",
     "dashboard": "仪表盘",
     "resources": "资源管理",
-    "ip_detail": "设备详情",
     "visualization": "可视化",
-    "agents": "主机监控",
+    "device_management": "设备管理",
     "logs": "日志",
     "system": "系统",
     "organization": "组织管理",
@@ -746,7 +745,7 @@
     "network_segments": "子网",
     "cabinets": "机柜",
     "cable_links": "线路",
-    "devices": "设备"
+    "devices": "设备台账"
   },
   "network": {
     "name": "子网名称",
@@ -1331,8 +1330,19 @@
     "password_required": "用户 {username} 配置了协议但未配置密码",
     "password_too_short": "用户 {username} 的密码至少需要 8 个字符（RFC 3414 要求）"
   },
+  "devices_management": {
+    "primary_ip_mac": "主 IP / MAC",
+    "last_activity": "最近活动",
+    "unlinked_host": "未关联台账",
+    "unregistered": "未登记主机",
+    "ip_count": "{count} 个 IP",
+    "open_snmp": "打开 SNMP 观测",
+    "network_tab": "网络与 IP",
+    "network_detail_title": "网络与 IP 详情",
+    "confirm_delete_source": "确定删除“{name}”的 {source} 采集记录吗？此操作不会删除设备台账。"
+  },
   "agents": {
-    "detail_title": "主机详情",
+    "detail_title": "设备详情",
     "filter_status": "状态筛选",
     "search_placeholder": "搜索主机名 / IP / 标签...",
     "query": "查询",

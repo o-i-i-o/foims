@@ -21,18 +21,18 @@ import { getUser } from "./session";
  */
 export const ROLE_HIDDEN_SECTIONS: Record<string, string[]> = {
   admin: [],
-  sysadmin: ["logs", "agents"],
+  sysadmin: ["logs"],
   secadmin: ["organization", "resources", "visualization"],
-  auditor: ["agents"],
-  user: ["logs", "agents"]
+  auditor: [],
+  user: ["logs"]
 };
 
 /** 各角色以只读模式展示的分区（页面据此隐藏写操作控件） */
 export const ROLE_READONLY_SECTIONS: Record<string, string[]> = {
   admin: [],
-  sysadmin: ["resources", "organization", "ip", "visualization"],
-  secadmin: ["ip"],
-  auditor: ["resources", "organization", "ip", "visualization", "system"],
+  sysadmin: ["resources", "organization", "device_management", "visualization"],
+  secadmin: ["device_management"],
+  auditor: ["resources", "organization", "device_management", "visualization", "system"],
   user: ["system"]
 };
 

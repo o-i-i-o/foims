@@ -21,6 +21,7 @@ struct IpListFilters {
     device_type: Option<String>,
     network: Option<String>,
     ip_address: Option<String>,
+    mac_address: Option<String>,
     subnet_id: Option<Uuid>,
     /// 设备精确过滤（设备视角 IP 明细）：设备详情下钻按 id 取单机地址，
     /// 不承担 device_name ILIKE 模糊匹配的同名/子串误命中风险。
@@ -96,6 +97,13 @@ fn push_ip_filters(builder: &mut sqlx::QueryBuilder<sqlx::Postgres>, filters: &I
             .push_bind(pattern)
             .push(")");
     }
+    if let Some(pattern) = &filters.mac_address {
+        next(builder, &mut first);
+        builder
+            .push("mac_address ILIKE ")
+            .push_bind(pattern)
+            .push(")");
+    }
     if let Some(subnet_id) = filters.subnet_id {
         next(builder, &mut first);
         builder.push("subnet_id = ").push_bind(subnet_id).push(")");
@@ -148,6 +156,9 @@ pub async fn get_ip_details<P: DbProvider>(
     let ip_address = query
         .get("ip_address")
         .map_or("", std::string::String::as_str);
+    let mac_address = query
+        .get("mac_address")
+        .map_or("", std::string::String::as_str);
     let pagination = Pagination::from_query(&query);
 
     // 所有 ID 过滤参数严格解析：非法值 400，绝不退化为全量查询或丢弃片段。
@@ -162,6 +173,7 @@ pub async fn get_ip_details<P: DbProvider>(
         device_type: (!device_type.is_empty()).then(|| foims_common::net::escape_like(device_type)),
         network: (!network.is_empty()).then(|| foims_common::net::escape_like(network)),
         ip_address: (!ip_address.is_empty()).then(|| foims_common::net::escape_like(ip_address)),
+        mac_address: (!mac_address.is_empty()).then(|| foims_common::net::escape_like(mac_address)),
         subnet_id,
         device_id,
         position_ids,
