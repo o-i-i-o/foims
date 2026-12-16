@@ -73,7 +73,8 @@ watch(
     serverBase = config.server;
     pageTimeout.value = String(config.server.page_timeout || 30);
     publicUrl.value = config.server.public_url || "";
-  }
+  },
+  { immediate: true }
 );
 
 const savingConfig = ref(false);
@@ -139,7 +140,8 @@ watch(
     // 密码不回填：留空表示沿用已保存值，占位符提示是否已配置
     ldapPassword.value = "";
     ldapHasPassword.value = Boolean(config.has_password);
-  }
+  },
+  { immediate: true }
 );
 
 const savingLdap = ref(false);
@@ -223,7 +225,8 @@ watch(
     ssoDefaultRole.value = config.default_role || "user";
     ssoClientSecret.value = "";
     ssoHasSecret.value = Boolean(config.has_secret);
-  }
+  },
+  { immediate: true }
 );
 
 const savingSso = ref(false);

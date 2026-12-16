@@ -32,11 +32,32 @@ pub struct LiveDemand {
 }
 
 impl LiveDemand {
-    fn merge(&mut self, cadence: LiveCadence, traffic: bool, ports: bool, sensors: bool) {
-        self.cadence = self.cadence.max(cadence);
-        self.traffic |= traffic;
-        self.ports |= ports;
-        self.sensors |= sensors;
+    /// 仪表盘订阅：列表节奏与流量；设备列表：仅提高采样节奏；
+    /// 设备详情：流量、端口与传感器全量采集。
+    const OVERVIEW: Self = Self {
+        cadence: LiveCadence::Overview,
+        traffic: true,
+        ports: false,
+        sensors: false,
+    };
+    const WATCH: Self = Self {
+        cadence: LiveCadence::Watch,
+        traffic: false,
+        ports: false,
+        sensors: false,
+    };
+    const DETAIL: Self = Self {
+        cadence: LiveCadence::Detail,
+        traffic: true,
+        ports: true,
+        sensors: true,
+    };
+
+    fn merge(&mut self, required: Self) {
+        self.cadence = self.cadence.max(required.cadence);
+        self.traffic |= required.traffic;
+        self.ports |= required.ports;
+        self.sensors |= required.sensors;
     }
 }
 
@@ -113,15 +134,15 @@ impl LiveInterest {
                 continue;
             }
             match &entry.scope {
-                InterestScope::Dashboard => demand.merge(LiveCadence::Overview, true, false, false),
+                InterestScope::Dashboard => demand.merge(LiveDemand::OVERVIEW),
                 InterestScope::Devices => {
                     if entry.devices.contains(&device) {
-                        demand.merge(LiveCadence::Watch, false, false, false);
+                        demand.merge(LiveDemand::WATCH);
                     }
                 }
                 InterestScope::Detail(id) => {
                     if *id == device {
-                        demand.merge(LiveCadence::Detail, true, true, true);
+                        demand.merge(LiveDemand::DETAIL);
                     }
                 }
             }

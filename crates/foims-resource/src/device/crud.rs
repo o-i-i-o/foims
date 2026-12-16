@@ -104,18 +104,18 @@ pub async fn get_devices<P: DbProvider>(
         .unwrap_or_else(|| "asc".to_string());
 
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY d.name DESC",
-        ("device_type", "desc") => "ORDER BY d.device_type DESC, d.name ASC",
-        ("device_type", _) => "ORDER BY d.device_type ASC, d.name ASC",
-        ("brand", "desc") => "ORDER BY d.brand DESC NULLS LAST, d.name ASC",
-        ("brand", _) => "ORDER BY d.brand ASC NULLS LAST, d.name ASC",
-        ("model", "desc") => "ORDER BY d.model DESC NULLS LAST, d.name ASC",
-        ("model", _) => "ORDER BY d.model ASC NULLS LAST, d.name ASC",
-        ("room_name", "desc") => "ORDER BY d.room_name DESC NULLS LAST, d.name ASC",
-        ("room_name", _) => "ORDER BY d.room_name ASC NULLS LAST, d.name ASC",
-        ("created_at", "desc") => "ORDER BY d.created_at DESC",
-        ("created_at", _) => "ORDER BY d.created_at ASC",
-        _ => "ORDER BY d.name ASC",
+        ("name", "desc") => "ORDER BY d.name DESC, d.id DESC",
+        ("device_type", "desc") => "ORDER BY d.device_type DESC, d.name ASC, d.id ASC",
+        ("device_type", _) => "ORDER BY d.device_type ASC, d.name ASC, d.id ASC",
+        ("brand", "desc") => "ORDER BY d.brand DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("brand", _) => "ORDER BY d.brand ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("model", "desc") => "ORDER BY d.model DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("model", _) => "ORDER BY d.model ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("room_name", "desc") => "ORDER BY d.room_name DESC NULLS LAST, d.name ASC, d.id ASC",
+        ("room_name", _) => "ORDER BY d.room_name ASC NULLS LAST, d.name ASC, d.id ASC",
+        ("created_at", "desc") => "ORDER BY d.created_at DESC, d.id DESC",
+        ("created_at", _) => "ORDER BY d.created_at ASC, d.id ASC",
+        _ => "ORDER BY d.name ASC, d.id ASC",
     };
 
     let search_pattern = foims_common::net::escape_like(&search);
@@ -379,6 +379,10 @@ pub async fn create_device<P: DbProvider>(
     )
     .await?;
 
+    if let Some(template_id) = req.template_id {
+        super::lock_device_template_rows(&mut tx, &[template_id]).await?;
+    }
+
     if let Some(ws_id) = req.workstation_id {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workstations WHERE id = $1)")
@@ -458,7 +462,7 @@ pub async fn create_device<P: DbProvider>(
     let (final_device_type, final_brand, final_model) = if let Some(tmpl_id) = req.template_id {
         let (tmpl_type, tmpl_brand, tmpl_model) =
             sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-                "SELECT device_type, brand, model FROM device_templates WHERE id = $1",
+                "SELECT device_type, brand, model FROM device_templates WHERE id = $1 FOR UPDATE",
             )
             .bind(tmpl_id)
             .fetch_optional(&mut *tx)
@@ -745,17 +749,6 @@ pub async fn update_device<P: DbProvider>(
         return Err(AppError::NotFound(msg("server.device.not_found")));
     }
 
-    if let Some(Some(template_id)) = req.template_id {
-        let template_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_templates WHERE id = $1)")
-                .bind(template_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !template_exists {
-            return Err(AppError::NotFound(msg("server.device_template.not_found")));
-        }
-    }
-
     // room_id 引用存在性校验（None 表示不修改）
     if let Some(room_id) = req.room_id {
         let room_exists: bool =
@@ -777,29 +770,23 @@ pub async fn update_device<P: DbProvider>(
     let current_pos_id = snapshot.position_id;
     let current_room_id = snapshot.room_id;
     let current_power_watts = snapshot.power_watts;
-    let current_snmp_version = snapshot.snmp_version.clone();
-    let current_snmp_username = snapshot.snmp_username.clone();
-    let current_snmp_auth = snapshot.snmp_auth_protocol.clone();
-    let current_snmp_priv = snapshot.snmp_priv_protocol.clone();
-    let encrypted_auth_password = snapshot.snmp_auth_password.clone();
-    let encrypted_priv_password = snapshot.snmp_priv_password.clone();
     let effective_version = req
         .snmp_version
         .as_deref()
-        .or(current_snmp_version.as_deref())
+        .or(snapshot.snmp_version.as_deref())
         .unwrap_or("v2c");
     // 协议、用户名和密码均按“请求覆盖后的最终值”校验：update 缺省沿用库内
     // 现值，null/空串表示清空；不能只校验协议而漏掉密码缺失或长度不足。
     let effective_auth = match &req.snmp_auth_protocol {
-        None => current_snmp_auth.as_deref(),
+        None => snapshot.snmp_auth_protocol.as_deref(),
         Some(value) => value.as_deref(),
     };
     let effective_priv = match &req.snmp_priv_protocol {
-        None => current_snmp_priv.as_deref(),
+        None => snapshot.snmp_priv_protocol.as_deref(),
         Some(value) => value.as_deref(),
     };
     let effective_username = match &req.snmp_username {
-        None => current_snmp_username.as_deref(),
+        None => snapshot.snmp_username.as_deref(),
         Some(value) => value.as_deref(),
     };
     // 仅在 v3 且请求未提供新密码、最终协议仍要求该密码时解密旧值。
@@ -811,12 +798,12 @@ pub async fn update_device<P: DbProvider>(
         && req.snmp_priv_password.is_none()
         && effective_priv.is_some_and(|value| !value.trim().is_empty());
     let current_auth_password = if need_current_auth {
-        decrypt_credential_async(encrypted_auth_password.as_deref()).await?
+        decrypt_credential_async(snapshot.snmp_auth_password.as_deref()).await?
     } else {
         None
     };
     let current_priv_password = if need_current_priv {
-        decrypt_credential_async(encrypted_priv_password.as_deref()).await?
+        decrypt_credential_async(snapshot.snmp_priv_password.as_deref()).await?
     } else {
         None
     };
@@ -887,6 +874,18 @@ pub async fn update_device<P: DbProvider>(
             .collect::<Vec<_>>(),
     )
     .await?;
+
+    if let Some(Some(template_id)) = req.template_id {
+        super::lock_device_template_rows(&mut tx, &[template_id]).await?;
+        let template_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM device_templates WHERE id = $1")
+                .bind(template_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if template_exists.is_none() {
+            return Err(AppError::NotFound(msg("server.device_template.not_found")));
+        }
+    }
 
     let locked_snapshot: DeviceUpdateSnapshot =
         sqlx::QueryBuilder::<sqlx::Postgres>::new(DEVICE_UPDATE_SNAPSHOT_SQL)
@@ -999,49 +998,49 @@ pub async fn update_device<P: DbProvider>(
     .bind(&req.name)
     // 所有双层 Option 均为 Some(_) 时 SET（内层 None 绑定 NULL），None 保留旧值
     .bind(req.hostname.is_some())
-    .bind(req.hostname.clone().flatten())
+    .bind(req.hostname.as_ref().and_then(|value| value.as_deref()))
     .bind(&req.device_type)
     .bind(req.brand.is_some())
-    .bind(req.brand.clone().flatten())
+    .bind(req.brand.as_ref().and_then(|value| value.as_deref()))
     .bind(req.model.is_some())
-    .bind(req.model.clone().flatten())
+    .bind(req.model.as_ref().and_then(|value| value.as_deref()))
     .bind(req.serial_number.is_some())
-    .bind(req.serial_number.clone().flatten())
+    .bind(req.serial_number.as_ref().and_then(|value| value.as_deref()))
     .bind(req.workstation_id.is_some())
     .bind(resolved_workstation_id)
     .bind(req.position_id.is_some())
     .bind(resolved_position_id)
     .bind(req.room_id)
     .bind(req.seller.is_some())
-    .bind(req.seller.clone().flatten())
+    .bind(req.seller.as_ref().and_then(|value| value.as_deref()))
     .bind(req.template_id.is_some())
     .bind(req.template_id.flatten())
     .bind(&req.snmp_version)
     .bind(req.snmp_community.is_some())
     .bind(&encrypted_community)
     .bind(req.snmp_username.is_some())
-    .bind(req.snmp_username.clone().flatten())
+    .bind(req.snmp_username.as_ref().and_then(|value| value.as_deref()))
     .bind(req.snmp_auth_protocol.is_some())
-    .bind(req.snmp_auth_protocol.clone().flatten())
+    .bind(req.snmp_auth_protocol.as_ref().and_then(|value| value.as_deref()))
     .bind(req.snmp_auth_password.is_some())
     .bind(&encrypted_auth_password)
     .bind(req.snmp_priv_protocol.is_some())
-    .bind(req.snmp_priv_protocol.clone().flatten())
+    .bind(req.snmp_priv_protocol.as_ref().and_then(|value| value.as_deref()))
     .bind(req.snmp_priv_password.is_some())
     .bind(&encrypted_priv_password)
     .bind(req.snmp_port)
     .bind(req.ipmi_username.is_some())
-    .bind(req.ipmi_username.clone().flatten())
+    .bind(req.ipmi_username.as_ref().and_then(|value| value.as_deref()))
     .bind(req.ipmi_password.is_some())
     .bind(&encrypted_ipmi_password)
     .bind(req.ipmi_port.is_some())
     .bind(req.ipmi_port.flatten())
     .bind(req.ipmi_auth_algo.is_some())
-    .bind(req.ipmi_auth_algo.clone().flatten())
+    .bind(req.ipmi_auth_algo.as_ref().and_then(|value| value.as_deref()))
     .bind(req.power_watts.is_some())
     .bind(req.power_watts.flatten())
     .bind(req.description.is_some())
-    .bind(req.description.clone().flatten())
+    .bind(req.description.as_ref().and_then(|value| value.as_deref()))
     .bind(now)
     .bind(id)
     .fetch_one(&mut *tx)
@@ -1186,6 +1185,14 @@ pub async fn delete_device<P: DbProvider>(
         &workstation_id.into_iter().collect::<Vec<_>>(),
     )
     .await?;
+
+    // 设备下全部网口按 UUID 排序一次锁定，再清理链路，与链路写入共序。
+    let interface_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM device_interfaces WHERE device_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    crate::cable_link::lock_device_interface_rows(&mut tx, &interface_ids).await?;
 
     // 预清理引用本设备接口的线路：devices 级联删除 device_interfaces
     // 时会触发 cable_links 的防删触发器，直接 DELETE 会报 500 且设备

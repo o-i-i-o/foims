@@ -11,7 +11,7 @@ import { useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import ModalShell from "../ModalShell.vue";
-import type { Employee } from "../../types/api/generated/Employee";
+import EmployeeSelect from "../org/EmployeeSelect.vue";
 import type { Paged } from "../../types/api";
 import type { Room } from "../../types/api/generated/Room";
 import type { Workstation } from "../../types/api/generated/Workstation";
@@ -83,22 +83,6 @@ const roomOrgMap = computed(() => new Map(roomOptions.value.map((room) => [room.
 // 快速切换房间时的过期员工响应由 vue-query 按 orgId 分键
 // 天然隔离，无需序号守卫
 const managerOrgId = computed(() => roomOrgMap.value.get(form.roomId) ?? "");
-
-const employeesQuery = useQuery({
-  queryKey: ["options", "org-employees", managerOrgId],
-  queryFn: async (): Promise<Employee[]> => {
-    const result = await apiGet<Employee[]>(
-      `/api/resources/employees?org_id=${encodeURIComponent(managerOrgId.value)}`
-    );
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return Array.isArray(result.data) ? result.data : [];
-  },
-  enabled: computed(() => Boolean(managerOrgId.value))
-});
-
-const employeeOptions = computed(() => (Array.isArray(employeesQuery.data.value) ? employeesQuery.data.value : []));
 
 // 房间切换 → 管理人跟随新房间的所属组织刷新，旧选中作废
 function onRoomChange(): void {
@@ -196,12 +180,11 @@ async function submitSave(): Promise<void> {
         </div>
         <div class="form-group">
           <label for="workstation-manager">{{ t("workstation.manager") }}</label>
-          <select id="workstation-manager" v-model="form.managerId" autocomplete="off">
-            <option value="">{{ t("workstation.manager_unset") }}</option>
-            <option v-for="emp in employeeOptions" :key="emp.id" :value="emp.id">
-              {{ emp.name }}
-            </option>
-          </select>
+          <EmployeeSelect
+            id="workstation-manager"
+            v-model="form.managerId"
+            :org-id="managerOrgId"
+          />
         </div>
       </div>
       <div class="form-row">

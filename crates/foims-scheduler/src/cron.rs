@@ -129,8 +129,8 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
                     msg("server.task.cron_field_invalid").with("field", field),
                 ));
             }
-            let start = parse_range_bound(range[0], true)?;
-            let end = parse_range_bound(range[1], false)?;
+            let start = parse_range_bound(range[0], RangeBound::Start)?;
+            let end = parse_range_bound(range[1], RangeBound::End)?;
             if !in_bounds(start) || !in_bounds(end) || start > end {
                 return Err(SchedulerError::Validation(
                     msg("server.task.cron_field_invalid").with("field", field),
@@ -158,8 +158,8 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
                 msg("server.task.cron_field_invalid").with("field", field),
             ));
         }
-        let start = parse_range_bound(parts[0], true)?;
-        let end = parse_range_bound(parts[1], false)?;
+        let start = parse_range_bound(parts[0], RangeBound::Start)?;
+        let end = parse_range_bound(parts[1], RangeBound::End)?;
         if !in_bounds(start) || !in_bounds(end) || start > end {
             return Err(SchedulerError::Validation(
                 msg("server.task.cron_field_invalid").with("field", field),
@@ -179,13 +179,18 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
     Ok(())
 }
 
-/// 解析范围端点，`is_start` 决定失败时使用的既有 i18n 键。
-fn parse_range_bound(text: &str, is_start: bool) -> Result<i32, SchedulerError> {
+/// 范围端点位置决定解析失败时使用的既有 i18n 键。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeBound {
+    Start,
+    End,
+}
+
+fn parse_range_bound(text: &str, bound: RangeBound) -> Result<i32, SchedulerError> {
     text.parse().map_err(|_| {
-        let key = if is_start {
-            "server.task.cron_range_start_invalid"
-        } else {
-            "server.task.cron_range_end_invalid"
+        let key = match bound {
+            RangeBound::Start => "server.task.cron_range_start_invalid",
+            RangeBound::End => "server.task.cron_range_end_invalid",
         };
         SchedulerError::Validation(msg(key).with("value", text))
     })

@@ -18,12 +18,15 @@ use super::{DeviceProfile, PortMeta};
 use crate::collect::resource::IndexCache;
 use crate::core::{SnmpReader, probe_oid_values};
 use crate::vendor;
+use crate::vendor::registry::RegistryError;
 
-/// 探测失败：系统组（sysObjectID/sysDescr）无响应，设备不可达。
+/// 探测失败：系统组无响应，或 profile 注册表在运行期不可用。
 #[derive(Debug, Error)]
 pub enum ProbeError {
     #[error("设备系统组无响应: {0}")]
     SystemGroup(String),
+    #[error("SNMP profile 注册表不可用: {0}")]
+    Registry(#[from] RegistryError),
 }
 
 // OID 常量（公共 MIB；资源组 OID 全部由 profile 注册表声明）
@@ -39,23 +42,24 @@ pub async fn identify_with_probe<R: SnmpReader>(
     reader: &R,
     object_id: Option<&Oid>,
     descr: Option<&str>,
-) -> vendor::Identity {
-    let identity = vendor::identify(object_id, descr, None);
+) -> Result<vendor::Identity, RegistryError> {
+    let identity = vendor::identify(object_id, descr, None)?;
     if identity.profile.id != vendor::registry::GENERIC_ID {
-        return identity;
+        return Ok(identity);
     }
-    let probe_oids = vendor::registry().probe_oids();
+    let registry = vendor::registry::registry()?;
+    let probe_oids = registry.probe_oids();
     if probe_oids.is_empty() {
-        return identity;
+        return Ok(identity);
     }
     let values = probe_oid_values(reader, probe_oids).await;
     let lookup = |oid: &Oid| values.get(oid).cloned();
-    let probed = vendor::identify(object_id, descr, Some(&lookup));
+    let probed = vendor::identify(object_id, descr, Some(&lookup))?;
     if probed.profile.id != vendor::registry::GENERIC_ID {
         tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);
-        probed
+        Ok(probed)
     } else {
-        identity
+        Ok(identity)
     }
 }
 
@@ -81,7 +85,7 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
     // 识别：先静态双通道（前缀/关键词/正则）；全未命中且注册表存在探测
     // 规则时，预取探测 OID 值后走探测通道（LibreNMS snmpget 语义，
     // 每探测周期仅此一次 GET 批）
-    let identity = identify_with_probe(reader, object_id.as_ref(), descr).await;
+    let identity = identify_with_probe(reader, object_id.as_ref(), descr).await?;
 
     let ports = discover_ports(reader).await;
 

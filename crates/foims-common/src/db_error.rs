@@ -44,6 +44,8 @@ pub fn classify_db_error(err: &SqlxError) -> DbErrorKind {
             // 房间至少一个子网的延迟约束触发器；独立 SQLSTATE 避免把中文
             // 异常文本当作跨语言契约。
             Some("P0402") => DbErrorKind::Validation(msg("server.room.network_required")),
+            // 机位超出机柜容量；应用层预检之外的触发器兜底使用同一错误码。
+            Some("P0403") => DbErrorKind::Validation(msg("server.position.capacity_exceeded")),
             _ => {
                 let err_str = err.to_string();
                 if err_str.contains("invalid cidr") {
@@ -183,6 +185,16 @@ mod tests {
         )));
         assert_eq!(kind, "validation");
         assert_eq!(message.key(), "server.room.network_required");
+    }
+
+    #[test]
+    fn 机位超出容量_归为_validation() {
+        let (kind, message) = kind_info(&classify_db_error(&db_err(
+            Some("P0403"),
+            "position exceeds cabinet capacity",
+        )));
+        assert_eq!(kind, "validation");
+        assert_eq!(message.key(), "server.position.capacity_exceeded");
     }
 
     #[test]

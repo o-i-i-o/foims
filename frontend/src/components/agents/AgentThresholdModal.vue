@@ -77,7 +77,8 @@ watch(
     for (const field of WINDOW_FIELDS) {
       form[field.key] = String(config[field.key]);
     }
-  }
+  },
+  { immediate: true }
 );
 
 const saveMutation = useMutation({

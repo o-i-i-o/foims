@@ -71,6 +71,60 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestMeta {
     }
 }
 
+/// 登录与管理操作的审计结果；落库时仍映射为原有的 success 布尔列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Success,
+    Failure,
+}
+
+impl AuditOutcome {
+    #[must_use]
+    pub const fn as_bool(self) -> bool {
+        matches!(self, Self::Success)
+    }
+}
+
+/// 审计结果参数边界。crate 内统一传 [`AuditOutcome`]；bool 实现仅为兼容
+/// 工作区内尚未迁移的外部调用方，不改变审计成功/失败的原有含义。
+pub trait AuditResult {
+    fn audit_outcome(&self) -> AuditOutcome;
+}
+
+impl AuditResult for AuditOutcome {
+    fn audit_outcome(&self) -> AuditOutcome {
+        *self
+    }
+}
+
+impl AuditResult for bool {
+    fn audit_outcome(&self) -> AuditOutcome {
+        if *self {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        }
+    }
+}
+
+/// Cookie 是否带 Secure 属性，由请求的实际传输安全状态决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSecurity {
+    HttpsOnly,
+    Http,
+}
+
+impl RequestMeta {
+    #[must_use]
+    pub fn cookie_security(&self) -> CookieSecurity {
+        if self.is_secure {
+            CookieSecurity::HttpsOnly
+        } else {
+            CookieSecurity::Http
+        }
+    }
+}
+
 pub struct OperationLogParams<'a> {
     pub ip_address: &'a str,
     pub user_id: Option<Uuid>,
@@ -78,6 +132,7 @@ pub struct OperationLogParams<'a> {
     pub resource_type: &'a str,
     pub resource_id: Option<&'a Uuid>,
     pub details: &'a serde_json::Value,
+    /// 数据库 operation_logs.success 原布尔字段；新调用方可用 AuditOutcome。
     pub success: bool,
 }
 
@@ -123,7 +178,7 @@ pub async fn log_op_best_effort(
         resource_type,
         resource_id,
         details,
-        true,
+        AuditOutcome::Success,
     )
     .await;
 }
@@ -137,8 +192,10 @@ pub async fn log_op_result_best_effort(
     resource_type: &str,
     resource_id: Option<&Uuid>,
     details: &serde_json::Value,
-    success: bool,
+    result: impl AuditResult,
 ) {
+    let outcome = result.audit_outcome();
+    let success = outcome.as_bool();
     if let Err(e) = log_system_operation(
         pool,
         OperationLogParams {

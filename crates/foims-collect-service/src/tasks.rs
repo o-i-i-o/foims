@@ -27,26 +27,38 @@ const DEFAULT_IPMI_POLL_INTERVAL_SECS: u64 = 300;
 /// 单轮滚降处理的小时桶数上限：每小时例行运行，积压断点顺延至下一轮
 const ROLLUP_HOURS_PER_RUN: i64 = 500;
 
-/// 读取采集/离线判定间隔；非法配置返回校验错误，不静默改变判定阈值。
+/// 读取任务自身的采集/离线宽限基准秒数；非法配置返回校验错误，不静默改变
+/// 阈值。该值独立于 `scheduled_tasks.cron_expression`：Cron 只决定任务何时
+/// 执行，离线判定/采集超时口径不从 Cron 周期推导，也不要求两者保持一致。
 fn task_interval(config: &Value, default: u64) -> SchedulerResult<u64> {
-    foims_common::db::parse_task_interval_secs(config, default).map_err(SchedulerError::Validation)
+    foims_common::db::parse_task_interval_secs(config, default).map_err(|_| {
+        SchedulerError::Validation(msg("server.common.invalid_param").with(
+            "param",
+            format!(
+                "interval_secs（独立采集/离线宽限基准，与 Cron 调度周期无关，整数范围 {}..={}）",
+                foims_common::db::MIN_TASK_INTERVAL_SECS,
+                foims_common::db::MAX_TASK_INTERVAL_SECS
+            ),
+        ))
+    })
 }
 
-/// Agent 离线判定任务执行器：last_seen 超过 判定间隔 × 倍数 的
+/// Agent 离线判定任务执行器：last_seen 超过「独立离线宽限基准 × 倍数」的
 /// active agent 置为 offline（disabled 不参与判定）。
-/// 仅对 source='agent' 生效：SNMP 采集行轮询间隔更长（默认 5 分钟），
-/// 由 snmp_poll 按自身间隔 × 2 独立判定离线。
+/// 仅对 source='agent' 生效：SNMP/IPMI 行由各自轮询任务按独立宽限基准 × 2
+/// 判定离线。
 ///
-/// 判定间隔与采集节奏解耦（agent 独立维护上报节奏，服务端不再可配），
-/// 固定基准 [`AGENT_OFFLINE_BASE_INTERVAL_SECS`]；离线敏感度倍数每次执行时
-/// 从共享配置读取 `agent.offline_factor`，保存后下一次任务即生效。
+/// `interval_secs` 是任务配置中的离线宽限基准，不是 Cron 调度周期，也不从
+/// Cron 推导；修改任务执行频率不会自动改变离线阈值。agent 上报节奏独立，
+/// 缺省固定基准为 [`AGENT_OFFLINE_BASE_INTERVAL_SECS`]；离线敏感度倍数每次
+/// 执行时从共享配置读取 `agent.offline_factor`，保存后下一次任务即生效。
 ///
 /// 系统任务只读：任务行 config 不再承载配置派生值（`factor`），只保留
-/// 真正属于任务本身的 `interval_secs`，避免「展示值 ≠ 生效值」的双轨。
+/// 任务自身的 `interval_secs`，避免「展示值 ≠ 生效值」的双轨。
 pub struct AgentOfflineTaskExecutor {
     /// 共享配置槽：离线倍数运行时读取
     config: SharedConfig,
-    /// 默认判定间隔（秒），固定基准常量
+    /// 默认离线宽限基准（秒），与 Cron 调度周期无关
     default_interval_secs: u64,
 }
 

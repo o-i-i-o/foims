@@ -38,7 +38,7 @@ mod persist;
 mod runtime;
 mod state;
 
-pub use model::HostRef;
+pub use model::{HostRef, IpmiAlertCoverage, SnmpAlertCoverage};
 pub use runtime::{AlertProvider, AlertRuntime};
 pub use state::{AlertWindows, Effects, Episode, EpisodeStatus};
 

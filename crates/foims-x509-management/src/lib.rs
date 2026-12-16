@@ -34,14 +34,14 @@ use x509_parser::certificate::X509Certificate;
 
 pub use ca::{
     CA_DIR, CaInfo, CaStatus, GenerateCaRequest, IMPORT_CA_DIR, ROOT_CA_ID, ca_status, generate_ca,
-    import_ca, list_cas, read_ca_cert_pem, set_ca_cert_only,
+    import_ca, list_cas, read_ca_cert_pem,
 };
 pub use error::CertManagerError;
 pub use generate::{GenerateCertRequest, generate_certificate};
 pub use import::{CertificateImportRequest, import_certificate_with_ca};
 pub use listing::{CertFileInfo, CertKind, CertPurpose, CertificateInventory, list_certificates};
 pub use nginx::apply_certificate_to_nginx;
-pub use transfer::delete_certificate;
+pub use transfer::{delete_certificate, validate_stem};
 
 /// 生成的自签名证书目录
 pub const GENERATED_CERTS_DIR: &str = "/etc/ssl/foims-certs";

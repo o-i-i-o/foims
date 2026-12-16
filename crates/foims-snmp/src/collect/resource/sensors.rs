@@ -350,7 +350,8 @@ mod tests {
             Some(&Oid::parse("1.3.6.1.4.1.56813.2.23.853").unwrap()),
             Some("FutureMatrix Versatile Routing Platform"),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(identity.profile.id, "futurematrix");
         let planned = identity.plan.family(crate::vendor::model::Family::Sensors);
         assert_eq!(planned.candidates.len(), 3, "厂商 fan + ENTITY + LM");

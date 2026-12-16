@@ -7,7 +7,7 @@ use async_snmp::Value;
 use super::{CandidateFailure, ExecArgs, ExecOutput, RowMeta, numeric, transform};
 use model::{CandidateKind, Column};
 
-pub(super) async fn exec<R: crate::core::SnmpReader>(
+pub(crate) async fn exec<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::TempReading> {
     match &args.candidate.kind {

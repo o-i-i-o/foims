@@ -128,7 +128,7 @@ const agentsQuery = useQuery({
   queryKey: ["system-info-agents"],
   queryFn: async () => {
     const [onlineRes, allRes] = await Promise.all([
-      apiGet<PagedTotal>("/api/agents?page=1&page_size=1&status=online"),
+      apiGet<PagedTotal>("/api/agents?page=1&page_size=1&status=active"),
       apiGet<PagedTotal>("/api/agents?page=1&page_size=1")
     ]);
     return {

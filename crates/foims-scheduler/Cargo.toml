@@ -1,6 +1,6 @@
 [package]
 name = "foims-scheduler"
-version = "0.1.6"
+version = "0.1.8"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Scheduler - Cron scheduling infrastructure and task management"
@@ -12,7 +12,6 @@ foims-common = { path = "../foims-common" }
 foims-models = { path = "../foims-models" }
 
 sqlx = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }

@@ -159,7 +159,8 @@ watch(
     forwardingProtocol.value = (config.protocol || "udp").toLowerCase();
     forwardingHost.value = config.host || "";
     forwardingPort.value = String(config.port || 514);
-  }
+  },
+  { immediate: true }
 );
 
 const savingForwarding = ref(false);

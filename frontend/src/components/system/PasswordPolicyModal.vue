@@ -48,7 +48,8 @@ watch(
     requireLower.value = Boolean(policy.require_lower);
     requireDigit.value = Boolean(policy.require_digit);
     requireSpecial.value = Boolean(policy.require_special);
-  }
+  },
+  { immediate: true }
 );
 
 const saving = ref(false);

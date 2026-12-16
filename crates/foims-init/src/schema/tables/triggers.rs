@@ -80,6 +80,12 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             -- 普通 MVCC 快照无法看到另一未提交事务插入的重叠机位。
             IF NEW.cabinet_id IS NOT NULL THEN
                 PERFORM id FROM cabinets WHERE id = NEW.cabinet_id FOR UPDATE;
+                IF NOT EXISTS (
+                    SELECT 1 FROM cabinets
+                    WHERE id = NEW.cabinet_id AND capacity >= NEW.end_u
+                ) THEN
+                    RAISE EXCEPTION '机位结束U超过机柜容量' USING ERRCODE = 'P0403';
+                END IF;
             END IF;
             IF EXISTS (
                 SELECT 1 FROM positions
@@ -113,6 +119,86 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         "CREATE TRIGGER trg_check_position_overlap BEFORE INSERT OR UPDATE ON positions FOR EACH ROW EXECUTE FUNCTION check_position_overlap()"
+    )
+    .execute(pool)
+    .await?;
+
+    // 机柜缩容可能使既有机位越界。延迟到 COMMIT 复核最终状态，允许同一
+    // 导入批次先缩容再下移机位；机位写入触发器负责新增/改挂时的即时校验。
+    sqlx::query(
+        r"
+        CREATE OR REPLACE FUNCTION check_cabinet_positions_capacity() RETURNS TRIGGER AS $$
+        DECLARE
+            final_capacity INTEGER;
+            exceeded_count BIGINT;
+        BEGIN
+            IF TG_OP = 'UPDATE' AND NEW.capacity IS NOT DISTINCT FROM OLD.capacity THEN
+                RETURN NULL;
+            END IF;
+            -- 约束触发器在 COMMIT 前执行，必须读取本机柜与机位的最终版本，
+            -- 不能使用本行较早的 NEW.capacity/NEW.end_u。
+            SELECT capacity INTO final_capacity FROM cabinets WHERE id = NEW.id;
+            SELECT COUNT(*) INTO exceeded_count
+              FROM positions p
+             WHERE p.cabinet_id = NEW.id AND p.end_u > final_capacity;
+            IF exceeded_count > 0 THEN
+                RAISE EXCEPTION '机柜容量低于既有机位结束 U（% 条）', exceeded_count
+                    USING ERRCODE = 'P0403';
+            END IF;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        ",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query("DROP TRIGGER IF EXISTS trg_cabinets_positions_capacity ON cabinets")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER trg_cabinets_positions_capacity \
+         AFTER UPDATE OF capacity ON cabinets DEFERRABLE INITIALLY DEFERRED \
+         FOR EACH ROW EXECUTE FUNCTION check_cabinet_positions_capacity()",
+    )
+    .execute(pool)
+    .await?;
+
+    // 机位新增/改挂也必须有数据库最终状态防护。延迟执行并回读当前行，
+    // 允许同一 CSV 批次先写临时值、随后修正，COMMIT 时仍越界才回滚。
+    sqlx::query(
+        r"
+        CREATE OR REPLACE FUNCTION check_position_capacity_final() RETURNS TRIGGER AS $$
+        DECLARE
+            final_end_u INTEGER;
+            final_cabinet_id UUID;
+            cabinet_capacity INTEGER;
+        BEGIN
+            SELECT end_u, cabinet_id INTO final_end_u, final_cabinet_id
+              FROM positions WHERE id = NEW.id;
+            IF final_cabinet_id IS NULL THEN
+                RETURN NULL;
+            END IF;
+            SELECT capacity INTO cabinet_capacity
+              FROM cabinets WHERE id = final_cabinet_id;
+            IF final_end_u > cabinet_capacity THEN
+                RAISE EXCEPTION '机位结束 U 超过机柜容量' USING ERRCODE = 'P0403';
+            END IF;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        ",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("DROP TRIGGER IF EXISTS trg_positions_capacity_final ON positions")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER trg_positions_capacity_final \
+         AFTER INSERT OR UPDATE OF cabinet_id, end_u ON positions \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+         EXECUTE FUNCTION check_position_capacity_final()",
     )
     .execute(pool)
     .await?;

@@ -11,7 +11,6 @@
 import { apiDelete, apiGet, apiPost } from "./client";
 import type { DeviceInterface } from "../types/api/generated/DeviceInterface";
 import type { DeviceLldp } from "../types/api/generated/DeviceLldp";
-import type { IpDetailWithNames } from "../types/api/generated/IpDetailWithNames";
 import type { LayoutItem } from "../types/api/generated/LayoutItem";
 import type { LayoutSaveRequest } from "../types/api/generated/LayoutSaveRequest";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
@@ -70,11 +69,6 @@ export const IP_LIST_PATH = "/api/resources/ip";
 /** 按机位 ID 批量取 IP 明细路径：单批 16 柜 × 48U = 768 条，1000 足够覆盖 */
 export function ipsByPositionIdsPath(positionIds: string[]): string {
   return `${IP_LIST_PATH}?page_size=1000&position_ids=${encodeURIComponent(positionIds.join(","))}`;
-}
-
-/** 按机位 ID 批量取 IP 明细 */
-export function getIpsByPositionIds(positionIds: string[]): Promise<ApiResult<Paged<IpDetailWithNames>>> {
-  return apiGet<Paged<IpDetailWithNames>>(ipsByPositionIdsPath(positionIds));
 }
 
 /** 拓扑节点（含设备联查信息），裸数组响应 */

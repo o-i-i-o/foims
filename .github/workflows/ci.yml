@@ -11,6 +11,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  # ts-rs 在每个 crate 的测试进程中解析相对路径，必须统一给绝对导出目录；
+  # 否则 export_bindings 会把副本写到 crates/*/frontend/，漂移检查落空。
+  TS_RS_EXPORT_DIR: ${{ github.workspace }}/frontend/src/types/api/generated
+  TS_RS_LARGE_INT: number
 
 jobs:
   frontend:

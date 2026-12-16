@@ -5,6 +5,6 @@
  */
 export type DeviceCdp = { id: string, device_id: string, local_port: string, neighbor_device_id: string | null, neighbor_port: string | null, neighbor_address: string | null, neighbor_platform: string | null, 
 /**
- * 邻居 Native VLAN（E9，cdpCacheNativeVLAN）
+ * 邻居 Native VLAN（cdpCacheNativeVLAN）
  */
 native_vlan: number | null, created_at: string, updated_at: string, };

@@ -1,0 +1,24 @@
+// FOIMS 仅可管理自身与 nginx 的既定运维操作，不开放 stop/disable 或其他单元。
+polkit.addRule(function(action, subject) {
+    if (subject.user != "foims") {
+        return;
+    }
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (action.id == "org.freedesktop.systemd1.manage-units") {
+        if (unit == "foims.service" && (verb == "restart" || verb == "reload")) {
+            return polkit.Result.YES;
+        }
+        if (unit == "nginx.service" && (verb == "restart" || verb == "reload")) {
+            return polkit.Result.YES;
+        }
+        if (unit == "foims-nginx-apply.service" && verb == "start") {
+            return polkit.Result.YES;
+        }
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-unit-files" &&
+        (unit == "foims.service" || unit == "nginx.service") &&
+        verb == "enable") {
+        return polkit.Result.YES;
+    }
+});

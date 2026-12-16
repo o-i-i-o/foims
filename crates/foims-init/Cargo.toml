@@ -1,6 +1,6 @@
 [package]
 name = "foims-init"
-version = "0.1.42"
+version = "0.1.43"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Init Module - Database initialization and management"
@@ -32,7 +32,9 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
+# 健康检查端点异步调用 which/pg_isready；根工作区正在按实际用途收敛特性，
+# 本 crate 显式声明自己需要的 process。
+tokio = { workspace = true, features = ["process"] }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 thiserror = { workspace = true }

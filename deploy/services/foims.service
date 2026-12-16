@@ -37,6 +37,7 @@ SupplementaryGroups=www-data
 # 服务不读相对路径资源（静态由 nginx 托管、日志与备份均为绝对路径），
 # 留空可避免 ./config.toml 这类开发路径被意外命中
 ExecStart=/usr/bin/foims
+Environment=FOIMS_NGINX_APPLY_HELPER=1
 Restart=always
 RestartSec=5s
 

@@ -111,7 +111,8 @@ watch(
     agentReportOverride.value = agent.report_url_override || "";
     agentEffectiveBind.value = agent.effective_bind || "";
     agentReloadStatus.value = agent.reload_status || "";
-  }
+  },
+  { immediate: true }
 );
 
 const savingAgent = ref(false);

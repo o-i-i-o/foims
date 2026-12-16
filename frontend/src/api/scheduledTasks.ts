@@ -27,7 +27,7 @@ export function getTaskTypes(): Promise<ApiResult<TaskTypeInfo[]>> {
 }
 
 /** 任务列表地址（无分页，仅服务端排序） */
-export function scheduledTasksUrl(sortBy: string, sortOrder: string): string {
+function scheduledTasksUrl(sortBy: string, sortOrder: string): string {
   return `/api/system/scheduled-tasks?sort_by=${sortBy}&sort_order=${sortOrder}`;
 }
 
@@ -37,7 +37,7 @@ export function listScheduledTasks(sortBy: string, sortOrder: string): Promise<A
 }
 
 /** 单任务执行日志（固定取最近 50 条，五键分页响应） */
-export function scheduledTaskLogsUrl(taskName: string): string {
+function scheduledTaskLogsUrl(taskName: string): string {
   return `/api/system/scheduled-tasks/logs?task_name=${encodeURIComponent(taskName)}&page=1&page_size=50`;
 }
 

@@ -82,6 +82,12 @@ const typesQuery = useQuery({
 const allTypes = computed<TaskTypeInfo[]>(() => typesQuery.data.value ?? []);
 const creatableTypes = computed(() => allTypes.value.filter((item) => item.user_creatable));
 const currentTypeInfo = computed(() => allTypes.value.find((item) => item.task_type === taskType.value));
+// 离线/采集基准与 Cron 是两个独立维度，按执行器显示真实阈值口径。
+const intervalHintKey = computed(() =>
+  taskType.value === "agent_offline"
+    ? "scheduled_tasks.config_fields.interval_hint_agent_offline"
+    : "scheduled_tasks.config_fields.interval_hint"
+);
 
 const initialType = props.task?.task_type || "mac_sync";
 const name = ref(props.task?.name || "");
@@ -493,7 +499,7 @@ const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_
         <div v-if="currentTypeInfo?.config_form === 'interval'" class="form-group">
           <label for="scheduled-task-interval">{{ t("scheduled_tasks.config_fields.interval_secs") }}</label>
           <input id="scheduled-task-interval" v-model="intervalSecs" type="number" min="60" max="86400">
-          <small class="hint-text">{{ t("scheduled_tasks.config_fields.interval_hint") }}</small>
+          <small class="hint-text">{{ t(intervalHintKey) }}</small>
         </div>
       </div>
 

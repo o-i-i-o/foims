@@ -46,10 +46,10 @@ pub async fn get_patch_panels<P: DbProvider>(
         .transpose()?;
 
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY ap.name DESC",
-        ("created_at", "desc") => "ORDER BY ap.created_at DESC",
-        ("created_at", _) => "ORDER BY ap.created_at ASC",
-        _ => "ORDER BY ap.name ASC",
+        ("name", "desc") => "ORDER BY ap.name DESC, ap.id DESC",
+        ("created_at", "desc") => "ORDER BY ap.created_at DESC, ap.id DESC",
+        ("created_at", _) => "ORDER BY ap.created_at ASC, ap.id ASC",
+        _ => "ORDER BY ap.name ASC, ap.id ASC",
     };
 
     let has_cabinet_filter = parsed_cabinet_id.is_some();
@@ -117,23 +117,25 @@ pub async fn sync_cabinet_patch_panels<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let cabinet_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cabinets WHERE id = $1)")
+    let cabinet_exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM cabinets WHERE id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    if !cabinet_exists {
+    if cabinet_exists.is_none() {
         return Err(AppError::NotFound(msg("server.cabinet.not_found")));
     }
 
     let items = &req.patch_panels;
     let now = Utc::now();
 
-    let existing_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM patch_panels WHERE cabinet_id = $1")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // 机柜父锁之后按 UUID 排序锁定配线架，与链路创建/改挂共用端点锁。
+    let existing_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM patch_panels WHERE cabinet_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     let request_ids: Vec<Uuid> = items.iter().filter_map(|i| i.id).collect();
 

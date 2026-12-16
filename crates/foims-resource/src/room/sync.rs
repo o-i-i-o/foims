@@ -14,10 +14,6 @@ use foims_models::{RoomChildrenSync, RoomNetOutletsSync};
 use uuid::Uuid;
 use validator::Validate;
 
-use super::validators::{
-    validate_cabinet_name, validate_net_outlet_name, validate_workstation_name,
-};
-
 /// PUT /api/resources/rooms/{id}/children：差量同步房间子资源（按房型性质取工位或机柜集合，
 /// 缺对应集合时 400；请求缺失项删除、被引用时 400，逐项重名与责任人预检后新增或更新，整批同事务）。
 pub async fn sync_room_children<P: DbProvider>(
@@ -102,10 +98,11 @@ pub async fn sync_room_net_outlets<P: DbProvider>(
     // 之间出现 TOCTOU（与 sync_room_children 同口径）
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let room_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM rooms WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let room_exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM rooms WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if room_exists.is_none() {
         return Err(AppError::NotFound(msg("server.room.not_found")));
     }
@@ -113,8 +110,9 @@ pub async fn sync_room_net_outlets<P: DbProvider>(
     let items = &req.net_outlets;
     let now = Utc::now();
 
+    // 父房间锁之后按 UUID 顺序锁定全部信息点，与链路端点锁及其他批量删除共序。
     let existing_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM net_outlets WHERE room_id = $1")
+        sqlx::query_scalar("SELECT id FROM net_outlets WHERE room_id = $1 ORDER BY id FOR UPDATE")
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
@@ -141,7 +139,16 @@ pub async fn sync_room_net_outlets<P: DbProvider>(
     }
 
     for item in items {
-        validate_net_outlet_name(&mut tx, &item.name, item.id).await?;
+        crate::helpers::ensure_unique_name(
+            &mut *tx,
+            "net_outlets",
+            None,
+            None,
+            &item.name,
+            item.id,
+            "server.net_outlet.name_exists",
+        )
+        .await?;
         if let Some(item_id) = item.id {
             // 归属校验：仅允许更新当前房间下的信息点，
             // 携带其他房间的 id 时按未找到处理，避免跨父资源静默搬移
@@ -234,7 +241,16 @@ async fn sync_workstation_children(
     }
 
     for item in items {
-        validate_workstation_name(tx, &item.name, room_id, item.id).await?;
+        crate::helpers::ensure_unique_name(
+            &mut *tx,
+            "workstations",
+            Some("room_id"),
+            Some(room_id),
+            &item.name,
+            item.id,
+            "server.workstation.name_exists",
+        )
+        .await?;
         // 管理人（可空：未指定的不校验）必须属于房间组织：非法引用/跨组织
         // 引用以 400 返回，而不是等触发器抛出自定义异常映射成 500
         crate::helpers::ensure_employee_in_org(
@@ -296,6 +312,16 @@ async fn sync_cabinet_children(
         .fetch_all(&mut *tx)
         .await?;
 
+    // 机柜删除会级联删除配线架；统一锁住本房间全部配线架端点，
+    // 与链路创建/改挂的端点行锁互斥（调用方已持有房间父锁）。
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT pp.id FROM patch_panels pp JOIN cabinets c ON c.id = pp.cabinet_id \
+         WHERE c.room_id = $1 ORDER BY pp.id FOR UPDATE OF pp",
+    )
+    .bind(room_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
     let request_ids: Vec<Uuid> = items.iter().filter_map(|i| i.id).collect();
 
     for existing_id in &existing_ids {
@@ -343,7 +369,16 @@ async fn sync_cabinet_children(
     }
 
     for item in items {
-        validate_cabinet_name(tx, &item.name, room_id, item.id).await?;
+        crate::helpers::ensure_unique_name(
+            &mut *tx,
+            "cabinets",
+            Some("room_id"),
+            Some(room_id),
+            &item.name,
+            item.id,
+            "server.cabinet.name_exists",
+        )
+        .await?;
         if let Some(item_id) = item.id {
             // 归属校验：仅允许更新当前房间下的机柜，
             // 携带其他房间的 id 时按未找到处理，避免跨父资源静默搬移
@@ -360,6 +395,18 @@ async fn sync_cabinet_children(
             .await?;
             if updated.rows_affected() == 0 {
                 return Err(AppError::NotFound(msg("server.cabinet.not_found")));
+            }
+            let max_end_u: Option<i32> =
+                sqlx::query_scalar("SELECT MAX(end_u) FROM positions WHERE cabinet_id = $1")
+                    .bind(item_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Some(max_end_u) = max_end_u.filter(|end_u| *end_u > item.capacity) {
+                return Err(AppError::Validation(
+                    msg("server.cabinet.capacity_below_positions")
+                        .with("capacity", item.capacity)
+                        .with("max_end_u", max_end_u),
+                ));
             }
         } else {
             let new_id = Uuid::new_v4();

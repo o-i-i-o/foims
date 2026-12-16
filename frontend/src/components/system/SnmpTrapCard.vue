@@ -162,7 +162,8 @@ watch(
       username: row.username ?? ""
     }));
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
-  }
+  },
+  { immediate: true }
 );
 
 // 合并展示：先列 v1/v2c 团体名（团体名显示在认证密码列，用户名列仅前端值），

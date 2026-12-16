@@ -17,11 +17,11 @@ pub(super) const SWEEP_INTERVAL_SECS: u64 = 300;
 /// resolved 记录保留时长（秒）：超期即从库与内存回收
 pub(super) const RESOLVED_KEEP_SECS: i64 = 3_600;
 
-/// 兜底扫描取数前缀（agent + 由实时路径未覆盖的来源）：source 列表按实时
-/// 采集开关动态拼接（见 `AlertRuntime::load_hosts`）——某来源开启实时采集时
-/// 其秒级读数归实时路径，兜底扫描不再包含，避免 5 分钟前的快照把刚恢复的
-/// 告警拖回待决；agent 上报主机始终由兜底扫描维护。
-pub(super) const SWEEP_SQL_PREFIX: &str = "SELECT id, hostname, ip, cpu_usage::float8 AS cpu_pct, \
+/// 兜底扫描取数前缀（agent + SNMP + 未开启实时覆盖的 IPMI）：SNMP 即使开启
+/// 实时路径也保留该行，由 `SweepHost::values` 仅投影磁盘读数（磁盘没有秒级
+/// 实时采集）；IPMI 开启实时覆盖后仍整来源排除。agent 始终由兜底扫描维护。
+pub(super) const SWEEP_SQL_PREFIX: &str = "SELECT id, hostname, ip, source, \
+     cpu_usage::float8 AS cpu_pct, \
      mem_usage_pct::float8 AS mem_pct, disk_usage_pct::float8 AS disk_pct, \
      max_temp::float8 AS temp_c \
      FROM monitored_hosts WHERE status = 'active' AND source IN (";

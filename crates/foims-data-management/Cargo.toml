@@ -1,6 +1,6 @@
 [package]
 name = "foims-data-management"
-version = "0.2.20"
+version = "0.2.21"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Data Management - module-based CSV import/export and database backup functionality"
@@ -42,6 +42,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 # Logging
+tracing = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }

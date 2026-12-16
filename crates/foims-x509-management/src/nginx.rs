@@ -101,6 +101,53 @@ pub async fn apply_certificate_to_nginx(
     Ok(NginxApplyResult { updated })
 }
 
+/// 删除前确认目标证书对未被任一受管 nginx 配置引用。
+/// 读取失败必须上抛，不能因权限不足误判“未使用”后删除正在服务的证书。
+pub(crate) async fn ensure_not_referenced_by_nginx(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(), CertManagerError> {
+    for dir in NGINX_CONF_DIRS {
+        let conf = Path::new(dir).join(NGINX_CONF_NAME);
+        if !crate::path_exists(&conf).await? {
+            continue;
+        }
+        let lock = crate::file_lock(&conf)?;
+        let _guard = lock.lock().await;
+        let content = tokio::fs::read_to_string(&conf).await.map_err(|error| {
+            CertManagerError::Internal(
+                msg("server.certificate.nginx_conf_read_failed").with("error", error),
+            )
+        })?;
+        if content.lines().any(|line| {
+            certificate_directive_references(line, cert_path)
+                || certificate_directive_references(line, key_path)
+        }) {
+            return Err(CertManagerError::Validation(msg(
+                "server.certificate.delete_in_use",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 判断一行证书指令是否精确引用目标路径；注释行不参与判断。
+fn certificate_directive_references(line: &str, target: &Path) -> bool {
+    let trimmed = line.trim_start();
+    let (directive, rest) = if let Some(rest) = trimmed.strip_prefix("ssl_certificate_key") {
+        ("ssl_certificate_key", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ssl_certificate") {
+        ("ssl_certificate", rest)
+    } else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let value = rest.trim().trim_end_matches(';').trim();
+    !directive.is_empty() && Path::new(value) == target
+}
+
 /// 逐行替换 ssl_certificate / ssl_certificate_key 指令的路径参数，
 /// 返回（新内容, 命中指令数）。保留行首缩进，路径整体替换为目标
 /// 路径；注释行（# 开头）与注释内嵌的指令不受影响，指令行原有的
@@ -160,6 +207,31 @@ mod tests {
                 other => panic!("应为校验错误，实际 {other}"),
             }
         }
+    }
+
+    #[test]
+    fn 引用识别_区分证书指令注释与其他文件() {
+        let target = Path::new(CERT);
+        assert!(certificate_directive_references(
+            &format!("  ssl_certificate {CERT};"),
+            target
+        ));
+        assert!(!certificate_directive_references(
+            &format!("# ssl_certificate {CERT};"),
+            target
+        ));
+        assert!(!certificate_directive_references(
+            "ssl_certificate /etc/ssl/foims-certs/other.pem;",
+            target
+        ));
+        assert!(!certificate_directive_references(
+            "ssl_certificate_key /etc/ssl/foims-certs/a.key;",
+            target
+        ));
+        assert!(certificate_directive_references(
+            "ssl_certificate_key /etc/ssl/foims-certs/a.key;",
+            Path::new(KEY)
+        ));
     }
 
     #[test]

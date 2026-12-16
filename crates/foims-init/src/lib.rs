@@ -16,7 +16,7 @@ pub mod types;
 pub mod utils;
 pub mod verification;
 
-pub use context::InitContext;
+pub use context::{InitContext, InitMode};
 pub use error::InitError;
 
 pub use types::{

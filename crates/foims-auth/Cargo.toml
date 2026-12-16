@@ -1,6 +1,6 @@
 [package]
 name = "foims-auth"
-version = "0.1.14"
+version = "0.1.16"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS Auth - authentication, user management, password policy, fail2ban and audit op-log"
@@ -44,7 +44,6 @@ uuid = { workspace = true }
 jsonwebtoken = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-base64 = { workspace = true }
 bcrypt = { workspace = true }
 rand = { workspace = true }
 

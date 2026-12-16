@@ -8,6 +8,22 @@ use crate::alerts::{self, AlertThresholds, MetricValues};
 
 use super::state::{Episode, EpisodeStatus};
 
+/// SNMP 告警读数来源：实时路径已覆盖 cpu/内存/温度，兜底扫描只保留磁盘；
+/// 未覆盖时仍由五分钟轮询快照评估全部指标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnmpAlertCoverage {
+    LiveMetrics,
+    PollingSnapshot,
+}
+
+/// IPMI 告警读数来源：实时路径已覆盖温度时，兜底扫描排除整个 IPMI 来源；
+/// 未覆盖时仍纳入带外轮询快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpmiAlertCoverage {
+    LiveMetrics,
+    PollingSnapshot,
+}
+
 /// 被评估主机的标识（通知文案与日志用）。
 #[derive(Debug, Clone)]
 pub struct HostRef {
@@ -48,13 +64,14 @@ pub(super) struct EmailAlert<'a> {
 /// 兜底扫描读取的主机快照行（列口径与实时路径的指标一致，None = 无值）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(super) struct SweepHost {
-    id: Uuid,
-    hostname: Option<String>,
-    ip: Option<String>,
-    cpu_pct: Option<f64>,
-    mem_pct: Option<f64>,
-    disk_pct: Option<f64>,
-    temp_c: Option<f64>,
+    pub(super) id: Uuid,
+    pub(super) hostname: Option<String>,
+    pub(super) ip: Option<String>,
+    pub(super) source: String,
+    pub(super) cpu_pct: Option<f64>,
+    pub(super) mem_pct: Option<f64>,
+    pub(super) disk_pct: Option<f64>,
+    pub(super) temp_c: Option<f64>,
 }
 
 impl SweepHost {
@@ -66,12 +83,16 @@ impl SweepHost {
         }
     }
 
-    pub(super) fn values(&self) -> MetricValues {
+    pub(super) fn values(&self, snmp_coverage: SnmpAlertCoverage) -> MetricValues {
+        // SNMP 实时路径负责 cpu/mem/temp，但实时快照不采集磁盘；开启实时
+        // 覆盖后，兜底行只把 disk_pct 交给状态机，其余置 None，避免 5 分钟
+        // 旧快照覆盖实时判定。IPMI 不做此投影：其开关仍决定是否整行纳入。
+        let disk_only = snmp_coverage == SnmpAlertCoverage::LiveMetrics && self.source == "snmp";
         MetricValues {
-            cpu_pct: self.cpu_pct,
-            mem_pct: self.mem_pct,
+            cpu_pct: if disk_only { None } else { self.cpu_pct },
+            mem_pct: if disk_only { None } else { self.mem_pct },
             disk_pct: self.disk_pct,
-            temp_c: self.temp_c,
+            temp_c: if disk_only { None } else { self.temp_c },
         }
     }
 }
@@ -115,6 +136,8 @@ impl EpisodeRow {
             threshold,
             exceed_count: self.exceed_count,
             notify_ids: split_ids(&self.notify_ids),
+            // 待重试标记只在当前进程内存中保留，重启后无法从 DB 推断。
+            resolved_notify_pending: false,
             persisted: true,
             dirty: false,
         })

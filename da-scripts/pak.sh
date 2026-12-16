@@ -19,6 +19,8 @@ echo 删除旧版程序
 sudo rm -f /usr/bin/foims
 
 sudo cp -f target/release/foims /usr/bin/foims
+sudo cp -f target/release/foims-nginx-apply /usr/bin/foims-nginx-apply
+sudo chmod 755 /usr/bin/foims /usr/bin/foims-nginx-apply
 
 sudo mkdir -p /usr/share/foims/web
 sudo cp -rf frontend/dist/. /usr/share/foims/web/
@@ -64,6 +66,8 @@ printf '[Service]\nSupplementaryGroups=%s\n' "$NGINX_GROUP" | sudo tee /etc/syst
 echo 更新foims服务文件
 sudo rm -f /etc/systemd/system/foims.service
 sudo cp -f deploy/services/foims.service /etc/systemd/system/foims.service
+sudo cp -f deploy/services/foims-nginx-apply.service /etc/systemd/system/foims-nginx-apply.service
+sudo install -D -m 644 deploy/polkit/foims.rules /usr/share/polkit-1/rules.d/foims.rules
 sudo systemctl daemon-reload
 
 

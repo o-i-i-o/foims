@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use async_snmp::Oid;
 use regex::Regex;
 use serde::Deserialize;
+use thiserror::Error;
 
 // 运行时模型
 
@@ -644,13 +645,18 @@ pub(super) struct FieldToml {
 
 // schema → model 转换
 
-/// 转换错误：携带字段路径，启动失败时输出。
-#[derive(Debug)]
-pub(super) struct BuildError(pub String);
+/// 转换错误：携带来源与字段路径，供注册表加载错误保留完整上下文。
+#[derive(Debug, Error, Clone)]
+#[error("{0}")]
+pub struct BuildError(String);
 
 impl BuildError {
     fn new(context: &str, path: &str, msg: impl std::fmt::Display) -> Self {
         Self(format!("{context}: {path}: {msg}"))
+    }
+
+    pub(super) fn detail(&self) -> &str {
+        &self.0
     }
 }
 
@@ -1137,7 +1143,7 @@ descr_regex = ["([a"]
     /// （TOML 转义错误会把 `\w` 变成字面量 `\\w`，导致规则永不命中）。
     #[test]
     fn 内置profile正则_可编译且无双重转义() {
-        for profile in crate::vendor::registry().iter() {
+        for profile in crate::vendor::registry().unwrap().iter() {
             let Some(matcher) = &profile.matcher else {
                 continue;
             };

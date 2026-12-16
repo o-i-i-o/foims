@@ -16,8 +16,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use validator::Validate;
 
-use crate::login::{ExternalUser, build_login_response, find_or_create_external_user, log_login};
-use crate::meta::RequestMeta;
+use crate::jwt::RememberMe;
+use crate::login::{
+    ExternalUser, TwoFactorStatus, build_login_response, find_or_create_external_user, log_login,
+};
+use crate::meta::{AuditOutcome, RequestMeta};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
@@ -109,14 +112,15 @@ pub async fn save_ldap_config_to_db(pool: &PgPool, config: &LdapConfig) -> Resul
             AppError::Internal(msg("server.ldap.password_encrypt_failed").with("error", e))
         })?;
 
+    let enabled = config.enabled.to_string();
     let entries = [
-        ("enabled", config.enabled.to_string()),
-        ("url", config.url.clone()),
-        ("bind_dn", config.bind_dn.clone()),
-        ("bind_password", encrypted),
-        ("base_dn", config.base_dn.clone()),
-        ("user_filter", config.user_filter.clone()),
-        ("default_role", config.default_role.clone()),
+        ("enabled", enabled.as_str()),
+        ("url", config.url.as_str()),
+        ("bind_dn", config.bind_dn.as_str()),
+        ("bind_password", encrypted.as_str()),
+        ("base_dn", config.base_dn.as_str()),
+        ("user_filter", config.user_filter.as_str()),
+        ("default_role", config.default_role.as_str()),
     ];
 
     for (key, value) in entries {
@@ -335,7 +339,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                     &username,
                     &meta.ip_address,
                     &meta.user_agent,
-                    false,
+                    AuditOutcome::Failure,
                     Some("server.login_log.ldap_auth_failed"),
                 )
                 .await
@@ -375,7 +379,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
     //   未携带动态码 → 返回 requires_two_factor 响应（字段形态与本地一致，
     //   前端弹出动态码输入后携带 code 重试本端点）；
     //   携带动态码 → 校验 TOTP（复用本地 claim/verify 逻辑，含已用码占用）通过后才签发
-    let mut totp_verified = false;
+    let mut two_factor = TwoFactorStatus::Pending;
     if external.two_factor_enabled {
         match req.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             None => {
@@ -396,7 +400,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                         &username,
                         &meta.ip_address,
                         &meta.user_agent,
-                        false,
+                        AuditOutcome::Failure,
                         Some("server.login_log.invalid_2fa_code"),
                     )
                     .await
@@ -405,7 +409,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
                     }
                     return Err(AppError::Unauthorized(msg("server.auth.code_invalid")));
                 }
-                totp_verified = true;
+                two_factor = TwoFactorStatus::Verified;
             }
         }
     }
@@ -414,8 +418,8 @@ pub async fn login_with_ldap<P: AuthProvider>(
         state,
         meta,
         external,
-        req.base.remember_me.unwrap_or(false),
-        totp_verified,
+        RememberMe::from_request(req.base.remember_me),
+        two_factor,
     )
     .await
 }
@@ -425,15 +429,15 @@ pub(crate) async fn complete_external_login<P: AuthProvider>(
     state: Arc<P>,
     meta: RequestMeta,
     external: ExternalUser,
-    remember_me: bool,
-    totp_verified: bool,
+    remember_me: RememberMe,
+    two_factor: TwoFactorStatus,
 ) -> Result<Response, AppError> {
     let login_tokens = crate::login::issue_external_login_tokens(
         &state,
         &meta,
         &external,
         remember_me,
-        totp_verified,
+        two_factor,
     )
     .await?;
 
@@ -452,7 +456,7 @@ pub(crate) async fn complete_external_login<P: AuthProvider>(
         updated_at: external.updated_at,
     };
 
-    build_login_response(user, login_tokens, meta.is_secure)
+    build_login_response(user, login_tokens, meta.cookie_security())
 }
 
 // 配置管理接口
@@ -520,9 +524,31 @@ pub struct UpdateLdapConfigRequest {
     pub default_role: String,
 }
 
+/// 解析保存时的绑定密码：显式输入优先；留空且已有配置时保留原密码；
+/// 首次配置仅允许空 bind_dn 的匿名检索使用空密码，服务账号缺少密码则拒绝。
+fn resolve_bind_password(
+    submitted: &str,
+    existing_password: Option<String>,
+    bind_dn: &str,
+) -> Result<String, AppError> {
+    if !submitted.is_empty() {
+        return Ok(submitted.to_string());
+    }
+    if let Some(password) = existing_password {
+        return Ok(password);
+    }
+    if bind_dn.is_empty() {
+        return Ok(String::new());
+    }
+    Err(AppError::NotFound(msg(
+        "server.ldap.not_configured_password",
+    )))
+}
+
 /// PUT /api/system/ldap/config：更新 LDAP 配置（系统管理员 admin/sysadmin，
 /// 否则 403；过滤器必须含 %s 或 {username} 占位符，否则 400；bind_password
-/// 留空表示沿用旧值，无旧配置时 404；密码加密落库，ldap:// 明文记告警）。
+/// 留空表示沿用旧值；无旧配置时仅允许空 bind_dn 的匿名首次保存，密码加密
+/// 落库，ldap:// 明文记告警）。
 pub async fn update_ldap_config<P: AuthProvider>(
     State(state): State<Arc<P>>,
     _sysadmin: crate::extractor::SysAdminUser,
@@ -537,14 +563,15 @@ pub async fn update_ldap_config<P: AuthProvider>(
     }
 
     let pool = &state.pool()?.get_conn();
-    let bind_password = if req.bind_password.is_empty() {
+    let existing_password = if req.bind_password.is_empty() {
         get_ldap_config_from_db(pool)
             .await?
-            .ok_or_else(|| AppError::NotFound(msg("server.ldap.not_configured_password")))?
-            .bind_password
+            .map(|config| config.bind_password)
     } else {
-        req.bind_password.clone()
+        None
     };
+    let bind_password =
+        resolve_bind_password(&req.bind_password, existing_password, req.bind_dn.as_str())?;
 
     let url = req.url.trim_end_matches('/').to_string();
     // 明文 ldap:// 下绑定密码可被网络窃听（除非部署侧启用 StartTLS），
@@ -671,6 +698,30 @@ mod tests {
         assert_eq!(config.default_role, "user", "默认建户角色为 user");
         // 默认过滤器应包含用户名占位符
         assert!(config.user_filter.contains("%s"));
+    }
+
+    #[test]
+    fn test_resolve_bind_password_allows_first_anonymous_save() {
+        let password = resolve_bind_password("", None, "")
+            .unwrap_or_else(|e| panic!("首次匿名绑定应允许空密码: {e}"));
+        assert_eq!(password, "");
+    }
+
+    #[test]
+    fn test_resolve_bind_password_preserves_existing_and_requires_service_password() {
+        let preserved = resolve_bind_password("", Some("stored-secret".to_string()), "")
+            .unwrap_or_else(|e| panic!("已有配置留空应保留密码: {e}"));
+        assert_eq!(preserved, "stored-secret");
+
+        let replaced =
+            resolve_bind_password("new-secret", Some("old-secret".to_string()), "cn=svc")
+                .unwrap_or_else(|e| panic!("显式新密码应优先: {e}"));
+        assert_eq!(replaced, "new-secret");
+
+        assert!(
+            resolve_bind_password("", None, "cn=svc,dc=example,dc=com").is_err(),
+            "首次服务账号配置缺少密码应拒绝"
+        );
     }
 
     #[test]

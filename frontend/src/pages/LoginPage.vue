@@ -32,6 +32,7 @@ import {
 import { CA_DOWNLOAD_URL } from "../api/system";
 import { hasSession, setUser, clearSession } from "../utils/session";
 import ForgotPasswordModal from "../components/ForgotPasswordModal.vue";
+import ResetPasswordModal from "../components/ResetPasswordModal.vue";
 import AppToast from "../components/AppToast.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { i18n, changeLanguage } from "../i18n/index";
@@ -73,6 +74,16 @@ const errorMessage = ref("");
 const errorVisible = ref(false);
 
 const showForgotModal = ref(false);
+const resetToken = ref(new URLSearchParams(window.location.search).get("token") ?? "");
+const showResetModal = ref(resetToken.value !== "");
+
+function closeResetModal(): void {
+  showResetModal.value = false;
+  resetToken.value = "";
+  const url = new URL(window.location.href);
+  url.searchParams.delete("token");
+  window.history.replaceState({}, "", url);
+}
 
 const currentLanguage = ref(i18n.global.locale.value);
 
@@ -1499,6 +1510,12 @@ onUnmounted(() => {
       </div>
 
       <ForgotPasswordModal v-if="showForgotModal" @close="showForgotModal = false" />
+      <ResetPasswordModal
+        v-if="showResetModal && resetToken"
+        :token="resetToken"
+        @close="closeResetModal"
+        @succeeded="closeResetModal"
+      />
     </div>
   </div>
 </template>

@@ -1,55 +1,80 @@
 <script setup lang="ts">
 /**
  * 组织详情面板-人员列表（内联）：列出选中组织节点下的员工，支持新增/编辑/删除
- * （工位管理人的员工引用由后端自动解绑）。员工列表接口返回普通数组（非分页）。
- * 编辑表单复用小号弹窗；切换组织节点时关闭未完成的编辑/删除确认防串数据。
+ * （工位管理人的员工引用由后端自动解绑）。列表使用统一分页响应，
+ * 支持姓名/电话/邮箱搜索；编辑表单复用小号弹窗；切换组织节点关闭旧状态。
  */
 import { computed, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
+import { useMutation, useQueryClient } from "@tanstack/vue-query";
+import { apiDelete, apiPost, apiPut } from "../../api/client";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { usePagedList } from "../../composables/usePagedList";
 import NavIcon from "../NavIcon.vue";
+import Pagination from "../Pagination.vue";
 import ConfirmModal from "../ConfirmModal.vue";
 import ModalShell from "../ModalShell.vue";
 import type { Employee } from "../../types/api/generated/Employee";
 import type { EmployeeCreate } from "../../types/api/generated/EmployeeCreate";
 import type { EmployeeUpdate } from "../../types/api/generated/EmployeeUpdate";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   orgId: string;
-}>();
+  readonly?: boolean;
+}>(), { readonly: false });
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
-const employeesQuery = useQuery({
-  queryKey: computed(() => ["employees", props.orgId]),
-  queryFn: async (): Promise<Employee[]> => {
-    const result = await apiGet<Employee[]>(
-      `/api/resources/employees?org_id=${encodeURIComponent(props.orgId)}`
-    );
-    if (!result.success) {
-      throw new Error(result.message || t("employee.load_failed"));
-    }
-    // 员工列表接口返回普通数组（非分页），非数组响应按空列表兜底
-    return Array.isArray(result.data) ? result.data : [];
-  },
-  enabled: computed(() => Boolean(props.orgId))
+const searchInput = ref("");
+const search = ref("");
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+watch(searchInput, (value) => {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+  }
+  searchTimer = setTimeout(() => {
+    search.value = value.trim();
+  }, 300);
 });
 
-const employees = computed(() =>
-  employeesQuery.isError.value ? [] : (employeesQuery.data.value ?? [])
-);
+const list = usePagedList<Employee>({
+  tag: "employees",
+  defaultPageSize: 20,
+  enabled: computed(() => Boolean(props.orgId)),
+  extraKey: computed(() => ({ org_id: props.orgId, search: search.value })),
+  buildUrl: (page, pageSize) => {
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+      org_id: props.orgId
+    });
+    if (search.value) {
+      params.set("search", search.value);
+    }
+    return `/api/resources/employees?${params}`;
+  }
+});
 
-// 切换组织节点时丢弃上一个节点残留的编辑/确认状态
+const employees = computed(() => list.items);
+
+// 切换组织或搜索条件时回到第一页，并丢弃上一个节点的编辑/确认状态。
 watch(
-  () => props.orgId,
+  () => [props.orgId, search.value],
   () => {
+    list.page = 1;
     editOpen.value = false;
     deletingEmployee.value = null;
   }
 );
+
+// 角色在 /auth/me 刷新为只读后，立即关闭员工编辑/确认框。
+watch(() => props.readonly, (value) => {
+  if (value) {
+    editOpen.value = false;
+    deletingEmployee.value = null;
+  }
+});
 
 function genderText(gender: string): string {
   if (gender === "male") {
@@ -82,11 +107,13 @@ const editForm = reactive<EmployeeFormState>({
 });
 
 function openCreate(): void {
+  if (props.readonly) return;
   Object.assign(editForm, { id: "", name: "", gender: "unknown", phone: "", email: "", hireDate: "" });
   editOpen.value = true;
 }
 
 function openEdit(employee: Employee): void {
+  if (props.readonly) return;
   Object.assign(editForm, {
     id: employee.id,
     name: employee.name || "",
@@ -125,7 +152,7 @@ const saveMutation = useMutation({
     if (result.success) {
       showToast(result.message, "success");
       editOpen.value = false;
-      queryClient.invalidateQueries({ queryKey: ["employees", props.orgId] });
+      queryClient.invalidateQueries({ queryKey: ["employees"] });
     } else {
       showErrorWithDetail(t("common.operation_failed"), result.message);
     }
@@ -133,6 +160,7 @@ const saveMutation = useMutation({
 });
 
 function handleSubmit(): void {
+  if (props.readonly) return;
   if (!editForm.name.trim()) {
     showToast(t("employee.name_required"), "warning");
     return;
@@ -147,14 +175,22 @@ const deleteMutation = useMutation({
   onSuccess: (result) => {
     if (result.success) {
       showToast(result.message, "success");
-      queryClient.invalidateQueries({ queryKey: ["employees", props.orgId] });
+      queryClient.invalidateQueries({ queryKey: ["employees"] });
     } else {
       showErrorWithDetail(t("common.operation_failed"), result.message);
     }
   }
 });
 
+function requestDelete(employee: Employee): void {
+  if (!props.readonly) deletingEmployee.value = employee;
+}
+
 function handleDeleteConfirmed(): void {
+  if (props.readonly) {
+    deletingEmployee.value = null;
+    return;
+  }
   const employee = deletingEmployee.value;
   deletingEmployee.value = null;
   if (employee) {
@@ -169,6 +205,15 @@ const editTitle = computed(() => (editForm.id ? t("employee.edit_title") : t("em
 
 <template>
   <div class="org-detail-list">
+    <div class="org-employee-toolbar">
+      <input
+        v-model="searchInput"
+        class="form-control"
+        type="search"
+        :placeholder="t('employee.search_placeholder')"
+        :aria-label="t('employee.search_placeholder')"
+      >
+    </div>
     <div class="org-detail-list-body">
       <table class="data-table" :aria-label="t('employee.manager_title')">
         <thead>
@@ -180,15 +225,15 @@ const editTitle = computed(() => (editForm.id ? t("employee.edit_title") : t("em
             <th class="col-center">{{ t("employee.col_hire_date") }}</th>
             <!-- 末列表头即新增入口（同 UsersTab 管理口径），行内为编辑/删除 -->
             <th class="col-center">
-              <button type="button" class="btn btn-primary btn-sm" @click="openCreate">
+              <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="openCreate">
                 {{ t("employee.add") }}
               </button>
             </th>
           </tr>
         </thead>
         <tbody>
-          <tr v-if="employeesQuery.isError.value">
-            <td colspan="6" class="table-error-cell">{{ employeesQuery.error.value?.message }}</td>
+          <tr v-if="list.isError">
+            <td colspan="6" class="table-error-cell">{{ list.errorMessage }}</td>
           </tr>
           <tr v-else-if="employees.length === 0" class="empty-row">
             <td colspan="6">{{ t("common.no_data") }}</td>
@@ -201,11 +246,11 @@ const editTitle = computed(() => (editForm.id ? t("employee.edit_title") : t("em
               <td>{{ employee.email || "-" }}</td>
               <td class="col-center">{{ employee.hire_date || "-" }}</td>
               <td class="col-center">
-                <span class="org-detail-actions-cell">
+                <span v-if="!readonly" class="org-detail-actions-cell">
                   <button type="button" class="icon-btn btn-edit" :title="t('common.edit')" :aria-label="t('common.edit')" @click="openEdit(employee)">
                     <NavIcon name="edit" />
                   </button>
-                  <button type="button" class="icon-btn btn-delete" :title="t('common.delete')" :aria-label="t('common.delete')" @click="deletingEmployee = employee">
+                  <button type="button" class="icon-btn btn-delete" :title="t('common.delete')" :aria-label="t('common.delete')" @click="requestDelete(employee)">
                     <NavIcon name="trash" />
                   </button>
                 </span>
@@ -215,6 +260,14 @@ const editTitle = computed(() => (editForm.id ? t("employee.edit_title") : t("em
         </tbody>
       </table>
     </div>
+    <Pagination
+      :page="list.page"
+      :total-pages="list.totalPages"
+      :total="list.total"
+      :page-size="list.pageSize"
+      @page-change="(target) => (list.page = target)"
+      @page-size-change="(size) => list.changePageSize(size)"
+    />
 
     <ModalShell v-if="editOpen" :title="editTitle" size="md" @close="editOpen = false">
       <form @submit.prevent="handleSubmit">

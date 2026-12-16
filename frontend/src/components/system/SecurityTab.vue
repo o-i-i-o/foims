@@ -70,7 +70,8 @@ watch(
     rateWindow.value = String(rateLimit.window_secs || 60);
     rateEmailLimit.value = String(rateLimit.email_limit || 5);
     rateEmailWindow.value = String(rateLimit.email_window_secs || 3600);
-  }
+  },
+  { immediate: true }
 );
 
 const savingRateLimit = ref(false);

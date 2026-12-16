@@ -43,6 +43,8 @@ import CableLabelPrintModal from "../components/cable/CableLabelPrintModal.vue";
 import CablePrintArea from "../components/cable/CablePrintArea.vue";
 import type { RoomBrief } from "../types/api/contracts";
 import { invalidateDeviceWrite, queryKeys } from "../utils/queryKeys";
+import { isSectionReadonly } from "../utils/roleCapabilities";
+import { useAuthStore } from "../stores/auth";
 
 // 重弹窗（编辑器级，源码 ≥15KB）拆独立 chunk：defineAsyncComponent + 模板既有
 // v-if 条件挂载 = 打开弹窗时才下载执行，进资源页首渲染无需解析全部弹窗代码；
@@ -77,6 +79,11 @@ const CableLinkModal = defineAsyncComponent({
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+const auth = useAuthStore();
+const readonly = computed(() => isSectionReadonly("resources", auth.role));
+
+/** 最后一次删除预检优先：旧响应不得覆盖新选择的资源或重新打开弹窗。 */
+let deleteGuardSeq = 0;
 
 const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_resources",
@@ -241,7 +248,9 @@ onMounted(async () => {
   const editId = route.query.edit_device;
   if (typeof editId === "string" && editId) {
     activeTab.value = "devices";
-    await editDevice(editId);
+    if (!readonly.value) {
+      await editDevice(editId);
+    }
     await router.replace({ query: { ...route.query, edit_device: undefined } });
   }
 });
@@ -280,7 +289,20 @@ async function guardDelete(
   name: string,
   confirm: () => void
 ): Promise<void> {
+  if (readonly.value) {
+    return;
+  }
+  const seq = ++deleteGuardSeq;
+  // 新操作开始即收起上一项的结果，避免旧弹窗停留在新操作等待期间。
+  blockedDelete.open = false;
+  deletingRegion.value = null;
+  deletingNetwork.value = null;
+  deletingRoom.value = null;
+  deletingCabinet.value = null;
   const nodes = await fetchDeleteDependencies(kind, id);
+  if (seq !== deleteGuardSeq || readonly.value) {
+    return;
+  }
   if (!nodes || nodes.length === 0) {
     confirm();
     return;
@@ -304,35 +326,62 @@ function deleteCabinet(cabinet: CabinetWithNetworks): void {
   void guardDelete("cabinets", cabinet.id, cabinet.name, () => (deletingCabinet.value = cabinet));
 }
 
+function openCreateDevice(): void {
+  if (readonly.value) return;
+  deviceModal.device = null;
+  deviceModal.open = true;
+}
+
+function openCreateCableLink(): void {
+  if (readonly.value) return;
+  cableLinkModal.linkId = "";
+  cableLinkModal.open = true;
+}
+
+function requestDeleteDevice(device: DeviceWithDetails): void {
+  if (!readonly.value) deletingDevice.value = device;
+}
+
+function requestDeleteCableLink(link: CableLinkWithDetails): void {
+  if (!readonly.value) deletingCableLink.value = link;
+}
+
 function openRegionModal(region: NetworkRegion | null = null): void {
+  if (readonly.value) return;
   regionModal.region = region;
   regionModal.open = true;
 }
 
 function openNetworkModal(network: Network | null = null): void {
+  if (readonly.value) return;
   networkModal.network = network;
   networkModal.open = true;
 }
 
 function openRoomModal(room: RoomBrief | null = null): void {
+  if (readonly.value) return;
   roomModal.room = room;
   roomModal.open = true;
 }
 
 function openCabinetModal(cabinet: CabinetWithNetworks | null = null): void {
+  if (readonly.value) return;
   cabinetModal.cabinet = cabinet;
   cabinetModal.open = true;
 }
 
 // 编辑设备：先取完整详情（含 cards 与 snmp_configured/ipmi_configured），成功后打开弹窗回显
 async function editDevice(id: string): Promise<void> {
+  if (readonly.value) return;
   const result = await apiGet<DeviceEditData>(`/api/resources/devices/${id}`);
-  if (!result.success || !result.data) {
-    showErrorWithDetail(t("device.load_failed"), result.message);
+  if (!readonly.value && result.success && result.data) {
+    deviceModal.device = result.data;
+    deviceModal.open = true;
     return;
   }
-  deviceModal.device = result.data;
-  deviceModal.open = true;
+  if (!result.success) {
+    showErrorWithDetail(t("device.load_failed"), result.message);
+  }
 }
 
 // 行内单行打印：直接以该行两端编号调起打印（不经弹窗）；
@@ -346,6 +395,7 @@ function printRowLabels(item: CableLinkWithDetails): void {
 
 // 编辑线路：详情由 CableLinkModal 内部查询回填
 function editCableLink(id: string): void {
+  if (readonly.value) return;
   cableLinkModal.linkId = id;
   cableLinkModal.open = true;
 }
@@ -362,6 +412,7 @@ function openCableLabelPrintModal(): void {
 
 // 编辑房间：先取轻量 brief（一次并行查询取齐基础字段与子项），成功后打开弹窗
 async function editRoom(id: string): Promise<void> {
+  if (readonly.value) return;
   const result = await apiGet<RoomBrief>(`/api/resources/rooms/${id}/brief`);
   if (!result.success || !result.data) {
     showErrorWithDetail(t("room.fetch_failed"), result.message);
@@ -372,6 +423,7 @@ async function editRoom(id: string): Promise<void> {
 
 // 编辑机柜：完整详情含机位/配线架子项，成功后打开弹窗
 async function editCabinet(id: string): Promise<void> {
+  if (readonly.value) return;
   const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${id}`);
   if (!result.success || !result.data) {
     showErrorWithDetail(t("cabinet.load_failed"), result.message);
@@ -575,11 +627,31 @@ function deviceLocationText(item: DeviceWithDetails): string {
 
 /** 排序列头公共类绑定与表头排序守卫：共享 composable（usePagedList.js） */
 
+// /auth/me 刷新为只读角色时，立即关闭已打开的写弹窗并作废旧预检结果。
+watch(readonly, (value) => {
+  if (!value) return;
+  deleteGuardSeq += 1;
+  regionModal.open = false;
+  networkModal.open = false;
+  roomModal.open = false;
+  cabinetModal.open = false;
+  deviceModal.open = false;
+  cableLinkModal.open = false;
+  blockedDelete.open = false;
+  deletingRegion.value = null;
+  deletingNetwork.value = null;
+  deletingRoom.value = null;
+  deletingCabinet.value = null;
+  deletingDevice.value = null;
+  deletingCableLink.value = null;
+});
+
 </script>
 
 <template>
   <section id="resources" class="content-section active" :aria-label="t('nav.resources')">
     <PageActions>
+      <template v-if="!readonly">
       <button v-if="activeTab === 'network-regions'" type="button" class="btn btn-primary btn-sm" @click="openRegionModal()">
         {{ t("network.add_region") }}
       </button>
@@ -592,12 +664,13 @@ function deviceLocationText(item: DeviceWithDetails): string {
       <button v-else-if="activeTab === 'cabinets'" type="button" class="btn btn-primary btn-sm" @click="openCabinetModal()">
         {{ t("cabinet.add_cabinet") }}
       </button>
-      <button v-else-if="activeTab === 'devices'" type="button" class="btn btn-primary btn-sm" @click="deviceModal.device = null; deviceModal.open = true">
+      <button v-else-if="activeTab === 'devices'" type="button" class="btn btn-primary btn-sm" @click="openCreateDevice">
         {{ t("device.add") }}
       </button>
-      <button v-else-if="activeTab === 'cable-links'" type="button" class="btn btn-primary btn-sm" @click="cableLinkModal.linkId = ''; cableLinkModal.open = true">
+      <button v-else-if="activeTab === 'cable-links'" type="button" class="btn btn-primary btn-sm" @click="openCreateCableLink">
         {{ t("cable_link.add") }}
       </button>
+      </template>
     </PageActions>
 
     <!-- 网络区域页签 -->
@@ -673,6 +746,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td class="col-center">
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -682,6 +756,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -763,6 +838,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -772,6 +848,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -858,6 +935,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td class="col-center">
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -885,6 +963,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -961,6 +1040,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td class="col-center">
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -979,6 +1059,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -1047,6 +1128,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td class="col-center">
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -1056,10 +1138,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingDevice = item"
+                    @click="requestDeleteDevice(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -1138,6 +1221,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <td class="col-center">
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -1156,10 +1240,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingCableLink = item"
+                    @click="requestDeleteCableLink(item)"
                   >
                     <NavIcon name="trash" />
                   </button>

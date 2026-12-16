@@ -14,6 +14,8 @@ pub mod names;
 pub mod spec;
 pub mod types;
 
+mod temp_file;
+
 pub use backup::*;
 pub use export::*;
 pub use import::*;

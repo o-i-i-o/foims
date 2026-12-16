@@ -15,7 +15,8 @@ use crate::alerts::{self, MetricValues, NOTIFICATION_TITLE_KEY, NOTIFICATION_TYP
 use super::consts::{EpisodeKey, POLICY_TTL_SECS};
 use super::message::host_alert_message;
 use super::model::{
-    CachedPolicy, EmailAlert, EpisodeRow, HostRef, MetricEvaluation, alert_content,
+    CachedPolicy, EmailAlert, EpisodeRow, HostRef, IpmiAlertCoverage, MetricEvaluation,
+    SnmpAlertCoverage, alert_content,
 };
 use super::state::{AlertWindows, Effects, Episode};
 
@@ -40,24 +41,29 @@ pub struct AlertRuntime {
     policy: RwLock<Option<CachedPolicy>>,
     /// 配置保存后置位：下一轮评估强制重载阈值与收件人
     policy_stale: AtomicBool,
-    /// SNMP 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='snmp' 行，
-    /// 避免 5 分钟前的快照读数把实时路径刚恢复的告警重新拖回 Pending
-    pub(super) live_covers_snmp: bool,
-    /// IPMI 主机是否由实时路径负责评估：为真时兜底扫描跳过 source='ipmi' 行
-    /// （IPMI 仅温度参与告警，与 SNMP 同理由实时路径评估）
-    pub(super) live_covers_ipmi: bool,
+    /// SNMP 主机的指标覆盖来源：实时路径负责 cpu/mem/temp 时，兜底扫描保留
+    /// source='snmp' 行但只投影 disk_pct，避免旧快照干扰实时指标，同时让
+    /// 没有秒级来源的磁盘告警继续由 5 分钟快照维护。
+    pub(super) snmp_coverage: SnmpAlertCoverage,
+    /// IPMI 主机的指标覆盖来源：实时路径负责温度时，兜底扫描跳过
+    /// source='ipmi' 行；未覆盖时仍使用带外轮询快照。
+    pub(super) ipmi_coverage: IpmiAlertCoverage,
 }
 
 impl AlertRuntime {
-    pub fn new(pool: PgPool, live_covers_snmp: bool, live_covers_ipmi: bool) -> Self {
+    pub fn new(
+        pool: PgPool,
+        snmp_coverage: SnmpAlertCoverage,
+        ipmi_coverage: IpmiAlertCoverage,
+    ) -> Self {
         Self {
             pool,
             episodes: DashMap::new(),
             episode_locks: DashMap::new(),
             policy: RwLock::new(None),
             policy_stale: AtomicBool::new(true),
-            live_covers_snmp,
-            live_covers_ipmi,
+            snmp_coverage,
+            ipmi_coverage,
         }
     }
 
@@ -272,7 +278,12 @@ impl AlertRuntime {
                 .notify(ev.host, episode, &content, None, recipients)
                 .await
             {
-                Ok(_) => episode.notify_ids.clear(),
+                Ok(_) => {
+                    episode.notify_ids.clear();
+                    episode.resolved_notify_pending = false;
+                }
+                // 保留内存 pending 标记：episode 已是 Resolved，后续评估在
+                // 该分支继续产生 notify_resolved；不新增 DB 列，重启不补偿。
                 Err(e) => foims_common::log_error!("log.agent.alert_notify_failed", error = e),
             }
             if let Err(e) = self.upsert(episode).await {

@@ -102,7 +102,7 @@ pub async fn get_many_tolerant<R: SnmpReader>(reader: &R, oids: &[Oid]) -> Vec<V
 /// 预取识别探测 OID 值（分块容忍 GET，响应文本化 → OID 键表）。
 ///
 /// 探测通道的 GET 执行在采集层完成：静态证据全未命中时由调用方
-/// 取 [`crate::vendor::registry().probe_oids()`] 预取后注入 `identify()`。
+/// 取 [`crate::vendor::registry::Registry::probe_oids`] 预取后注入识别闭包。
 /// 实时探测（live/profile.rs）与趋势轮询共用本函数。
 pub async fn probe_oid_values<R: SnmpReader>(reader: &R, oids: &[Oid]) -> HashMap<Oid, String> {
     let mut out = HashMap::new();

@@ -27,6 +27,8 @@ const props = defineProps<{
   nodes: TopologyNodeWithDevice[];
   /** 已有连线（重复预检） */
   connections: TopologyConnectionView[];
+  /** 只读兜底：禁止提交，正常入口也已由页面隐藏 */
+  readonly?: boolean;
 }>();
 
 const emit = defineEmits<{ close: []; created: [] }>();
@@ -120,6 +122,7 @@ function isDuplicate(sourceId: string, targetId: string): boolean {
 }
 
 async function submit(): Promise<void> {
+  if (props.readonly) return;
   const sourceId = sourceDeviceId.value;
   const targetId = targetDeviceId.value;
   if (!sourceId || !targetId) {
@@ -243,6 +246,7 @@ async function submit(): Promise<void> {
 
     <template #footer>
       <button
+        v-if="!readonly"
         type="submit"
         class="btn-primary"
         form="topology-connection-form"
