@@ -15,6 +15,7 @@ import {
   type TaskMessagePayload
 } from "../../api/scheduledTasks";
 import { formatDateTime } from "../../utils/formatter";
+import { taskDisplayName } from "../../utils/taskName";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { onThSort, sortClass, type SortableTable } from "../../composables/usePagedList";
@@ -236,7 +237,7 @@ function openCreate(): void {
             <tr v-for="(task, index) in tasks" v-else :key="task.id">
               <td>{{ index + 1 }}</td>
               <td>
-                {{ task.name }}
+                {{ taskDisplayName(task.name) }}
                 <span v-if="task.is_system" class="task-system-badge" :title="t('scheduled_tasks.system_badge_tip')">
                   {{ t("scheduled_tasks.system_badge") }}
                 </span>

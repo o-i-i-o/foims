@@ -7,6 +7,7 @@ import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { getScheduledTaskLogs } from "../../api/scheduledTasks";
 import { formatDateTime } from "../../utils/formatter";
+import { taskDisplayName } from "../../utils/taskName";
 import type { TaskLog } from "../../types/api/generated/TaskLog";
 import ModalShell from "../ModalShell.vue";
 
@@ -77,7 +78,7 @@ function detailText(log: TaskLog): string {
             <td colspan="5" class="text-center">{{ t("common.no_data") }}</td>
           </tr>
           <tr v-for="(log, index) in logs" v-else :key="index">
-            <td>{{ log.task_name }}</td>
+            <td>{{ taskDisplayName(log.task_name) }}</td>
             <td><span class="status-badge" :class="statusClass(log.status)">{{ log.status }}</span></td>
             <td>{{ formatDateTime(log.start_time) }}</td>
             <td>{{ String(log.duration ?? 0) }}</td>

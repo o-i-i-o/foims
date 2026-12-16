@@ -1292,3 +1292,12 @@ v0.136.3
 3. i18n：中英各新增 `log.agent.metrics_host_removed` 日志键。
 验证：cargo fmt --all 通过；cargo clippy --release --workspace --all-targets -- -D warnings 输出 Finished 且无警告；cargo test -p foims-collect-service --lib metrics_aggregator 15 项通过（新增 23503 / 23505 / 非数据库错误的外键判定单测）。未连接真实 PostgreSQL 复现删除主机后的 flush 行为，未部署、未重启服务。
 版本：仅 dev_version z+1（v0.136.2→v0.136.3），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.4
+20261216165351
+定时任务内置任务名称汉化（前端展示，z 段 +1）：
+1. 新增 `frontend/src/utils/taskName.ts`：`taskDisplayName(name)` 把内置任务的稳定身份 `system_<task_type>`（后端 `task_catalog::system_task_seeds` 播种，不可改名）按既有 `scheduled_tasks.task_types.*` 词条翻译，词条缺失或用户自定义任务名称原样返回；不新增 i18n 键，避免同一类型出现两套译名。
+2. `ScheduledTasksTab.vue` 名称列与 `TaskLogsModal.vue` 日志行统一改用该函数；日志行只有 `task_name`、无 `is_system` 标记，故按名称前缀判断。传给日志查询接口的 `task_name` 仍是原始身份值，未受影响。
+3. 编辑弹窗的名称输入框保持原始身份值（系统内置任务只读），不参与翻译。
+验证：`npm run typecheck`、`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.3→v0.136.4），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
