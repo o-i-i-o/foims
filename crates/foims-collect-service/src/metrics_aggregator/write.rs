@@ -15,6 +15,14 @@ pub(super) const FLUSH_RETRY_BACKOFF_SECS: i64 = 30;
 /// 单条 INSERT 的最大 host-bucket 行数（每行 4 个绑定参数）。
 pub(super) const FLUSH_INSERT_BATCH_ROWS: usize = 200;
 
+/// 外键约束冲突（SQLSTATE 23503）：`host_metrics_history.agent_id` 指向的
+/// `monitored_hosts` 行已不存在——主机被删除、设备删除经 device_id 级联清理，
+/// 或同机删除后重注册换了新 host_id。此类失败重试永远不会成功，调用方应
+/// 丢弃该主机的内存状态而不是反复重试。
+pub(super) fn is_host_missing(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23503"))
+}
+
 /// 多行写入。新行直接插入；冲突行在事务内锁定后合并增量。每行记录最近
 /// 合并的批次 ID：若前一次实际上已提交、只是响应失败，重试不会重复累加。
 pub(super) async fn insert_batch(

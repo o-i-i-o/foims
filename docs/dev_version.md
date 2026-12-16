@@ -1283,3 +1283,12 @@ v0.136.2
 4. 模板清理：29 个 SFC 中 `col-center`/`index-column`/`table-center` 类名全部移除（仅剩该类的 class 属性整体删除，其余类保留）；长文本列改为 `.col-left`：`ResourcesPage` 网络区域/房间/机柜描述列、`LogsPage` 登录日志 UA 与错误信息、运行日志消息、通知内容、`NotificationTab` SMTP 主机与发件人、Webhook 目标名、`TaskLogsModal` 执行明细、`SnmpEventsModal` 事件详情、`DebugModal` MIB 描述、`UnknownDevicesModal` sysDescr。
 验证：`npm run build`（含 vue-tsc --noEmit）通过；grep 确认全仓无 `col-center`/`index-column`/`table-center` 残留与空 class 属性；本机无 biome/oxlint 可执行文件，CSS/JS 静态检查未运行；未做浏览器端视觉验收。
 版本：仅 dev_version z+1（v0.136.1→v0.136.2），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.3
+2026121616484101
+指标降采样桶落库命中已删除主机的外键报错修复（缺陷修复，z 段 +1，仅后端）：
+1. 根因：`host_metrics_history.agent_id` 外键指向 `monitored_hosts(id)`，聚合器按 host_id 在内存保留分桶与失败重试队列。主机行被删除（手动删除 Agent、设备删除经 device_id 级联清理、同机删除后以新 id 重注册）后，残留桶的落库永久命中 SQLSTATE 23503；`requeue_failed` 每拍把批次推回重试队列，队列永不排空，`reclaim_idle` 又因 retry 非空无法回收，于是每 30s 重复 ERROR「违反外键约束 host_metrics_history_agent_id_fkey」并把该主机状态永久钉在内存。
+2. 修复：`metrics_aggregator/write.rs` 新增 `is_host_missing`（23503 判定）；`flush_cutoff` 命中后丢弃整机内存状态（buckets/inflight/retry）并记 warn `log.agent.metrics_host_removed`（host_id 与桶数），其余失败仍走原有有界退避重试；同步更新 `reclaim_idle` 与模块文档注释，明确删除主机的残留状态由 flush 自愈，不依赖删除方逐点通知。
+3. i18n：中英各新增 `log.agent.metrics_host_removed` 日志键。
+验证：cargo fmt --all 通过；cargo clippy --release --workspace --all-targets -- -D warnings 输出 Finished 且无警告；cargo test -p foims-collect-service --lib metrics_aggregator 15 项通过（新增 23503 / 23505 / 非数据库错误的外键判定单测）。未连接真实 PostgreSQL 复现删除主机后的 flush 行为，未部署、未重启服务。
+版本：仅 dev_version z+1（v0.136.2→v0.136.3），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
