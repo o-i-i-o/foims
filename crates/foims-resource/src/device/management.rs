@@ -229,7 +229,7 @@ SELECT l.device_id, l.independent_host_id, l.display_name, l.hostname, l.device_
        ips.ip_last_seen,
        mon.primary_host_id,
        mon.primary_source,
-       mon.host_ids,
+       COALESCE(mon.host_ids, ARRAY[]::uuid[]) AS host_ids,
        mon.monitor_status,
        mon.monitor_last_seen,
        mon.cpu_usage,
