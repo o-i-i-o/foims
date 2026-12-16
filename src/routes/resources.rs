@@ -128,6 +128,10 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
                 .delete(foims_resource::delete_cabinet_position::<AppState>),
         )
         .route(
+            "/api/resources/device-management",
+            get(foims_resource::get_device_management::<AppState>),
+        )
+        .route(
             "/api/resources/ip",
             get(foims_resource::get_ip_details::<AppState>),
         )
