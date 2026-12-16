@@ -1262,6 +1262,16 @@ ohmyrust 全量审计整改与模块边界重构（功能优化、可靠性与�
 验证：cargo fmt --all -- --check、git diff --check 通过；cargo clippy --release --workspace --all-targets -- -D warnings 输出 Finished 且无警告（Cargo 退出码 0，TRAE 沙箱外层因 /proc fd 限制返回 1）；cargo test --workspace --no-fail-fast 共 35 个套件、1366 项通过、0 失败（Cargo 退出码 0，沙箱外层另因 /proc 与 /etc/foims/encryption.key 访问限制返回 1）；gen-ts-types.sh 退出码 0，generated 与各 crate bindings 无漂移；中英 i18n 各 423 个叶子键且集合一致。ohmyrust 0.5.0 复扫 533 个 Rust 文件、113334 行：0 error、0 warning、score 100、waived_count=0。独立行为抽查未发现路由、SQL/DDL、测试弱化或枚举反转回归；核心 Review 发现的备份提前返回清理与在线导出同步创建文件问题已补修并新增守卫测试。未执行真实 PostgreSQL、pg_dump/psql、SNMP/IPMI/QUIC、LDAP/SSO、systemd/UDS 或浏览器端到端验证，未做大数据导出性能压测；未部署、未重启服务、未提交或推送。
 版本：y 段 +1，根 Cargo.toml 0.33.71→0.33.72；foims-auth 0.1.15→0.1.16、foims-collect-service 0.1.53→0.1.54、foims-common 0.3.35→0.3.36、foims-data-management 0.2.21→0.2.22、foims-init 0.1.43→0.1.44、foims-ipmi 0.1.1→0.1.2、foims-notify 0.1.4→0.1.5、foims-organization 0.1.9→0.1.10、foims-resource 0.1.42→0.1.43、foims-scheduler 0.1.7→0.1.8、foims-services 0.2.0→0.2.1、foims-snmp 0.1.39→0.1.40、foims-visualization 0.2.12→0.2.13、foims-x509-management 0.3.2→0.3.3；foims-models 等未修改 crate 与 frontend/package.json 不联动。
 
+
+v0.137.2
+2026121700290201
+合并后设备管理审计 M-01～M-07 修复（缺陷修复，z 段 +1，前后端联动）：
+1. 权限与角色：设备页 SSE 改传 canViewMonitoring computed；详情摘要、端口、历史和监控查询统一受响应式权限门控；角色变化关闭监控详情/弹窗、清理旧角色设备查询，打开详情增加当前权限守卫；拉取 MAC 弹窗增加打开守卫与权限撤销关闭。
+2. 多来源操作：AgentDetailModal 上报当前选中 host/source/status，详情 footer 可对当前来源启停或删除，不再只操作 primary_host_id；删除当前来源成功后关闭详情并刷新设备与 agents 查询。
+3. 刷新与排序：单设备 MAC 拉取成功后通知父页同时失效 IP 与设备主表；任务类型列不再按隐藏 task_type 排序；设备主 IP/MAC 的 SELECT 与 ORDER BY 统一为 COALESCE 展示表达式，MAC 支持 primary_interface 回退，并补 device_id 稳定次键。
+验证：cargo fmt、cargo check -p foims-resource --all-targets、release workspace clippy --all-targets -D warnings 的 Cargo 检查通过（外层沙箱 /proc 限制返回 1）；npm run typecheck/build、Oxlint 4 文件、Biome frontend 24 文件通过。未做浏览器角色切换/多来源操作及真实 PostgreSQL 排序实测。
+版本：z+1，根 Cargo.toml 与 foims-resource 的 x/y 段未变化，按规则不联动；frontend/package.json 不变。
+
 v0.137.1
 2026121618300001
 合并远端 Dev-vue3 冲突解决（缺陷修复，z 段 +1，仅后端与前端个别行）：

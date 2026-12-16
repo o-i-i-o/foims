@@ -28,6 +28,7 @@ import Pagination from "../Pagination.vue";
 import ThSearch from "../ThSearch.vue";
 
 const props = defineProps<{ deviceId: string }>();
+const emit = defineEmits<{ pulled: [] }>();
 
 const { t } = useI18n();
 const auth = useAuthStore();
@@ -92,6 +93,7 @@ const pullMacMutation = useMutation({
     if (result.success) {
       showToast(result.message || t("ip.pull_mac_success"), "success");
       void queryClient.invalidateQueries({ queryKey: queryKeys.ip });
+      emit("pulled");
       return;
     }
     showToast(result.message || t("ip.pull_mac_failed"), "error");

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-12T18:16:54Z",
-  "updated_at": "2026-12-16T10:25:17Z",
+  "updated_at": "2026-12-16T16:37:27Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -82,9 +82,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6da5c6526905f2fdfbaa5b79d01c33c5125c5e5e294dffd79f24516ae742f7c1",
-      "size": 468399,
-      "normalized_sha256": "6da5c6526905f2fdfbaa5b79d01c33c5125c5e5e294dffd79f24516ae742f7c1"
+      "sha256": "17345eb9f4983d14f3009e55f41a337910b2e79852f65d3a64c8d77893e63475",
+      "size": 469318,
+      "normalized_sha256": "17345eb9f4983d14f3009e55f41a337910b2e79852f65d3a64c8d77893e63475"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -2026,9 +2026,9 @@
     },
     "crates/foims-resource/src/device/management.rs": {
       "role": "index",
-      "sha256": "900014b01f7866660c6f926c0752e7f0a42ad05e80a95e53005c488959a7fb34",
-      "size": 21451,
-      "normalized_sha256": "900014b01f7866660c6f926c0752e7f0a42ad05e80a95e53005c488959a7fb34"
+      "sha256": "a759ea201a188773677be14a32e08828ce1bfff9ed904f90f7af2fda77def2c4",
+      "size": 21772,
+      "normalized_sha256": "a759ea201a188773677be14a32e08828ce1bfff9ed904f90f7af2fda77def2c4"
     },
     "crates/foims-resource/src/device/mod.rs": {
       "role": "index",
@@ -3400,9 +3400,9 @@
     },
     "docs/dev_version.md": {
       "role": "index",
-      "sha256": "376cf79d924c0aab2b5a25872f5bc02d413bc39720fa12320c43dbea8d2f72be",
-      "size": 406694,
-      "normalized_sha256": "376cf79d924c0aab2b5a25872f5bc02d413bc39720fa12320c43dbea8d2f72be"
+      "sha256": "a39f699c86fa8694e6291ef1f114f5d239193902f3ad6c225e92930bbb3bf80f",
+      "size": 408133,
+      "normalized_sha256": "a39f699c86fa8694e6291ef1f114f5d239193902f3ad6c225e92930bbb3bf80f"
     },
     "docs/document.md": {
       "role": "index",
@@ -3433,6 +3433,12 @@
       "sha256": "a7a5f24e254a7a7f989a9cc49c949d60c91e29ccd4be7212323366a507417db6",
       "size": 29046,
       "normalized_sha256": "a7a5f24e254a7a7f989a9cc49c949d60c91e29ccd4be7212323366a507417db6"
+    },
+    "docs/合并后审计修复建议-2026-12-16.md": {
+      "role": "index",
+      "sha256": "953f20fc040d359c3acb1b596ead546d79a843dd333bbf30fb6c38ba9f6ed36d",
+      "size": 16382,
+      "normalized_sha256": "953f20fc040d359c3acb1b596ead546d79a843dd333bbf30fb6c38ba9f6ed36d"
     },
     "docs/存档/CI-CD与打包初始化审计报告-2026-12-12.md": {
       "role": "index",
@@ -3805,9 +3811,9 @@
     },
     "frontend/src/components/agents/AgentDetailModal.vue": {
       "role": "index",
-      "sha256": "26973e4aa659ef0b5b4bc0387705e8392adc4a5262c37ea78895732d240667dd",
-      "size": 38049,
-      "normalized_sha256": "26973e4aa659ef0b5b4bc0387705e8392adc4a5262c37ea78895732d240667dd"
+      "sha256": "94e91a2ae647acab6d4c05ced984607d03fb62f4e81afe1127bfa29c7ee35507",
+      "size": 39536,
+      "normalized_sha256": "94e91a2ae647acab6d4c05ced984607d03fb62f4e81afe1127bfa29c7ee35507"
     },
     "frontend/src/components/agents/AgentSparkline.vue": {
       "role": "index",
@@ -3877,9 +3883,9 @@
     },
     "frontend/src/components/device/DeviceNetworkPanel.vue": {
       "role": "index",
-      "sha256": "645416594ae7c8bf3c0d0522e51f30285881999c65a55039c48136b8bfc4d122",
-      "size": 8705,
-      "normalized_sha256": "645416594ae7c8bf3c0d0522e51f30285881999c65a55039c48136b8bfc4d122"
+      "sha256": "0c537e5608c28cbca1bd4786aefc1cd7048eb210d6626a1f2a56670f9252649e",
+      "size": 8771,
+      "normalized_sha256": "0c537e5608c28cbca1bd4786aefc1cd7048eb210d6626a1f2a56670f9252649e"
     },
     "frontend/src/components/device/DeviceSnmpModal.vue": {
       "role": "index",
@@ -4159,9 +4165,9 @@
     },
     "frontend/src/components/system/ScheduledTasksTab.vue": {
       "role": "index",
-      "sha256": "5bae5c8427b789dee8b57948d541fac60157ebf79f2bef0bb24d95986ecc5a3b",
-      "size": 11736,
-      "normalized_sha256": "5bae5c8427b789dee8b57948d541fac60157ebf79f2bef0bb24d95986ecc5a3b"
+      "sha256": "21e6b1b31115d19805936fbeea8a27a5a36e98363323f6e1426569d156fc96d9",
+      "size": 11645,
+      "normalized_sha256": "21e6b1b31115d19805936fbeea8a27a5a36e98363323f6e1426569d156fc96d9"
     },
     "frontend/src/components/system/SecurityTab.vue": {
       "role": "index",
@@ -4471,9 +4477,9 @@
     },
     "frontend/src/pages/DeviceManagementPage.vue": {
       "role": "index",
-      "sha256": "1a74c1baddf08002d603c27d543a9cd90ae8a2eb1fa33f9a2fab139ddbc78b10",
-      "size": 26153,
-      "normalized_sha256": "1a74c1baddf08002d603c27d543a9cd90ae8a2eb1fa33f9a2fab139ddbc78b10"
+      "sha256": "6220c4e34507dfabf8b6499f26c90b0bd97898ad4fa8379f401b38dfdc0044a5",
+      "size": 27889,
+      "normalized_sha256": "6220c4e34507dfabf8b6499f26c90b0bd97898ad4fa8379f401b38dfdc0044a5"
     },
     "frontend/src/pages/InitWizard.vue": {
       "role": "index",

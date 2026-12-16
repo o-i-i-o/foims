@@ -213,7 +213,7 @@ function openCreate(): void {
             <tr>
               <th>{{ t("common.index") }}</th>
               <th :class="sortClass(sortList, 'name')" @click="onThSort($event, sortList, 'name')">{{ t("common.name") }}</th>
-              <th :class="sortClass(sortList, 'task_type')" @click="onThSort($event, sortList, 'task_type')">{{ t("common.type") }}</th>
+              <th>{{ t("common.type") }}</th>
               <th>{{ t("scheduled_tasks.cron") }}</th>
               <th :class="sortClass(sortList, 'enabled')" @click="onThSort($event, sortList, 'enabled')">{{ t("scheduled_tasks.status") }}</th>
               <th :class="sortClass(sortList, 'last_run_at')" @click="onThSort($event, sortList, 'last_run_at')">{{ t("scheduled_tasks.last_run") }}</th>

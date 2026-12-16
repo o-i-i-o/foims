@@ -223,7 +223,7 @@ const ADMIN_SELECT: &str = r#"
 SELECT l.device_id, l.independent_host_id, l.display_name, l.hostname, l.device_type,
        l.room_name, l.workstation_name, l.cabinet_name, l.start_u, l.end_u,
        COALESCE(pa.ip_address, l.reported_ip) AS primary_ip,
-       CASE WHEN pa.ip_address IS NULL THEN pi.mac_address ELSE pa.mac_address END AS primary_mac,
+       COALESCE(pa.mac_address, pi.mac_address) AS primary_mac,
        COALESCE(ips.ip_count, 0) AS ip_count,
        ips.ip_status,
        ips.ip_last_seen,
@@ -241,8 +241,8 @@ SELECT l.device_id, l.independent_host_id, l.display_name, l.hostname, l.device_
 const NETWORK_SELECT: &str = r#"
 SELECT l.device_id, l.independent_host_id, l.display_name, l.hostname, l.device_type,
        l.room_name, l.workstation_name, l.cabinet_name, l.start_u, l.end_u,
-       pa.ip_address AS primary_ip,
-       CASE WHEN pa.ip_address IS NULL THEN pi.mac_address ELSE pa.mac_address END AS primary_mac,
+       COALESCE(pa.ip_address, l.reported_ip) AS primary_ip,
+       COALESCE(pa.mac_address, pi.mac_address) AS primary_mac,
        COALESCE(ips.ip_count, 0) AS ip_count,
        ips.ip_status,
        ips.ip_last_seen,
@@ -317,11 +317,17 @@ pub async fn get_device_management<P: DbProvider>(
         ("device_type", "desc") => "l.device_type DESC NULLS LAST, l.display_name ASC",
         ("device_type", _) => "l.device_type ASC NULLS LAST, l.display_name ASC",
         ("primary_ip", "desc") => {
-            "pa.ip_address::inet DESC NULLS LAST, l.reported_ip DESC NULLS LAST"
+            "COALESCE(pa.ip_address, l.reported_ip) DESC NULLS LAST, l.device_id DESC NULLS LAST, l.independent_host_id DESC NULLS LAST"
         }
-        ("primary_ip", _) => "pa.ip_address::inet ASC NULLS LAST, l.reported_ip ASC NULLS LAST",
-        ("primary_mac", "desc") => "pa.mac_address DESC NULLS LAST, l.display_name ASC",
-        ("primary_mac", _) => "pa.mac_address ASC NULLS LAST, l.display_name ASC",
+        ("primary_ip", _) => {
+            "COALESCE(pa.ip_address, l.reported_ip) ASC NULLS LAST, l.device_id ASC NULLS LAST, l.independent_host_id ASC NULLS LAST"
+        }
+        ("primary_mac", "desc") => {
+            "COALESCE(pa.mac_address, pi.mac_address) DESC NULLS LAST, l.display_name ASC, l.device_id DESC NULLS LAST, l.independent_host_id DESC NULLS LAST"
+        }
+        ("primary_mac", _) => {
+            "COALESCE(pa.mac_address, pi.mac_address) ASC NULLS LAST, l.display_name ASC, l.device_id ASC NULLS LAST, l.independent_host_id ASC NULLS LAST"
+        }
         ("room_name", "desc") => "l.room_name DESC NULLS LAST, l.display_name ASC",
         ("room_name", _) => "l.room_name ASC NULLS LAST, l.display_name ASC",
         ("status", "asc") if can_view_monitor => {

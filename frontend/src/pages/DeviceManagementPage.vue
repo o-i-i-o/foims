@@ -74,7 +74,8 @@ const list = usePagedList<DeviceManagementItem>({
     status: status.value,
     device_type: deviceType.value,
     search: keyword.value,
-    device_id: deepLinkDeviceId.value
+    device_id: deepLinkDeviceId.value,
+    role: auth.role
   })),
   buildUrl: (page, pageSize, sortBy, sortOrder) => {
     const params = new URLSearchParams({
@@ -206,7 +207,7 @@ const {
   devices: liveDevices,
   connected: liveConnected,
   connecting: liveConnecting
-} = useLiveAgents(canViewMonitoring.value, {
+} = useLiveAgents(canViewMonitoring, {
   scope: "agents",
   deviceIds: watchedDeviceIds
 });
@@ -305,13 +306,18 @@ function lastSeen(row: DeviceManagementItem): string | null {
   return latest ?? row.last_activity_at;
 }
 
-interface DeleteTarget {
+interface MonitorSelection {
   hostId: string;
   source: string;
+  status: string;
+}
+
+interface DeleteTarget extends MonitorSelection {
   deviceName: string;
 }
 
 const detailRow = ref<DeviceManagementItem | null>(null);
+const activeMonitor = ref<MonitorSelection | null>(null);
 const networkOnlyDeviceId = ref<string | null>(null);
 const snmpTarget = ref<{ deviceId: string; deviceName: string } | null>(null);
 const showThreshold = ref(false);
@@ -320,9 +326,13 @@ const deleteTarget = ref<DeleteTarget | null>(null);
 const statusMutation = useMutation({
   mutationFn: ({ id, next }: { id: string; next: string }) =>
     apiPatch(`/api/agents/${id}`, { status: next }),
-  onSuccess: (result) => {
+  onSuccess: (result, variables) => {
     if (result.success) {
       showToast(t("agents.status_updated"), "success");
+      if (activeMonitor.value?.hostId === variables.id) {
+        activeMonitor.value.status = variables.next;
+      }
+      void queryClient.invalidateQueries({ queryKey: ["agent-detail", variables.id] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.deviceManagement });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents });
       return;
@@ -333,9 +343,12 @@ const statusMutation = useMutation({
 
 const deleteMutation = useMutation({
   mutationFn: (id: string) => apiDelete(`/api/agents/${id}`),
-  onSuccess: (result) => {
+  onSuccess: (result, deletedId) => {
     if (result.success) {
       showToast(t("common.delete_success"), "success");
+      if (activeMonitor.value?.hostId === deletedId) {
+        closeDetail();
+      }
       void queryClient.invalidateQueries({ queryKey: queryKeys.deviceManagement });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents });
       return;
@@ -346,8 +359,13 @@ const deleteMutation = useMutation({
 
 function openDetail(row: DeviceManagementItem): void {
   networkOnlyDeviceId.value = null;
-  if (row.monitor) {
+  if (canViewMonitoring.value && row.monitor) {
     detailRow.value = row;
+    activeMonitor.value = {
+      hostId: row.monitor.primary_host_id,
+      source: row.monitor.primary_source,
+      status: row.monitor.status
+    };
   } else if (row.device_id) {
     networkOnlyDeviceId.value = row.device_id;
   }
@@ -387,6 +405,7 @@ watch(
 
 function closeDetail(): void {
   detailRow.value = null;
+  activeMonitor.value = null;
   networkOnlyDeviceId.value = null;
 }
 
@@ -404,7 +423,18 @@ function confirmDelete(row: DeviceManagementItem): void {
   deleteTarget.value = {
     hostId: row.monitor.primary_host_id,
     source: row.monitor.primary_source,
+    status: row.monitor.status,
     deviceName: row.display_name
+  };
+}
+
+function confirmDeleteActive(): void {
+  if (!detailRow.value || !activeMonitor.value) {
+    return;
+  }
+  deleteTarget.value = {
+    ...activeMonitor.value,
+    deviceName: detailRow.value.display_name
   };
 }
 
@@ -422,6 +452,33 @@ const locateModal = reactive({ open: false });
 const debugModal = reactive({ open: false });
 const pullMacOpen = ref(false);
 const canOpenSourceDevice = !getHiddenSections().includes("resources");
+
+function openPullMac(): void {
+  if (canPullMac.value) {
+    pullMacOpen.value = true;
+  }
+}
+
+watch(canPullMac, allowed => {
+  if (!allowed) {
+    pullMacOpen.value = false;
+  }
+});
+
+watch(canViewMonitoring, allowed => {
+  if (!allowed) {
+    closeDetail();
+    deleteTarget.value = null;
+    showThreshold.value = false;
+    eventsModal.open = false;
+    debugModal.open = false;
+  }
+});
+
+watch(() => auth.role, () => {
+  list.page = 1;
+  void queryClient.removeQueries({ queryKey: queryKeys.deviceManagement });
+});
 
 async function openSourceDevice(deviceId: string): Promise<void> {
   unknownModal.open = false;
@@ -446,7 +503,7 @@ function onNetworkChanged(): void {
         {{ liveConnected ? t("agents.live_connected") : liveConnecting ? t("agents.live_connecting") : t("agents.live_disconnected") }}
       </span>
       <button type="button" class="btn btn-secondary btn-sm" @click="list.refetch()">{{ t("common.refresh") }}</button>
-      <button v-if="canPullMac" type="button" class="btn btn-secondary btn-sm" @click="pullMacOpen = true">
+      <button v-if="canPullMac" type="button" class="btn btn-secondary btn-sm" @click="openPullMac">
         {{ t("ip.pull_short") }}
       </button>
       <template v-if="canViewMonitoring">
@@ -671,11 +728,16 @@ function onNetworkChanged(): void {
       v-if="detailRow?.monitor"
       :agent-id="detailRow.monitor.primary_host_id"
       :device-id="detailRow.device_id"
+      :monitoring-enabled="canViewMonitoring"
+      @selected-change="activeMonitor = $event"
+      @toggle-enabled="next => activeMonitor && statusMutation.mutate({ id: activeMonitor.hostId, next })"
+      @delete-selected="confirmDeleteActive"
       @close="closeDetail"
     >
       <DeviceNetworkPanel
         v-if="detailRow.device_id"
         :device-id="detailRow.device_id"
+        @pulled="onNetworkChanged"
       />
     </AgentDetailModal>
 
@@ -685,7 +747,7 @@ function onNetworkChanged(): void {
       :title="t('devices_management.network_detail_title')"
       @close="closeDetail"
     >
-      <DeviceNetworkPanel :device-id="networkOnlyDeviceId" />
+      <DeviceNetworkPanel :device-id="networkOnlyDeviceId" @pulled="onNetworkChanged" />
     </ModalShell>
 
     <DeviceSnmpModal

@@ -6,7 +6,7 @@
  * 详情与历史各走一条 useQuery；曲线为声明式渲染，无延迟测量时序依赖
  * （SVG 按 viewBox 等比缩放，容器宽度不影响绘制）。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref, unref, watch, type Ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPut } from "../../api/client";
@@ -153,9 +153,17 @@ const props = defineProps<{
   agentId: number | string;
   /** 已关联的台账设备 ID：提供时在主机观测详情后追加该设备的全部 IP 明细 */
   deviceId?: string | null;
+  monitoringEnabled?: Ref<boolean> | boolean;
 }>();
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{
+  close: [];
+  selectedChange: [selected: { hostId: string; source: string; status: string }];
+  toggleEnabled: [next: "active" | "disabled"];
+  deleteSelected: [];
+}>();
+
+const monitoringEnabled = computed(() => unref(props.monitoringEnabled ?? true));
 
 const { t } = useI18n();
 
@@ -193,6 +201,7 @@ function sourceBadgeText(source: string | null | undefined): string | null {
 
 const detailQuery = useQuery({
   queryKey: computed(() => ["agent-detail", viewId.value]),
+  enabled: monitoringEnabled,
   queryFn: async (): Promise<AgentDetail | null> => {
     const result = await apiGet<AgentDetail>(`/api/agents/${viewId.value}`);
     if (!result.success) {
@@ -211,6 +220,7 @@ const historyHours = computed(
 
 const historyQuery = useQuery({
   queryKey: computed(() => ["agent-history", viewId.value, historyRange.value]),
+  enabled: monitoringEnabled,
   queryFn: async (): Promise<AgentHistoryPoint[]> => {
     const result = await apiGet<{ items?: AgentHistoryPoint[] }>(
       `/api/agents/${viewId.value}/history?hours=${historyHours.value}`
@@ -225,18 +235,31 @@ const historyQuery = useQuery({
 
 const agent = computed(() => detailQuery.data.value);
 
+watch(
+  agent,
+  current => {
+    if (!current) return;
+    emit("selectedChange", {
+      hostId: String(viewId.value),
+      source: current.source ?? "",
+      status: current.status
+    });
+  },
+  { immediate: true }
+);
+
 const raw = computed<RawMetrics>(() => agent.value?.raw_metrics ?? {});
 
 // 弹窗自带一条 SSE 订阅：SNMP/IPMI 主机按 device_id 匹配（同设备两路快照
 // 独立，按行来源优先），Agent 主机按 monitored_hosts.id 匹配
-const { devices: liveDevices, connected: liveConnected } = useLiveAgents();
+const { devices: liveDevices, connected: liveConnected } = useLiveAgents(monitoringEnabled);
 
 // SNMP 网络卡（链路状态/采集端口流量）只在 Detail 档采集：弹窗打开期间为
 // 当前设备单独登记详情订阅，关闭即释放，避免为整页设备采样全端口
 const detailDeviceId = computed(() =>
   agent.value?.source === "snmp" ? (agent.value?.device_id ?? "") : ""
 );
-const { detail: snmpDetail } = useLiveDevicePorts(detailDeviceId);
+const { detail: snmpDetail } = useLiveDevicePorts(detailDeviceId, monitoringEnabled);
 
 /** 快照新鲜窗口：采样与 SSE 节拍均为 1s，留 10s 容忍丢包/短暂重连 */
 const LIVE_FRESH_MS = 10_000;
@@ -415,7 +438,7 @@ const monitorPortQuery = useQuery({
     }
     return result.data;
   },
-  enabled: computed(() => agent.value?.source === "snmp")
+  enabled: computed(() => monitoringEnabled.value && agent.value?.source === "snmp")
 });
 
 const monitorPortOptions = computed(() => monitorPortQuery.data.value?.ports ?? []);
@@ -906,5 +929,30 @@ function formatUnit(unit: string): (value: number) => string {
       <h4 class="agent-detail-card-title">{{ t("devices_management.network_tab") }}</h4>
       <slot />
     </section>
+
+    <template v-if="agent && monitoringEnabled" #footer>
+      <button
+        v-if="agent.source === 'agent' && agent.status === 'active'"
+        type="button"
+        class="btn btn-warning"
+        @click="emit('toggleEnabled', 'disabled')"
+      >
+        {{ t("agents.btn_disable") }}
+      </button>
+      <button
+        v-else-if="agent.source === 'agent' && agent.status === 'disabled'"
+        type="button"
+        class="btn btn-success"
+        @click="emit('toggleEnabled', 'active')"
+      >
+        {{ t("agents.btn_enable") }}
+      </button>
+      <button type="button" class="btn btn-danger" @click="emit('deleteSelected')">
+        {{ t("common.delete") }}
+      </button>
+      <button type="button" class="btn btn-secondary" @click="emit('close')">
+        {{ t("common.close") }}
+      </button>
+    </template>
   </ModalShell>
 </template>
