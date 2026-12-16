@@ -318,10 +318,7 @@ pub async fn import(
 
 /// 在配置/证书生命周期写锁内执行完整操作。删除的 nginx 引用检查与文件
 /// 删除、apply 的配置改写及特权 helper 调用都必须整体处于临界区。
-async fn with_certificate_write_lock<T, F, Fut>(
-    lock: &tokio::sync::Mutex<()>,
-    operation: F,
-) -> T
+async fn with_certificate_write_lock<T, F, Fut>(lock: &tokio::sync::Mutex<()>, operation: F) -> T
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,

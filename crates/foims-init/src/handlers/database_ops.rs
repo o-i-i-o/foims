@@ -9,9 +9,7 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use super::{
-    acquire_database_operation_lock, run_database_operation, spawn_database_operation,
-};
+use super::{acquire_database_operation_lock, run_database_operation, spawn_database_operation};
 use crate::check::{has_application_data, validate_table_columns};
 use crate::connection::ensure_database_and_schema;
 use crate::context::InitContext;

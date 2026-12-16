@@ -395,8 +395,7 @@ mod tests {
         let converted: Vec<_> = temps
             .into_iter()
             .filter_map(|sensor| {
-                temperature_to_celsius(sensor.value, &sensor.unit)
-                    .map(|value| (sensor.name, value))
+                temperature_to_celsius(sensor.value, &sensor.unit).map(|value| (sensor.name, value))
             })
             .collect();
         assert_eq!(converted.len(), 3);

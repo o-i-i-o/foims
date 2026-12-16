@@ -112,8 +112,7 @@ impl AlertRuntime {
                     };
                     let key = (episode.host_id, episode.metric);
                     // 失败重试窗口内可能已有新状态；vacant 插入不覆盖它。
-                    if let dashmap::mapref::entry::Entry::Vacant(entry) = self.episodes.entry(key)
-                    {
+                    if let dashmap::mapref::entry::Entry::Vacant(entry) = self.episodes.entry(key) {
                         entry.insert(episode);
                         loaded += 1;
                     }

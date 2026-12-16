@@ -164,9 +164,8 @@ fn load_key_material(
                     match fs::read(key_backup_path) {
                         Ok(key) if key.len() == 32 => {
                             log_info!("log.crypto.key_restored");
-                            write_key_file(key_path, &key).map_err(|e| {
-                                CryptoKeyError::KeyWriteFailed(e.to_string())
-                            })?;
+                            write_key_file(key_path, &key)
+                                .map_err(|e| CryptoKeyError::KeyWriteFailed(e.to_string()))?;
                             return Ok((key, false));
                         }
                         Ok(key) => {

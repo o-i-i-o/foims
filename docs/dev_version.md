@@ -1262,6 +1262,17 @@ ohmyrust 全量审计整改与模块边界重构（功能优化、可靠性与�
 验证：cargo fmt --all -- --check、git diff --check 通过；cargo clippy --release --workspace --all-targets -- -D warnings 输出 Finished 且无警告（Cargo 退出码 0，TRAE 沙箱外层因 /proc fd 限制返回 1）；cargo test --workspace --no-fail-fast 共 35 个套件、1366 项通过、0 失败（Cargo 退出码 0，沙箱外层另因 /proc 与 /etc/foims/encryption.key 访问限制返回 1）；gen-ts-types.sh 退出码 0，generated 与各 crate bindings 无漂移；中英 i18n 各 423 个叶子键且集合一致。ohmyrust 0.5.0 复扫 533 个 Rust 文件、113334 行：0 error、0 warning、score 100、waived_count=0。独立行为抽查未发现路由、SQL/DDL、测试弱化或枚举反转回归；核心 Review 发现的备份提前返回清理与在线导出同步创建文件问题已补修并新增守卫测试。未执行真实 PostgreSQL、pg_dump/psql、SNMP/IPMI/QUIC、LDAP/SSO、systemd/UDS 或浏览器端到端验证，未做大数据导出性能压测；未部署、未重启服务、未提交或推送。
 版本：y 段 +1，根 Cargo.toml 0.33.71→0.33.72；foims-auth 0.1.15→0.1.16、foims-collect-service 0.1.53→0.1.54、foims-common 0.3.35→0.3.36、foims-data-management 0.2.21→0.2.22、foims-init 0.1.43→0.1.44、foims-ipmi 0.1.1→0.1.2、foims-notify 0.1.4→0.1.5、foims-organization 0.1.9→0.1.10、foims-resource 0.1.42→0.1.43、foims-scheduler 0.1.7→0.1.8、foims-services 0.2.0→0.2.1、foims-snmp 0.1.39→0.1.40、foims-visualization 0.2.12→0.2.13、foims-x509-management 0.3.2→0.3.3；foims-models 等未修改 crate 与 frontend/package.json 不联动。
 
+v0.137.1
+2026121618300001
+合并远端 Dev-vue3 冲突解决（缺陷修复，z 段 +1，仅后端与前端个别行）：
+1. 指标聚合器：保留本地重构（agent 帧确认、retired 墓碑、关闭排空 drain_until、has_pending_writes、cleanup_dropped_retry_bucket）并融合远端「删除主机后指标落库无限重试」修复（write.rs `is_host_missing` 外键 23503 判定 + flush 外键失败分支丢弃整机状态），reclaim_idle 文档注释融合双方语义；tests.rs 导入取并集（MARK_FRAMES_AGGREGATED_SQL + is_host_missing）。
+2. foims-init import_sync：保留本地受管后台任务版 psql 导入（ImportChild 有界 stderr 排空），弃用远端残留的旧 `.output()` 写法。
+3. foims-snmp：trend.rs 删除本地遗留的 `Arc::try_unwrap` 解包行（远端 v0.136.1 已将 `collect_nets` 回退为普通 BTreeMap，保留会编译失败）；cache.rs 四个方法取远端最小可见性 `pub(super)`（合并后仅 collect/resource 内部调用）；sensors.rs 取远端 `&value_oid` 局部变量与 `CpuSeeding` 测试导入；core/tests.rs 去除 `normalize_blank` 重复导入（双方各补一次）。
+4. 前端：DashboardPage.vue `useLiveAgents` enabled 改传 `canViewMonitoring` computed 本体（远端新增的 permissions.ts 统一权限模式，与 hiddenSections 判定等价），不传 `.value` 以保留 ref 响应性；AgentsPage.vue / IpPage.vue 接受远端删除（路由已由 DeviceManagementPage 取代）；dev_version.md 双方条目按 v0.137.0 在前、远端 v0.136.1–v0.136.6 在后拼接。
+5. Cargo.lock 以远端锁文件为基础由 cargo 按各 Cargo.toml 自动补齐差异；合并产物 12 个文件经 `cargo fmt --all` 归一（无逻辑改动）。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -- -D warnings 通过（无 error/warning）；cargo test -p foims-collect-service --lib metrics_aggregator 24 项通过；前端 npm run typecheck、npm run build 通过。未运行 workspace 全量测试与 pak.sh 部署验收。
+版本：仅 dev_version z+1（v0.137.0→v0.137.1），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
 v0.137.0
 2026121605343601
 两轮全局审计全量修复与独立复审整改（功能修复、安全与可靠性优化，y 段 +1，前后端混合）：

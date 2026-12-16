@@ -511,7 +511,8 @@ fn 过期清理删除已确认空壳但保留未确认桶() {
     let fresh_ts = 2 * 86_400 - 300;
     let mut hb = HostBuckets::default();
     hb.buckets.insert(old_ts, Bucket::successor(HashSet::new()));
-    hb.buckets.insert(fresh_ts, Bucket::successor(HashSet::new()));
+    hb.buckets
+        .insert(fresh_ts, Bucket::successor(HashSet::new()));
     let mut pending = Bucket::successor(HashSet::new());
     pending.dirty = true;
     hb.buckets.insert(300, pending);

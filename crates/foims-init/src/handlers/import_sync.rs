@@ -91,9 +91,7 @@ impl ImportChild {
                     )
                 })?
                 .map_err(|error| {
-                    InitError::Internal(
-                        msg("server.init.db.psql_exec_failed").with("error", error),
-                    )
+                    InitError::Internal(msg("server.init.db.psql_exec_failed").with("error", error))
                 })?,
             None => Vec::new(),
         };

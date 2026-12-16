@@ -256,7 +256,9 @@ pub async fn init_db(State(ctx): State<Arc<InitContext>>) -> Result<Response, In
         }
 
         // 幂等补建只负责缺失对象；旧表缺列时由只读校验给出明确错误。
-        validate_table_columns(&pool).await.map_err(InitError::Validation)?;
+        validate_table_columns(&pool)
+            .await
+            .map_err(InitError::Validation)?;
         Ok(())
     })
     .await?;

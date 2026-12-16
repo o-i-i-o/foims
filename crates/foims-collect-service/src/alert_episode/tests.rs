@@ -342,8 +342,8 @@ fn 指标名白名单还原() {
 
 fn test_runtime() -> AlertRuntime {
     // 惰性连接池只构造配置，不会建立网络连接；注入加载函数后测试不访问 DB。
-    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/foims-test")
-        .expect("惰性连接池应可构造");
+    let pool =
+        sqlx::PgPool::connect_lazy("postgres://localhost/foims-test").expect("惰性连接池应可构造");
     AlertRuntime::new(
         pool,
         SnmpAlertCoverage::PollingSnapshot,

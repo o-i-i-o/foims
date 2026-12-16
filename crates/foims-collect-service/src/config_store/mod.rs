@@ -17,9 +17,9 @@
 
 use sqlx::PgPool;
 
-use foims_common::config::{AgentConfig, Config, SnmpTrapConfig};
 #[cfg(test)]
 use foims_common::config::SnmpTrapUsmUser;
+use foims_common::config::{AgentConfig, Config, SnmpTrapConfig};
 use foims_common::crypto::{decrypt_password_async, encrypt_password_async};
 use foims_common::net::{generate_enrollment_token, valid_enrollment_token};
 use foims_common::{AppError, log_info, msg};

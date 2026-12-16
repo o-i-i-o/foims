@@ -1,8 +1,8 @@
 //! 可选 PostgreSQL 集成测试环境：仅在 FOIMS_TEST_DATABASE_URL 显式提供时运行。
 //! 每个用例使用独立 schema，结束后删除；普通 cargo test 不依赖数据库。
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -37,7 +37,7 @@ impl TestDb {
                         "SET search_path TO {schema}, public"
                     )))
                     .execute(&mut *conn)
-                        .await?;
+                    .await?;
                     Ok(())
                 })
             })
@@ -56,9 +56,9 @@ impl TestDb {
             "DROP SCHEMA IF EXISTS {} CASCADE",
             self.schema
         )))
-            .execute(&self.pool)
-            .await
-            .expect("清理测试 schema");
+        .execute(&self.pool)
+        .await
+        .expect("清理测试 schema");
         self.pool.close().await;
     }
 
@@ -144,7 +144,7 @@ impl Drop for TestDb {
                     "DROP SCHEMA IF EXISTS {schema} CASCADE"
                 )))
                 .execute(&pool)
-                    .await;
+                .await;
                 pool.close().await;
             });
         }
