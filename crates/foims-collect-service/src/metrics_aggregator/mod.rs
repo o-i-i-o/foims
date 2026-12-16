@@ -18,6 +18,8 @@
 //!   窗口边缘的迟到样本仍能进桶；
 //! - 失败重试：落库失败的批次进入有界退避队列；旧批次未结束前，同桶的
 //!   迟到样本只进入待写增量，不会与重试并发写同一行；
+//! - 主机删除：落库遇外键失败说明 `monitored_hosts` 行已不在（删除主机、设备
+//!   级联清理或换新 id 重注册），整机内存状态直接丢弃，不再无限重试；
 //! - 迟到合并：已落库桶的后续增量按 cnt 加权合并 avg，min/max 取极值，
 //!   last 按采样时刻比较，cnt 相加；批次 ID 用于识别已提交的重试，避免重复计数；
 //! - 关闭冲刷：关闭信号到达后全量写出（含在途半截桶），重启后的新增量同样
@@ -33,7 +35,7 @@ use sqlx::PgPool;
 use tokio::sync::broadcast::Receiver as ShutdownReceiver;
 use uuid::Uuid;
 
-use foims_common::log_error;
+use foims_common::{log_error, log_warn};
 
 mod encode;
 mod json;
@@ -42,7 +44,9 @@ mod write;
 
 pub(crate) use json::round4;
 use state::{Bucket, FlushMode, HostBuckets, PendingWrite};
-use write::{FLUSH_INSERT_BATCH_ROWS, FLUSH_RETRY_BACKOFF_SECS, insert_batch, take_expired};
+use write::{
+    FLUSH_INSERT_BATCH_ROWS, FLUSH_RETRY_BACKOFF_SECS, insert_batch, is_host_missing, take_expired,
+};
 
 /// 桶跨度（秒）：granularity=5 即 5 分钟一桶。
 const BUCKET_SPAN_SECS: i64 = 300;
@@ -221,6 +225,19 @@ impl MetricsAggregator {
             let chunk = &selected[start..end];
             match insert_batch(pool, chunk).await {
                 Ok(()) => self.complete_writes(host_id, chunk),
+                Err(e) if is_host_missing(&e) => {
+                    // 主机行已被删除（含设备级联清理与删除后换新 id 重注册）：
+                    // 该主机的历史行随之清理，内存桶不可能再写入。丢弃整机状态，
+                    // 否则失败重试队列永不排空，每拍都重复外键报错并把主机状态
+                    // 永久钉在内存里。
+                    if let Some((_, hb)) = self.hosts.remove(&host_id) {
+                        log_warn!(
+                            "log.agent.metrics_host_removed",
+                            host_id = host_id,
+                            buckets = hb.buckets.len() + hb.inflight.len() + hb.retry.len()
+                        );
+                    }
+                }
                 Err(e) => {
                     log_error!("log.agent.metrics_flush_failed", error = e);
                     self.requeue_failed(host_id, chunk, now_ts, mode);
@@ -392,7 +409,9 @@ impl MetricsAggregator {
     }
 
     /// 回收过期删除墓碑，以及既无在途桶也无失败积压的长期空闲主机；
-    /// 不按数据库活动状态清理，避免误删短期间歇上报的内存分桶。
+    /// 不按数据库活动状态清理，避免误删短期间歇上报的内存分桶。主机行删除后
+    /// 的残留状态由 flush 的外键失败分支整体丢弃（见 [`Self::flush_cutoff`]），
+    /// 不依赖删除方逐点通知。
     fn reclaim_idle(&self, now: DateTime<Utc>) {
         self.retired.retain(|_, deleted_at| {
             now - *deleted_at < chrono::Duration::seconds(RETIRED_HOST_TTL_SECS)

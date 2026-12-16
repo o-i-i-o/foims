@@ -25,13 +25,14 @@
     flex: 1;
   }
 
-  /* .data-table 家族：单元格默认左对齐（名称/描述/IP 等长文本为主），
-   居中列由 .col-center 按列 opt-in（序号/时间/数字/枚举/状态/操作） */
+  /* .data-table 家族：表头与单元格默认水平居中（列内容以名称/编号/时间/数字/
+   枚举/状态/操作为主）；内容为长文本的列再叠加 .col-left 例外左对齐 */
 
   .data-table td {
     padding: 0.35rem;
     padding-top: 0.3rem;
     vertical-align: middle;
+    text-align: center;
     border-bottom: 1px solid var(--color-border);
   }
 
@@ -45,6 +46,7 @@
   .data-table th {
     background: var(--color-background-dark);
     white-space: nowrap;
+    text-align: center;
     font-weight: 600;
     color: var(--color-text-secondary);
     font-size: var(--font-size-xs);
@@ -63,17 +65,11 @@
   /* 表头按钮的紧凑尺寸声明移至文件末尾的 responsive 层，
    避免被全局 .btn 移动端最小宽度规则按层序反超 */
 
-  /* 列级对齐 opt-in：内容天然居中的列（序号/时间/数字/枚举/状态/操作按钮）
-   在 th/td 上挂 .col-center；文本列（名称/描述/IP/MAC/UA）不挂即左对齐 */
-  .data-table th.col-center,
-  .data-table td.col-center {
-    text-align: center;
-  }
-
-  /* 序号列：全站序号 th/td 统一居中（列短、纯数字，无需逐处挂 col-center） */
-  .data-table th.index-column,
-  .data-table td.index-column {
-    text-align: center;
+  /* 列级左对齐例外：整表居中，仅本列内容为长文本（描述/消息/UA/地址/错误信息）
+   时在 th/td 上叠加 .col-left */
+  .data-table th.col-left,
+  .data-table td.col-left {
+    text-align: left;
   }
 
   .data-table tbody tr:hover {

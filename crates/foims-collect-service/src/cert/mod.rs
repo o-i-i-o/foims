@@ -415,9 +415,7 @@ async fn renew_client_cert_in(
 mod tests {
     use super::issue::{leaf_dn, server_sans};
     use super::*;
-    use rcgen::{
-        CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, SanType,
-    };
+    use rcgen::{CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, SanType};
     use std::fs;
 
     fn ip(s: &str) -> IpAddr {

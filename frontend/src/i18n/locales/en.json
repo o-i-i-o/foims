@@ -26,9 +26,8 @@
     "breadcrumb": "Breadcrumb",
     "dashboard": "Dashboard",
     "resources": "Resources",
-    "ip_detail": "Device Details",
     "visualization": "Visualization",
-    "agents": "Host Monitoring",
+    "device_management": "Device Management",
     "logs": "Logs",
     "system": "System",
     "organization": "Organization",
@@ -758,7 +757,7 @@
     "network_segments": "Subnets",
     "cabinets": "Cabinets",
     "cable_links": "Cable Links",
-    "devices": "Devices"
+    "devices": "Device Inventory"
   },
   "network": {
     "name": "Subnet Name",
@@ -1345,8 +1344,19 @@
     "password_required": "User {username} has a protocol configured but no password",
     "password_too_short": "Password for user {username} must be at least 8 characters (RFC 3414)"
   },
+  "devices_management": {
+    "primary_ip_mac": "Primary IP / MAC",
+    "last_activity": "Last activity",
+    "unlinked_host": "Not in inventory",
+    "unregistered": "Unregistered host",
+    "ip_count": "{count} IPs",
+    "open_snmp": "Open SNMP observations",
+    "network_tab": "Network & IPs",
+    "network_detail_title": "Network & IP details",
+    "confirm_delete_source": "Delete the {source} collection record for \"{name}\"? The device inventory entry will not be deleted."
+  },
   "agents": {
-    "detail_title": "Host Details",
+    "detail_title": "Device Details",
     "filter_status": "Status filter",
     "search_placeholder": "Search hostname / IP / label...",
     "query": "Query",
@@ -1967,7 +1977,8 @@
     "last_run": "Last Run",
     "last_result": "Result",
     "run_now": "Run Now",
-    "system_badge": "Built-in",
+    "type_system": "Built-in",
+    "type_custom": "Custom",
     "no_tasks": "No scheduled tasks",
     "load_failed": "Failed to load scheduled tasks",
     "required_fields": "Please fill in all required fields",
@@ -2036,7 +2047,7 @@
     "details": "Details",
     "cron_invalid": "Invalid cron: built-in tasks use six fields (second minute hour day month weekday); user tasks use five fields (minute hour day month weekday). The day field supports L for the last day of a month.",
     "delete_failed": "Failed to delete scheduled task",
-    "system_badge_tip": "Built-in task: schedule and parameters are editable; run-now and logs are available. Name/type and deletion are locked.",
+    "type_system_tip": "Built-in task: name and type are defined by the program; schedule, parameters, run-now and logs are available, deletion is locked.",
     "system_identity_locked": "The name and executor type of a built-in task are defined by the program. Cron, enabled state and parameters below are editable.",
     "system_delete_forbidden": "Built-in tasks cannot be deleted, but can be disabled or rescheduled",
     "next_run_at": "Next run: {time}",

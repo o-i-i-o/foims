@@ -74,9 +74,10 @@ pub(super) async fn exec_entity_sensors<R: crate::core::SnmpReader>(
 ) -> ExecOutput<super::SensorReading> {
     // 定向采样：缓存行（scale/precision 元数据）→ GET value
     if let Some(selection) = args.selection {
+        let value_oid = col_oid(COL_VALUE);
         let values = get_rows(
             args.reader,
-            &[(&col_oid(COL_VALUE), true)],
+            &[(&value_oid, true)],
             selection.rows.keys().cloned(),
         )
         .await?;
@@ -272,7 +273,7 @@ async fn exec_column<R: crate::core::SnmpReader>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{IndexCache, child_oid};
+    use super::super::{CpuSeeding, IndexCache, child_oid};
     use super::*;
     use crate::core::SnmpGetError;
     use crate::vendor::identify;
@@ -370,7 +371,7 @@ mod tests {
             identity.plan,
             identity.caps,
             None,
-            super::super::CpuSeeding::SkipWithoutPrevious,
+            CpuSeeding::SkipWithoutPrevious,
             &cache,
         );
 

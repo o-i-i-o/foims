@@ -367,7 +367,7 @@ function splitOids(text: string): string[] {
               <tr>
                 <th>{{ t("debug.snmp.col_oid") }}</th>
                 <th>{{ t("debug.snmp.col_name") }}</th>
-                <th>{{ t("debug.mib.col_description") }}</th>
+                <th class="col-left">{{ t("debug.mib.col_description") }}</th>
               </tr>
             </thead>
             <tbody>
@@ -377,7 +377,7 @@ function splitOids(text: string): string[] {
               <tr v-for="entry in mibRows" v-else :key="entry.oid">
                 <td class="debug-mono">{{ entry.oid }}</td>
                 <td>{{ entry.name }}</td>
-                <td>{{ entry.description }}</td>
+                <td class="col-left">{{ entry.description }}</td>
               </tr>
             </tbody>
           </table>

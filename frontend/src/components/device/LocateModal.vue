@@ -131,11 +131,11 @@ onMounted(() => {
             <tr>
               <th>{{ t("device.locate.col_device") }}</th>
               <th>{{ t("device.locate.col_interface") }}</th>
-              <th class="col-center">VLAN ID</th>
+              <th>VLAN ID</th>
               <th>{{ t("device.ip_address") }}</th>
               <th>{{ t("device.mac_address") }}</th>
-              <th class="col-center">{{ t("device.locate.col_registered") }}</th>
-              <th class="col-center">{{ t("device.locate.col_source") }}</th>
+              <th>{{ t("device.locate.col_registered") }}</th>
+              <th>{{ t("device.locate.col_source") }}</th>
               <th>{{ t("device.locate.col_time") }}</th>
             </tr>
           </thead>
@@ -143,15 +143,15 @@ onMounted(() => {
             <tr v-for="(row, index) in rows" :key="`${row.device_id}-${row.interface}-${row.ip_address}-${index}`">
               <td>{{ row.device_name || row.device_id }}</td>
               <td>{{ row.interface || "-" }}</td>
-              <td class="col-center">{{ row.vlan_id != null ? String(row.vlan_id) : "-" }}</td>
+              <td>{{ row.vlan_id != null ? String(row.vlan_id) : "-" }}</td>
               <td>{{ row.ip_address || "-" }}</td>
               <td>{{ row.mac_address || "-" }}</td>
-              <td class="col-center">
+              <td>
                 <span class="status-badge" :class="row.registered ? 'status-active' : 'status-warning'">
                   {{ row.registered ? t("device.locate.registered") : t("device.locate.unknown") }}
                 </span>
               </td>
-              <td class="col-center">{{ sourceLabel(row.source) }}</td>
+              <td>{{ sourceLabel(row.source) }}</td>
               <td>{{ row.occurred_at || row.updated_at ? new Date((row.occurred_at ?? row.updated_at) as string).toLocaleString() : "-" }}</td>
             </tr>
           </tbody>

@@ -1,7 +1,7 @@
 //! 业务键规范化、凭据保留与引用错误分类测试。
 
-use super::*;
 use super::write::{updatable_values, writable_values};
+use super::*;
 
 fn values(pairs: &[(&str, Option<&str>)]) -> ResolvedValues {
     pairs

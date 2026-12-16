@@ -24,9 +24,16 @@ pub async fn collect(
     // 上一轮状态切片注入流量差值编排（首轮 prev=None，差值指标为 None）
     let empty_ifaces = Arc::new(BTreeMap::new());
     let empty_status = Arc::new(BTreeMap::new());
-    let prev_ifaces = prev.map_or_else(|| Arc::clone(&empty_ifaces), |p| Arc::new(p.ifaces.clone()));
-    let prev_status = prev.map_or_else(|| Arc::clone(&empty_status), |p| Arc::new(p.if_status.clone()));
-    let prev_admin = prev.map_or_else(|| Arc::clone(&empty_status), |p| Arc::new(p.if_admin.clone()));
+    let prev_ifaces =
+        prev.map_or_else(|| Arc::clone(&empty_ifaces), |p| Arc::new(p.ifaces.clone()));
+    let prev_status = prev.map_or_else(
+        || Arc::clone(&empty_status),
+        |p| Arc::new(p.if_status.clone()),
+    );
+    let prev_admin = prev.map_or_else(
+        || Arc::clone(&empty_status),
+        |p| Arc::new(p.if_admin.clone()),
+    );
     let cores = resources.cores.take();
     // 三组采集互不依赖：并发下发，避免串行 RTT 叠加；核数已随 CPU 候选取得。
     let (swap, nets_state, load, disk_io) = tokio::join!(
@@ -43,9 +50,6 @@ pub async fn collect(
         collect_disk_io(client),
     );
     let (nets, state_ifaces, state_if_status, state_if_admin, state_ts) = nets_state;
-    let state_ifaces = Arc::try_unwrap(state_ifaces).unwrap_or_else(|arc| (*arc).clone());
-    let state_if_status = Arc::try_unwrap(state_if_status).unwrap_or_else(|arc| (*arc).clone());
-    let state_if_admin = Arc::try_unwrap(state_if_admin).unwrap_or_else(|arc| (*arc).clone());
     // 磁盘 IOPS 按上一轮计数差值补齐（diskIO 表缺失时全 None）；
     // 状态始终写本轮全量计数，下一轮差值不依赖本轮匹配结果
     let prev_disk_io = prev.map(|p| &p.disk_io);

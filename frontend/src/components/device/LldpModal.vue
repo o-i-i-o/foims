@@ -17,7 +17,7 @@ import NavIcon from "../NavIcon.vue";
 import type { DeviceLldp } from "../../types/api/generated/DeviceLldp";
 import type { DeviceWithDetails } from "../../types/api/generated/DeviceWithDetails";
 
-const props = defineProps<{ deviceId: string; embedded?: boolean }>();
+const props = defineProps<{ deviceId: string; embedded?: boolean; readonly?: boolean }>();
 
 const emit = defineEmits<{ close: [] }>();
 
@@ -117,7 +117,7 @@ loadData();
       </div>
       <div v-else-if="phase === 'empty'" class="modal-loading">
         <p class="mac-lldp-text-muted">{{ t("device.no_lldp_data") }}</p>
-        <button type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncLldpData)">
+        <button v-if="!props.readonly" type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncLldpData)">
           <NavIcon name="refresh" />
         </button>
       </div>
@@ -148,7 +148,7 @@ loadData();
         </tbody>
       </table>
     </div>
-    <template #footer>
+    <template v-if="!props.readonly" #footer>
       <button type="button" class="btn-primary" :disabled="syncing" @click="run(syncLldpData)">
         {{ label(t("device.sync_from_snmp"), t("common.syncing")) }}
       </button>

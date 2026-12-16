@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-cd /home/oi-io/foims
+cd ~/foims
 
 echo 构建前端
 (cd frontend && npm run build)

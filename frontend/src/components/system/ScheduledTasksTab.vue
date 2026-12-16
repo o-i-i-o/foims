@@ -15,6 +15,7 @@ import {
   type TaskMessagePayload
 } from "../../api/scheduledTasks";
 import { formatDateTime } from "../../utils/formatter";
+import { taskDisplayName } from "../../utils/taskName";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
 import { onThSort, sortClass, type SortableTable } from "../../composables/usePagedList";
@@ -56,12 +57,6 @@ const tasksQuery = useQuery({
 });
 
 const tasks = computed<ScheduledTask[]>(() => (Array.isArray(tasksQuery.data.value) ? tasksQuery.data.value : []));
-
-function typeLabel(taskType: string): string {
-  const typeKey = `scheduled_tasks.task_types.${taskType}`;
-  const translated = t(typeKey);
-  return translated === typeKey ? taskType || "" : translated;
-}
 
 function refetch(): void {
   queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] });
@@ -216,14 +211,14 @@ function openCreate(): void {
         <table id="scheduled-tasks-table" class="data-table" :aria-label="t('system.scheduled_tasks')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th :class="sortClass(sortList, 'name')" @click="onThSort($event, sortList, 'name')">{{ t("common.name") }}</th>
-              <th class="col-center" :class="sortClass(sortList, 'task_type')" @click="onThSort($event, sortList, 'task_type')">{{ t("common.type") }}</th>
+              <th :class="sortClass(sortList, 'task_type')" @click="onThSort($event, sortList, 'task_type')">{{ t("common.type") }}</th>
               <th>{{ t("scheduled_tasks.cron") }}</th>
-              <th class="col-center" :class="sortClass(sortList, 'enabled')" @click="onThSort($event, sortList, 'enabled')">{{ t("scheduled_tasks.status") }}</th>
-              <th class="col-center" :class="sortClass(sortList, 'last_run_at')" @click="onThSort($event, sortList, 'last_run_at')">{{ t("scheduled_tasks.last_run") }}</th>
-              <th class="col-center" :class="sortClass(sortList, 'last_result')" @click="onThSort($event, sortList, 'last_result')">{{ t("scheduled_tasks.last_result") }}</th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th :class="sortClass(sortList, 'enabled')" @click="onThSort($event, sortList, 'enabled')">{{ t("scheduled_tasks.status") }}</th>
+              <th :class="sortClass(sortList, 'last_run_at')" @click="onThSort($event, sortList, 'last_run_at')">{{ t("scheduled_tasks.last_run") }}</th>
+              <th :class="sortClass(sortList, 'last_result')" @click="onThSort($event, sortList, 'last_result')">{{ t("scheduled_tasks.last_result") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -234,27 +229,24 @@ function openCreate(): void {
               <td colspan="8" class="text-center">{{ t("scheduled_tasks.no_tasks") }}</td>
             </tr>
             <tr v-for="(task, index) in tasks" v-else :key="task.id">
-              <td class="index-column">{{ index + 1 }}</td>
-              <td>
-                {{ task.name }}
-                <span v-if="task.is_system" class="task-system-badge" :title="t('scheduled_tasks.system_badge_tip')">
-                  {{ t("scheduled_tasks.system_badge") }}
-                </span>
+              <td>{{ index + 1 }}</td>
+              <td>{{ taskDisplayName(task.name) }}</td>
+              <td :title="task.is_system ? t('scheduled_tasks.type_system_tip') : ''">
+                {{ t(task.is_system ? "scheduled_tasks.type_system" : "scheduled_tasks.type_custom") }}
               </td>
-              <td class="col-center">{{ typeLabel(task.task_type) }}</td>
               <td>
                 <code :title="task.next_run_at ? t('scheduled_tasks.next_run_at', { time: formatDateTime(task.next_run_at) }) : ''">
                   {{ task.cron_expression }}
                 </code>
               </td>
-              <td class="col-center">
+              <td>
                 <span class="status-badge" :class="task.enabled ? 'status-active' : 'status-inactive'">
                   {{ task.enabled ? t("scheduled_tasks.enabled") : t("scheduled_tasks.disabled") }}
                 </span>
               </td>
-              <td class="col-center">{{ formatDateTime(task.last_run_at) }}</td>
-              <td class="col-center">{{ lastResultText(task.last_result) }}</td>
-              <td class="col-center">
+              <td>{{ formatDateTime(task.last_run_at) }}</td>
+              <td>{{ lastResultText(task.last_result) }}</td>
+              <td>
                 <template v-if="!readonly">
                   <button
                     type="button"

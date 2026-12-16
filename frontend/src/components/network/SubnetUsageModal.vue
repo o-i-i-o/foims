@@ -794,10 +794,11 @@ function formatDns(dns: string[] | null | undefined): string {
   font-size: 0.8125rem;
 }
 
+/* 本弹窗属资源管理模块，与模块内其他表格一致整表水平居中 */
 .usage-table th,
 .usage-table td {
   padding: 0.5rem 0.75rem;
-  text-align: left;
+  text-align: center;
   border-bottom: 1px solid var(--color-border);
 }
 

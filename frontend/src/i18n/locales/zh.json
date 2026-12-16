@@ -26,9 +26,8 @@
     "breadcrumb": "面包屑导航",
     "dashboard": "仪表盘",
     "resources": "资源管理",
-    "ip_detail": "设备详情",
     "visualization": "可视化",
-    "agents": "主机监控",
+    "device_management": "设备管理",
     "logs": "日志",
     "system": "系统",
     "organization": "组织管理",
@@ -758,7 +757,7 @@
     "network_segments": "子网",
     "cabinets": "机柜",
     "cable_links": "线路",
-    "devices": "设备"
+    "devices": "设备台账"
   },
   "network": {
     "name": "子网名称",
@@ -1345,8 +1344,19 @@
     "password_required": "用户 {username} 配置了协议但未配置密码",
     "password_too_short": "用户 {username} 的密码至少需要 8 个字符（RFC 3414 要求）"
   },
+  "devices_management": {
+    "primary_ip_mac": "主 IP / MAC",
+    "last_activity": "最近活动",
+    "unlinked_host": "未关联台账",
+    "unregistered": "未登记主机",
+    "ip_count": "{count} 个 IP",
+    "open_snmp": "打开 SNMP 观测",
+    "network_tab": "网络与 IP",
+    "network_detail_title": "网络与 IP 详情",
+    "confirm_delete_source": "确定删除“{name}”的 {source} 采集记录吗？此操作不会删除设备台账。"
+  },
   "agents": {
-    "detail_title": "主机详情",
+    "detail_title": "设备详情",
     "filter_status": "状态筛选",
     "search_placeholder": "搜索主机名 / IP / 标签...",
     "query": "查询",
@@ -1967,7 +1977,8 @@
     "last_run": "上次执行",
     "last_result": "执行结果",
     "run_now": "立即执行",
-    "system_badge": "系统内置",
+    "type_system": "系统内置",
+    "type_custom": "自定义",
     "no_tasks": "暂无定时任务",
     "load_failed": "加载定时任务失败",
     "required_fields": "请填写所有必填字段",
@@ -2036,7 +2047,7 @@
     "details": "详情",
     "cron_invalid": "Cron 格式不正确：内置任务按“秒 分 时 日 月 星期”六段填写，用户任务按“分 时 日 月 星期”五段填写；日字段支持 L 表示当月最后一天",
     "delete_failed": "删除定时任务失败",
-    "system_badge_tip": "系统内置任务：可编辑调度与参数、立即执行和查看日志，不可删除或改变名称/类型",
+    "type_system_tip": "系统内置任务：名称与类型由程序定义，可编辑调度与参数、立即执行和查看日志，不可删除",
     "system_identity_locked": "内置任务的名称和执行器类型由程序定义，不可修改；下方 Cron、启停和参数可编辑。",
     "system_delete_forbidden": "内置任务不可删除，但可以停用或修改调度",
     "next_run_at": "下次执行：{time}",

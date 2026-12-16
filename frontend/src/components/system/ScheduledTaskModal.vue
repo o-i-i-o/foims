@@ -14,6 +14,7 @@ import {
   updateScheduledTask
 } from "../../api/scheduledTasks";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { taskDisplayName } from "../../utils/taskName";
 import ModalShell from "../ModalShell.vue";
 import CronExamplesModal from "./CronExamplesModal.vue";
 import type { JsonValue } from "../../types/api/generated/serde_json/JsonValue";
@@ -90,6 +91,16 @@ const intervalHintKey = computed(() =>
 
 const initialType = props.task?.task_type || "mac_sync";
 const name = ref(props.task?.name || "");
+// 内置任务的名称是程序定义的身份 system_<task_type>：输入框只展示译名，
+// 只读且提交仍用原值，避免把译名写回身份。
+const nameField = computed<string>({
+  get: () => (isSystem.value ? taskDisplayName(name.value) : name.value),
+  set: (value: string) => {
+    if (!isSystem.value) {
+      name.value = value;
+    }
+  }
+});
 const taskType = ref(initialType);
 const enabled = ref(props.task ? Boolean(props.task.enabled) : true);
 
@@ -402,9 +413,9 @@ const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_
         <label for="scheduled-task-name"><span>{{ t("scheduled_tasks.name") }}</span><span class="required">*</span></label>
         <input
           id="scheduled-task-name"
-          v-model="name"
+          v-model="nameField"
           type="text"
-          required
+          :required="!isSystem"
           autocomplete="off"
           :readonly="isSystem"
         >

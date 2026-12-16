@@ -85,7 +85,7 @@ impl IndexCache {
             .insert((family, candidate), Arc::new(selection));
     }
 
-    pub(crate) fn drop_candidate(&self, family: Family, candidate: usize) {
+    pub(super) fn drop_candidate(&self, family: Family, candidate: usize) {
         self.lock_families().remove(&(family, candidate));
     }
 
@@ -120,21 +120,21 @@ impl IndexCache {
     }
 
     /// 读取本轮已采集的 hrProcessorLoad 有效行数。
-    pub(crate) fn hr_processor_cores(&self) -> Option<u64> {
+    pub(super) fn hr_processor_cores(&self) -> Option<u64> {
         *self
             .hr_processor_cores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn mark_hr_processor_attempted(&self) {
+    pub(super) fn mark_hr_processor_attempted(&self) {
         *self
             .hr_processor_attempted
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
     }
 
-    pub(crate) fn hr_processor_attempted(&self) -> bool {
+    pub(super) fn hr_processor_attempted(&self) -> bool {
         *self
             .hr_processor_attempted
             .lock()

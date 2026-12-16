@@ -3,8 +3,8 @@
 //! 所有值仍以文本绑定并按 `TableMeta` 加类型转换；拓扑逻辑/物理连接的
 //! 匹配差异和 interface_ips.source 的更新限制保持在本模块集中维护。
 
-use super::*;
 use super::key::topology_match;
+use super::*;
 use crate::import::rows::{TableMeta, udt_cast};
 use crate::spec::TableSpec;
 use crate::types::{DataError, DataResult};

@@ -327,6 +327,12 @@
     gap: 0.375rem;
   }
 
+  /* 网卡明细表：列内容均为短标识（接口/状态/速率/流量），整表水平居中 */
+  .agent-nets-table th,
+  .agent-nets-table td {
+    text-align: center;
+  }
+
   .agent-disk-row,
   .agent-sensor-row {
     display: flex;

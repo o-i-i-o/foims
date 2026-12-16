@@ -8,11 +8,67 @@ use uuid::Uuid;
 use super::encode::bucket_metrics_json;
 use super::json::{META_AGG, META_WRITES, merge_stored_metrics, round4};
 use super::state::{Bucket, MetricAcc, PendingWrite};
-use super::write::{MARK_FRAMES_AGGREGATED_SQL, take_expired};
+use super::write::{MARK_FRAMES_AGGREGATED_SQL, is_host_missing, take_expired};
 use super::{FlushMode, HostBuckets, MetricsAggregator, RETRY_MAX_PER_HOST};
 
 fn at(secs: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, 0).single().unwrap()
+}
+
+/// 可注入 SQLSTATE 的数据库错误桩，用于构造外键失败分支
+#[derive(Debug)]
+struct MockDbError {
+    code: Option<String>,
+}
+
+impl std::fmt::Display for MockDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mock db error")
+    }
+}
+
+impl std::error::Error for MockDbError {}
+
+impl sqlx::error::DatabaseError for MockDbError {
+    fn message(&self) -> &str {
+        "mock db error"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.code.as_deref().map(std::borrow::Cow::Borrowed)
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+fn db_err(code: &str) -> sqlx::Error {
+    sqlx::Error::Database(Box::new(MockDbError {
+        code: Some(code.to_string()),
+    }))
+}
+
+#[test]
+fn 外键失败判定为主机已删除() {
+    assert!(is_host_missing(&db_err("23503")), "外键冲突即主机行已删");
+    assert!(!is_host_missing(&db_err("23505")), "唯一冲突与主机删除无关");
+    assert!(
+        !is_host_missing(&sqlx::Error::RowNotFound),
+        "非数据库错误走原有重试路径"
+    );
 }
 
 fn cpu_bucket(samples: &[(i64, f64)]) -> Bucket {

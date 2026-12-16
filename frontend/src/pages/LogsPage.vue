@@ -271,9 +271,9 @@ const detailsLog = ref<OperationLog | null>(null);
         <table id="operation-logs-table" class="data-table" :aria-label="t('logs.operation_logs')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: operation.sort.by === 'created_at', asc: operation.sort.by === 'created_at' && operation.sort.order === 'asc', desc: operation.sort.by === 'created_at' && operation.sort.order === 'desc' }"
                 @click="operation.toggleSort('created_at')" tabindex="0" :aria-sort="sortAria(operation, 'created_at')" @keydown="onThSortKeydown($event, operation, 'created_at')"
               >
@@ -287,21 +287,21 @@ const detailsLog = ref<OperationLog | null>(null);
                 {{ t("logs.operator") }}
               </th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: operation.sort.by === 'action', asc: operation.sort.by === 'action' && operation.sort.order === 'asc', desc: operation.sort.by === 'action' && operation.sort.order === 'desc' }"
                 @click="operation.toggleSort('action')" tabindex="0" :aria-sort="sortAria(operation, 'action')" @keydown="onThSortKeydown($event, operation, 'action')"
               >
                 {{ t("logs.action") }}
               </th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: operation.sort.by === 'resource_type', asc: operation.sort.by === 'resource_type' && operation.sort.order === 'asc', desc: operation.sort.by === 'resource_type' && operation.sort.order === 'desc' }"
                 @click="operation.toggleSort('resource_type')" tabindex="0" :aria-sort="sortAria(operation, 'resource_type')" @keydown="onThSortKeydown($event, operation, 'resource_type')"
               >
                 {{ t("logs.resource_type") }}
               </th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: operation.sort.by === 'result', asc: operation.sort.by === 'result' && operation.sort.order === 'asc', desc: operation.sort.by === 'result' && operation.sort.order === 'desc' }"
                 @click="operation.toggleSort('result')" tabindex="0" :aria-sort="sortAria(operation, 'result')" @keydown="onThSortKeydown($event, operation, 'result')"
               >
@@ -314,7 +314,7 @@ const detailsLog = ref<OperationLog | null>(null);
               >
                 {{ t("logs.ip_address") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -325,14 +325,14 @@ const detailsLog = ref<OperationLog | null>(null);
               <td colspan="8" class="text-center">{{ t("common.no_data") }}</td>
             </tr>
             <tr v-for="(log, index) in operation.items" v-else :key="log.id ?? index">
-              <td class="index-column">{{ (operation.page - 1) * operation.pageSize + index + 1 }}</td>
-              <td class="col-center col-time">{{ formatDateTime(log.created_at) }}</td>
+              <td>{{ (operation.page - 1) * operation.pageSize + index + 1 }}</td>
+              <td class="col-time">{{ formatDateTime(log.created_at) }}</td>
               <td class="col-operator">{{ log.username || "-" }}</td>
-              <td class="col-center">{{ getOperationTypeText(log.action) }}</td>
-              <td class="col-center">{{ getResourceTypeText(log.resource_type) || "-" }}</td>
-              <td class="col-center col-result">{{ log.success ? t("common.success") : t("common.failed") }}</td>
+              <td>{{ getOperationTypeText(log.action) }}</td>
+              <td>{{ getResourceTypeText(log.resource_type) || "-" }}</td>
+              <td class="col-result">{{ log.success ? t("common.success") : t("common.failed") }}</td>
               <td>{{ log.ip_address || "-" }}</td>
-              <td class="col-center">
+              <td>
                 <button
                   type="button"
                   class="icon-btn btn-info"
@@ -362,9 +362,9 @@ const detailsLog = ref<OperationLog | null>(null);
         <table id="login-logs-table" class="data-table" :aria-label="t('logs.login_logs')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: login.sort.by === 'created_at', asc: login.sort.by === 'created_at' && login.sort.order === 'asc', desc: login.sort.by === 'created_at' && login.sort.order === 'desc' }"
                 @click="login.toggleSort('created_at')" tabindex="0" :aria-sort="sortAria(login, 'created_at')" @keydown="onThSortKeydown($event, login, 'created_at')"
               >
@@ -384,15 +384,15 @@ const detailsLog = ref<OperationLog | null>(null);
               >
                 {{ t("logs.ip_address") }}
               </th>
-              <th>{{ t("logs.user_agent") }}</th>
+              <th class="col-left">{{ t("logs.user_agent") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: login.sort.by === 'success', asc: login.sort.by === 'success' && login.sort.order === 'asc', desc: login.sort.by === 'success' && login.sort.order === 'desc' }"
                 @click="login.toggleSort('success')" tabindex="0" :aria-sort="sortAria(login, 'success')" @keydown="onThSortKeydown($event, login, 'success')"
               >
                 {{ t("logs.login_result") }}
               </th>
-              <th>{{ t("logs.error_message") }}</th>
+              <th class="col-left">{{ t("logs.error_message") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -403,13 +403,13 @@ const detailsLog = ref<OperationLog | null>(null);
               <td colspan="7" class="text-center">{{ t("common.no_data") }}</td>
             </tr>
             <tr v-for="(log, index) in login.items" v-else :key="log.id ?? index">
-              <td class="index-column">{{ (login.page - 1) * login.pageSize + index + 1 }}</td>
-              <td class="col-center">{{ formatDateTime(log.created_at) }}</td>
+              <td>{{ (login.page - 1) * login.pageSize + index + 1 }}</td>
+              <td>{{ formatDateTime(log.created_at) }}</td>
               <td>{{ log.username }}</td>
               <td>{{ log.ip_address }}</td>
-              <td>{{ log.user_agent || "-" }}</td>
-              <td class="col-center">{{ log.success ? t("common.success") : t("common.failed") }}</td>
-              <td>{{ translateServerKey(log.error_message) || "-" }}</td>
+              <td class="col-left">{{ log.user_agent || "-" }}</td>
+              <td>{{ log.success ? t("common.success") : t("common.failed") }}</td>
+              <td class="col-left">{{ translateServerKey(log.error_message) || "-" }}</td>
             </tr>
           </tbody>
         </table>
@@ -432,9 +432,9 @@ const detailsLog = ref<OperationLog | null>(null);
           <table v-if="visibleLogs.length > 0" id="runtime-logs-table" class="data-table" :aria-label="t('logs.runtime_logs')">
             <thead>
               <tr>
-                <th class="index-column">{{ t("common.index") }}</th>
-                <th class="col-center">{{ t("logs.live_col_time") }}</th>
-                <th class="col-center">
+                <th>{{ t("common.index") }}</th>
+                <th>{{ t("logs.live_col_time") }}</th>
+                <th>
                   <span class="th-filter-label">
                     {{ t("logs.live_col_level") }}
                     <select v-model="levelFilter" class="th-filter-select" :aria-label="t('logs.live_col_level')">
@@ -444,17 +444,17 @@ const detailsLog = ref<OperationLog | null>(null);
                   </span>
                 </th>
                 <th>{{ t("logs.live_col_target") }}</th>
-                <th>{{ t("logs.live_col_message") }}</th>
+                <th class="col-left">{{ t("logs.live_col_message") }}</th>
               </tr>
             </thead>
             <tbody>
               <!-- 不符合解析格式的续行（time/level/target 为空）按原文渲染在消息列 -->
               <tr v-for="(line, index) in visibleLogs" :key="index">
-                <td class="index-column">{{ index + 1 }}</td>
-                <td class="col-center col-live-time">{{ line.time ? formatLogTime(line.time) : "" }}</td>
-                <td class="col-center" :class="line.level ? `live-lvl-${line.level.toLowerCase()}` : undefined">{{ line.level }}</td>
+                <td>{{ index + 1 }}</td>
+                <td class="col-live-time">{{ line.time ? formatLogTime(line.time) : "" }}</td>
+                <td :class="line.level ? `live-lvl-${line.level.toLowerCase()}` : undefined">{{ line.level }}</td>
                 <td class="col-live-target">{{ line.target }}</td>
-                <td class="col-live-message">{{ line.message }}</td>
+                <td class="col-left col-live-message">{{ line.message }}</td>
               </tr>
             </tbody>
           </table>
@@ -474,9 +474,9 @@ const detailsLog = ref<OperationLog | null>(null);
         <table id="notifications-table" class="data-table" :aria-label="t('logs.notifications')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: notifications.sort.by === 'created_at', asc: notifications.sort.by === 'created_at' && notifications.sort.order === 'asc', desc: notifications.sort.by === 'created_at' && notifications.sort.order === 'desc' }"
                 @click="notifications.toggleSort('created_at')" tabindex="0" :aria-sort="sortAria(notifications, 'created_at')" @keydown="onThSortKeydown($event, notifications, 'created_at')"
               >
@@ -489,15 +489,15 @@ const detailsLog = ref<OperationLog | null>(null);
               >
                 {{ t("notifications.title") }}
               </th>
-              <th>{{ t("notifications.content") }}</th>
+              <th class="col-left">{{ t("notifications.content") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="{ sorted: notifications.sort.by === 'read', asc: notifications.sort.by === 'read' && notifications.sort.order === 'asc', desc: notifications.sort.by === 'read' && notifications.sort.order === 'desc' }"
                 @click="notifications.toggleSort('read')" tabindex="0" :aria-sort="sortAria(notifications, 'read')" @keydown="onThSortKeydown($event, notifications, 'read')"
               >
                 {{ t("notifications.status") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -508,16 +508,16 @@ const detailsLog = ref<OperationLog | null>(null);
               <td colspan="6" class="text-center">{{ t("notifications.no_data") }}</td>
             </tr>
             <tr v-for="(notification, index) in notifications.items" v-else :key="notification.id ?? index">
-              <td class="index-column">{{ (notifications.page - 1) * notifications.pageSize + index + 1 }}</td>
-              <td class="col-center">{{ formatDateTime(notification.created_at) }}</td>
+              <td>{{ (notifications.page - 1) * notifications.pageSize + index + 1 }}</td>
+              <td>{{ formatDateTime(notification.created_at) }}</td>
               <td>{{ translateServerKey(notification.title) }}</td>
-              <td>{{ translateNotificationContent(notification.content) }}</td>
-              <td class="col-center">
+              <td class="col-left">{{ translateNotificationContent(notification.content) }}</td>
+              <td>
                 <span class="status-badge" :class="notification.read ? 'status-active' : 'status-inactive'">
                   {{ notification.read ? t("notifications.read") : t("notifications.unread") }}
                 </span>
               </td>
-              <td class="col-center">
+              <td>
                 <button
                   v-if="!notification.read"
                   type="button"

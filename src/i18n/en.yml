@@ -48,6 +48,7 @@ log:
     ingest_batch: "Agent batch report stored: agent_id={{agent_id}}, frames={{frames}}, dropped={{dropped}}"
     ingest_db_error: "Failed to store agent report: {{error}}"
     metrics_flush_failed: "Failed to flush downsampled metric buckets: {{error}}"
+    metrics_host_removed: "Host no longer exists, dropped its pending metric buckets: host={{host_id}}, buckets={{buckets}}"
     ingest_invalid_frames: "Agent batch report contained invalid frames, dropped: invalid={{invalid}}, total={{total}}"
     package_failed: "Failed to build agent config package: {{detail}}"
     package_material_read_failed: "Failed to read config package material: {{path}}: {{error}}"

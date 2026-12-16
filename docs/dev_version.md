@@ -1274,3 +1274,61 @@ v0.137.0
 升级：必须先执行 upgrade/1.0/identity-frame-delivery.sql 再启动新代码，新增 users.security_version/oidc_issuer/oidc_subject、host_alert_episodes.resolved_notify_pending、agent_report_frames 及 pending 索引。agent_report_frames 是本次首次引入，尚无已发布旧结构；开发库若执行过本轮中间版本，需删除该表后重跑脚本。
 验证：cargo fmt、release workspace clippy --all-targets -D warnings 输出 Finished 无警告；workspace 全量测试各套件通过，沙箱外层 /proc 与 /etc/foims/encryption.key 限制另行返回非零；认证新增真实临时 PostgreSQL 18.7 用例验证历史事务与 OIDC 索引；前端 typecheck/build、Oxlint 395 文件、Biome 24 文件通过；nginx -t 与异步状态/采集数值/证书解析测试通过。可视化 selfcheck 仍受当前 Node 无 TypeScript 支持限制，已用 Vite/临时打包执行同一断言。未对开发业务库执行升级，未做真实 PostgreSQL 并发/崩溃恢复、IdP/BMC/交换机、浏览器多标签、systemd/polkit 与 pak.sh 部署验收。
 版本：y 段 +1，根 Cargo.toml 0.33.72→0.33.73（同时修正 HEAD 清单停留 0.33.71 的漂移）；foims-auth 0.1.16→0.1.17、common 0.3.36→0.3.37、models 0.2.35→0.2.36、collect-service 0.1.54→0.1.55、snmp 0.1.40→0.1.41、ipmi 0.1.2→0.1.3、resource 0.1.43→0.1.44、data-management 0.2.22→0.2.23、visualization 0.2.13→0.2.14、x509-management 0.3.3→0.3.4、init 0.1.44→0.1.45、notify 0.1.5→0.1.6、services 0.2.1→0.2.2；frontend/package.json 与 package-lock 0.6.0→0.7.0。
+v0.136.1
+2026121613242301
+修复合并上游（7677518d）引入的编译失败（缺陷修复，z 段 +1，仅后端代码结构）：
+1. foims-auth/login：`mod.rs` 未声明随上游新增的 `cookies`、`external_user` 子模块，导致 `token.rs` 的 `super::cookies`/`super::external_user` 导入与 `mod.rs` 的再导出全部解析失败；补齐子模块声明，并把 `ExternalUser`/`TwoFactorStatus`/`find_or_create_external_user`/Cookie 辅助改为从实际定义模块再导出（不再经 token 私有导入转发）。
+2. foims-snmp：`traffic::collect_nets` 返回与入参被改为 Arc 包装，但消费方 `metrics/trend.rs` 与 `SnmpState` 字段仍是普通 `BTreeMap`；回退 `collect_nets` 为普通 `BTreeMap` 并去掉 trend 中失效的 `into_owned()`。`resource/cache.rs` 的 `SelectionRows`/`EntitySensorSample`/`FamilySelection` 提升为 `pub(crate)`（消除 E0365 私有再导出与「类型比字段更私有」），driver 实际调用的 `drop_candidate`/`hr_processor_cores`/`mark_hr_processor_attempted`/`hr_processor_attempted` 补 `pub(super)`。`sensors.rs` 定向 GET 的列参数改传 `&Oid` 以匹配 `get_rows` 签名；`core/tests.rs` 补 `normalize_blank` 导入；`mem.rs` 单测 5 处 `vec!` 改数组（clippy useless_vec）。
+3. foims-data-management：`import/resolve.rs` 与 `import/resolve/tests.rs` 同时存在同名 `mod tests`（合并遗留重复），删除 resolve.rs 内联的 203 行重复测试块。
+4. src/i18n/zh.yml：`settings.pgpass_remove_failed` 多缩进两格使 rust_i18n 宏解析失败（proc macro panicked），按 en.yml 缩进对齐。
+5. 合并带入的 29 个文件未按 rustfmt 格式化（CI `cargo fmt --check` 会拦截），`cargo fmt --all` 归一，无逻辑改动。
+6. Cargo.lock 随根 manifest 0.33.71 重新生成：HEAD 锁文件残留 0.33.72/0.2.22/0.1.44/0.2.1 等与各 Cargo.toml 不一致的陈旧版本条目。
+验证：cargo fmt --all --check、cargo build --workspace、cargo clippy --release --workspace --all-targets -- -D warnings（Finished 无警告）均通过；前端 npm run typecheck 通过；bash da-scripts/gen-ts-types.sh 退出码 0 且 generated 无漂移。未执行 cargo test 全量、pak.sh、真实 PostgreSQL 升级与设备端到端验证。
+版本：仅 dev_version z+1（v0.136.0→v0.136.1），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.2
+2026121616372001
+表格对齐体系统一（前端样式重构，z 段 +1）：
+1. 基础对齐内建：`tables.css` 在 `.data-table td`/`.data-table th` 上直接声明 `text-align: center`，删除上一版引入的 `.table-center` 整表变体与历史 `.col-center`（约 209 处）、`.index-column`（约 36 处）共三组对齐规则——列居中由逐列 opt-in 的附加类改为表格默认行为，消除同一对齐意图的三套实现。
+2. 例外改为反向类：新增 `.col-left`（`.data-table th.col-left`/`td.col-left`）单列左对齐，含义为「整表居中、本列长文本例外」。
+3. 其他表族同口径：`device-modals.css` 的 `.mac-group-table`、`.lldp-table` 基础规则补 `text-align: center`，并删除 `lldp-col-index`/`lldp-index` 的重复居中声明，LLDP 描述列 `.lldp-desc` 与实体分组标题行 `.entity-group-cell` 例外左对齐；`visualization.css` 的 `.topology-detail-table` 表头由左改居中并补单元格居中；`system.css` 的 `.recipients-table` 由左改居中（首列姓名/邮箱例外左对齐），删除 SNMP Trap 通道表在基础居中后变冗余的 th/td 居中声明；`agents.css` 为仅作对齐用途、本身无样式基类的 `.agent-nets-table` 补居中声明。
+4. 模板清理：29 个 SFC 中 `col-center`/`index-column`/`table-center` 类名全部移除（仅剩该类的 class 属性整体删除，其余类保留）；长文本列改为 `.col-left`：`ResourcesPage` 网络区域/房间/机柜描述列、`LogsPage` 登录日志 UA 与错误信息、运行日志消息、通知内容、`NotificationTab` SMTP 主机与发件人、Webhook 目标名、`TaskLogsModal` 执行明细、`SnmpEventsModal` 事件详情、`DebugModal` MIB 描述、`UnknownDevicesModal` sysDescr。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；grep 确认全仓无 `col-center`/`index-column`/`table-center` 残留与空 class 属性；本机无 biome/oxlint 可执行文件，CSS/JS 静态检查未运行；未做浏览器端视觉验收。
+版本：仅 dev_version z+1（v0.136.1→v0.136.2），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.3
+2026121616484101
+指标降采样桶落库命中已删除主机的外键报错修复（缺陷修复，z 段 +1，仅后端）：
+1. 根因：`host_metrics_history.agent_id` 外键指向 `monitored_hosts(id)`，聚合器按 host_id 在内存保留分桶与失败重试队列。主机行被删除（手动删除 Agent、设备删除经 device_id 级联清理、同机删除后以新 id 重注册）后，残留桶的落库永久命中 SQLSTATE 23503；`requeue_failed` 每拍把批次推回重试队列，队列永不排空，`reclaim_idle` 又因 retry 非空无法回收，于是每 30s 重复 ERROR「违反外键约束 host_metrics_history_agent_id_fkey」并把该主机状态永久钉在内存。
+2. 修复：`metrics_aggregator/write.rs` 新增 `is_host_missing`（23503 判定）；`flush_cutoff` 命中后丢弃整机内存状态（buckets/inflight/retry）并记 warn `log.agent.metrics_host_removed`（host_id 与桶数），其余失败仍走原有有界退避重试；同步更新 `reclaim_idle` 与模块文档注释，明确删除主机的残留状态由 flush 自愈，不依赖删除方逐点通知。
+3. i18n：中英各新增 `log.agent.metrics_host_removed` 日志键。
+验证：cargo fmt --all 通过；cargo clippy --release --workspace --all-targets -- -D warnings 输出 Finished 且无警告；cargo test -p foims-collect-service --lib metrics_aggregator 15 项通过（新增 23503 / 23505 / 非数据库错误的外键判定单测）。未连接真实 PostgreSQL 复现删除主机后的 flush 行为，未部署、未重启服务。
+版本：仅 dev_version z+1（v0.136.2→v0.136.3），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.4
+20261216165351
+定时任务内置任务名称汉化（前端展示，z 段 +1）：
+1. 新增 `frontend/src/utils/taskName.ts`：`taskDisplayName(name)` 把内置任务的稳定身份 `system_<task_type>`（后端 `task_catalog::system_task_seeds` 播种，不可改名）按既有 `scheduled_tasks.task_types.*` 词条翻译，词条缺失或用户自定义任务名称原样返回；不新增 i18n 键，避免同一类型出现两套译名。
+2. `ScheduledTasksTab.vue` 名称列与 `TaskLogsModal.vue` 日志行统一改用该函数；日志行只有 `task_name`、无 `is_system` 标记，故按名称前缀判断。传给日志查询接口的 `task_name` 仍是原始身份值，未受影响。
+3. 编辑弹窗的名称输入框保持原始身份值（系统内置任务只读），不参与翻译。
+验证：`npm run typecheck`、`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.3→v0.136.4），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.5
+20261216170122
+定时任务来源标识从名称列移入类型列、编辑弹窗名称同步翻译（前端展示，z 段 +1）：
+1. 来源标识改由类型列承载：`ScheduledTasksTab.vue` 删除名称列后的 `task-system-badge` 徽章，新增 `typeText` 按 `is_system` 输出 `scheduled_tasks.type_system`（系统内置 · 类型）/ `type_custom`（自定义 · 类型），系统内置任务在类型单元格挂 `type_system_tip` 提示；名称列只显示任务名称，用户自定义名称仍原样展示。
+2. i18n：`scheduled_tasks.system_badge` 删除、`system_badge_tip` 更名 `type_system_tip`，中英各新增 `type_system`/`type_custom` 两条带 `{{type}}` 占位的词条（zh/en 键集双向一致）。
+3. 编辑弹窗名称框接入 `taskDisplayName`：`ScheduledTaskModal.vue` 新增可写 computed `nameField`，内置任务只读展示译名、提交仍用原始身份 `system_<task_type>`，避免把译名写回身份；用户任务不受影响。
+4. `styles/pages/system.css` 删除已无引用的 `.task-system-badge` 规则（含注释）。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；zh/en 词条键集递归比对无单边差异；grep 确认全仓无 `system_badge`/`task-system-badge` 残留；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.4→v0.136.5），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.6
+20261216170400
+定时任务类型列只表达来源（前端展示，z 段 +1）：
+1. 类型列收敛为来源二分：`ScheduledTasksTab.vue` 单元格改为按 `is_system` 输出 `scheduled_tasks.type_system`（系统内置）/ `type_custom`（自定义），不再拼接具体任务类型描述（内置任务的名称列已是同一译名，追加描述纯属冗余）；系统内置行仍保留 `type_system_tip` 悬浮说明。
+2. 同步删除本文件内因此不再被引用的 `typeLabel` 函数与上一版新增的 `typeText` 包装，模板直接内联三元取词条。
+3. i18n：`type_system`/`type_custom` 去掉 `{{type}}` 占位，改为纯来源词（中英同步）；`scheduled_tasks.task_types.*` 词条改为仅编辑弹窗类型下拉与名称翻译使用。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.5→v0.136.6），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。

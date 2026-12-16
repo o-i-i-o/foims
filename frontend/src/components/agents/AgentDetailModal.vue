@@ -151,6 +151,8 @@ type HistoryRangeKey = (typeof HISTORY_RANGES)[number]["key"];
 
 const props = defineProps<{
   agentId: number | string;
+  /** 已关联的台账设备 ID：提供时在主机观测详情后追加该设备的全部 IP 明细 */
+  deviceId?: string | null;
 }>();
 
 const emit = defineEmits<{ close: [] }>();
@@ -803,25 +805,25 @@ function formatUnit(unit: string): (value: number) => string {
               <thead>
                 <tr>
                   <th>{{ t("agents.nets_table.iface") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.status") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.speed") }}</th>
-                  <th class="col-center">↓ {{ t("agents.nets_table.rx") }}</th>
-                  <th class="col-center">↑ {{ t("agents.nets_table.tx") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.errors") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.discards") }}</th>
+                  <th>{{ t("agents.nets_table.status") }}</th>
+                  <th>{{ t("agents.nets_table.speed") }}</th>
+                  <th>↓ {{ t("agents.nets_table.rx") }}</th>
+                  <th>↑ {{ t("agents.nets_table.tx") }}</th>
+                  <th>{{ t("agents.nets_table.errors") }}</th>
+                  <th>{{ t("agents.nets_table.discards") }}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="(net, index) in raw.nets" :key="index">
                   <td>{{ net.iface || "-" }}</td>
-                  <td class="col-center">
+                  <td>
                     <span class="status-badge" :class="netStatusClass(net.status)">{{ net.status || "-" }}</span>
                   </td>
-                  <td class="col-center">{{ net.speed_mbps != null ? `${net.speed_mbps} Mbps` : "-" }}</td>
-                  <td class="col-center">{{ formatBps(net.rx_bps) }}</td>
-                  <td class="col-center">{{ formatBps(net.tx_bps) }}</td>
-                  <td class="col-center">{{ netErrDelta(net.errors) }}</td>
-                  <td class="col-center">{{ netDiscDelta(net.errors) }}</td>
+                  <td>{{ net.speed_mbps != null ? `${net.speed_mbps} Mbps` : "-" }}</td>
+                  <td>{{ formatBps(net.rx_bps) }}</td>
+                  <td>{{ formatBps(net.tx_bps) }}</td>
+                  <td>{{ netErrDelta(net.errors) }}</td>
+                  <td>{{ netDiscDelta(net.errors) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -899,5 +901,10 @@ function formatUnit(unit: string): (value: number) => string {
         </div>
       </div>
     </template>
+
+    <section v-if="props.deviceId" class="agent-detail-card agent-detail-network">
+      <h4 class="agent-detail-card-title">{{ t("devices_management.network_tab") }}</h4>
+      <slot />
+    </section>
   </ModalShell>
 </template>

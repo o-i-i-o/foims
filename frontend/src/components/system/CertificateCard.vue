@@ -162,11 +162,11 @@ function downloadCa(): void {
         <thead>
           <tr>
             <th>{{ t("cert.ca_col_id") }}</th>
-            <th class="col-center">{{ t("cert.ca_col_type") }}</th>
+            <th>{{ t("cert.ca_col_type") }}</th>
             <th>{{ t("cert.col_subject") }}</th>
-            <th class="col-center">{{ t("cert.col_validity") }}</th>
-            <th class="col-center">{{ t("cert.col_remaining") }}</th>
-            <th class="col-center">{{ t("cert.ca_col_key") }}</th>
+            <th>{{ t("cert.col_validity") }}</th>
+            <th>{{ t("cert.col_remaining") }}</th>
+            <th>{{ t("cert.ca_col_key") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -178,15 +178,15 @@ function downloadCa(): void {
           </tr>
           <tr v-for="ca in caList" v-else :key="ca.id">
             <td :title="ca.id">{{ ca.id }}</td>
-            <td class="col-center">
+            <td>
               <span class="cert-type-badge" :class="ca.source === 'root' ? 'cert-type-generated' : 'cert-type-imported'">
                 {{ ca.source === "root" ? t("cert.ca_source_root") : t("cert.ca_source_imported") }}
               </span>
             </td>
             <td>{{ ca.name || "-" }}</td>
-            <td class="col-center">{{ formatCertValidity(ca) }}</td>
-            <td class="col-center" :class="certDaysClass(ca.days_remaining)">{{ certDaysText(ca.days_remaining) }}</td>
-            <td class="col-center">
+            <td>{{ formatCertValidity(ca) }}</td>
+            <td :class="certDaysClass(ca.days_remaining)">{{ certDaysText(ca.days_remaining) }}</td>
+            <td>
               <span class="ca-key-badge" :class="ca.has_key ? 'ca-key-ok' : 'ca-key-missing'">
                 {{ ca.has_key ? t("cert.ca_key_ok_label") : t("cert.ca_no_key_label") }}
               </span>
@@ -220,12 +220,12 @@ function downloadCa(): void {
         <thead>
           <tr>
             <th>{{ t("cert.col_file") }}</th>
-            <th class="col-center">{{ t("cert.col_type") }}</th>
-            <th class="col-center">{{ t("cert.col_purpose") }}</th>
+            <th>{{ t("cert.col_type") }}</th>
+            <th>{{ t("cert.col_purpose") }}</th>
             <th>{{ t("cert.col_subject") }}</th>
-            <th class="col-center">{{ t("cert.col_validity") }}</th>
-            <th class="col-center">{{ t("cert.col_remaining") }}</th>
-            <th class="col-center">{{ t("common.actions") }}</th>
+            <th>{{ t("cert.col_validity") }}</th>
+            <th>{{ t("cert.col_remaining") }}</th>
+            <th>{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -237,20 +237,20 @@ function downloadCa(): void {
           </tr>
           <tr v-for="info in mergedCerts" v-else :key="`${info.kind}-${info.file_stem}`">
             <td :title="info.cert_filename">{{ info.file_stem }}</td>
-            <td class="col-center">
+            <td>
               <span class="cert-type-badge" :class="info.kind === 'generated' ? 'cert-type-generated' : 'cert-type-imported'">
                 {{ info.kind === "generated" ? t("cert.type_generated") : t("cert.type_imported") }}
               </span>
             </td>
-            <td class="col-center">
+            <td>
               <span class="cert-type-badge" :class="info.system_managed ? 'cert-type-imported' : info.purpose === 'nginx' ? 'cert-type-generated' : 'cert-type-imported'">
                 {{ info.system_managed ? t("cert.purpose_system") : info.purpose === "nginx" ? t("cert.purpose_nginx") : t("cert.purpose_agent") }}
               </span>
             </td>
             <td>{{ info.subject_cn || "-" }}</td>
-            <td class="col-center">{{ formatCertValidity(info) }}</td>
-            <td class="col-center" :class="certDaysClass(info.days_remaining)">{{ certDaysText(info.days_remaining) }}</td>
-            <td v-if="!readonly" class="col-center cert-actions-cell">
+            <td>{{ formatCertValidity(info) }}</td>
+            <td :class="certDaysClass(info.days_remaining)">{{ certDaysText(info.days_remaining) }}</td>
+            <td v-if="!readonly" class="cert-actions-cell">
               <!-- 应用仅对 nginx 用途有意义；agent 用途与系统物料不提供 -->
               <button v-if="info.purpose === 'nginx'" type="button" class="btn btn-primary btn-sm" @click="confirmAction = { type: 'apply', item: info }">
                 {{ t("cert.apply_title") }}
