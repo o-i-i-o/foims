@@ -58,12 +58,6 @@ const tasksQuery = useQuery({
 
 const tasks = computed<ScheduledTask[]>(() => (Array.isArray(tasksQuery.data.value) ? tasksQuery.data.value : []));
 
-function typeLabel(taskType: string): string {
-  const typeKey = `scheduled_tasks.task_types.${taskType}`;
-  const translated = t(typeKey);
-  return translated === typeKey ? taskType || "" : translated;
-}
-
 function refetch(): void {
   queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] });
 }
@@ -236,13 +230,10 @@ function openCreate(): void {
             </tr>
             <tr v-for="(task, index) in tasks" v-else :key="task.id">
               <td>{{ index + 1 }}</td>
-              <td>
-                {{ taskDisplayName(task.name) }}
-                <span v-if="task.is_system" class="task-system-badge" :title="t('scheduled_tasks.system_badge_tip')">
-                  {{ t("scheduled_tasks.system_badge") }}
-                </span>
+              <td>{{ taskDisplayName(task.name) }}</td>
+              <td :title="task.is_system ? t('scheduled_tasks.type_system_tip') : ''">
+                {{ t(task.is_system ? "scheduled_tasks.type_system" : "scheduled_tasks.type_custom") }}
               </td>
-              <td>{{ typeLabel(task.task_type) }}</td>
               <td>
                 <code :title="task.next_run_at ? t('scheduled_tasks.next_run_at', { time: formatDateTime(task.next_run_at) }) : ''">
                   {{ task.cron_expression }}

@@ -1301,3 +1301,22 @@ v0.136.4
 3. 编辑弹窗的名称输入框保持原始身份值（系统内置任务只读），不参与翻译。
 验证：`npm run typecheck`、`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
 版本：仅 dev_version z+1（v0.136.3→v0.136.4），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.5
+20261216170122
+定时任务来源标识从名称列移入类型列、编辑弹窗名称同步翻译（前端展示，z 段 +1）：
+1. 来源标识改由类型列承载：`ScheduledTasksTab.vue` 删除名称列后的 `task-system-badge` 徽章，新增 `typeText` 按 `is_system` 输出 `scheduled_tasks.type_system`（系统内置 · 类型）/ `type_custom`（自定义 · 类型），系统内置任务在类型单元格挂 `type_system_tip` 提示；名称列只显示任务名称，用户自定义名称仍原样展示。
+2. i18n：`scheduled_tasks.system_badge` 删除、`system_badge_tip` 更名 `type_system_tip`，中英各新增 `type_system`/`type_custom` 两条带 `{{type}}` 占位的词条（zh/en 键集双向一致）。
+3. 编辑弹窗名称框接入 `taskDisplayName`：`ScheduledTaskModal.vue` 新增可写 computed `nameField`，内置任务只读展示译名、提交仍用原始身份 `system_<task_type>`，避免把译名写回身份；用户任务不受影响。
+4. `styles/pages/system.css` 删除已无引用的 `.task-system-badge` 规则（含注释）。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；zh/en 词条键集递归比对无单边差异；grep 确认全仓无 `system_badge`/`task-system-badge` 残留；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.4→v0.136.5），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.136.6
+20261216170400
+定时任务类型列只表达来源（前端展示，z 段 +1）：
+1. 类型列收敛为来源二分：`ScheduledTasksTab.vue` 单元格改为按 `is_system` 输出 `scheduled_tasks.type_system`（系统内置）/ `type_custom`（自定义），不再拼接具体任务类型描述（内置任务的名称列已是同一译名，追加描述纯属冗余）；系统内置行仍保留 `type_system_tip` 悬浮说明。
+2. 同步删除本文件内因此不再被引用的 `typeLabel` 函数与上一版新增的 `typeText` 包装，模板直接内联三元取词条。
+3. i18n：`type_system`/`type_custom` 去掉 `{{type}}` 占位，改为纯来源词（中英同步）；`scheduled_tasks.task_types.*` 词条改为仅编辑弹窗类型下拉与名称翻译使用。
+验证：`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
+版本：仅 dev_version z+1（v0.136.5→v0.136.6），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
