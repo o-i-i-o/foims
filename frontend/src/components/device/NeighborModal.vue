@@ -141,7 +141,7 @@ function sortEntries(list: SnmpMac[], type: "ipv4" | "ipv6"): SnmpMac[] {
         const av = aParts[i];
         const bv = bParts[i];
         if (av !== bv) {
-          // 缺段（畸形数据）时以 NaN 兜底，与原实现 undefined 参与减法的结果一致
+          // 畸形地址缺段时得到 NaN，比较结果保持稳定。
           return (av ?? Number.NaN) - (bv ?? Number.NaN);
         }
       }

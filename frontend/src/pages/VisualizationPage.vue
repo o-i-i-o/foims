@@ -177,7 +177,7 @@ let workstationToken = 0;
 let workstationLoaded = false;
 let workstationAutoSaveTimer: number | null = null;
 
-/** 自动保存成功的瞬时"已保存"徽标：2s 消退，连续保存重置计时（替代此前静默成功无感知） */
+/** 自动保存成功后显示 2s 的“已保存”徽标，连续保存重置计时。 */
 const layoutSavedFlash = ref<"workstation" | "topology" | null>(null);
 let layoutFlashTimer: number | null = null;
 

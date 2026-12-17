@@ -10,11 +10,9 @@
 //!
 //! 证书用途（[`CertPurpose`]：nginx / agent）随文件名前缀持久化，决定
 //! 签发 EKU 与可用操作：nginx 用途可应用到 nginx 配置（ServerAuth），
-//! agent 用途为 ClientAuth、不参与 nginx 配置；历史命名（create_ / import_
-//! 前缀）按 nginx 用途兜底。
+//! agent 用途为 ClientAuth、不参与 nginx 配置；create_/import_ 前缀及未知前缀按 nginx 用途处理。
 //!
-//! 本 crate 只提供库函数（文件系统 + 解析），HTTP 提取与操作日志由
-//! 主 crate 的 handler 层负责，与 foims-visualization 的分工方式一致。
+//! 本 crate 只提供文件系统与解析能力，HTTP 提取和操作日志由主 crate handler 负责。
 
 mod ca;
 mod error;

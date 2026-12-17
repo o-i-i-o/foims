@@ -402,7 +402,7 @@ mod tests {
             .as_deref(),
             Some("1Gbps")
         );
-        // M3 回归：ifSpeed Gauge32 饱和值视为未知（ifHighSpeed 缺失时不再
+        // ifSpeed Gauge32 饱和值视为未知（ifHighSpeed 缺失时不再
         // 产出误导性的 "4294Mbps"）
         assert_eq!(
             derive_port_speed(None, Some(&Value::Gauge32(u32::MAX))),

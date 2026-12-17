@@ -73,8 +73,7 @@ pub async fn batch_create_ip_details<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    // 批量预取设备、房间绑定、网卡与网段：整个批次固定次数的基础查询，
-    // 不再为每条记录重复查询设备房间和网段摘要。
+    // 整批预取设备、房间绑定、网卡与网段，避免逐行查询。
     let device_ids: Vec<Uuid> = valid_requests
         .iter()
         .filter_map(|(_, ip_req, _, _)| ip_req.device_id)

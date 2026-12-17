@@ -1,9 +1,7 @@
 //! 机柜机位（positions）资源：U 位区间 CRUD 与占用设备的 IP 明细，
 //! 供前端机位台账、机柜可视化与设备上架使用。
 //!
-//! 机位是机柜内的 U 位区间，可被设备占用并绑定 IP。列表过滤使用
-//! sqlx `QueryBuilder` 动态拼接（关键字经 `escape_like` 转义、排序走
-//! 白名单），行映射统一为 `query_as` + `FromRow` 强类型结构。
+//! 机位是机柜内可被设备占用并绑定 IP 的 U 位区间。
 
 mod create;
 mod delete;

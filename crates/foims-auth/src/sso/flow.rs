@@ -254,10 +254,8 @@ async fn sso_callback_inner<P: AuthProvider>(
     )
     .await?;
 
-    // 签发前补应用层 fail2ban 双维封禁检查（与其余登录端点口径一致，
-    // 唯此路径此前完全绕过封禁）。重定向流无法交互式展示图形验证码，
-    // 故不强制 captcha——验证码递进兜底由密码/TOTP 登录路径承担；
-    // 封禁中返回 Err 走外层统一 sso_error 跳转
+    // SSO 签发前检查 IP/账户封禁。重定向流无法展示图形验证码，
+    // 验证码递进由密码/TOTP 登录路径承担；封禁错误统一重定向到登录页。
     if crate::app_fail2ban::is_ip_banned(&meta.ip_address) {
         let remaining = crate::app_fail2ban::get_ban_remaining(&meta.ip_address);
         return Err(AppError::Forbidden(

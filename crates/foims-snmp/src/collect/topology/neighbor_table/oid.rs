@@ -32,8 +32,8 @@ pub fn is_l3_virtual_interface(iface: &str) -> bool {
 ///
 /// RFC 4363 的标准实例索引为 `(dot1qFdbId, dot1qTpFdbAddress)`，即
 /// 13 个表前缀弧 + 1 个 FdbId 弧 + 6 个 MAC 弧（共 20 弧）。
-/// 早期审计注释提到部分实现会在 FdbId 后多带一个 VLAN 弧，这里额外
-/// 兼容该 21 弧形态；两种形态的 MAC 都取末 6 弧，FdbId 位置不变。
+/// 兼容 FdbId 后多一个 VLAN 弧的 21 弧实例；两种形态的 MAC 都取末 6 弧，
+/// FdbId 位置不变。
 pub(super) fn parse_qbridge_fdb_instance(oid_parts: &[u32]) -> Option<(u32, String)> {
     const BASE_LEN: usize = 13;
     let n = oid_parts.len();

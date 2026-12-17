@@ -95,9 +95,8 @@ pub fn is_secure_from_parts(parts: &Parts) -> bool {
 
 /// 可信代理判定：仅信任回环地址（127.0.0.1 / ::1）。
 ///
-/// 反向代理（nginx）与后端同机部署经回环/UDS 通信，属于可信来源；
-/// RFC1918 私网与 IPv6 ULA 一律不再视为可信——TCP 直接暴露时内网任意
-/// 客户端若被信任即可伪造 `X-Real-IP` 轮换身份，绕过 IP 限流与 fail2ban。
+/// 只信任同机 nginx 的回环来源。信任私网地址会让直连后端的客户端伪造
+/// `X-Real-IP`，绕过 IP 限流与 fail2ban。
 pub(super) fn is_trusted_proxy(ip: &std::net::IpAddr) -> bool {
     ip.is_loopback()
 }
@@ -141,9 +140,9 @@ pub(super) fn is_localhost_host_value(raw: &str) -> bool {
 ///      `proxy_set_header X-Real-IP $remote_addr;` 覆盖式写入，取自
 ///      TCP 对端，客户端无法伪造。切勿改用 X-Forwarded-For：其经
 ///      `$proxy_add_x_forwarded_for` 会保留客户端伪造的首段值；
-///   3. Host 头兜底校验（防 DNS rebinding）：rebinding 攻击把攻击域名
-///      解析到 127.0.0.1，来源 IP 判定无法区分，故 Host（或 h2c 链路的
-///      `:authority`，经请求 URI 暴露）必须为 localhost/127.0.0.1/::1；
+///   3. Host 校验（防 DNS rebinding）：攻击域名解析到回环地址后，
+///      来源 IP 无法区分，故 Host（或 h2c 的 `:authority`）必须为
+///      localhost/127.0.0.1/::1；
 ///      本项目 nginx 以 `proxy_set_header Host $host` 原样透传客户端
 ///      Host，本机初始化访问应使用 localhost/127.0.0.1；
 ///   4. fail-close：无法判定来源（含 Host 信息缺失）时默认拒绝。

@@ -54,7 +54,7 @@ pub fn calculate_next_run(cron_expression: &str) -> SchedulerResult<chrono::Date
         .ok_or_else(|| SchedulerError::Validation(msg("server.task.cron_next_run_calc_failed")))
 }
 
-/// 按字段执行与旧实现一致的语法和取值范围校验，并返回具体 i18n 错误。
+/// 校验 cron 字段语法与取值范围，并返回具体 i18n 错误。
 ///
 /// 校验器不判断某个日期是否真实存在，也不参与下次执行时间计算；
 /// 日期是否可触发由 croner 的搜索结果决定。

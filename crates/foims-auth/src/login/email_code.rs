@@ -142,9 +142,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
     let req = req.base;
     let email = req.email;
 
-    // 应用层 fail2ban：邮箱验证码同样纳入 IP/账户维度爆破防护（A-5）
-    //（此前仅密码/TOTP 登录有联动，6 位数字码可被不限速爆破）
-    // 用户键统一使用原始输入（trim 后的邮箱）：检查键与记录键为同一标识符
+    // 邮箱验证码纳入 IP/账户维度爆破防护；检查与计数使用同一个 trim 后邮箱。
     let client_ip = meta.ip_address.as_str();
     if crate::app_fail2ban::is_ip_banned(client_ip) {
         let remaining = crate::app_fail2ban::get_ban_remaining(client_ip);

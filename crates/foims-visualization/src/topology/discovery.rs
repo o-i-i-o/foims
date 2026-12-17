@@ -1,8 +1,6 @@
 use super::connections::derive_physical_connections;
 use super::*;
 
-// 自动发现（基于线路数据确保节点）
-
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct AutoDiscoverResult {
@@ -53,8 +51,6 @@ pub async fn auto_discover_all_topology(
     .await?
     .len();
 
-    // 本轮没有新创建的存储连线可清理；节点补建与（未来若恢复的）本轮
-    // 连线清理保持在同一事务内。当前不执行任何旧连线删除。
     tx.commit().await?;
 
     Ok(AutoDiscoverResult {

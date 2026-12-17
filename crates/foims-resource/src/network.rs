@@ -252,14 +252,7 @@ pub async fn get_networks<P: DbProvider>(
     let page_size = pagination.page_size;
     let offset = pagination.offset;
     let search = query.get("search").cloned().unwrap_or_default();
-    // 过滤参数非法 UUID 显式 400（与 options.rs/patch_panel.rs 口径一致），
-    // 不再静默忽略退化为全量列表；空串视为未提供
-    let region_id = match query.get("region_id") {
-        Some(v) if !v.is_empty() => Some(Uuid::parse_str(v).map_err(|_| {
-            AppError::Validation(msg("server.common.invalid_param").with("param", "region_id"))
-        })?),
-        _ => None,
-    };
+    let region_id = crate::helpers::parse_optional_uuid(&query, "region_id")?;
 
     let name_filter = query.get("name").cloned().unwrap_or_default();
     let network_region_filter = query.get("network_region").cloned().unwrap_or_default();
@@ -446,8 +439,7 @@ pub async fn create_network<P: DbProvider>(
         return Err(AppError::Conflict(msg("server.network.name_exists")));
     }
 
-    // CIDR 格式、地址族、网关、区域包含与重叠在 INSERT 后由最终状态
-    // 校验统一执行；此处只保留原有的精确 CIDR 409 冲突预检。
+    // 精确 CIDR 冲突预检；格式、区域包含与重叠在 INSERT 后按最终行校验。
     let ipv4_cidr_val = req.ipv4_cidr.clone();
     let ipv6_cidr_val = req.ipv6_cidr.clone();
 
@@ -527,7 +519,6 @@ pub async fn create_network<P: DbProvider>(
     .await;
     log_info!("log.network.created", name = full_network_name, id = id);
 
-    // req 在此之后不再使用，字段直接移动
     let network = Network {
         id,
         name: full_network_name,

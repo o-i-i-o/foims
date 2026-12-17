@@ -39,7 +39,6 @@ pub async fn get_positions<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let pagination = Pagination::from_query(&query);
     let search = query.get("search").cloned().unwrap_or_default();
-    // 非法 UUID 显式 400（与 network.rs 口径一致），不静默退化为全量列表
     let cabinet_id = crate::helpers::parse_optional_uuid(&query, "cabinet_id")?;
     let room_id = crate::helpers::parse_optional_uuid(&query, "room_id")?;
     let sort_by = query

@@ -235,7 +235,7 @@ async function testLogForwarding(): Promise<void> {
         {{ t("logs.clear") }}
       </button>
     </div>
-    <!-- 清理条件直落字段行（原灰底盒已随统一卡片布局退役） -->
+
     <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="clear-log-type">{{ t("logs.log_type") }}</label>

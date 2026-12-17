@@ -19,11 +19,9 @@ pub async fn get_cabinets<P: DbProvider>(
         .unwrap_or_else(|| "asc".to_string());
 
     let search_pattern = foims_common::net::escape_like(&search);
-    // 非法 UUID 显式 400（与 network.rs 口径一致），不静默退化为全量列表
     let parsed_room_id = crate::helpers::parse_optional_uuid(&query, "room_id")?;
 
-    // ORDER BY 白名单，未匹配时回落默认序，避免注入；各查询分支 push 的排序段
-    // 只取此处的常量
+    // 排序片段只取白名单常量。
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
         ("name", "desc") => "ORDER BY c.name DESC, c.id DESC",
         ("room_name", "desc") => "ORDER BY rm.name DESC NULLS LAST, c.name ASC, c.id ASC",

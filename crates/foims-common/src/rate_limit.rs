@@ -98,8 +98,7 @@ impl RateLimitEntry {
         // 当前窗口计数取全值：若再按剩余时间比例衰减，窗口后段会错误地
         // 降低已用额度并提前放行。仅折算上一窗口仍与滑动窗口的保守估算
         // 一致，且保留现有突发限制与重试时间语义。
-        // 向上取整：浮点截断曾使加权计数恒少 1（count=5 时算出 4），
-        // limit=3 实际第 5 次请求才被拒，等于放宽了一档（security-review 第六节）
+        // 向上取整，避免浮点截断少算已用额度。
         (self.previous_count as f64 * previous_weight + self.count as f64).ceil() as u32
     }
 
@@ -236,8 +235,7 @@ impl RateLimiter {
                 }
             }
             dashmap::Entry::Vacant(vacant) => {
-                // 原子占用空桶，避免并发首请求各自 insert 覆盖他人计数。
-                // 首请求保持原有语义：直接计数为 1，不再做超限检查。
+                // 原子占用空桶，避免并发首请求互相覆盖计数。
                 vacant.insert(RateLimitEntry::new());
             }
         }

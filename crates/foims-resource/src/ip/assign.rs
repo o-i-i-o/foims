@@ -77,11 +77,10 @@ pub async fn create_device_ip<P: DbProvider>(
     .fetch_optional(&mut *tx)
     .await?;
 
-    // 显式指定的 subnet_id 优先（经归属校验），不与自动检测结果
-    // 一致时不再被静默覆盖——与批量创建路径的语义对齐
+    // 显式指定的子网优先，自动探测结果不得覆盖用户选择。
     let subnet_id = match req.subnet_id {
         Some(nid) => {
-            validate_network_in_room(&mut tx, room_id, Some(nid)).await?;
+            validate_network_in_room(&mut tx, room_id, nid).await?;
             // 显式指定子网时还须校验 IP 落在该子网 CIDR 内（自动探测
             // 路径按 <<= 匹配天然满足，显式路径可能挂错网段）
             validate_ip_in_subnet(&mut *tx, nid, &req.ip_address).await?;
@@ -89,8 +88,7 @@ pub async fn create_device_ip<P: DbProvider>(
         }
         None => match subnet_id {
             Some(nid) => nid,
-            // 自动探测不中且请求未显式指定子网：IP 必须归属子网
-            //（interface_ips.subnet_id NOT NULL），不再放行 NULL
+            // interface_ips.subnet_id 为 NOT NULL，未匹配到子网时拒绝写入。
             None => {
                 return Err(AppError::Validation(
                     msg("server.ip.network_required").with("ip", &req.ip_address),
@@ -206,7 +204,7 @@ pub async fn auto_assign_ip<P: DbProvider>(
         .ok_or_else(|| AppError::NotFound(msg("server.device.not_found").with("id", device_id)))?;
     crate::helpers::lock_device_room_for_ip_write(&mut tx, device_id, room_id).await?;
 
-    validate_network_in_room(&mut tx, room_id, Some(req_subnet_id)).await?;
+    validate_network_in_room(&mut tx, room_id, req_subnet_id).await?;
 
     let network = sqlx::query(crate::helpers::NETWORK_QUERY)
         .bind(req_subnet_id)

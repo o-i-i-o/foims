@@ -9,15 +9,8 @@ use axum::response::Response;
 
 use crate::app_state::AppState;
 
-/// 资源写操作与敏感查询的角色守卫（security-review A-2/S-2）。
-///
-/// 此前资源 CRUD 仅要求登录：任意登录用户可增删改组织/网段/设备数据、
-/// 发起 SNMP 探测与读取审计日志。守卫规则：
-/// - `/api/resources/**` 下所有非 GET/HEAD/OPTIONS 请求（写操作、同步、探测）；
-/// - 实时 SNMP 探测的 GET 端点（snmp-info / snmp-ports，向任意内网目标发包）；
-/// - `/api/logs/**` 审计日志查询。
-///
-/// 该守卫必须挂在 auth_middleware 之内（先由其校验令牌并注入 JwtClaims）。
+/// 资源写操作、SNMP 探测与审计日志查询的角色守卫。
+/// 必须位于 auth_middleware 之内，从已验证的 JwtClaims 读取角色。
 pub(super) async fn admin_guard_middleware(req: axum::extract::Request, next: Next) -> Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -29,11 +22,8 @@ pub(super) async fn admin_guard_middleware(req: axum::extract::Request, next: Ne
         || method == axum::http::Method::HEAD
         || method == axum::http::Method::OPTIONS;
 
-    // 三权分立 + 超管的角色矩阵：
-    // - 审计日志（/api/logs/**、日志统计、任务日志查询）：admin（超管）或 auditor
-    // - 资源写与 SNMP 探测（设备/IP/组织等业务数据）：admin（超管）或 user（普通用户
-    //   管理除系统功能外的所有资源；sysadmin/secadmin/auditor 对资源只读）
-    // - 日志清理等写操作仍由 handler 层提取器约束
+    // 审计日志允许 admin/auditor；资源写与 SNMP 探测允许 admin/user。
+    // 日志清理等系统写操作仍由 handler 提取器限制。
     let needs_admin_with_roles: Option<&[&str]> = if path.starts_with("/api/logs/")
         || (is_read
             && (path == "/api/system/logs/stats" || path == "/api/system/scheduled-tasks/logs"))

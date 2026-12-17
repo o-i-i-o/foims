@@ -25,7 +25,7 @@ async fn walk_cdp_column(
     client: &Client,
     col: u32,
 ) -> Result<HashMap<(u32, u32), Value>, SnmpError> {
-    // C2：越界列号显式拒绝，禁止兜底分支静默 walk 错列
+    // 越界列号显式拒绝，禁止默认分支静默 walk 错列。
     if !matches!(col, 3 | 4 | 6 | 7 | 8 | 11) {
         tracing::debug!("未知 CDP 列号 {col}，跳过");
         return Ok(HashMap::new());
@@ -93,7 +93,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// 采集 CDP 邻居：ifDescr 与 cdpCacheTable 列 4/6/7/8（邻居地址/设备 ID/
-/// 端口/平台）与列 11（Native VLAN，E9）逐列 walk 后按 (ifIndex, 缓存条目)
+/// 端口/平台）与列 11（Native VLAN）逐列 walk 后按 (ifIndex, 缓存条目)
 /// 组装。
 ///
 /// 错误来自鉴权构造、会话建立或任一 cdpCacheTable 列 walk 失败；设备

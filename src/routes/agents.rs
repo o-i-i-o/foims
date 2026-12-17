@@ -12,9 +12,7 @@ use super::data::put_monitor_port;
 
 pub(super) fn register_agent_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
-        // Agent 采集分发与监控管理路由（下载/清单 + 列表/详情/历史/修改/删除，
-        // admin+secadmin 专属）：子路由组经 nest + route_layer 挂专属角色守卫
-        // （避免前缀字符串匹配漏判），外层 auth_middleware/限流照常覆盖嵌套路由
+        // 嵌套路由统一继承 agent_admin_guard，外层鉴权与限流仍然生效。
         .nest(
             "/api/agents",
             Router::<Arc<AppState>>::new()
@@ -66,9 +64,6 @@ pub(super) fn register_agent_routes(router: Router<Arc<AppState>>) -> Router<Arc
                     "/enrollment-token",
                     get(get_enrollment_token).post(regenerate_enrollment_token),
                 )
-                // 主机监控调试（手动输入目标、admin/secadmin）：ping/端口经系统
-                // 与 tokio 触网，SNMP GET/WALK 经 foims-snmp，MIB 为静态对照；
-                // 均随 nest 继承 agent_admin_guard
                 .route("/debug/ping", post(crate::debug::debug_ping))
                 .route("/debug/dns", post(crate::debug::debug_dns))
                 .route("/debug/port", post(crate::debug::debug_port))

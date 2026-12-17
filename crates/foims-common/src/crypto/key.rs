@@ -63,7 +63,7 @@ fn tighten_existing_key_permissions(path: &str) -> Result<(), CryptoKeyError> {
 
 /// 以 0600 权限写入密钥文件（覆盖已存在内容）。
 /// OpenOptions 的 mode 只约束新建文件，因此打开后再通过文件描述符
-/// 设置权限，确保既有宽权限文件也会被收紧（security-review I-6）。
+/// 将既有密钥文件权限收紧为 0600。
 fn write_key_file(path: &str, key: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();

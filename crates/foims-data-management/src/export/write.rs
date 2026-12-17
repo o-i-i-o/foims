@@ -85,6 +85,7 @@ fn create_temp_file(prefix: &str) -> DataResult<(PathBuf, File)> {
     let path = std::env::temp_dir().join(format!("foims_{prefix}_{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
+    // 导出文件可能包含设备敏感配置，创建时仅允许当前用户读写。
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -203,8 +204,7 @@ fn value_to_csv(value: &Value, udt: Option<&str>) -> String {
 }
 
 /// CSV 公式注入防护：以 = + - @（及 Tab/CR）开头的单元格前置单引号，
-/// 防止用户可控字段（名称/描述等）在 Excel/WPS 中被当作公式/DDE 执行
-/// （security-review S-1）
+/// 防止用户可控字段（名称/描述等）在 Excel/WPS 中被当作公式/DDE 执行。
 fn escape_csv_formula(cell: &str) -> String {
     // 前导撇号本身也必须再转义一层：否则原始值 "'=abc" 会与本实现
     // 为公式 "=abc" 添加的防护撇号无法区分。导入侧只剥离本函数添加的

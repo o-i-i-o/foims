@@ -175,10 +175,8 @@ pub const MIN_TASK_INTERVAL_SECS: u64 = 60;
 /// 采集/离线判定类任务的间隔上限（秒，一天）。
 pub const MAX_TASK_INTERVAL_SECS: u64 = 86_400;
 
-/// 严格读取任务自身的 `interval_secs`；缺失时使用代码默认值。
-///
-/// 与旧的“非法值静默回退”不同，已持久化的非法配置必须让本轮失败并提示
-/// 管理员修复，避免页面和离线判定/采集阈值实际行为不一致。
+/// 读取任务自身的 `interval_secs`；缺失时使用默认值，非法值直接报错，
+/// 避免页面配置与采集、离线判定的实际阈值不一致。
 pub fn parse_task_interval_secs(
     config: &serde_json::Value,
     default: u64,

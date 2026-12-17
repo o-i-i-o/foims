@@ -50,9 +50,7 @@ pub fn get_allowed_children_with_path(
     Ok(result)
 }
 
-/// 从已批量加载的模板 levels 解析单个节点类型。
-/// 模板缺失、模板行缺失或 levels/type_path 损坏均返回明确错误，
-/// 不再把 type_path 当作 org_type 静默展示。
+/// 从已批量加载的模板 levels 解析节点类型；模板缺失或 levels/type_path 损坏时返回错误。
 fn resolve_org_type_from_levels(
     org: &Organization,
     template_levels_map: &HashMap<Uuid, serde_json::Value>,

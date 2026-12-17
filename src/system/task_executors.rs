@@ -248,7 +248,6 @@ async fn sync_one_device_inventory(
                 foims_resource::device::sync_entities_from_snmp_inner(pool, device_id).await
             }
             "stp" => foims_resource::device::sync_stp_from_snmp_inner(pool, device_id).await,
-            // 配置白名单校验兜底：未知段名不应出现在此处
             other => {
                 log_warn!("log.task.inventory_sync_unknown_section", section = other);
                 continue;
@@ -333,8 +332,6 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             let semaphore = Arc::clone(&semaphore);
             let sections = inventory.sections.clone();
             handles.push(tokio::spawn(async move {
-                // 并发许可：信号量仅在 close 时才会出错，本任务从不 close，
-                // 错误分支按执行失败兜底
                 let permit = semaphore.acquire().await.map_err(|e| {
                     SchedulerError::Execution(
                         msg("server.task.inventory_sync_failed").with("error", e),

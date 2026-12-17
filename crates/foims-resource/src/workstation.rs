@@ -1,8 +1,6 @@
 //! 工位（workstations）资源管理。
 //!
-//! 工位是房间内的人员/终端位置，可绑定设备与 IP。列表过滤使用
-//! sqlx `QueryBuilder` 动态拼接（关键字经 `escape_like` 转义、排序走
-//! 白名单），行映射统一为 `query_as` + `FromRow` 强类型结构。
+//! 工位是房间内可绑定设备与 IP 的人员/终端位置。
 
 use std::collections::HashMap;
 use std::sync::Arc;

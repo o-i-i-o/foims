@@ -2,10 +2,8 @@
 /**
  * 工位布局画布。
  *
- * 旧实现在 SVGCore/SVGRenderer 里逐元素 createElementNS 并给每个文本打
- * `data-relX/relY` 补丁，拖动时用这些补丁手工重算子元素坐标。此处改为
- * 「节点 `<g>` 用 transform 定位、子元素全部相对坐标」：拖动只改一个
- * transform，子元素天然跟随，`data-rel*` 机制与机柜子元素联动一并消失。
+ * 节点 `<g>` 使用 transform 定位，子元素全部使用相对坐标；拖动时只更新
+ * 外层 transform，子元素随节点一起移动。
  *
  * 坐标的唯一真相是父组件持有的视图模型：拖动期间只在组件内维护
  * `drag.rect` 预览，落定后 emit 给父组件写回并投影保存。

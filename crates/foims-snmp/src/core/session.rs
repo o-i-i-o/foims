@@ -38,7 +38,7 @@ pub fn parse_priv_protocol(proto: &str) -> Result<PrivProtocol, AppMessage> {
 
 /// 按 `params` 构造并建立 SNMP 会话（统一超时/重试/错误文案口径）。
 ///
-/// 所有采集/探测入口共用本函数，禁止各自拼 `Client::builder`（审计二 B-1）。
+/// 所有采集/探测入口共用本函数，避免超时、重试和错误映射分叉。
 pub async fn open_session(
     params: &SnmpParams,
 ) -> Result<Client<async_snmp::transport::UdpHandle>, SnmpError> {
@@ -169,8 +169,7 @@ pub fn format_snmp_error(e: Box<Error>) -> AppMessage {
     }
 }
 
-/// 构造 SNMP 目标地址串：IPv6 必须包裹方括号（如 `[2001:db8::1]:161`），
-/// 直接 `ip:port` 拼接对 IPv6 无效（security-review S-2）
+/// 构造 `host:port`，IPv6 主机部分用方括号包裹。
 #[must_use]
 pub fn snmp_target(ip: &str, port: i32) -> String {
     if ip.contains(':') && !ip.starts_with('[') {

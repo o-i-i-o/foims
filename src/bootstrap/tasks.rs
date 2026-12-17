@@ -139,8 +139,7 @@ async fn migrate_legacy_task_configs(pool: &sqlx::PgPool) -> Result<(), sqlx::Er
     Ok(())
 }
 
-/// 播种失败必须终止启动；调度状态创建或启动失败沿用原行为，仅记录错误并
-/// 继续提供其他 HTTP 服务。数据库健康检查与调度器共用关闭信号。
+/// 播种失败终止启动；调度器创建或启动失败只记录错误，HTTP 服务继续运行。
 pub(crate) async fn start_database_tasks(
     db_pool: &DbPool,
     task_registry: Arc<TaskRegistry>,

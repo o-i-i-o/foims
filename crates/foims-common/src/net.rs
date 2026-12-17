@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn test_get_real_ip_ignores_x_forwarded_for() {
-        // X-Forwarded-For 不再作为回退来源（首段可伪造，见 I-1/A-1）
+        // X-Forwarded-For 首段可由客户端伪造，不能作为回退来源。
         let parts = parts_with_headers(&[("X-Forwarded-For", "5.6.7.8, 10.0.0.1")]);
         assert_eq!(get_real_ip_from_parts(&parts), "unknown");
         let both = parts_with_headers(&[("X-Real-IP", "1.2.3.4"), ("X-Forwarded-For", "5.6.7.8")]);
@@ -368,7 +368,7 @@ mod tests {
         );
         assert_eq!(get_real_ip_from_parts(&loopback), "1.2.3.4");
 
-        // 可信 peer 但仅有可伪造的 X-Forwarded-For 时不再采信，回退 peer IP
+        // X-Forwarded-For 不可采信时回退到 TCP 对端地址。
         let loopback2 = parts_with_peer(
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             &[("X-Forwarded-For", "5.6.7.8")],

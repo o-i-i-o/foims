@@ -27,8 +27,8 @@ pub struct SnmpPort {
     pub status: Option<String>,
     /// 端口速率文本（如 1Gbps/2500Mbps）
     pub speed: Option<String>,
-    /// 最近一次链路状态变化时刻（ifLastChange + sysUpTime 换算，F6；
-    /// 设备未提供或回绕期无法换算时为 None）
+    /// 最近一次链路状态变化时刻（ifLastChange + sysUpTime 换算）；
+    /// 设备未提供或计数器回绕期间为 None。
     pub last_change_at: Option<DateTime<Utc>>,
     pub description: Option<String>,
 }
@@ -309,8 +309,7 @@ pub struct DeviceSnmpStatus {
     pub consecutive_failures: i32,
     /// 最近一次成功轮的响应时延（建会话到系统组读取完成，毫秒）
     pub rtt_ms: Option<i32>,
-    /// 设备时间偏差（秒，hrSystemDate − 服务器时间；不可解析/未采集为 NULL，
-    /// F5 首版不做 NTP 状态，仅以 hrSystemDate 可解析性为前提）
+    /// 设备时间偏差（秒，hrSystemDate − 服务器时间）；时间不可解析或未采集时为 NULL。
     pub time_offset_secs: Option<i32>,
     /// 是否参与轮询（人工禁用主机后置 false）
     pub poll_enabled: bool,

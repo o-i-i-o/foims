@@ -1,8 +1,4 @@
 //! 路由注册与公共导出。
-//!
-//! 权限守卫约定：仅鉴权无入参使用的 handler 使用 `_admin: AdminUser`
-//! 形式的提取器参数（下划线前缀表示“仅用其副作用”），为规范允许的
-//! 唯一下划线例外，见 docs/code-style.md。
 
 mod agents;
 mod data;
@@ -105,8 +101,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/auth/change-password",
             post(foims_auth::login::change_password::<AppState>),
         )
-        // 注册顺序即执行顺序的反序：auth_middleware 后注册居最外层，
-        // 先行校验并注入 claims，随后限流补记在 claims 就绪后计数
+        // 先鉴权注入 claims，再补记用户维度限流。
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             charge_user_rate_limit_middleware,
@@ -149,10 +144,6 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let protected_api_routes = register_system_routes(protected_api_routes);
     let protected_api_routes = register_agent_routes(protected_api_routes);
     let protected_api_routes = protected_api_routes
-        // admin_guard_middleware 先注册（位于 auth_middleware 之内）：
-        // 请求先经 auth_middleware 校验令牌注入 claims，再由守卫做角色判定；
-        // charge_user_rate_limit_middleware 最后注册（链最内层），在 claims
-        // 就绪后对已认证请求补记用户维度限流桶
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             charge_user_rate_limit_middleware,

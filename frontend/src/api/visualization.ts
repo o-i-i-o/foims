@@ -4,7 +4,7 @@
  * 职责边界：
  * - 只负责「组装 URL / 请求体 → 返回 `ApiResult`」，不做通知、不做 i18n、
  *   不做状态管理，也不吞掉四态语义（成功/失败/空/被取代由调用方判定）；
- * - client 层永不 reject，因此本层也不再包 try/catch；
+ * - client 层永不 reject，本层直接返回 ApiResult；
  * - 载荷类型一律取 `types/api/generated/`（ts-rs 生成物），未纳入生成的
  *   手写响应（`room-cabinets`）取 `types/visualization.ts`。
  */

@@ -306,7 +306,7 @@ pub async fn login_with_ldap<P: AuthProvider>(
 
     let username = req.base.username.clone();
 
-    // 用户名维度封禁检查（此前只查 IP，失败却写入用户名键——记录了但从未执行）
+    // IP 与用户名两个维度都必须检查，失败计数会写入对应键。
     if crate::app_fail2ban::is_user_banned(&username) {
         let remaining = crate::app_fail2ban::get_user_ban_remaining(&username);
         return Err(AppError::Forbidden(

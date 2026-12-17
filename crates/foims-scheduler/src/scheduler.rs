@@ -1,8 +1,7 @@
-//! 调度器生命周期与统一到期任务派发。
+//! 调度器生命周期与到期任务派发。
 //!
-//! 所有用户/内置任务都以数据库行定义为准：`next_run_at` 决定到期，
+//! 用户和内置任务都以数据库行为准：`next_run_at` 决定到期，
 //! 条件 UPDATE 原子认领，PostgreSQL 会话锁与“立即执行”互斥。
-//! 不再为内置任务注册捕获 cron/config 的固定内存 Job。
 
 use std::collections::HashSet;
 use std::sync::Arc;

@@ -230,7 +230,7 @@ pub(crate) async fn find_or_create_external_user(
             }
 
             // 仅 email 冲突才允许使用占位邮箱重试一次；第二次若仍冲突，
-            // 不再假定冲突类型，直接向上返回明确错误。
+            // 保留具体冲突类型并向上返回。
             if conflict != ExternalUniqueConflict::Email {
                 return Err(AppError::Conflict(msg("server.db.conflict")));
             }

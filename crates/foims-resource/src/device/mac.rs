@@ -317,9 +317,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
             .interface
             .as_deref()
             .map(|iface| truncate_to_column_width(iface, INTERFACE_MAX_CHARS));
-        // 逐行 SAVEPOINT：单行 upsert 失败仅回滚该行（ROLLBACK TO + RELEASE），
-        // 事务保持可用后继续处理后续行，恢复"sync_partial 部分成功"语义；
-        // 此前任一行失败会令 PostgreSQL 事务进入 aborted 状态，后续语句全部失败
+        // 每行使用 SAVEPOINT，单行失败后事务仍可提交其余记录。
         let query = sqlx::query(
             r"INSERT INTO snmp_neighbor_entries (id, device_id, ip_address, mac_address, interface, vlan_id, local_if_index, local_interface_id, local_source, local_port_count, created_at, updated_at)
                VALUES ($1, $2, CAST($3 AS INET), $4, $5, $6, $7, $8, $9, $10, $11, $11)
@@ -362,11 +360,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         }
     }
 
-    // 删除本次同步中未出现的陈旧记录（A2：采集成功即以太表为准，
-    // 空表时数组为空，NOT IN 恒真→全部清理；此前 `!seen_ips.is_empty()`
-    // 守卫会让设备清空邻居表后旧行永不清理，陈旧行持续触发
-    // neighbor_removed 事件不收敛）。按 (IP, MAC) 对保留：同 IP 多 MAC
-    // （VIP/多宿主机/IP 复用）全部保留，只删本轮未观测到的组合。
+    // 完整采集后按 (IP, MAC) 对清理未观测组合；空表会清除该设备全部旧邻居。
     sqlx::query(
         r"DELETE FROM snmp_neighbor_entries
            WHERE device_id = $1

@@ -3,8 +3,7 @@
 //! - [`agent_admin_guard`]：角色守卫中间件（admin/secadmin，纵深防御）；
 //! - [`download_config_package`]：按所选操作系统现场组「配置包」返回
 //!   （deb/rpm/zip），内容统一为 agent.toml + ca.pem + client.pem +
-//!   client.key；agent 二进制安装包由 CI 直出（Release 页按需下载），
-//!   服务端不再动态组二进制包。
+//!   client.key；agent 二进制安装包由 CI 发布，服务端只生成配置包。
 //!
 //! 注册令牌的查看/重新生成端点在主程序 src/system/config/enrollment.rs（需配置写锁
 //! 与共享配置槽写权限，AppState 专属能力）。
@@ -122,10 +121,8 @@ pub async fn download_config_package<S: ConfigProvider>(
         &uri,
     )?;
 
-    // 采集与上报节奏由 agent 独立维护：逐帧实时上报（采集即发，每秒一帧
-    // 直达服务端，快照实时刷新、趋势经降采样聚合落库）；组包不再下发
-    // report_interval —— 断网缓冲恢复后批量补报（agent.toml 不含
-    // report_interval_secs，旧键会被新 agent 忽略）
+    // agent 采集即上报，趋势由服务端降采样聚合；配置包不下发 report_interval。
+    // 断网期间由 agent 缓冲，恢复后批量补报。
     let agent_toml = format!(
         "# FOIMS Agent 配置（由 FOIMS 服务端下载时自动生成）\n\
          server_addr = \"{server_addr}\"\n\

@@ -17,7 +17,7 @@ const REBOOT_MIN_PREV_UPTIME_SECS: i64 = 300;
 
 /// TimeTicks 32 位回绕上限（秒）：`u32::MAX` 百分之一秒 ≈ 497 天。
 /// 回绕时本轮 uptime 会远小于上轮，若上轮已接近该上限则按回绕忽略，
-/// 不误报重启（审计一 低-#）。
+/// 不误报重启。
 pub(crate) const SYSUPTIME_WRAP_SECS: i64 = u32::MAX as i64 / 100;
 /// 判定回绕的容差：上轮 uptime 距回绕点不足一个轮询间隔量级时即视为回绕。
 const SYSUPTIME_WRAP_MARGIN_SECS: i64 = 3600;

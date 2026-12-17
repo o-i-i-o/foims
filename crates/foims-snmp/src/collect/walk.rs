@@ -496,7 +496,7 @@ async fn walk_step(
 ///
 /// 库层把任一异常值（含 `NoSuchObject`/`NoSuchInstance`）视为 walk 终止且
 /// 不下发，稀疏表中间行缺失会连带丢弃同批后续有效行，且与正常收齐不可
-/// 区分（审计一 #22）。此处按 varbind 粒度处理：
+/// 区分。此处按 varbind 粒度处理：
 /// - `EndOfMibView` 或越出子树 → 正常结束；
 /// - `NoSuchObject`/`NoSuchInstance` → 跳过该行，同批后续 varbind 继续；
 /// - 正常 varbind → 严格递增校验后收下并推进游标。

@@ -49,8 +49,7 @@ impl Pagination {
 
 /// 构造统一的分页列表响应体。
 ///
-/// 所有列表接口的分页数据统一使用 `items` 键（历史上部分接口用过
-/// `data`，已废弃），配合 [`Pagination::total_pages`] 计算 `total_pages`。
+/// 分页数据固定使用 `items` 键，并计算 `total_pages`。
 pub fn paged_response<T: serde::Serialize>(
     items: Vec<T>,
     total: i64,

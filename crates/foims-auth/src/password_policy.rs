@@ -4,9 +4,8 @@
 //! 未配置时按等保三级默认值执行：长度 ≥8、含大小写字母与数字、
 //! 不得与最近 5 次历史密码重复。
 //!
-//! 密码有效期不再属于全局策略：`users.password_expiry_days` 按用户
-//! 单独设置，到期后由 `is_expired`（认证路径即时触发）与
-//! `disable_expired`（定时任务批量扫描）自动禁用账户。
+//! 密码有效期由 `users.password_expiry_days` 按用户设置；认证时即时检查，
+//! 定时任务通过 `disable_expired` 批量禁用过期账户。
 
 use chrono::Utc;
 use sqlx::{PgPool, Row};

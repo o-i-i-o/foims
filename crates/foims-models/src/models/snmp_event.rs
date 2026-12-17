@@ -16,8 +16,7 @@ pub const SNMP_EVENT_NEIGHBOR_ADDED: &str = "neighbor_added";
 pub const SNMP_EVENT_NEIGHBOR_REMOVED: &str = "neighbor_removed";
 /// 邻居表冲突（同一 IP 本轮学到多个 MAC）
 pub const SNMP_EVENT_NEIGHBOR_CONFLICT: &str = "neighbor_conflict";
-/// 未知设备（观测 MAC 未登记于任何 device_interfaces，应管尽管按物理实体判定）；
-/// 历史行旧值 unknown_endpoint（按未登记 IP 判定）由 upgrade SQL 迁移为本值，展示/筛选不保留旧值
+/// 未知设备：观测 MAC 未登记于任何 device_interfaces。
 pub const SNMP_EVENT_UNKNOWN_DEVICE: &str = "unknown_device";
 /// PoE 端口供电中断（detection_status 由 powering 转为非供电态）
 pub const SNMP_EVENT_POE_OFF: &str = "poe_port_off";
@@ -25,7 +24,7 @@ pub const SNMP_EVENT_POE_OFF: &str = "poe_port_off";
 pub const SNMP_EVENT_CDP_ADDED: &str = "cdp_neighbor_added";
 /// CDP 邻居消失
 pub const SNMP_EVENT_CDP_REMOVED: &str = "cdp_neighbor_removed";
-/// MAC 优先认领绑定生效（邻居 MAC 唯一命中网口，IP 自动归位，D3）
+/// MAC 优先认领绑定生效：邻居 MAC 唯一命中网口，IP 自动归位。
 pub const SNMP_EVENT_MAC_IP_BOUND: &str = "mac_ip_bound";
 /// MAC 优先认领冲突（MAC 命中多网口或与 IP 登记网口不一致，不抢占）
 pub const SNMP_EVENT_MAC_IP_CONFLICT: &str = "mac_ip_conflict";

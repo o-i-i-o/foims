@@ -7,7 +7,6 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use foims_common::AppError;
 use foims_common::DbProvider;
-use foims_common::msg;
 use foims_common::pagination::{Pagination, paged_response};
 use foims_models::{NetworkInfo, RoomWithNetworks};
 use uuid::Uuid;
@@ -46,12 +45,7 @@ pub async fn get_rooms<P: DbProvider>(
         _ => " ORDER BY r.name ASC, r.id ASC",
     };
 
-    let org_filter: Option<Uuid> = match query.get("org_id") {
-        Some(v) if !v.is_empty() => Some(Uuid::parse_str(v).map_err(|_| {
-            AppError::Validation(msg("server.common.invalid_param").with("param", "org_id"))
-        })?),
-        _ => None,
-    };
+    let org_filter = crate::helpers::parse_optional_uuid(&query, "org_id")?;
     let room_types: Vec<String> = query
         .get("room_type")
         .map(|v| {

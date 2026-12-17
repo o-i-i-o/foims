@@ -1,7 +1,6 @@
 //! validator 校验错误到 i18n 消息的映射。
 //!
-//! 模型校验消息（`#[validate(..., message = "...")]`）已统一使用消息 key，
-//! 此处提取第一个错误的 message 作为 key 返回给前端翻译。
+//! 提取 validator 的第一条错误消息作为 i18n key。
 
 use crate::msg::AppMessage;
 

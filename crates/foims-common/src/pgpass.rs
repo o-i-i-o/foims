@@ -51,7 +51,7 @@ fn random_suffix() -> String {
 /// 0600 权限的临时 pgpass 文件，`Drop` 时自动删除。
 ///
 /// 以 `create_new` 原子创建：避免「先写后 chmod」窗口期内其他本地用户
-/// 读取到明文口令（security-review I-6）。
+/// 读取到明文口令。
 pub struct PgPassFile {
     path: PathBuf,
 }

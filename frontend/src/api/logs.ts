@@ -2,8 +2,7 @@
  * 日志 / 通知域的 API 封装（纯传输层）。
  *
  * 职责边界与 `visualization.ts` 一致：只负责「组装 URL / 请求体 → 返回
- * `ApiResult`」，不做通知、不做 i18n、不做状态管理；client 层永不 reject，
- * 因此这里也不再包 try/catch。
+ * `ApiResult`」，不做通知、不做 i18n、不做状态管理；client 层永不 reject。
  *
  * 路径集中在模块内（页面不再拼 `/api/...` 字面量），后端改动只需改这一处；
  * 对应后端 logs.rs / notifications.rs 与 src/system/logs*.rs。

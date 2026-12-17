@@ -1,9 +1,8 @@
 /**
  * 全局缓存 key 唯一来源（TanStack Query 按前缀匹配失效）。
  *
- * 只登记「跨组件共享」的 key：查询方与失效方必须引用同一常量，否则 key 分裂
- * 会让一侧的 invalidateQueries 打不中另一侧的缓存（历史上组织树同时存在
- * ["organizations","tree"] 与 ["organizations-tree"] 两套 key，任一侧失效都失效）。
+ * 只登记跨组件共享的 key：查询方与失效方必须引用同一常量，
+ * 否则 invalidateQueries 无法命中对应缓存。
  *
  * 分页列表把分页/筛选参数追加在 key 尾部（usePagedList 生成的形态为
  * [...key, { page, pageSize, sortBy, sortOrder, ...筛选 }]），因此失效只需传入

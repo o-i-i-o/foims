@@ -117,9 +117,7 @@ pub async fn generate_certificate(
         }
     };
 
-    // 签发前校验所选 CA 有效期：CA 已过期或剩余不足 1 天时拒绝签发——
-    // 叶子证书有效期不得超过签发 CA 的 not_after，否则链提前断裂，
-    // 不再以 max(1) 硬签出必然无效的证书
+    // CA 过期或剩余不足 1 天时拒绝；叶子有效期截断到 CA not_after，避免证书链提前断裂。
     let validity_days = {
         let ca_remaining = crate::listing::parse_cert_metadata(ca_material.0.as_bytes())
             .and_then(|meta| meta.not_after)

@@ -108,8 +108,7 @@ pub async fn update_room<P: DbProvider>(
     // 组织路径锁，与 CSV/组织写入保持相同的全局顺序。
     foims_common::db::acquire_organization_path_write_lock(&mut tx).await?;
 
-    // 随存在性检查取回当前组织与房型：仅实际变更这两项时复核存量子项，
-    // 与原更新接口的触发条件保持一致，避免无关编辑重复扫描房间子项。
+    // 仅组织或房型实际变化时复核存量子项，避免无关编辑重复扫描。
     let current: Option<(Uuid, String)> =
         sqlx::query_as("SELECT org_id, room_type FROM rooms WHERE id = $1 FOR UPDATE")
             .bind(id)

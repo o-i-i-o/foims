@@ -331,9 +331,7 @@ async fn build_receiver(config: &SnmpTrapConfig) -> Result<NotificationReceiver,
     builder.build().await.map_err(|e| e.to_string())
 }
 
-// 认证/加密协议字符串解析复用 foims-snmp core 的唯一定义
-//（库内 FromStr 别名表 + AES-192/256 Blumenthal 旧别名，覆盖范围
-// 为本模块旧手写解析表的超集），不再各自维护匹配表
+// USM 协议名称统一使用 foims-snmp 的解析与别名表。
 use foims_snmp::core::{parse_auth_protocol, parse_priv_protocol};
 
 /// 按配置构建 USM 用户；配置非法时返回错误说明，调用方跳过该用户继续。

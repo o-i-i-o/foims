@@ -282,8 +282,7 @@ pub async fn apply_network_config(
                     Some(nid) => {
                         // 显式指定：子网必须绑定在设备所在房间，且地址必须落在
                         // 该子网同族 CIDR 内（否则 IP 与子网自相矛盾）
-                        crate::helpers::validate_network_in_room(&mut *tx, room_id, Some(nid))
-                            .await?;
+                        crate::helpers::validate_network_in_room(&mut *tx, room_id, nid).await?;
                         crate::helpers::validate_ip_in_subnet(&mut *tx, nid, &ip_text).await?;
                         nid
                     }

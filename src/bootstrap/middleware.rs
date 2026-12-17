@@ -107,9 +107,7 @@ pub(super) fn build_cors_layer(config: &Config) -> CorsLayer {
             let Some(origin_str) = origin.to_str().ok() else {
                 return false;
             };
-            // 仅精确匹配（含可选的显式 :80/:443 端口写法）。
-            // 此前用 starts_with 前缀匹配，http://localhost.evil.com:80 这类
-            // 后缀域名可绕过且 allow_credentials(true)（见 security-review A-10）
+            // 必须精确匹配；前缀匹配会让后缀可信域名的恶意站点通过凭据 CORS。
             allowed_origins.iter().any(|allowed| {
                 let base = allowed.trim_end_matches('/');
                 if origin_str == allowed || origin_str == base {

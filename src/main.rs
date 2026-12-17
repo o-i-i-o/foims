@@ -70,11 +70,9 @@ async fn main() -> std::io::Result<()> {
     }
 
     let shutdown = ShutdownSignal::new();
-    let pool_mode = init_mode(&config);
+    let init_mode = init_mode(&config);
 
-    // 初始化模式不建池；此后所有 pool.as_ref() 分支统一跳过。
-    let pool = if pool_mode == foims_init::InitMode::Enabled {
-        foims_common::log_info!("system.init_mode_enabled");
+    let pool = if init_mode == foims_init::InitMode::Enabled {
         None
     } else {
         match DbPool::new(&config.database).await {
@@ -97,8 +95,6 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(1);
     }
 
-    // 路由模式使用数据库配置合并后的最终快照，与原启动流程一致。
-    let route_mode = init_mode(&config);
     let shared_config: SharedConfig = Arc::new(ArcSwap::from_pointee(config.clone()));
     let config_notifier = Arc::new(ConfigNotifier::new());
     let reload_status = Arc::new(foims_collect_service::ServiceReloadStatus::new());
@@ -176,7 +172,7 @@ async fn main() -> std::io::Result<()> {
     }
 
     let uds_listen = config.server.listen.clone();
-    if route_mode == foims_init::InitMode::Enabled {
+    if init_mode == foims_init::InitMode::Enabled {
         foims_common::log_info!("system.init_mode_enabled");
     } else {
         foims_common::log_info!("system.init_mode_disabled");
@@ -238,7 +234,7 @@ async fn main() -> std::io::Result<()> {
     let rate_limit_state = RateLimitState::new(rate_limiter, rate_limit_mode);
     let uds_listener =
         bind_uds_with_single_instance_guard(&uds_listen.uds_path, &uds_listen.uds_group).await?;
-    let app = configure_app_services(Arc::clone(&app_state), route_mode, rate_limit_state);
+    let app = configure_app_services(Arc::clone(&app_state), init_mode, rate_limit_state);
 
     foims_common::log_info!("system.uds_server_started", path = uds_listen.uds_path);
     foims_common::log_info!("system.ready");

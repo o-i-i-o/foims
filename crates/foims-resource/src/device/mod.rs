@@ -40,8 +40,7 @@ pub use vlan::*;
 
 use foims_common::{AppError, msg};
 
-/// 设备类型白名单复用 models 既有校验，资源侧不再维护第二份列表。
-/// 请求字段通常已由 validator 拦截；此处复核模板派生的最终类型。
+/// 复核请求或模板派生的最终设备类型，白名单由 models 统一定义。
 fn validate_device_type(device_type: &str) -> Result<(), AppError> {
     foims_models::validate_device_type_string(device_type)
         .map_err(|_| AppError::Validation(msg("server.device.validation.type_invalid")))

@@ -7,8 +7,6 @@ use crate::app_state::AppState;
 
 pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
-        // 资源管理路由
-        // 下拉专用精简选项端点（id+name，仅登录即可读）
         .route(
             "/api/resources/options/{resource}",
             get(foims_resource::options::get_resource_options::<AppState>),
@@ -195,7 +193,6 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
             "/api/resources/topology/auto-discover",
             post(foims_visualization::http::trigger_auto_discover::<AppState>),
         )
-        // LLDP/CDP 链路候选（发现候选面板）
         .route(
             "/api/resources/topology/link-candidates",
             get(foims_visualization::http::get_link_candidates::<AppState>)
@@ -240,7 +237,6 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
             "/api/resources/organizations/{id}/dependencies",
             get(foims_organization::get_organization_dependencies::<AppState>),
         )
-        // 员工管理（挂在组织节点下；GET 登录即可读供下拉使用）
         .route(
             "/api/resources/employees",
             get(foims_organization::employee::get_employees::<AppState>)
@@ -278,7 +274,6 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
                 .put(foims_resource::update_net_outlet::<AppState>)
                 .delete(foims_resource::delete_net_outlet::<AppState>),
         )
-        // 配线架管理（隶属机柜，列表供线路端点选择）
         .route(
             "/api/resources/patch-panels",
             get(foims_resource::get_patch_panels::<AppState>),
@@ -308,7 +303,6 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
                 .put(foims_resource::update_device_template::<AppState>)
                 .delete(foims_resource::delete_device_template::<AppState>),
         )
-        // 设备管理（含统一端口接口/MAC/LLDP/SNMP 功能）
         .route(
             "/api/resources/devices",
             get(foims_resource::get_devices::<AppState>)
@@ -338,11 +332,8 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
         )
         .route(
             "/api/resources/devices/{id}/ips",
-            get(foims_resource::get_device_ips::<AppState>),
-        )
-        .route(
-            "/api/resources/devices/{id}/ips",
-            post(foims_resource::create_device_ip::<AppState>),
+            get(foims_resource::get_device_ips::<AppState>)
+                .post(foims_resource::create_device_ip::<AppState>),
         )
         .route(
             "/api/resources/devices/{id}/auto-assign-ip",
@@ -372,7 +363,6 @@ pub(super) fn register_resource_routes(router: Router<Arc<AppState>>) -> Router<
             "/api/resources/devices/{id}/lldp/sync",
             post(foims_resource::sync_lldp_from_snmp::<AppState>),
         )
-        // SNMP 第二层：网络侧清单/台账（读库 GET 非守卫，sync POST 归 admin）
         .route(
             "/api/resources/devices/{id}/entities",
             get(foims_resource::get_device_entities::<AppState>),

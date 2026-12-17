@@ -5,7 +5,13 @@ use sqlx::PgPool;
 
 use crate::config::get_backup_dir;
 use crate::types::DatabaseConfig;
-use crate::utils::{PgPassFile, build_pg_url};
+use crate::utils::build_pg_url;
+
+mod backup_sync;
+
+#[cfg(test)]
+use backup_sync::backup_failure;
+use backup_sync::create_and_dump_database;
 
 /// 校验标识符（数据库名）：非空且仅允许字母、数字和下划线。
 pub fn validate_identifier(name: &str) -> Result<(), AppMessage> {
@@ -172,163 +178,6 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
     Ok(backup_file)
 }
 
-/// 创建 0600 备份文件并直接写入 pg_dump stdout；失败、超时或空文件均清理。
-fn create_and_dump_database(
-    backup_dir: &str,
-    timestamp: &str,
-    config: &DatabaseConfig,
-) -> Result<String, AppMessage> {
-    let (backup_file, stdout) = create_backup_file(backup_dir, timestamp)?;
-    let pgpass = PgPassFile::create(
-        &config.host,
-        config.port,
-        &config.database,
-        &config.username,
-        &config.password,
-    )?;
-    let mut child = std::process::Command::new("pg_dump")
-        .arg("-h")
-        .arg(foims_common::db::normalize_postgres_host(&config.host))
-        .arg("-p")
-        .arg(config.port.to_string())
-        .arg("-U")
-        .arg(&config.username)
-        .arg("-d")
-        .arg(&config.database)
-        .arg("--no-owner")
-        .arg("--no-acl")
-        .arg("--clean")
-        .arg("--if-exists")
-        .env("PGPASSFILE", pgpass.path())
-        .stdout(stdout)
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| msg("server.init.db.pg_dump_exec_failed").with("error", e))?;
-
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(backup_failure(&backup_file, "stderr pipe unavailable"));
-    };
-    let stderr_reader = std::thread::Builder::new()
-        .name("init-pg-dump-stderr".to_string())
-        .spawn(move || read_bounded_stderr(stderr))
-        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?
-        {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stderr_reader.join();
-            return Err(backup_failure(&backup_file, "pg_dump timed out"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| msg("server.init.db.backup_failed").with("error", "stderr reader panicked"))?
-        .map_err(|error| msg("server.init.db.backup_failed").with("error", error))?;
-
-    if !status.success() {
-        let error = String::from_utf8_lossy(&stderr).into_owned();
-        return Err(backup_failure(&backup_file, error));
-    }
-    let metadata = std::fs::metadata(&backup_file)
-        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
-    if metadata.len() == 0 {
-        return Err(backup_failure(&backup_file, "pg_dump produced no output"));
-    }
-    Ok(backup_file)
-}
-
-/// 构造备份失败结果并删除半成品；清理异常只追加到原有错误详情，
-/// 不覆盖 pg_dump 的失败原因或改变返回的消息 key。调用方经 InitError
-/// 记录完整诊断，因此这里不再重复输出清理警告。
-fn backup_failure(backup_file: &str, error: impl std::fmt::Display) -> AppMessage {
-    let error = error.to_string();
-    let error = match std::fs::remove_file(backup_file) {
-        Ok(()) => error,
-        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
-        Err(cleanup_error) => {
-            format!("{error}; failed to remove incomplete backup {backup_file}: {cleanup_error}")
-        }
-    };
-    msg("server.init.db.backup_failed").with("error", error)
-}
-
-/// 独占创建备份文件，同一毫秒冲突按 _1.._99 重试。
-#[cfg(unix)]
-fn create_backup_file(
-    backup_dir: &str,
-    timestamp: &str,
-) -> Result<(String, std::fs::File), AppMessage> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut last_conflict = None;
-    for seq in 0..=99u32 {
-        let suffix = if seq == 0 {
-            String::new()
-        } else {
-            format!("_{seq}")
-        };
-        let candidate = format!("{backup_dir}/foims_backup_{timestamp}{suffix}.sql");
-        match std::fs::OpenOptions::new()
-            .mode(0o600)
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_conflict = Some(error);
-            }
-            Err(error) => {
-                return Err(msg("server.init.db.backup_failed").with("error", error));
-            }
-        }
-    }
-    Err(msg("server.init.db.backup_failed")
-        .with("error", "backup filename conflict exceeded retry limit")
-        .with(
-            "detail",
-            last_conflict.map(|e| e.to_string()).unwrap_or_default(),
-        ))
-}
-
-#[cfg(not(unix))]
-fn create_backup_file(
-    backup_dir: &str,
-    timestamp: &str,
-) -> Result<(String, std::fs::File), AppMessage> {
-    let candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&candidate)
-        .map_err(|e| msg("server.init.db.backup_failed").with("error", e))?;
-    Ok((candidate, file))
-}
-
-/// 持续排空 stderr，最多保留 64 KiB 用于错误诊断。
-fn read_bounded_stderr<R: std::io::Read>(mut reader: R) -> std::io::Result<Vec<u8>> {
-    let mut retained = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(retained);
-        }
-        let remaining = 64 * 1024usize - retained.len().min(64 * 1024);
-        retained.extend_from_slice(&buffer[..count.min(remaining)]);
-    }
-}
-
 pub async fn drop_database(config: &DatabaseConfig) -> Result<(), AppMessage> {
     validate_identifier(&config.database)?;
 
@@ -469,14 +318,11 @@ fn plan_foims_cleanup(
 pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     // 整段在同一连接上顺序执行：SET session_replication_role 是会话级设置，
     // 若每条语句各自从池中取连接，DROP 可能落在未 SET 的连接上因 FK 失败，
-    // 恢复 'origin' 也可能落在别的连接，使池内残留 replica 模式连接、
-    // 触发器/FK 对该连接静默失效（security-review D-1）
+    // 恢复 'origin' 也可能落在别的连接，使池内残留 replica 模式连接并绕过触发器/FK。
     let mut conn = pool.acquire().await?;
 
-    // 清库接口的历史契约是清空 FOIMS 的 public 表，而不是删除同库其他应用
-    // 或扩展（如 cron.job）的 schema/成员表。发现其他用户 schema 中的关系时
-    // 明确失败：整库重建路径会先做全 schema 备份，再 DROP DATABASE，可安全
-    // 处理这种布局；不能在此处报告“已清空”却遗漏它们，更不能误删其他应用。
+    // 清库只处理 public 中属于 FOIMS 的表，不删除同库其他应用或扩展的 schema。
+    // 其他用户 schema 中存在关系时直接失败；整库重建会先备份再 DROP DATABASE。
     let non_public_relations: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)

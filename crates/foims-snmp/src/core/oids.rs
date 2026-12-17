@@ -1,8 +1,6 @@
 //! 公共 MIB OID 常量（IF-MIB / SNMPv2-MIB / BRIDGE-MIB / ENTITY-MIB）。
 //!
-//! 统一「函数返回 [`Oid`] + `oid!` 宏」风格，避免同一列在多个模块内联
-//! 重复（审计二轮 D-1~D-5）。厂商 profile 声明的资源组 OID 仍由注册表
-//! 承载，本模块只收跨模块共享的公共表列与标量。
+//! 跨模块共享的公共 MIB 表列与标量；厂商 profile 的资源组 OID 由注册表从 TOML 解析。
 
 use async_snmp::{Oid, oid};
 

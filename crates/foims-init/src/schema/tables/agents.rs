@@ -1,10 +1,8 @@
 //! 主机监控（monitored_hosts）与指标历史（host_metrics_history）表结构创建。
 //!
-//! agent 首报凭共享注册令牌鉴权后自动注册
-//! （INSERT ... ON CONFLICT (machine_id) DO UPDATE），行初始 active，无
-//! pending/激活流程，亦无 per-install token（token_hash 列已移除，上报
-//! 鉴权比对系统配置的 enrollment_token 哈希）；唯一性用 partial unique
-//! index（仅对已回填 machine_id 行生效）。host_metrics_history 存 JSONB
+//! agent 凭共享注册令牌首报后自动注册（ON CONFLICT machine_id 更新），
+//! 行初始 active；上报鉴权比对系统配置的 enrollment_token 哈希。
+//! machine_id 的 partial unique index 仅约束已回填行。host_metrics_history 存 JSONB
 //! 全量指标供详情页曲线渲染，保留期由调度任务清理。
 //!
 //! source 区分数据来源：'agent'（FOIMS Agent 主动上报）/'snmp'（服务端

@@ -85,8 +85,7 @@ impl AuditOutcome {
     }
 }
 
-/// 审计结果参数边界。crate 内统一传 [`AuditOutcome`]；bool 实现仅为兼容
-/// 工作区内尚未迁移的外部调用方，不改变审计成功/失败的原有含义。
+/// 审计结果参数边界，接受枚举或 bool 形式的成功/失败结果。
 pub trait AuditResult {
     fn audit_outcome(&self) -> AuditOutcome;
 }

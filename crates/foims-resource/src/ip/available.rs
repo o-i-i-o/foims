@@ -28,8 +28,6 @@ pub fn find_available_ips_in_cidr(
         (None, true) => 100,
         (None, false) => 1000,
     };
-    // max_count=Some(0) 语义为不需要任何地址：此前循环先压入再判长度，
-    // 仍会返回 1 个地址（security-review 第六节）
     if effective_max == 0 {
         return Vec::new();
     }
@@ -63,7 +61,7 @@ pub fn find_available_ips_in_cidr(
     available
 }
 
-/// GET /api/resources/ip/available/{subnet_id}：获取网段内可用 IP（/// IPv4/IPv6 各取前 256 个，排除已登记地址、网关与网络/广播地址；网段不存在 404）。
+/// GET /api/resources/ip/available/{subnet_id}：返回网段内未登记、非网关且非网络/广播地址的可用 IP；网段不存在时 404。
 pub async fn get_available_ips<P: DbProvider>(
     State(state): State<Arc<P>>,
     Path(subnet_id): Path<Uuid>,

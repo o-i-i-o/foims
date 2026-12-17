@@ -42,10 +42,8 @@ pub(super) fn register_system_routes(router: Router<Arc<AppState>>) -> Router<Ar
             "/api/notifications/mark-all-read",
             put(mark_all_notifications_read),
         )
-        // 系统管理路由
         .route("/api/system/info", get(get_system_info))
-        // 服务管理（foims / nginx 共同管理；服务注册由部署方完成，
-        // 程序不做注册，未注册服务操作直接报错）
+        // 未注册的 systemd 单元不自动注册，操作直接报错。
         .route("/api/system/services", get(get_services_status))
         .route(
             "/api/system/services/{service}/{op}",
@@ -88,9 +86,6 @@ pub(super) fn register_system_routes(router: Router<Arc<AppState>>) -> Router<Ar
         )
         .route("/api/system/config/backup", get(backup_config))
         .route("/api/system/config/restore", post(restore_config))
-        // 证书管理（生成 /etc/ssl/foims-certs，导入 /etc/ssl/foims-import-certs，
-        // 站点根 CA /etc/ssl/foims-ca，导入 CA 池 /etc/ssl/foims-import-cas；
-        // CA 的公开下载走 /api/certificate/ca/*。证书仅程序自用，无下载端点）
         .route("/api/system/certificate/list", get(certificate::list))
         .route(
             "/api/system/certificate/generate",
@@ -123,7 +118,6 @@ pub(super) fn register_system_routes(router: Router<Arc<AppState>>) -> Router<Ar
             "/api/system/notification/recipients",
             get(get_notification_recipients).put(update_notification_recipients),
         )
-        // 等保密码策略（安全管理员管辖）
         .route(
             "/api/system/password-policy",
             get(get_password_policy).put(update_password_policy),
@@ -147,7 +141,6 @@ pub(super) fn register_system_routes(router: Router<Arc<AppState>>) -> Router<Ar
             "/api/system/logs/clear/preview",
             post(data_preview_logs_clear),
         )
-        // 日志外发（syslog，安全管理员管辖）
         .route(
             "/api/system/logs/forwarding",
             get(crate::log::forwarding::get_forwarding)
@@ -177,7 +170,6 @@ pub(super) fn register_system_routes(router: Router<Arc<AppState>>) -> Router<Ar
             post(run_scheduled_task_now),
         )
         .route("/api/system/scheduled-tasks/logs", get(get_task_logs))
-        // Fail2ban 安全管理（应用层）
         .route(
             "/api/system/fail2ban/app/status",
             get(foims_auth::app_fail2ban::get_app_fail2ban_status::<AppState>),

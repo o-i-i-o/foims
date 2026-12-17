@@ -190,7 +190,6 @@ pub fn setup_logging(i18n: Option<&I18nConfig>) -> Vec<String> {
         warnings.push(format!("创建日志目录 {log_dir} 失败: {e}，将尝试当前目录"));
     }
 
-    // 每种文件语言打开一个独立日志文件：句柄交给订阅层，路径用于启动日志
     let mut appenders: Vec<(Option<fs::File>, String, String)> = Vec::new();
     for lang in &log_cfg.file_langs {
         let (file, path, file_warnings) = open_log_file(&log_dir, lang);
@@ -239,7 +238,6 @@ pub fn setup_logging(i18n: Option<&I18nConfig>) -> Vec<String> {
         .with(live::live_log_layer().with_filter(live::build_live_filter(&all_langs, i18n_level)))
         .init();
 
-    // 订阅器就绪后，统一通过日志记录引导阶段的降级情况
     for warning in warnings {
         log_warn!("log.init_warning", detail = warning);
     }

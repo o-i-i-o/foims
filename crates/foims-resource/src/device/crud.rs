@@ -88,7 +88,6 @@ pub async fn get_devices<P: DbProvider>(
     let page_size = pagination.page_size;
     let offset = pagination.offset;
     let search = query.get("search").cloned().unwrap_or_default();
-    // 非法 UUID 显式 400（与 network.rs 口径一致），不静默退化为全量列表
     let workstation_id = crate::helpers::parse_optional_uuid(&query, "workstation_id")?;
     let position_id = crate::helpers::parse_optional_uuid(&query, "position_id")?;
     let device_type = query.get("device_type").cloned();

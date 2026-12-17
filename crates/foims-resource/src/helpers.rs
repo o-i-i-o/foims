@@ -11,12 +11,7 @@ use foims_common::AppError;
 use foims_common::msg;
 use sqlx::PgConnection;
 
-// 查询参数解析
-
 /// 解析可选 UUID 查询参数：缺省/空串返回 None，非法值返回 400。
-///
-/// 过滤参数不静默忽略非法值退化为全量列表（口径与 network.rs 一致）；
-/// 各资源列表 handler 统一走此唯一定义，不再各自内联闭包。
 pub(crate) fn parse_optional_uuid(
     query: &std::collections::HashMap<String, String>,
     key: &str,
@@ -28,8 +23,6 @@ pub(crate) fn parse_optional_uuid(
         _ => Ok(None),
     }
 }
-
-// 名称唯一性预检
 
 /// SQL 标识符（表名/列名）校验：仅允许字母数字与下划线。
 ///
@@ -95,8 +88,6 @@ where
     }
     Ok(())
 }
-
-// 子网业务查询
 
 pub const NETWORK_QUERY: &str = r"
     SELECT n.id, n.name, n.network_region_id, nt.name as network_region,

@@ -118,15 +118,11 @@ pub async fn update_system_config(
 ) -> Result<Response, AppError> {
     req.validate()?;
 
-    // 「读-改-写盘」端点的统一纪律（本文件其余写盘端点不再逐处重复说明）：
-    // 持配置写锁与语言/会话超时/页面超时/恢复配置等端点互斥防并发覆盖、
-    // 以磁盘最新配置为基底（旧内存快照整写回盘会丢失其他端点的更新）、
-    // 落盘成功后刷新共享配置槽让后续读取立即生效
+    // 写锁覆盖读改写全过程，基底必须是磁盘与 DB 的最新值。
     let _write_guard = state.config_write_lock.lock().await;
 
     let mut new_config = load_effective_config(&state).await?;
 
-    // req 各分支互斥且按值取出，避免逐子结构克隆
     if let Some(database) = req.database {
         let mut db_config = database;
         if db_config.password == "***" {
@@ -139,7 +135,6 @@ pub async fn update_system_config(
         new_config.server = server;
     }
 
-    // JWT/限流配置变更后需重启生效（jwt/rate_limit 在下方被 move，先记录标志）
     let jwt_updated = req.jwt.is_some();
 
     if let Some(jwt) = req.jwt {
@@ -168,8 +163,7 @@ pub async fn update_system_config(
     let trap_updated = req.snmp.is_some();
     if let Some(snmp) = req.snmp {
         let mut snmp_config = snmp;
-        // 实时采集配置暂未在系统设置页暴露：请求未携带时沿用磁盘值，
-        // 避免保存其他 SNMP 设置时被重置为默认值
+        // 系统设置页不提交 live 段，缺省时保留磁盘现值。
         if snmp_config.live.is_none() {
             snmp_config.live = new_config.snmp.live.take();
         }
@@ -187,7 +181,6 @@ pub async fn update_system_config(
         new_config.agent = agent;
     }
 
-    // 写库前唯一校验点：非法端口/保留期/令牌整体拒绝，DB 与文件均不落盘
     validate_config_for_save(&new_config)?;
 
     // Trap/Agent 以 DB 为事实源：先写库再写文件，库写失败时文件保持旧值，
@@ -221,8 +214,7 @@ pub async fn update_system_config(
         log_warn!("log.config.restart_required_for_jwt_rate_limit");
     }
 
-    // 响应中脱敏数据库密码与 JWT 密钥（与 get_system_config 一致）：
-    // 回传明文 JWT secret 等同于允许接收方伪造任意管理员令牌（A-3）
+    // JWT 密钥明文回传等同于允许伪造管理员令牌。
     let mut masked = new_config;
     mask_secrets(&mut masked);
 

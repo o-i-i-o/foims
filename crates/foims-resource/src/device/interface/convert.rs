@@ -178,11 +178,8 @@ pub(super) fn usable_self_ip(raw: &str) -> Option<(String, i16)> {
     usable.then(|| (ip.to_string(), if ip.is_ipv4() { 4 } else { 6 }))
 }
 
-/// 解析 SNMP 发现地址所属网段：只接受设备所在房间已绑定的网段。
-///
-/// 不再使用全局最长前缀兜底，否则会把地址挂到设备房间之外，绕过
-/// 人工 IP 的同一业务不变量。房间行锁与房间整体替换绑定互斥；无匹配
-/// 网段由调用方计数跳过，不影响本轮端口台账保存。
+/// 只在设备所在房间已绑定的网段中解析地址，避免绕过人工 IP 的房间归属约束。
+/// 调用方必须持有房间行锁；无匹配网段时跳过该地址，不中断端口台账保存。
 pub(super) async fn resolve_interface_subnet(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     device_id: Uuid,

@@ -1,16 +1,11 @@
 use super::*;
 
-/// 校验子网已绑定到指定房间：`room_networks` 无对应关联时返回 400
-///（房间与子网的绑定只能经房间侧维护）。历史 Option 签名仅为兼容调用方；
-/// None 不再直接放行，而是按缺失子网拒绝，避免绕过房间归属校验。
+/// 校验子网已绑定到指定房间；绑定只能经房间侧维护，缺失关联返回 400。
 pub async fn validate_network_in_room(
     conn: &mut sqlx::PgConnection,
     room_id: Uuid,
-    subnet_id: Option<Uuid>,
+    subnet_id: Uuid,
 ) -> Result<(), AppError> {
-    let Some(nid) = subnet_id else {
-        return Err(AppError::Validation(msg("server.ip.network_required")));
-    };
     // 自动探测路径可能尚未经过设备锁；显式校验也必须与网段 CIDR 变更
     // 串行化。咨询锁在房间行锁之前获取，保持统一顺序。
     crate::network::acquire_network_cidr_write_lock(conn).await?;
@@ -21,7 +16,7 @@ pub async fn validate_network_in_room(
         "SELECT EXISTS(SELECT 1 FROM room_networks WHERE room_id = $1 AND subnet_id = $2)",
     )
     .bind(room_id)
-    .bind(nid)
+    .bind(subnet_id)
     .fetch_one(&mut *conn)
     .await?;
 
@@ -391,7 +386,7 @@ pub async fn validate_ip_room_binding(
     };
     lock_device_room_for_ip_write(conn, device_id, room_id).await?;
 
-    validate_network_in_room(&mut *conn, room_id, Some(subnet_id)).await?;
+    validate_network_in_room(&mut *conn, room_id, subnet_id).await?;
     validate_ip_in_subnet(&mut *conn, subnet_id, ip_address).await?;
     Ok(())
 }

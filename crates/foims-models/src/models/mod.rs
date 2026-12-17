@@ -188,12 +188,8 @@ pub fn validate_two_factor_password(password: &&String) -> Result<(), Validation
     validate_password_max_bytes(password)
 }
 
-// 双层 Option 长度校验
-//
-// validator 的 #[validate(length)] 对 Option<Option<String>> 字段完全不生效
-// （security-review 第六节）：外层 Some 时不校验内层字符串长度，超长值直写
-// 数据库撞 VARCHAR 上限报 500。custom 函数会被 derive 自动解包双层 Option
-// （Some(None) 跳过校验、Some(Some(v)) 传入 &&String），以下按此签名实现。
+// Option<Option<String>> 的内层字符串不会被 validator 的 length 规则检查；
+// custom 校验按 derive 的解包签名接收 &&String，Some(None) 跳过。
 
 /// CableLinkUpdate.cable_label（VARCHAR(50)）
 pub fn validate_cable_label_opt(value: &&String) -> Result<(), ValidationError> {

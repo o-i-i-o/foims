@@ -216,8 +216,7 @@ pub struct CreateDatabaseResponse {
     pub message: String,
 }
 
-/// 数据库连接配置：直接复用 foims-common 的唯一定义
-///（原先在此处逐字段复制了一份，违反"跨 crate 共享类型放 foims-common"规范）
+/// 数据库连接配置，跨 crate 共用 foims-common 定义。
 pub use foims_common::config::DatabaseConfig;
 
 #[cfg(test)]

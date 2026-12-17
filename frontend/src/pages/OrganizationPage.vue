@@ -241,8 +241,8 @@ const blockedDelete = reactive<{ open: boolean; name: string; nodes: DependencyN
 });
 
 /**
- * 删除预检：有关联资源时弹依赖树模态框，无关联（或预检请求失败）走
- * 原确认框——预检失败不能阻断删除尝试，最终由服务端事务内拦截兜底。
+ * 有关联资源时展示依赖树；无关联或预检失败时继续删除确认。
+ * 预检失败不阻断操作，最终关联约束由服务端事务校验。
  */
 async function guardDeleteOrg(node: OrganizationTreeNode): Promise<void> {
   if (readonly.value) return;

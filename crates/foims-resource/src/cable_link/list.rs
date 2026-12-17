@@ -7,13 +7,7 @@ pub async fn get_cable_links<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let pagination = Pagination::from_query(&query);
     let endpoint_type = query.get("endpoint_type").map(String::as_str);
-    // 非法 UUID 显式 400（与 network.rs 口径一致），不静默退化为全量列表
-    let endpoint_id = match query.get("endpoint_id") {
-        Some(v) if !v.is_empty() => Some(Uuid::parse_str(v).map_err(|_| {
-            AppError::Validation(msg("server.common.invalid_param").with("param", "endpoint_id"))
-        })?),
-        _ => None,
-    };
+    let endpoint_id = crate::helpers::parse_optional_uuid(&query, "endpoint_id")?;
     let link_type = query.get("link_type").map(String::as_str);
     let sort_by = query.get("sort_by").map(String::as_str).unwrap_or_default();
     let sort_order = query

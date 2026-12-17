@@ -67,15 +67,11 @@ pub(crate) fn configure_app_services(
             .route("/api/init/db", post(foims_init::init_db))
             .route("/api/init/db/clear", post(foims_init::clear_database))
             .route("/api/init/db/create", post(foims_init::create_database_api))
-            // 数据库配置页（第 2 步）：连接测试充当下一步（通过后写盘
-            // 并切换内存连接）；建库/建账号由部署脚本 init-pgsql.sh
-            // 手动完成，向导不提供建库入口。
+            // 建库和账号由 init-pgsql.sh 完成，向导只测试既有数据库连接。
             .route(
                 "/api/init/db/test-connection",
                 post(foims_init::test_db_connection),
             )
-            // import（无文件）与 create 共用同一 handler：原 import_database_api
-            // 是 create 的逐行重复且无任何导入动作。
             .route("/api/init/db/import", post(foims_init::create_database_api))
             .route(
                 "/api/init/db/import-file",
@@ -215,8 +211,7 @@ pub(crate) async fn shutdown_background_services(
     app_state: Arc<AppState>,
     force_shutdown_handle: tokio::task::JoinHandle<()>,
 ) {
-    // 连接池在 AppState 释放后仍需保留到 close 完成；此处只克隆句柄，
-    // 不复制连接或配置。
+    // AppState 释放后再关闭连接池，克隆句柄保证 close 期间池仍存活。
     let pool = app_state.pool.clone();
     foims_common::log_info!("system.shutdown_step_server");
     foims_common::log_info!("system.shutdown_server_done");
@@ -254,7 +249,7 @@ pub(crate) async fn shutdown_background_services(
     foims_common::log_info!("system.shutdown_complete");
 }
 
-/// 从配置布尔边界转换为初始化业务模式；线上 TOML 表示不变。
+/// 将配置中的初始化开关转换为业务模式。
 pub(crate) const fn init_mode(config: &Config) -> InitMode {
     if config.init.enabled {
         InitMode::Enabled

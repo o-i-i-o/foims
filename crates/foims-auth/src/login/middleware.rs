@@ -83,10 +83,8 @@ pub async fn auth_middleware<P: AuthProvider>(
                     .into_response();
             }
             Ok(false) => {
-                // 用户状态与会话版本检查（同一中间件内完成，不延迟到 refresh）：
-                //   1. 账户被禁用 → 直接拒绝；
-                //   2. JWT sv 必须等于当前 security_version，安全更新后旧令牌立即失效。
-                // 不再比较秒级 iat 与微秒级 tokens_invalidated_at，避免误伤同秒新登录。
+                // 禁用账户直接拒绝；JWT sv 必须等于当前 security_version。
+                // 不比较秒级 iat 与微秒级吊销时间，避免误伤同秒签发的新令牌。
                 let user_id = match Uuid::parse_str(&claims.sub) {
                     Ok(id) => id,
                     Err(_) => {
