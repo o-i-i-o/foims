@@ -41,7 +41,7 @@
 
 - 编码统一 UTF-8；注释统一中文。
 - 禁止 `unwrap()`/`expect()`/`unreachable!()`/`#[allow(...)]`（测试代码除外）；
-  禁止用 `_` 忽略参数。唯一例外：仅取鉴权副作用的提取器参数
+  禁止用 `_` 忽略参数,除非此逻辑承担了实际功能，比如鉴权提取器参数
   `_admin: AdminUser` / `_user: CurrentUser`。
 - 禁止硬编码密钥/密码；所有用户输入必须验证；所有可能失败的操作必须有错误处理。
 - 后端日志统一 `tracing`，禁止 `println!`；前端通知统一 `showToast`，禁止 `alert()`。
@@ -52,12 +52,7 @@
 
 ## 版本与测试
 
-- 每次代码更新后按照`docs/dev_version.md`规则更新版本记录；Cargo.toml
-  仅当该文件 y/x 段变化时才联动 bump（z 段普通修改不动 Cargo.toml）。
-  前端改用 Vue 3 工程后版本由 frontend/package.json 的 version 承载，
-  复用同一套 x/y/z 判级机制与 Cargo.toml 独立联动（仅前端修改不再 bump
-  Cargo.toml）；Vite 内容指纹（assets/ 哈希文件名）仅承担静态资源缓存，
-  入口 HTML 引用变化随构建自动生效。
+- 每次代码更新后按照`docs/changelog.md`规则bump版本；
 - 每次更新后：`cargo fmt && cargo clippy --release --workspace --all-targets -- -D warnings`（与 CI 同口径，测试代码一并检查）；
   前端改动后：`cd frontend && npm run typecheck`（vue-tsc，开发循环可单跑）
   与 `npm run build`；后端载荷类型变更后运行
