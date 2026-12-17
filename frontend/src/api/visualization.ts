@@ -9,7 +9,6 @@
  *   手写响应（`room-cabinets`）取 `types/visualization.ts`。
  */
 import { apiDelete, apiGet, apiPost } from "./client";
-import type { DeviceInterface } from "../types/api/generated/DeviceInterface";
 import type { DeviceLldp } from "../types/api/generated/DeviceLldp";
 import type { LayoutItem } from "../types/api/generated/LayoutItem";
 import type { LayoutSaveRequest } from "../types/api/generated/LayoutSaveRequest";
@@ -192,9 +191,6 @@ export function getDeviceLldp(deviceId: string): Promise<ApiResult<DeviceLldp[]>
   );
 }
 
-/** 设备端口类型别名（调用方少一层 import） */
-export type DevicePort = DeviceInterface;
-
 /** 组织树 */
 export function getOrganizationTree(): Promise<ApiResult<OrganizationTreeNode[]>> {
   return apiGet<OrganizationTreeNode[]>("/api/resources/organizations/tree");
@@ -209,7 +205,7 @@ export interface RoomQuery {
 }
 
 /** 构造房间列表路径（`org_id` / `room_type` 过滤由后端执行） */
-export function roomsPath({ orgId = null, roomTypes = null }: RoomQuery = {}): string {
+function roomsPath({ orgId = null, roomTypes = null }: RoomQuery = {}): string {
   const params = new URLSearchParams({ page_size: "1000" });
   if (orgId) {
     params.set("org_id", orgId);

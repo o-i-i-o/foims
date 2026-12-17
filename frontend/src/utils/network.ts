@@ -43,8 +43,8 @@ export function isValidIPv4(ip: string): boolean {
  * 将 IPv6 地址（支持 "::" 缩写与 zone 后缀）展开为 8 组十六进制串，
  * 非法输入返回 null。isValidIPv6 与 ipv6ToInt 共用，保证判定口径一致。
  *
- * "::" 在首/尾时 split 会产生两个空段，历史上按"空段计数"实现会把
- * "::1"、"1::" 误判为出现两次缩写而拒绝 —— 正确做法是按 "::" 切片展开。
+ * "::" 在首/尾时 split 会产生两个空段，不能按空段计数判断缩写次数，
+ * 因此按 "::" 切片展开。
  */
 function expandIPv6Groups(ipv6: string): string[] | null {
   // split 结果首元素必然存在，?? "" 仅为满足索引访问类型

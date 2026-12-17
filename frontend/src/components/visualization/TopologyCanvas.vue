@@ -2,14 +2,11 @@
 /**
  * 拓扑画布。
  *
- * 旧实现把「画什么」（TopologyRenderer）与「怎么交互」（TopologyCore）拆成两个
- * 命令式类，交互结果靠 `dataset` 反读、连线靠删节点重画。Vue 化后：
- *
  * - 渲染是纯投影：节点/容器/连线都由 `nodes` + `connections` 经 computed 派生，
- *   拖动期间只在组件内维护预览矩形，连线路径随之自动重算，无需增量重画。
+ *   拖动期间只在组件内维护预览矩形，连线路径随之自动重算。
  * - 交互统一在 `<svg>` 上做事件委托：命中 `.port-anchor` / `[data-device-id]` /
- *   `.topology-container-group` 后分派，与旧实现的判定顺序一致。
- * - 缩放不再回写工具栏 DOM：`zoomScale` 经 `zoom-change` 上报，工具栏双向绑定。
+ *   `.topology-container-group` 后分派。
+ * - 缩放由 `zoomScale` 经 `zoom-change` 上报，工具栏双向绑定。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";

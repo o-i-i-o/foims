@@ -1,9 +1,8 @@
 /**
  * 画布跟随鼠标的多行浮窗（工位 / 机柜 / 拓扑三画布共享）。
  *
- * 旧实现在每张画布里各自创建 `#visualization-tooltip-{type}` div 并直接改
- * style；Vue 化后浮窗是模板里的 `.tooltip` 元素，位置按「鼠标右下方展开、
- * 越界则向相反方向翻转」在 nextTick 后测量一次即可（与旧四象限翻转等价）。
+ * 浮窗是模板里的 `.tooltip` 元素，位置按「鼠标右下方展开、越界则向相反方向翻转」
+ * 在 nextTick 后测量一次得到。
  */
 import { computed, nextTick, ref, type ComputedRef, type Ref } from "vue";
 

@@ -33,7 +33,7 @@ type ServerEnvelope = {
  * 集中翻译服务端返回的 i18n 消息：就地翻译 message 并删除 message_params，
  * 保留原始键到 message_key（调用方按键名分支，如验证码联动）。
  */
-export function translateServerMessage<T>(data: T): T {
+function translateServerMessage<T>(data: T): T {
   if (data && typeof data === "object" && typeof (data as ServerEnvelope).message === "string") {
     const envelope = data as unknown as ServerEnvelope;
     envelope.message_key = envelope.message as string;
@@ -99,7 +99,7 @@ window.addEventListener("storage", (event) => {
 });
 
 /** 无会话也允许直接调用的公共端点（登录页/初始化向导） */
-export function isPublicAuthEndpoint(url: unknown): boolean {
+function isPublicAuthEndpoint(url: unknown): boolean {
   if (typeof url !== "string") {
     return false;
   }

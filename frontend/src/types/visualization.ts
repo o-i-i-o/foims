@@ -4,7 +4,7 @@
  * 服务端业务载荷一律复用 `./api/generated/` 生成类型；本文件只补两类东西：
  * 1. 服务端未纳入 ts-rs 的手写 JSON 响应（机柜房间图 `room-cabinets`）；
  * 2. 画布视图模型：在服务端字段之上附加几何矩形（`rect`）与联查详情，
- *    供响应式组件直接渲染，不再从 DOM 反读坐标。
+ *    供响应式组件直接按坐标渲染。
  */
 import type { LayoutItem } from "./api/generated/LayoutItem";
 import type { IpDetailWithNames } from "./api/generated/IpDetailWithNames";
@@ -109,7 +109,7 @@ export interface TopologyRoomGroup<N> {
   nodes: N[];
 }
 
-/** 布局归属实体：保存前由视图模型投影，替代旧实现从 SVG DOM 反读属性 */
+/** 布局归属实体：保存前由视图模型投影 */
 export interface LayoutEntity {
   id: string;
   elementType: string;

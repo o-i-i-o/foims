@@ -683,7 +683,7 @@ function resolveCharState(isShowingPwd: boolean, isLookingAway: boolean): string
 }
 
 // 清除元素上的行内样式属性：进入 CSS 状态类管辖的静态分支前调用，
-// 防止此前鼠标跟随帧写下的内联值压过类规则
+// 防止鼠标跟随动画留下的内联样式压过类规则
 function clearInlineStyles(el: HTMLElement | null | undefined, ...props: string[]): void {
   if (!el) {
     return;

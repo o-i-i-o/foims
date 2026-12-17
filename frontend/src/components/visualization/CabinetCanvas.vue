@@ -5,9 +5,9 @@
  * 两点与工位画布不同：
  * 1. 虚拟横向滚动：保存的机柜 x 保留相对排列，柜数多时内容宽度可达数万像素，
  *    整张 SVG 一次性光栅化会失败。这里用「绝对定位 spacer 撑开滚动范围 +
- *    sticky SVG 固定左侧」只平移 viewBox.x，与旧实现同一手法。
+ *    sticky SVG 固定左侧」只平移 viewBox.x。
  * 2. 机位是机柜的派生几何：机位矩形由机柜矩形 + U 位区间实时推导，
- *    拖动柜体时机位自动跟随，不需要旧实现里按 `data-relX/relY` 手工平移子元素。
+ *    拖动柜体时机位自动跟随。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
