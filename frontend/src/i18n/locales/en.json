@@ -3259,7 +3259,7 @@
       "snmp_event_retention_invalid": "Invalid SNMP event retention days (should be 1-3650), fell back to default 30",
       "types_retrieved": "Task types retrieved",
       "name_reserved": "Task names must not start with system_",
-      "system_identity_locked": "The name and type of a built-in task cannot be changed",
+      "system_identity_locked": "The name of a built-in task cannot be changed",
       "system_delete_forbidden": "Built-in tasks cannot be deleted, but can be disabled or rescheduled",
       "name_required": "Task name is required"
     },

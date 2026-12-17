@@ -134,28 +134,15 @@ pub fn task_type_infos() -> Vec<TaskTypeInfo> {
         .collect()
 }
 
-/// 任务类型校验范围：用户写入只允许可创建类型，启动/内部核对覆盖全部注册类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskTypeScope {
-    UserCreatable,
-    AllRegistered,
-}
-
-/// 校验创建或更新后的任务类型；用户写入还必须是允许自助创建的类型。
-pub fn validate_task_type(
-    task_type: &str,
-    scope: TaskTypeScope,
-) -> Result<(), foims_common::AppMessage> {
-    let allowed: &[&str] = match scope {
-        TaskTypeScope::UserCreatable => USER_CREATABLE_TYPES,
-        TaskTypeScope::AllRegistered => TASK_TYPES,
-    };
-    if allowed.contains(&task_type) {
+/// 校验创建请求的任务类型；只允许用户可自助创建的类型，
+/// 内置类型仅由启动播种产生。
+pub fn validate_task_type(task_type: &str) -> Result<(), foims_common::AppMessage> {
+    if USER_CREATABLE_TYPES.contains(&task_type) {
         Ok(())
     } else {
         Err(msg("server.task.type_unsupported")
             .with("task_type", task_type)
-            .with("allowed", allowed.join(", ")))
+            .with("allowed", USER_CREATABLE_TYPES.join(", ")))
     }
 }
 
@@ -477,10 +464,9 @@ mod tests {
     #[test]
     fn 创建权限仅开放五类_内置类型不可由用户创建() {
         for task_type in USER_CREATABLE_TYPES {
-            assert!(validate_task_type(task_type, TaskTypeScope::UserCreatable).is_ok());
+            assert!(validate_task_type(task_type).is_ok());
         }
-        assert!(validate_task_type("snmp_inventory_sync", TaskTypeScope::UserCreatable).is_err());
-        assert!(validate_task_type("snmp_inventory_sync", TaskTypeScope::AllRegistered).is_ok());
-        assert!(validate_task_type("not_registered", TaskTypeScope::AllRegistered).is_err());
+        assert!(validate_task_type("snmp_inventory_sync").is_err());
+        assert!(validate_task_type("not_registered").is_err());
     }
 }

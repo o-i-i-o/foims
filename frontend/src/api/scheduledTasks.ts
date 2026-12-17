@@ -8,6 +8,7 @@ import type { ApiResult, Paged } from "../types/api";
 import type { ScheduledTask } from "../types/api/generated/ScheduledTask";
 import type { TaskTypeInfo } from "../types/api/generated/TaskTypeInfo";
 import type { ScheduledTaskCreate } from "../types/api/generated/ScheduledTaskCreate";
+import type { ScheduledTaskUpdate } from "../types/api/generated/ScheduledTaskUpdate";
 import type { TaskLog } from "../types/api/generated/TaskLog";
 
 /** 任务结果消息载荷（key+params，与 task_logs.details 的消息结构一致） */
@@ -49,8 +50,8 @@ export function createScheduledTask(payload: ScheduledTaskCreate): Promise<ApiRe
   return apiPost<ScheduledTask, ScheduledTaskCreate>("/api/system/scheduled-tasks", payload);
 }
 
-export function updateScheduledTask(id: string, payload: ScheduledTaskCreate): Promise<ApiResult<ScheduledTask>> {
-  return apiPut<ScheduledTask, ScheduledTaskCreate>(`/api/system/scheduled-tasks/${id}`, payload);
+export function updateScheduledTask(id: string, payload: ScheduledTaskUpdate): Promise<ApiResult<ScheduledTask>> {
+  return apiPut<ScheduledTask, ScheduledTaskUpdate>(`/api/system/scheduled-tasks/${id}`, payload);
 }
 
 export function runScheduledTask(id: string): Promise<ApiResult<TaskRunResponse>> {

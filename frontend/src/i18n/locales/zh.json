@@ -3259,7 +3259,7 @@
       "snmp_event_retention_invalid": "SNMP 事件保留天数配置非法（应在 1-3650），已回落缺省 30 天",
       "types_retrieved": "获取任务类型成功",
       "name_reserved": "任务名称不能以 system_ 开头",
-      "system_identity_locked": "内置任务的名称和类型不可修改",
+      "system_identity_locked": "内置任务的名称不可修改",
       "system_delete_forbidden": "内置任务不可删除，但可以停用或修改调度",
       "name_required": "任务名称不能为空"
     },

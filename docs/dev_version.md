@@ -1353,3 +1353,13 @@ v0.136.6
 3. i18n：`type_system`/`type_custom` 去掉 `{{type}}` 占位，改为纯来源词（中英同步）；`scheduled_tasks.task_types.*` 词条改为仅编辑弹窗类型下拉与名称翻译使用。
 验证：`npm run build`（含 vue-tsc --noEmit）通过；未做浏览器端视觉验收，未运行 biome/oxlint。
 版本：仅 dev_version z+1（v0.136.5→v0.136.6），根 Cargo.toml、各 crate Cargo.toml 与 frontend/package.json 均不联动。
+
+v0.137.0
+20261217110801
+定时任务编辑弹窗类型统一为来源二分、执行器类型创建后不可变（前后端混合，y 段 +1）：
+1. `ScheduledTaskModal.vue`：编辑时「类型」改为只读展示 `scheduled_tasks.type_system`/`type_custom`（与列表类型列同口径），仅创建保留执行器类型下拉（创建时必须选择任务动作）；`applyTypeDefaults` 去除编辑守卫（仅创建路径可达），提交载荷按创建/更新分流（更新不再携带 task_type）。
+2. 后端 `ScheduledTaskUpdate` 移除 task_type 字段（破坏性变更，不留兼容层）：`update_scheduled_task` 删除 type_changed/effective_type/类型校验分支，system 身份锁仅剩名称，UPDATE SQL 参数位相应收敛。
+3. 死代码清理：`task_catalog.rs` 移除仅测试可达的 `TaskTypeScope::AllRegistered`（`validate_task_type` 直接校验 USER_CREATABLE_TYPES，测试同步收敛）；列表排序白名单删除 task_type 分支（列表已不展示、不排序该列）。
+4. i18n：`server.task.system_identity_locked` 改为仅名称锁定口径（zh/en 同步）；重新生成 TS 类型（ScheduledTaskUpdate），还原无关的 UserCreate.ts 既有漂移（上次合并遗留，非本次改动）。
+验证：cargo fmt、cargo clippy --release --workspace --all-targets -D warnings、foims lib system 模块 44 项单测、npm run typecheck、npm run build、oxlint（改动文件）均通过；biome 独立二进制不在当前环境未运行，未做浏览器端视觉验收。
+版本：y 段 +1（v0.136.6→v0.137.0），根 Cargo.toml 0.33.73→0.33.74、frontend/package.json 0.7.0→0.7.1 联动；foims-models 0.2.36→0.2.37（公开载荷结构变更）。

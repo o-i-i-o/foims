@@ -68,13 +68,12 @@ pub struct ScheduledTaskCreate {
     pub config: Option<serde_json::Value>,
 }
 
+/// 任务更新请求；执行器类型创建后不可变，不在更新范围内。
 #[derive(Debug, Serialize, Deserialize, Clone, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct ScheduledTaskUpdate {
     #[validate(length(min = 1, max = 100, message = "server.task.validation.name_length"))]
     pub name: Option<String>,
-    #[validate(length(min = 1, max = 50, message = "server.task.validation.type_length"))]
-    pub task_type: Option<String>,
     #[validate(length(min = 1, max = 100, message = "server.task.validation.cron_length"))]
     pub cron_expression: Option<String>,
     pub enabled: Option<bool>,

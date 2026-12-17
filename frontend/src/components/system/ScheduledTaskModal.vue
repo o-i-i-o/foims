@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 定时任务创建/编辑弹窗。
- * 类型目录由后端下发：创建仅开放用户任务，编辑内置任务时锁定名称和类型。
+ * 创建仅开放用户任务（执行器类型目录由后端下发）；编辑时名称与执行器类型
+ * 不可变，「类型」按 is_system 只读展示 系统内置/自定义。
  * 五段用户 cron 补 0 秒后提交；内置任务直接编辑完整六段表达式。
  */
 import { computed, ref, watch } from "vue";
@@ -19,7 +20,6 @@ import ModalShell from "../ModalShell.vue";
 import CronExamplesModal from "./CronExamplesModal.vue";
 import type { JsonValue } from "../../types/api/generated/serde_json/JsonValue";
 import type { ScheduledTask } from "../../types/api/generated/ScheduledTask";
-import type { ScheduledTaskCreate } from "../../types/api/generated/ScheduledTaskCreate";
 import type { TaskTypeInfo } from "../../types/api/generated/TaskTypeInfo";
 import type { Device } from "../../types/api/generated/Device";
 import type { Network } from "../../types/api/generated/Network";
@@ -235,11 +235,8 @@ const inventorySections = ref<string[]>(
     : configStringArray(initialConfig as JsonValue, "sections")
 );
 
-// 新建任务切换类型时，用后端默认值初始化该类型表单；编辑时绝不覆盖已加载值。
+// 新建任务切换类型时，用后端默认值初始化该类型表单。
 function applyTypeDefaults(taskTypeValue: string): void {
-  if (isEdit.value) {
-    return;
-  }
   const info = allTypes.value.find((item) => item.task_type === taskTypeValue);
   if (!info) {
     return;
@@ -262,11 +259,9 @@ function applyTypeDefaults(taskTypeValue: string): void {
   if (Array.isArray(sections)) {
     inventorySections.value = sections.filter((item): item is string => typeof item === "string");
   }
-  if (!props.task) {
-    const fields = (info.default_cron || "0 * * * * *").split(/\s+/);
-    cronFields.value = fields.length === 6 ? fields.slice(1) : parseCronFields(info.default_cron);
-    cronInvalid.value = cronFieldDefs.value.map(() => false);
-  }
+  const fields = (info.default_cron || "0 * * * * *").split(/\s+/);
+  cronFields.value = fields.length === 6 ? fields.slice(1) : parseCronFields(info.default_cron);
+  cronInvalid.value = cronFieldDefs.value.map(() => false);
 }
 
 function toggleDevice(id: string): void {
@@ -354,19 +349,22 @@ async function handleSubmit(): Promise<void> {
     };
   }
 
-  const data: ScheduledTaskCreate = {
-    name: name.value.trim(),
-    task_type: taskType.value,
-    cron_expression: cronExpression,
-    enabled: enabled.value,
-    config
-  };
-
   submitInFlight.value = true;
   try {
     const result = isEdit.value && props.task
-      ? await updateScheduledTask(props.task.id, data)
-      : await createScheduledTask(data);
+      ? await updateScheduledTask(props.task.id, {
+          name: name.value.trim(),
+          cron_expression: cronExpression,
+          enabled: enabled.value,
+          config
+        })
+      : await createScheduledTask({
+          name: name.value.trim(),
+          task_type: taskType.value,
+          cron_expression: cronExpression,
+          enabled: enabled.value,
+          config
+        });
     if (result.success) {
       showToast(isEdit.value ? t("scheduled_tasks.update_success") : t("scheduled_tasks.create_success"), "success");
       queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] });
@@ -424,16 +422,23 @@ const inventorySectionOptions = computed(() => currentTypeInfo.value?.inventory_
       <div class="form-group">
         <label for="scheduled-task-type"><span>{{ t("scheduled_tasks.type") }}</span><span class="required">*</span></label>
         <select
+          v-if="!isEdit"
           id="scheduled-task-type"
           v-model="taskType"
           required
-          :disabled="isSystem"
           @change="applyTypeDefaults(taskType)"
         >
-          <option v-for="info in (isSystem ? allTypes : creatableTypes)" :key="info.task_type" :value="info.task_type">
+          <option v-for="info in creatableTypes" :key="info.task_type" :value="info.task_type">
             {{ typeLabel(info.task_type) }}
           </option>
         </select>
+        <input
+          v-else
+          id="scheduled-task-type"
+          type="text"
+          :value="t(isSystem ? 'scheduled_tasks.type_system' : 'scheduled_tasks.type_custom')"
+          readonly
+        >
       </div>
       <div class="form-group cron-field-group">
         <label><span>{{ t("scheduled_tasks.cron") }}</span><span class="required">*</span></label>
