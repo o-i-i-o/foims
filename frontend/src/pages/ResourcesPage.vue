@@ -15,6 +15,7 @@ import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
 import { onThSort, onThSortKeydown, seqIndex, sortAria, sortClass, usePagedList } from "../composables/usePagedList";
 import { useSubTabs } from "../composables/useSubTabs";
+import { useCsvTransfer } from "../composables/useCsvTransfer";
 import { RESOURCE_TABS } from "../config/subNavigation";
 import { formatDateTime, formatPowerValue, getRoomTypeName } from "../utils/formatter";
 import { getDeviceTypeName } from "../config/deviceOptions";
@@ -31,6 +32,7 @@ import type { RoomWithNetworks } from "../types/api/generated/RoomWithNetworks";
 import type { DependencyNode } from "../types/api/generated/DependencyNode";
 import { fetchDeleteDependencies, type DependencyGuardKind } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import CsvImportResultModal from "../components/CsvImportResultModal.vue";
 import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
@@ -92,6 +94,47 @@ const { activeTab } = useSubTabs({
   sectionName: "resources",
   tabs: RESOURCE_TABS
 });
+
+// 数据导入导出：复用系统-数据管理的 CSV 导入导出接口（后端要求系统管理员，
+// 入口按系统分区可写能力控制；网络区域与子网同属 network 模块）
+const canTransferData = computed(() => !isSectionReadonly("system", auth.role));
+const RESOURCE_EXPORT_MODULES: Record<string, string> = {
+  "network-regions": "network",
+  networks: "network",
+  rooms: "room",
+  cabinets: "cabinet",
+  devices: "device",
+  "cable-links": "cable-link"
+};
+const exportModule = computed(() => RESOURCE_EXPORT_MODULES[activeTab.value] ?? "all");
+
+/** 导入成功后的缓存刷新：覆盖资源页全部列表及连带查询 */
+function invalidateAfterImport(): void {
+  const keys = [
+    queryKeys.networkRegions,
+    queryKeys.networks,
+    queryKeys.rooms,
+    queryKeys.cabinets,
+    queryKeys.devices,
+    queryKeys.deviceManagement,
+    queryKeys.cableLinks,
+    queryKeys.ip
+  ];
+  for (const key of keys) {
+    void queryClient.invalidateQueries({ queryKey: key });
+  }
+}
+
+const {
+  setImportFileInput,
+  importing,
+  importResultVisible,
+  importResults,
+  exporting,
+  triggerImportCsv,
+  handleImportFile,
+  exportCsvData
+} = useCsvTransfer({ onImported: invalidateAfterImport });
 
 // 网络区域页签
 
@@ -662,6 +705,14 @@ watch(readonly, (value) => {
 <template>
   <section id="resources" class="content-section active" :aria-label="t('nav.resources')">
     <PageActions>
+      <template v-if="canTransferData">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData(exportModule)">
+          {{ t("import_export.export_data") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="importing" @click="triggerImportCsv">
+          {{ t("import_export.import_data") }}
+        </button>
+      </template>
       <template v-if="!readonly">
       <button v-if="activeTab === 'network-regions'" type="button" class="btn btn-primary btn-sm" @click="openRegionModal()">
         {{ t("network.add_region") }}
@@ -683,6 +734,8 @@ watch(readonly, (value) => {
       </button>
       </template>
     </PageActions>
+    <!-- 隐藏文件选择框：导入按钮触发点击 -->
+    <input :ref="setImportFileInput" type="file" accept=".zip,.csv" hidden @change="handleImportFile">
 
     <!-- 网络区域页签 -->
     <div
@@ -1391,6 +1444,11 @@ watch(readonly, (value) => {
       danger
       @confirm="deleteCableLinkMutation.mutate(deletingCableLink.id)"
       @cancel="deletingCableLink = null"
+    />
+    <CsvImportResultModal
+      :open="importResultVisible"
+      :results="importResults"
+      @close="importResultVisible = false"
     />
   </section>
 </template>
