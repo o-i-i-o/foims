@@ -98,6 +98,14 @@
     border-bottom: 1px solid var(--color-border-light);
   }
 
+  /* 页头右侧操作区：header-actions 插槽 + 关闭按钮，纵向居中 */
+  .modal-header-side {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-shrink: 0;
+  }
+
   .modal-title {
     margin: 0;
     font-size: 1.1rem;

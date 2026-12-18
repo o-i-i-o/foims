@@ -757,7 +757,7 @@
     "network_segments": "子网",
     "cabinets": "机柜",
     "cable_links": "线路",
-    "devices": "设备台账"
+    "devices": "设备"
   },
   "network": {
     "name": "子网名称",

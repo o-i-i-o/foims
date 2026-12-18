@@ -757,7 +757,7 @@
     "network_segments": "Subnets",
     "cabinets": "Cabinets",
     "cable_links": "Cable Links",
-    "devices": "Device Inventory"
+    "devices": "Devices"
   },
   "network": {
     "name": "Subnet Name",

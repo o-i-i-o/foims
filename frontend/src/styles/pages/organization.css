@@ -393,12 +393,6 @@
 
   /* 模板管理 */
 
-  .org-template-toolbar {
-    display: flex;
-    justify-content: flex-end;
-    margin-bottom: var(--space-md);
-  }
-
   .org-template-list {
     display: flex;
     flex-direction: column;

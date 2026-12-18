@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 通用弹窗外壳（视觉样式见全局 styles/components/modals.css）：遮罩 + 深色页头（标题竖条 +
- * 关闭按钮）+ body/footer 插槽。Esc 与点击遮罩视为关闭；size 为宽度
+ * 关闭按钮）+ body/footer 插槽。header-actions 插槽用于页头右侧操作按钮（关闭按钮左侧）。
+ * Esc 与点击遮罩视为关闭；size 为宽度
  * 档位（sm 480 / md 600 / lg 900 / xl 90vw，min() 保证窄视口不溢出）。
  * embedded 为内联模式：供汇聚弹窗（如设备 SNMP 标签弹窗）把某个子弹窗
  * 作为标签页内容内嵌渲染——此时不套遮罩/页头，也不注册 Esc 栈（层级由外层
@@ -62,7 +63,10 @@ if (!props.embedded) {
         <h3 class="modal-title">
           <slot name="title">{{ title }}</slot>
         </h3>
-        <button type="button" class="modal-close" :aria-label="t('common.close')" @click="emit('close')">&times;</button>
+        <div class="modal-header-side">
+          <slot name="header-actions" />
+          <button type="button" class="modal-close" :aria-label="t('common.close')" @click="emit('close')">&times;</button>
+        </div>
       </header>
       <div class="modal-body">
         <slot />

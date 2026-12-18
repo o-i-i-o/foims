@@ -295,11 +295,11 @@ const saving = computed(() => saveMutation.isPending.value);
 
 <template>
   <ModalShell v-if="open" :title="t('org_template.management')" @close="emit('close')">
-    <div class="org-template-toolbar">
+    <template #header-actions>
       <button type="button" class="icon-btn btn-success" :title="t('org_template.add')" :aria-label="t('org_template.add')" @click="openEditor(null)">
         <NavIcon name="plus" />
       </button>
-    </div>
+    </template>
 
     <div class="org-template-list">
       <p v-if="templatesQuery.isError.value" class="org-empty-state">{{ templatesQuery.error.value?.message }}</p>
