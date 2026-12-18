@@ -52,7 +52,7 @@
 
 ## 版本与测试
 
-- 每次代码更新后按照`docs/changelog.md`规则bump版本；
+- !!!每次代码更新后按照`docs/changelog.md`规则bump版本；
 - 每次更新后：`cargo fmt && cargo clippy --release --workspace --all-targets -- -D warnings`（与 CI 同口径，测试代码一并检查）；
   前端改动后：`cd frontend && npm run typecheck`（vue-tsc，开发循环可单跑）
   与 `npm run build`；后端载荷类型变更后运行
