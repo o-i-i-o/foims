@@ -1,8 +1,10 @@
-//! 模块化 CSV 数据导出与导入模板下载。
+//! CSV 数据导出与导入模板下载。
 //!
-//! 每张业务表导出为一个 CSV 文件（`表名.csv`），打包为 ZIP（全部模块
-//! 或指定模块）。CSV 中外键一律写为业务名称（列定义见 [`crate::spec`]），
-//! 不含 UUID 与时间戳列；导入端按业务键匹配资源、UUID 由数据库生成。
+//! 按模块导出时每张业务表导出为一个 CSV 文件（`表名.csv`）并打包为 ZIP
+//! （全部模块或指定模块）；按 `table` 参数导出单表时直接下发裸 CSV
+//! 文件（不再套 ZIP）。CSV 中外键一律写为业务名称（列定义见
+//! [`crate::spec`]），不含 UUID 与时间戳列；导入端按业务键匹配资源、
+//! UUID 由数据库生成。
 //! 设备表中的 SNMP/IPMI 口令与 SNMP community 在导出时一律置空（脱敏），
 //! 不以明文或密文形式离开本实例；IPMI 用户名、端口与认证算法仍随台账导出。
 //! 跨实例迁移需在新实例手工补录秘密，更新既有设备时空秘密不会清除旧值。
@@ -12,7 +14,7 @@ mod names;
 mod write;
 
 use self::names::load_name_context;
-use self::write::{EXPORT_CHANNEL_DEPTH, ExportCommand, ResponseHandoff};
+use self::write::{EXPORT_CHANNEL_DEPTH, ExportCommand, ExportFormat, ResponseHandoff};
 use crate::modules::{MODULES, ModuleDef};
 use crate::spec::find_spec;
 use crate::types::{DataError, DataProvider, DataResult};
@@ -102,41 +104,74 @@ impl From<DataError> for ProduceError {
     }
 }
 
+/// 解析导出请求：`table` 指定单表裸 CSV 导出，否则按模块打包 ZIP。
+struct ExportPlan {
+    /// 按导出顺序展开的业务表名。
+    tables: Vec<&'static str>,
+    target: ExportTarget,
+}
+
+enum ExportTarget {
+    Module(String),
+    Table(&'static str),
+}
+
+fn resolve_export_plan(params: &HashMap<String, String>) -> DataResult<ExportPlan> {
+    if let Some(table) = params.get("table").map(String::as_str) {
+        let spec = find_spec(table).ok_or_else(|| {
+            DataError::Validation(
+                msg("server.import_export.unknown_export_table").with("table", table),
+            )
+        })?;
+        return Ok(ExportPlan {
+            tables: vec![spec.table],
+            target: ExportTarget::Table(spec.table),
+        });
+    }
+    let export_type = params.get("type").map(String::as_str).unwrap_or("all");
+    let selected = resolve_modules(export_type)?;
+    Ok(ExportPlan {
+        tables: selected
+            .iter()
+            .flat_map(|module| module.tables.iter().copied())
+            .collect(),
+        target: ExportTarget::Module(export_type.to_string()),
+    })
+}
+
 /// 异步生产端：表元数据与每批 500 行仍在同一数据库事务中读取，
 /// 通过有界通道把所有权交给 blocking 写入端。
 async fn produce_export(
     conn: &mut PgConnection,
-    selected: &[&ModuleDef],
+    tables: &[&'static str],
     commands: &mpsc::Sender<ExportCommand>,
 ) -> Result<(), ProduceError> {
-    for module in selected {
-        for table in module.tables {
-            let spec = find_spec(table).ok_or_else(|| {
-                DataError::Internal(msg("server.import_export.spec_missing").with("table", table))
-            })?;
-            let meta = crate::import::rows::fetch_table_meta(conn, table).await?;
-            commands
-                .send(ExportCommand::BeginTable { spec, meta })
-                .await
-                .map_err(|_| ProduceError::WriterStopped)?;
+    for table in tables {
+        let spec = find_spec(table).ok_or_else(|| {
+            DataError::Internal(msg("server.import_export.spec_missing").with("table", table))
+        })?;
+        let meta = crate::import::rows::fetch_table_meta(conn, table).await?;
+        commands
+            .send(ExportCommand::BeginTable { spec, meta })
+            .await
+            .map_err(|_| ProduceError::WriterStopped)?;
 
-            let mut after_id: Option<String> = None;
-            loop {
-                let batch = fetch_table_batch(conn, table, after_id.as_deref(), 500).await?;
-                let Some(last_id) = batch.last().map(|(id, _)| id.clone()) else {
-                    break;
-                };
-                commands
-                    .send(ExportCommand::Batch(batch))
-                    .await
-                    .map_err(|_| ProduceError::WriterStopped)?;
-                after_id = Some(last_id);
-            }
+        let mut after_id: Option<String> = None;
+        loop {
+            let batch = fetch_table_batch(conn, table, after_id.as_deref(), 500).await?;
+            let Some(last_id) = batch.last().map(|(id, _)| id.clone()) else {
+                break;
+            };
             commands
-                .send(ExportCommand::EndTable)
+                .send(ExportCommand::Batch(batch))
                 .await
                 .map_err(|_| ProduceError::WriterStopped)?;
+            after_id = Some(last_id);
         }
+        commands
+            .send(ExportCommand::EndTable)
+            .await
+            .map_err(|_| ProduceError::WriterStopped)?;
     }
     commands
         .send(ExportCommand::Finish)
@@ -186,14 +221,14 @@ async fn discard_completed_export(
 }
 
 /// GET /api/system/import-export/export/csv：按模块导出业务数据为 CSV 并
-/// 打包 ZIP（`type` 缺省 all，未知模块名 400；REPEATABLE READ 只读快照，
-/// 设备 SNMP 凭据列脱敏置空）。
+/// 打包 ZIP（`type` 缺省 all，未知模块名 400）；传入 `table` 时仅导出
+/// 指定单表并直接返回 CSV（未知表名 400）。REPEATABLE READ 只读快照，
+/// 设备 SNMP 凭据列脱敏置空。
 pub async fn export_csv<P: DataProvider>(
     provider: P,
     type_param: Query<HashMap<String, String>>,
 ) -> DataResult<Response> {
-    let export_type = type_param.get("type").map(String::as_str).unwrap_or("all");
-    let selected = resolve_modules(export_type)?;
+    let plan = resolve_export_plan(&type_param)?;
 
     let pool = provider.pool()?;
     let mut conn = pool.acquire().await.map_err(DataError::from)?;
@@ -209,10 +244,15 @@ pub async fn export_csv<P: DataProvider>(
 
     let (commands_tx, commands_rx) = mpsc::channel(EXPORT_CHANNEL_DEPTH);
     let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-    let writer =
-        tokio::task::spawn_blocking(move || write::write_export(ctx, commands_rx, completed_tx));
+    let format = match &plan.target {
+        ExportTarget::Table(_) => ExportFormat::Csv,
+        ExportTarget::Module(_) => ExportFormat::Zip,
+    };
+    let writer = tokio::task::spawn_blocking(move || {
+        write::write_export(ctx, commands_rx, completed_tx, format)
+    });
 
-    let produce_result = produce_export(&mut tx, &selected, &commands_tx).await;
+    let produce_result = produce_export(&mut tx, &plan.tables, &commands_tx).await;
     // 显式关闭生产端：查询失败或提前返回时，写入端在处理完已入队批次后
     // 会见到通道关闭并删除半成品；handler 被硬取消时该 Sender 也随 future 丢弃。
     drop(commands_tx);
@@ -237,7 +277,7 @@ pub async fn export_csv<P: DataProvider>(
         Ok(()) => {}
     }
 
-    // 只等待“ZIP 已完成”通知，不等待 blocking 任务退出：它还在等待响应
+    // 只等待“导出文件已完成”通知，不等待 blocking 任务退出：它还在等待响应
     // 接管确认。写入失败或 panic 会关闭 oneshot，此时再 await JoinHandle。
     let completed = match completed_rx.await {
         Ok(completed) => completed,
@@ -255,11 +295,21 @@ pub async fn export_csv<P: DataProvider>(
     }
 
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let (content_type, filename) = match &plan.target {
+        ExportTarget::Table(table) => (
+            "text/csv; charset=utf-8",
+            format!("foims_export_{table}_{timestamp}.csv"),
+        ),
+        ExportTarget::Module(label) => (
+            "application/zip",
+            format!("foims_export_{label}_{timestamp}.zip"),
+        ),
+    };
     let response = match crate::file_response::file_response(
         tokio::fs::File::from_std(completed.file),
         completed.path,
-        "application/zip",
-        &format!("foims_export_{export_type}_{timestamp}.zip"),
+        content_type,
+        &filename,
     )
     .await
     {
@@ -292,4 +342,36 @@ pub async fn download_template(type_param: Query<HashMap<String, String>>) -> Da
         zip_data,
         format!("foims_import_template_{timestamp}.zip"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn 单表导出计划只展开目标表并选择csv() {
+        let plan = resolve_export_plan(&params(&[("table", "network_cidrs")])).unwrap();
+        assert_eq!(plan.tables, vec!["network_cidrs"]);
+        assert!(matches!(plan.target, ExportTarget::Table("network_cidrs")));
+    }
+
+    #[test]
+    fn 未知单表导出名按校验错误拒绝() {
+        let result = resolve_export_plan(&params(&[("table", "not_a_table")]));
+        assert!(matches!(result, Err(DataError::Validation(_))));
+    }
+
+    #[test]
+    fn 模块导出计划保持模块内表顺序() {
+        let plan = resolve_export_plan(&params(&[("type", "network")])).unwrap();
+        assert_eq!(plan.tables, vec!["network_regions", "network_cidrs"]);
+        assert!(matches!(plan.target, ExportTarget::Module(label) if label == "network"));
+    }
 }

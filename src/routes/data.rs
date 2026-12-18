@@ -46,6 +46,7 @@ pub(super) async fn data_export_csv(
     State(state): State<Arc<AppState>>,
     type_param: Query<HashMap<String, String>>,
 ) -> Result<Response, AppError> {
+    let table = type_param.get("table").cloned();
     let export_type = type_param
         .get("type")
         .cloned()
@@ -53,14 +54,11 @@ pub(super) async fn data_export_csv(
     let result = foims_data_management::export_csv(state.as_ref().clone(), type_param)
         .await
         .map_err(AppError::from);
-    audit_data_operation(
-        &state,
-        &meta,
-        "export",
-        "csv",
-        &serde_json::json!({ "type": export_type, "success": result.is_ok() }),
-    )
-    .await;
+    let details = match table {
+        Some(table) => serde_json::json!({ "table": table, "success": result.is_ok() }),
+        None => serde_json::json!({ "type": export_type, "success": result.is_ok() }),
+    };
+    audit_data_operation(&state, &meta, "export", "csv", &details).await;
     result
 }
 

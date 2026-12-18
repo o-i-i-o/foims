@@ -23,6 +23,13 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 /// 导出命令通道深度；加上正在处理的一批，内存中最多保留约三个批次。
 pub(super) const EXPORT_CHANNEL_DEPTH: usize = 2;
 
+/// 导出产物格式：模块 ZIP（每表一个 `表名.csv`）或单表裸 CSV。
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExportFormat {
+    Zip,
+    Csv,
+}
+
 /// 数据库侧发给阻塞写入端的命令，顺序即 ZIP 内表与行的顺序。
 pub(super) enum ExportCommand {
     BeginTable {
@@ -268,21 +275,19 @@ enum TableWriteOutcome {
     ProducerStopped,
 }
 
-/// 在局部作用域内借用 ZIP writer 完成一张表，避免长期保存自引用状态。
-fn write_table(
-    zip: &mut ZipWriter<File>,
+/// 将一张表的 BOM、表头与行数据写入任意输出流（ZIP 条目或裸 CSV 文件）。
+fn write_table_stream<W: Write>(
+    output: &mut W,
     commands: &mut mpsc::Receiver<ExportCommand>,
     ctx: &NameContext,
     spec: &'static TableSpec,
     meta: &TableMeta,
-    options: SimpleFileOptions,
 ) -> DataResult<TableWriteOutcome> {
-    zip.start_file(format!("{}.csv", spec.table).as_str(), options)
-        .map_err(zip_create_failed)?;
-    zip.write_all(&[0xEF, 0xBB, 0xBF])
+    output
+        .write_all(&[0xEF, 0xBB, 0xBF])
         .map_err(csv_build_failed)?;
 
-    let mut csv = csv::Writer::from_writer(&mut *zip);
+    let mut csv = csv::Writer::from_writer(output);
     csv.write_record(headers(spec)).map_err(csv_build_failed)?;
     csv.flush().map_err(csv_build_failed)?;
 
@@ -306,17 +311,65 @@ fn write_table(
     }
 }
 
+/// 在局部作用域内借用 ZIP writer 完成一张表，避免长期保存自引用状态。
+fn write_table(
+    zip: &mut ZipWriter<File>,
+    commands: &mut mpsc::Receiver<ExportCommand>,
+    ctx: &NameContext,
+    spec: &'static TableSpec,
+    meta: &TableMeta,
+    options: SimpleFileOptions,
+) -> DataResult<TableWriteOutcome> {
+    zip.start_file(format!("{}.csv", spec.table).as_str(), options)
+        .map_err(zip_create_failed)?;
+    write_table_stream(zip, commands, ctx, spec, meta)
+}
+
 /// 在阻塞线程池中创建文件并执行导出，完成后等待响应接管或调用方消失。
 pub(super) fn write_export(
     ctx: NameContext,
     commands: mpsc::Receiver<ExportCommand>,
     completed_tx: oneshot::Sender<CompletedExport>,
+    format: ExportFormat,
 ) -> DataResult<()> {
     let (path, file) = create_temp_file("export")?;
-    run_zip_writer(path, file, ctx, commands, completed_tx)
+    match format {
+        ExportFormat::Zip => run_zip_writer(path, file, ctx, commands, completed_tx),
+        ExportFormat::Csv => run_csv_writer(path, file, ctx, commands, completed_tx),
+    }
 }
 
-/// 执行全部同步 CSV/ZIP 工作。
+/// 将已完成写入的文件移交给响应流；发送失败或未确认时由守卫删除。
+fn handoff_completed(
+    file: File,
+    path: PathBuf,
+    mut cleanup: TempOutputGuard,
+    completed_tx: oneshot::Sender<CompletedExport>,
+) -> DataResult<()> {
+    let response_file = file.try_clone().map_err(zip_create_failed)?;
+
+    let (handoff_tx, handoff_rx) = oneshot::channel();
+    let completed = CompletedExport {
+        file: response_file,
+        path,
+        handoff: ResponseHandoff(handoff_tx),
+    };
+    if completed_tx.send(completed).is_err() {
+        // async 侧在收到完成结果前被取消或返回，直接删除，不再等待确认。
+        return Ok(());
+    }
+
+    match handoff_rx.blocking_recv() {
+        Ok(()) => cleanup.keep(),
+        Err(_) => {
+            // 完成结果已随提交失败、响应构造失败或 handler 取消被丢弃；
+            // 守卫在此返回时删除文件。
+        }
+    }
+    Ok(())
+}
+
+/// 执行模块 ZIP 的全部同步 CSV/ZIP 工作。
 ///
 /// 生产端在 `Finish` 前关闭通道（查询失败或 handler 被取消）时返回 `Ok(())`，
 /// 守卫随返回值丢弃并删除半成品。
@@ -327,7 +380,7 @@ fn run_zip_writer(
     mut commands: mpsc::Receiver<ExportCommand>,
     completed_tx: oneshot::Sender<CompletedExport>,
 ) -> DataResult<()> {
-    let mut cleanup = TempOutputGuard::new(path.clone());
+    let cleanup = TempOutputGuard::new(path.clone());
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644);
@@ -350,27 +403,50 @@ fn run_zip_writer(
     }
 
     let file = zip.finish().map_err(zip_finish_failed)?;
-    let response_file = file.try_clone().map_err(zip_create_failed)?;
+    handoff_completed(file, path, cleanup, completed_tx)
+}
 
-    let (handoff_tx, handoff_rx) = oneshot::channel();
-    let completed = CompletedExport {
-        file: response_file,
-        path,
-        handoff: ResponseHandoff(handoff_tx),
-    };
-    if completed_tx.send(completed).is_err() {
-        // async 侧在收到完成结果前被取消或返回，直接删除，不再等待确认。
-        return Ok(());
-    }
+/// 执行单表裸 CSV 的全部同步写入工作。
+///
+/// 仅允许一张表完成 `BeginTable` → `Batch*` → `EndTable` → `Finish`；
+/// 生产端提前关闭或失败时返回 `Ok(())`/错误，守卫都会删除半成品。
+fn run_csv_writer(
+    path: PathBuf,
+    file: File,
+    ctx: NameContext,
+    mut commands: mpsc::Receiver<ExportCommand>,
+    completed_tx: oneshot::Sender<CompletedExport>,
+) -> DataResult<()> {
+    let cleanup = TempOutputGuard::new(path.clone());
+    let mut file = file;
+    let mut table_written = false;
 
-    match handoff_rx.blocking_recv() {
-        Ok(()) => cleanup.keep(),
-        Err(_) => {
-            // 完成结果已随提交失败、响应构造失败或 handler 取消被丢弃；
-            // 守卫在此返回时删除文件。
+    loop {
+        match commands.blocking_recv() {
+            Some(ExportCommand::BeginTable { spec, meta }) => {
+                if table_written {
+                    return Err(csv_build_failed("单 CSV 导出只允许包含一张表"));
+                }
+                match write_table_stream(&mut file, &mut commands, &ctx, spec, &meta)? {
+                    TableWriteOutcome::Completed => table_written = true,
+                    TableWriteOutcome::ProducerStopped => return Ok(()),
+                }
+            }
+            Some(ExportCommand::Finish) => {
+                if !table_written {
+                    return Err(csv_build_failed("单 CSV 导出缺少数据表"));
+                }
+                break;
+            }
+            Some(ExportCommand::Batch(_) | ExportCommand::EndTable) => {
+                return Err(csv_build_failed("导出表命令顺序无效，缺少 BeginTable"));
+            }
+            None => return Ok(()),
         }
     }
-    Ok(())
+
+    file.flush().map_err(csv_build_failed)?;
+    handoff_completed(file, path, cleanup, completed_tx)
 }
 
 #[cfg(test)]
@@ -433,6 +509,61 @@ mod tests {
         (writer, completed_rx)
     }
 
+    fn spawn_csv_writer(
+        path: PathBuf,
+        file: File,
+        commands: mpsc::Receiver<ExportCommand>,
+    ) -> (
+        JoinHandle<DataResult<()>>,
+        oneshot::Receiver<CompletedExport>,
+    ) {
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            run_csv_writer(path, file, NameContext::default(), commands, completed_tx)
+        });
+        (writer, completed_rx)
+    }
+
+    fn org_template_meta() -> TableMeta {
+        TableMeta {
+            columns: ["name", "levels", "icons", "description"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        crate::import::rows::ColumnMeta {
+                            udt: "text".to_string(),
+                            nullable: true,
+                            has_default: false,
+                            char_len: None,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn org_template_commands() -> Vec<ExportCommand> {
+        let spec = crate::spec::find_spec("org_templates").unwrap();
+        vec![
+            ExportCommand::BeginTable {
+                spec,
+                meta: org_template_meta(),
+            },
+            ExportCommand::Batch(vec![(
+                "id-1".to_string(),
+                json!({
+                    "name": "=cmd",
+                    "levels": 3,
+                    "icons": null,
+                    "description": "说明"
+                }),
+            )]),
+            ExportCommand::EndTable,
+            ExportCommand::Finish,
+        ]
+    }
+
     #[test]
     fn 设备行仅清空秘密列并保留其他配置() {
         let mut row = json!({
@@ -488,45 +619,13 @@ mod tests {
     async fn 完整命令流生成含bom表头和转义行的zip() {
         use std::io::Read;
 
-        let spec = crate::spec::find_spec("org_templates").unwrap();
-        let meta = TableMeta {
-            columns: ["name", "levels", "icons", "description"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name.to_string(),
-                        crate::import::rows::ColumnMeta {
-                            udt: "text".to_string(),
-                            nullable: true,
-                            has_default: false,
-                            char_len: None,
-                        },
-                    )
-                })
-                .collect(),
-        };
         let (path, file) = create_temp_file("zip_content").unwrap();
         let (commands_tx, commands_rx) = mpsc::channel(4);
         let (writer, completed_rx) = spawn_writer(path.clone(), file, commands_rx);
 
-        commands_tx
-            .send(ExportCommand::BeginTable { spec, meta })
-            .await
-            .unwrap();
-        commands_tx
-            .send(ExportCommand::Batch(vec![(
-                "id-1".to_string(),
-                json!({
-                    "name": "=cmd",
-                    "levels": 3,
-                    "icons": null,
-                    "description": "说明"
-                }),
-            )]))
-            .await
-            .unwrap();
-        commands_tx.send(ExportCommand::EndTable).await.unwrap();
-        commands_tx.send(ExportCommand::Finish).await.unwrap();
+        for command in org_template_commands() {
+            commands_tx.send(command).await.unwrap();
+        }
 
         let completed = completed_rx.await.unwrap();
         let mut archive_file = File::open(&completed.path).unwrap();
@@ -549,6 +648,63 @@ mod tests {
         drop(completed);
         writer.await.unwrap().unwrap();
         assert!(!path.exists(), "完成结果丢弃时应删除未移交的文件");
+    }
+
+    #[tokio::test]
+    async fn 单表导出直接生成含bom表头和转义行的裸csv() {
+        use std::io::Read;
+
+        let (path, file) = create_temp_file("csv_content").unwrap();
+        let (commands_tx, commands_rx) = mpsc::channel(4);
+        let (writer, completed_rx) = spawn_csv_writer(path.clone(), file, commands_rx);
+
+        for command in org_template_commands() {
+            commands_tx.send(command).await.unwrap();
+        }
+
+        let completed = completed_rx.await.unwrap();
+        let mut csv_bytes = Vec::new();
+        File::open(&completed.path)
+            .unwrap()
+            .read_to_end(&mut csv_bytes)
+            .unwrap();
+
+        // 裸 CSV 不得包含 ZIP 魔数，BOM 后紧跟表头与数据行
+        assert!(!csv_bytes.starts_with(b"PK"));
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let csv_text = String::from_utf8(csv_bytes).unwrap();
+        assert!(csv_text.contains("name,levels,icons,description"));
+        assert!(csv_text.contains("'=cmd,3,,说明"));
+
+        drop(completed);
+        writer.await.unwrap().unwrap();
+        assert!(!path.exists(), "完成结果丢弃时应删除未移交的文件");
+    }
+
+    #[tokio::test]
+    async fn 单表裸csv拒绝第二张表并清理临时文件() {
+        let (path, file) = create_temp_file("csv_two_tables").unwrap();
+        let (commands_tx, commands_rx) = mpsc::channel(8);
+        let (writer, _completed_rx) = spawn_csv_writer(path.clone(), file, commands_rx);
+
+        for command in org_template_commands() {
+            // 第一条 Finish 前插入第二次 BeginTable，应触发协议错误
+            if matches!(&command, ExportCommand::Finish) {
+                let spec = crate::spec::find_spec("org_templates").unwrap();
+                commands_tx
+                    .send(ExportCommand::BeginTable {
+                        spec,
+                        meta: org_template_meta(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            commands_tx.send(command).await.unwrap();
+        }
+
+        let result = writer.await.unwrap();
+        assert!(result.is_err(), "单表 CSV 不允许导出多张表");
+        assert!(!path.exists(), "协议失败后不得遗留半成品");
     }
 
     #[tokio::test]

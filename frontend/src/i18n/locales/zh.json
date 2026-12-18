@@ -3458,6 +3458,7 @@
       "template_unresolved": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」无法被任何组织模板解析",
       "type_path_not_direct_child": "表 {{table}} 第 {{row}} 行字段 {{column}}：值「{{value}}」不是 parent_path 的直属子路径",
       "unknown_endpoint_type": "未知端点类型",
+      "unknown_export_table": "未知导出数据表",
       "unknown_export_type": "未知导出类型",
       "unrecognized_header": "无法识别的表头",
       "workstation_position_conflict": "表 {{table}} 第 {{row}} 行：工位与机位互斥，不能同时指定",

@@ -1,12 +1,17 @@
 /**
- * CSV 数据导入导出复用逻辑（系统-数据管理、资源管理各子页共用）：
+ * CSV 数据导入导出复用逻辑（系统-数据管理按模块 ZIP，资源管理按单表 CSV）：
  * 导入前前端校验文件类型/大小/真实内容（与后端校验形成双重防线），
- * 导入成功展示逐表明细并触发调用方刷新回调；按模块导出 CSV ZIP 并
- * 触发浏览器下载。
+ * 导入成功展示逐表明细并触发调用方刷新回调；导出按 mode 选择模块 ZIP
+ * 或单表裸 CSV 并触发浏览器下载。
  */
 import { ref, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
-import { downloadCsvExport, importCsvData, type ImportResultRow } from "../api/system";
+import {
+  downloadCsvExport,
+  downloadTableCsvExport,
+  importCsvData,
+  type ImportResultRow
+} from "../api/system";
 import { downloadBlobResult } from "../utils/download";
 import { showErrorWithDetail, showToast } from "./useToast";
 
@@ -14,12 +19,15 @@ import { showErrorWithDetail, showToast } from "./useToast";
 const MAX_IMPORT_SIZE = 50 * 1024 * 1024;
 
 export interface CsvTransferOptions {
+  /** 导出粒度（默认 module：按模块打包 ZIP；table：当前单表裸 CSV） */
+  mode?: "module" | "table";
   /** 导入成功后的附加动作（如失效当前页面数据缓存） */
   onImported?: () => void;
 }
 
 export function useCsvTransfer(options: CsvTransferOptions = {}) {
   const { t } = useI18n();
+  const mode = options.mode ?? "module";
 
   const importFileInput = ref<HTMLInputElement | null>(null);
   const importing = ref(false);
@@ -27,13 +35,15 @@ export function useCsvTransfer(options: CsvTransferOptions = {}) {
   const importResults = ref<ImportResultRow[]>([]);
   const exporting = ref(false);
 
-  // 前端校验上传文件的真实类型：扩展名 + magic bytes（zip 为 PK 头，
-  // csv 须为不含 NUL 的 UTF-8 文本）
+  // 前端校验上传文件的真实类型：扩展名 + magic bytes（模块模式接受 ZIP
+  // 与 CSV，单表模式仅接受 CSV；ZIP 须为 PK 压缩包头，CSV 须为不含 NUL
+  // 的文本，UTF-8 合法性由后端对完整文件校验）
   async function validateImportFile(file: File): Promise<boolean> {
     const name = file.name.toLowerCase();
+    const allowZip = mode === "module";
     const isZipName = name.endsWith(".zip");
     const isCsvName = name.endsWith(".csv");
-    if (!isZipName && !isCsvName) {
+    if (!isCsvName && !(allowZip && isZipName)) {
       showToast(t("import_export.invalid_file_type"), "error");
       return false;
     }
@@ -42,7 +52,10 @@ export function useCsvTransfer(options: CsvTransferOptions = {}) {
       return false;
     }
     const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-    const isZipContent = head[0] === 0x50 && head[1] === 0x4b;
+    const isZipContent =
+      head[0] === 0x50 &&
+      head[1] === 0x4b &&
+      ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06));
     if (isZipContent !== isZipName) {
       showToast(t("import_export.invalid_file_type"), "error");
       return false;
@@ -103,20 +116,22 @@ export function useCsvTransfer(options: CsvTransferOptions = {}) {
     }
   }
 
-  async function exportCsvData(moduleType: string): Promise<void> {
+  async function exportCsvData(target: string): Promise<void> {
     if (exporting.value) {
       return;
     }
     exporting.value = true;
     try {
-      const result = await downloadCsvExport(moduleType);
+      const result =
+        mode === "table" ? await downloadTableCsvExport(target) : await downloadCsvExport(target);
       if (!result.success) {
         showErrorWithDetail(t("import_export.export_failed"), result.message);
         return;
       }
+      const extension = mode === "table" ? "csv" : "zip";
       downloadBlobResult(
         result,
-        `foims-export-${moduleType}-${new Date().toISOString().slice(0, 10)}.zip`
+        `foims-export-${target}-${new Date().toISOString().slice(0, 10)}.${extension}`
       );
     } finally {
       exporting.value = false;

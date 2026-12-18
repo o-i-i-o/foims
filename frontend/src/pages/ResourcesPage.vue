@@ -95,18 +95,19 @@ const { activeTab } = useSubTabs({
   tabs: RESOURCE_TABS
 });
 
-// 数据导入导出：复用系统-数据管理的 CSV 导入导出接口（后端要求系统管理员，
-// 入口按系统分区可写能力控制；网络区域与子网同属 network 模块）
+// 数据导入导出：资源管理各子页按当前页签直接导入导出单表 CSV（后端要求
+// 系统管理员，入口按系统分区可写能力控制；网络区域与网段分属两张表）
 const canTransferData = computed(() => !isSectionReadonly("system", auth.role));
-const RESOURCE_EXPORT_MODULES: Record<string, string> = {
-  "network-regions": "network",
-  networks: "network",
-  rooms: "room",
-  cabinets: "cabinet",
-  devices: "device",
-  "cable-links": "cable-link"
+type ResourceTabId = (typeof RESOURCE_TABS)[number]["id"];
+const RESOURCE_EXPORT_TABLES: Record<ResourceTabId, string> = {
+  "network-regions": "network_regions",
+  networks: "network_cidrs",
+  rooms: "rooms",
+  cabinets: "cabinets",
+  devices: "devices",
+  "cable-links": "cable_links"
 };
-const exportModule = computed(() => RESOURCE_EXPORT_MODULES[activeTab.value] ?? "all");
+const exportTable = computed(() => RESOURCE_EXPORT_TABLES[activeTab.value]);
 
 /** 导入成功后的缓存刷新：覆盖资源页全部列表及连带查询 */
 function invalidateAfterImport(): void {
@@ -134,7 +135,7 @@ const {
   triggerImportCsv,
   handleImportFile,
   exportCsvData
-} = useCsvTransfer({ onImported: invalidateAfterImport });
+} = useCsvTransfer({ mode: "table", onImported: invalidateAfterImport });
 
 // 网络区域页签
 
@@ -706,7 +707,7 @@ watch(readonly, (value) => {
   <section id="resources" class="content-section active" :aria-label="t('nav.resources')">
     <PageActions>
       <template v-if="canTransferData">
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData(exportModule)">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData(exportTable)">
           {{ t("import_export.export_data") }}
         </button>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="importing" @click="triggerImportCsv">
@@ -734,8 +735,8 @@ watch(readonly, (value) => {
       </button>
       </template>
     </PageActions>
-    <!-- 隐藏文件选择框：导入按钮触发点击 -->
-    <input :ref="setImportFileInput" type="file" accept=".zip,.csv" hidden @change="handleImportFile">
+    <!-- 隐藏文件选择框：资源管理仅支持单表 CSV 导入，导入按钮触发点击 -->
+    <input :ref="setImportFileInput" type="file" accept=".csv" hidden @change="handleImportFile">
 
     <!-- 网络区域页签 -->
     <div

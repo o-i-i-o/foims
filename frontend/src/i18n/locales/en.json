@@ -3458,6 +3458,7 @@
       "template_unresolved": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: cannot be resolved by any organization template",
       "type_path_not_direct_child": "Invalid value \"{{value}}\" for {{column}} in table {{table}} row {{row}}: not a direct child of parent_path",
       "unknown_endpoint_type": "Unknown endpoint type",
+      "unknown_export_table": "Unknown export table",
       "unknown_export_type": "Unknown export type",
       "unrecognized_header": "Unrecognized header",
       "workstation_position_conflict": "Table {{table}} row {{row}}: workstation and position are mutually exclusive; specify at most one",
