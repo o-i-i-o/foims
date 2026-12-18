@@ -251,24 +251,14 @@ async function regenerateToken(): Promise<void> {
 <template>
   <SystemSectionCard icon="agents" :title="t('system.agent_config_card')">
     <template #actions>
-      <div class="card-header-actions">
-        <template v-if="!readonly">
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
-            {{ t("system.agent_token_regenerate") }}
-          </button>
-        </template>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="!formats.length || distDownloading" @click="downloadConfigPackage">
-          {{ t("system.agent_download_config") }}
+      <div v-if="!readonly" class="card-header-actions">
+        <label class="form-switch" for="agent-service-enabled">
+          <span>{{ t("agent_service.enabled") }}</span>
+          <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.enabled')">
+        </label>
+        <button type="button" class="btn btn-primary btn-sm" :disabled="savingAgent || !agentDraft.canSave.value" @click="saveAgentConfig">
+          {{ t("common.save") }}
         </button>
-        <template v-if="!readonly">
-          <label class="form-switch" for="agent-service-enabled">
-            <span>{{ t("agent_service.enabled") }}</span>
-            <input id="agent-service-enabled" v-model="agentEnabled" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.enabled')">
-          </label>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="savingAgent || !agentDraft.canSave.value" @click="saveAgentConfig">
-            {{ t("common.save") }}
-          </button>
-        </template>
       </div>
     </template>
 
@@ -294,10 +284,18 @@ async function regenerateToken(): Promise<void> {
     <!-- Agent 客户端配置：上报地址模式 / 注册令牌 / 分发下载 -->
     <div class="section-title-row">
       <h3>{{ t("agent_service.section_agent") }}</h3>
-      <label class="form-switch" for="agent-use-public-url">
-        <span>{{ t("agent_service.use_public_url") }}</span>
-        <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.use_public_url')">
-      </label>
+      <div class="card-header-actions">
+        <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
+          {{ t("system.agent_token_regenerate") }}
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!formats.length || distDownloading" @click="downloadConfigPackage">
+          {{ t("system.agent_download_config") }}
+        </button>
+        <label class="form-switch" for="agent-use-public-url">
+          <span>{{ t("agent_service.use_public_url") }}</span>
+          <input id="agent-use-public-url" v-model="agentUsePublicUrl" type="checkbox" :disabled="readonly || !agentDraft.canSave.value" :aria-label="t('agent_service.use_public_url')">
+        </label>
+      </div>
     </div>
     <div v-show="!agentUsePublicUrl" class="form-row form-row-2col">
       <div class="form-group">
@@ -321,16 +319,18 @@ async function regenerateToken(): Promise<void> {
         </select>
       </div>
     </div>
-    <!-- 注册令牌：置于卡片最后一行 -->
-    <div class="form-group">
-      <label for="agent-enrollment-token">{{ t("system.agent_enrollment_token") }}</label>
-      <!-- 加载失败显式提示（渲染为只读字段，避免查询重试风暴） -->
-      <input
-        id="agent-enrollment-token"
-        type="text"
-        readonly
-        :value="tokenQuery.isError.value ? t('system.agent_token_load_failed') : enrollmentToken || t('system.agent_token_missing')"
-      >
+    <!-- 注册令牌：保留双栏样式并置于卡片最后一行 -->
+    <div class="form-row form-row-2col">
+      <div class="form-group">
+        <label for="agent-enrollment-token">{{ t("system.agent_enrollment_token") }}</label>
+        <!-- 加载失败显式提示（渲染为只读字段，避免查询重试风暴） -->
+        <input
+          id="agent-enrollment-token"
+          type="text"
+          readonly
+          :value="tokenQuery.isError.value ? t('system.agent_token_load_failed') : enrollmentToken || t('system.agent_token_missing')"
+        >
+      </div>
     </div>
   </SystemSectionCard>
 
