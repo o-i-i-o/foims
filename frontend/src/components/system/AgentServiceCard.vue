@@ -295,7 +295,7 @@ async function regenerateToken(): Promise<void> {
         <input id="agent-report-url-override" v-model="agentReportOverride" type="text" :disabled="readonly || !agentDraft.canSave.value" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
       </div>
     </div>
-    <!-- 注册令牌：系统页通用双栏布局，字段与重新生成动作各占一栏 -->
+    <!-- 注册令牌：系统性双栏布局，字段与操作按钮各占一栏 -->
     <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="agent-enrollment-token">{{ t("system.agent_enrollment_token") }}</label>
@@ -308,12 +308,18 @@ async function regenerateToken(): Promise<void> {
         >
       </div>
       <div class="form-group">
-        <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
-          {{ t("system.agent_token_regenerate") }}
-        </button>
+        <div class="card-header-actions">
+          <button v-if="!readonly" type="button" class="btn btn-secondary btn-sm" :disabled="regenerating" @click="showRegenerateConfirm = true">
+            {{ t("system.agent_token_regenerate") }}
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="!formats.length || distDownloading" @click="downloadConfigPackage">
+            {{ t("system.agent_download_config") }}
+          </button>
+        </div>
       </div>
     </div>
-    <div class="form-row">
+    <!-- 配置包格式选择：独立占第二行 -->
+    <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="agent-dist-os">{{ t("system.agent_os") }}</label>
         <select id="agent-dist-os" v-model="distOs" :aria-label="t('system.agent_os')" @change="onOsChange">
@@ -326,11 +332,6 @@ async function regenerateToken(): Promise<void> {
         <select id="agent-dist-format" v-model="distFormat" :disabled="formats.length <= 1" :aria-label="t('system.agent_format')">
           <option v-for="format in formats" :key="format" :value="format">{{ format.toUpperCase() }}</option>
         </select>
-      </div>
-      <div class="form-group">
-        <button type="button" class="btn btn-primary" :disabled="!formats.length || distDownloading" @click="downloadConfigPackage">
-          {{ t("system.agent_download_config") }}
-        </button>
       </div>
     </div>
   </SystemSectionCard>

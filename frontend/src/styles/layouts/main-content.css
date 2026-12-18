@@ -12,11 +12,18 @@
     padding: 0;
   }
 
-  /* 含分页的区块撑满可视内容高度，表格较短时分页仍贴底 */
-  .content-section.active:has(.pagination-container) {
+  /* 分区页默认不参与 page-scroll 的剩余高度拉伸 */
+  .page-scroll > .content-section.active {
+    flex: 0 0 auto;
+  }
+
+  /* 含分页的区块撑满 page-scroll 页头以下剩余高度，表格较短时分页仍贴底；
+     高度由 flex 布局承接，不依赖视口高度硬编码偏移 */
+  .page-scroll > .content-section.active:has(.pagination-container) {
     display: flex;
     flex-direction: column;
-    min-height: calc(100dvh - 190px);
+    flex: 1 0 auto;
+    min-height: 0;
   }
 
   .content-section.active > .tab-content.active:has(> .pagination-container) {

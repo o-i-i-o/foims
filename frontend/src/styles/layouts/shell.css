@@ -204,6 +204,8 @@
   }
 
   .page-scroll {
+    display: flex;
+    flex-direction: column;
     height: 100%;
     overflow: auto;
     padding: 18px 24px 28px;
@@ -213,6 +215,7 @@
 
   .page-header {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
     gap: 16px;

@@ -20,11 +20,6 @@
     gap: var(--space-md);
   }
 
-  /* 分页紧贴列表卡片，避免空表时被 auto 外边距推到视口底部 */
-  .system-list-tab > .pagination-container {
-    margin-top: 0;
-  }
-
   /* 系统信息概览 */
 
   .system-info-tab.active {
@@ -885,6 +880,20 @@
     white-space: nowrap;
   }
 
+  /* 含分页的系统列表：卡片撑满剩余高度，分页组件贴底显示 */
+  .system-list-tab:has(> .pagination-container) > .config-card {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+  }
+
+  .system-list-tab:has(> .pagination-container)
+    > .config-card
+    > .config-card-body {
+    flex: 1 1 auto;
+    align-content: start;
+  }
+
   /* 响应式（结构变化统一置于文件末尾） */
 
   @media (width <= 992px) {
@@ -896,15 +905,6 @@
   @media (width <= 768px) {
     .system-config-section .config-card .form-row {
       grid-template-columns: 1fr;
-    }
-
-    /* 窄屏按内容自然排布，避免 Grid 将剩余高度拉伸为卡片/分页内的巨大空白 */
-    .content-section.active:has(> .system-list-tab.active) {
-      min-height: 0;
-    }
-
-    .system-list-tab.active {
-      flex: 0 0 auto;
     }
   }
 

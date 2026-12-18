@@ -348,11 +348,13 @@ const detailsLog = ref<OperationLog | null>(null);
         </table>
       </div>
       <Pagination
-        v-if="operation.totalPages > 1"
         :page="operation.page"
         :total-pages="operation.totalPages"
         :total="operation.total"
+        :page-size="operation.pageSize"
+        :page-size-options="operation.pageSizeOptions"
         @page-change="(p) => (operation.page = p)"
+        @page-size-change="operation.changePageSize"
         @hover-page="operation.prefetch"
       />
     </div>
@@ -415,11 +417,13 @@ const detailsLog = ref<OperationLog | null>(null);
         </table>
       </div>
       <Pagination
-        v-if="login.totalPages > 1"
         :page="login.page"
         :total-pages="login.totalPages"
         :total="login.total"
+        :page-size="login.pageSize"
+        :page-size-options="login.pageSizeOptions"
         @page-change="(p) => (login.page = p)"
+        @page-size-change="login.changePageSize"
         @hover-page="login.prefetch"
       />
     </div>
@@ -534,11 +538,13 @@ const detailsLog = ref<OperationLog | null>(null);
         </table>
       </div>
       <Pagination
-        v-if="notifications.totalPages > 1"
         :page="notifications.page"
         :total-pages="notifications.totalPages"
         :total="notifications.total"
+        :page-size="notifications.pageSize"
+        :page-size-options="notifications.pageSizeOptions"
         @page-change="(p) => (notifications.page = p)"
+        @page-size-change="notifications.changePageSize"
         @hover-page="notifications.prefetch"
       />
     </div>

@@ -161,9 +161,12 @@ function copyOid(oid: string): void {
     <Pagination
       :page="list.page"
       :page-size="list.pageSize"
+      :page-size-options="list.pageSizeOptions"
       :total="list.total"
       :total-pages="list.totalPages"
       @page-change="(page) => (list.page = page)"
+      @page-size-change="list.changePageSize"
+      @hover-page="list.prefetch"
     />
     <ConfirmModal
       v-if="deleting"

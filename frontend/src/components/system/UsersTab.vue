@@ -179,8 +179,10 @@ async function doDelete(id: string): Promise<void> {
       :page="list.page"
       :total-pages="list.totalPages"
       :total="list.total"
+      :page-size="list.pageSize"
+      :page-size-options="list.pageSizeOptions"
       @page-change="(p) => (list.page = p)"
-      @page-size-change="(s) => list.changePageSize(s)"
+      @page-size-change="list.changePageSize"
       @hover-page="list.prefetch"
     />
 

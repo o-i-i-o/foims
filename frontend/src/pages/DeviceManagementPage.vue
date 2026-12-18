@@ -713,7 +713,6 @@ function onNetworkChanged(): void {
     </div>
 
     <Pagination
-      v-if="list.totalPages > 1"
       :page="list.page"
       :total-pages="list.totalPages"
       :total="list.total"

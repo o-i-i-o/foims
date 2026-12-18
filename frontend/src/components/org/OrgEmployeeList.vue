@@ -265,8 +265,10 @@ const editTitle = computed(() => (editForm.id ? t("employee.edit_title") : t("em
       :total-pages="list.totalPages"
       :total="list.total"
       :page-size="list.pageSize"
+      :page-size-options="list.pageSizeOptions"
       @page-change="(target) => (list.page = target)"
-      @page-size-change="(size) => list.changePageSize(size)"
+      @page-size-change="list.changePageSize"
+      @hover-page="list.prefetch"
     />
 
     <ModalShell v-if="editOpen" :title="editTitle" size="md" @close="editOpen = false">

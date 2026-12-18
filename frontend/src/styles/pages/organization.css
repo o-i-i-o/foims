@@ -19,6 +19,12 @@
     gap: var(--space-sm);
   }
 
+  /* 人员列表含分页：布局撑满内容区，右栏内部分页组件贴底 */
+  .content-section.active:has(.pagination-container) > .org-page-layout {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
   .org-tree-panel {
     min-width: 0;
     display: flex;
