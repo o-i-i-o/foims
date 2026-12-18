@@ -601,6 +601,7 @@
     "network_required": "At least one subnet is required",
     "network_all_required": "Please select all subnets",
     "select_room": "Select Room",
+    "all_rooms": "All Rooms",
     "select_office": "Select Office",
     "select_datacenter": "Select Data Center",
     "no_room_data": "No room data",
@@ -845,6 +846,7 @@
     "delete_success": "Organization node deleted successfully",
     "delete_confirm": "Are you sure you want to delete \"{{name}}\"?",
     "select_org": "Select Organization Node",
+    "all_orgs": "All Organizations",
     "filter_label": "Filter by organization",
     "parent_org": "Organization Node",
     "types": {

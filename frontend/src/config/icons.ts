@@ -232,13 +232,30 @@ export const ICONS: Record<string, IconShape[]> = {
   ),
   // 自动分配 IP（闪电）
   zap: icon({ tag: "polygon", points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }),
-  // 设备 SNMP 汇聚入口（network 三节点拓扑，语义为网络管理协议）
+  // 设备 SNMP 汇聚入口（彩色圆角徽标 + 字母 m）
   snmp: icon(
-    { tag: "rect", x: "16", y: "16", width: "6", height: "6", rx: "2" },
-    { tag: "rect", x: "2", y: "16", width: "6", height: "6", rx: "2" },
-    { tag: "rect", x: "9", y: "2", width: "6", height: "6", rx: "2" },
-    { tag: "path", d: "M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" },
-    { tag: "path", d: "M12 12V8" }
+    {
+      tag: "rect",
+      x: "2",
+      y: "2",
+      width: "20",
+      height: "20",
+      rx: "5",
+      fill: "currentColor",
+      stroke: "none"
+    },
+    {
+      tag: "text",
+      x: "12",
+      y: "16.5",
+      "text-anchor": "middle",
+      "font-size": "15",
+      "font-weight": "700",
+      "font-family": "inherit",
+      fill: "var(--color-bg-white)",
+      stroke: "none",
+      children: "m"
+    }
   ),
   // 邮件（SMTP 服务器设置）
   mail: icon(

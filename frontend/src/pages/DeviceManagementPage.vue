@@ -31,6 +31,7 @@ import type { DeviceManagementItem } from "../types/api/generated/DeviceManageme
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
 import ConfirmModal from "../components/ConfirmModal.vue";
 import NavIcon from "../components/NavIcon.vue";
+import OrgRoomFilter from "../components/OrgRoomFilter.vue";
 import Pagination from "../components/Pagination.vue";
 import PageActions from "../components/PageActions.vue";
 import ThSearch from "../components/ThSearch.vue";
@@ -59,6 +60,8 @@ const canPullMac = computed(() => canWriteResource(auth.role));
 
 const status = ref("");
 const deviceType = ref("");
+const orgId = ref("");
+const roomId = ref("");
 const keywordDraft = ref("");
 const keyword = ref("");
 const deepLinkDeviceId = ref(
@@ -73,6 +76,8 @@ const list = usePagedList<DeviceManagementItem>({
   extraKey: computed(() => ({
     status: status.value,
     device_type: deviceType.value,
+    org_id: orgId.value,
+    room_id: roomId.value,
     search: keyword.value,
     device_id: deepLinkDeviceId.value,
     role: auth.role
@@ -89,6 +94,12 @@ const list = usePagedList<DeviceManagementItem>({
     }
     if (deviceType.value) {
       params.set("device_type", deviceType.value);
+    }
+    if (orgId.value) {
+      params.set("org_id", orgId.value);
+    }
+    if (roomId.value) {
+      params.set("room_id", roomId.value);
     }
     if (keyword.value) {
       params.set("search", keyword.value);
@@ -125,6 +136,10 @@ watch(keywordDraft, () => {
   }, 400);
 });
 onBeforeUnmount(() => window.clearTimeout(searchTimer));
+
+watch([orgId, roomId], () => {
+  list.page = 1;
+});
 
 const STATUS_META: Record<string, { dot: string; labelKey: string }> = {
   active: { dot: "agent-dot-active", labelKey: "agents.status_active" },
@@ -513,6 +528,12 @@ function onNetworkChanged(): void {
         <button type="button" class="btn btn-secondary btn-sm" @click="locateModal.open = true">{{ t("device.locate.title") }}</button>
         <button type="button" class="btn btn-secondary btn-sm" @click="debugModal.open = true">{{ t("debug.title") }}</button>
       </template>
+      <OrgRoomFilter
+        v-model:org-id="orgId"
+        v-model:room-id="roomId"
+        :empty-org-label="t('organization.all_orgs')"
+        :empty-room-label="t('room.all_rooms')"
+      />
     </PageActions>
 
     <div class="table-container">
@@ -633,7 +654,7 @@ function onNetworkChanged(): void {
               </span>
             </td>
             <td>
-              <button type="button" class="link-btn" @click="openDetail(row)">{{ row.display_name }}</button>
+              <span>{{ row.display_name }}</span>
               <span v-if="row.monitor" class="agent-source-badge">{{ sourceBadgeText(row.monitor.primary_source) }}</span>
               <span v-if="!row.device_id" class="agent-host-label">{{ t("devices_management.unlinked_host") }}</span>
               <span v-else-if="row.ip_count > 1" class="agent-host-label">
@@ -672,7 +693,7 @@ function onNetworkChanged(): void {
                 :aria-label="t('devices_management.open_snmp')"
                 @click="openSnmp(row)"
               >
-                <NavIcon name="network" />
+                <NavIcon name="snmp" />
               </button>
               <template v-if="canViewMonitoring && row.monitor?.primary_source === 'agent'">
                 <button

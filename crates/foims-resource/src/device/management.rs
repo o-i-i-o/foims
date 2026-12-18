@@ -59,6 +59,7 @@ WITH visible_devices AS (
            d.cabinet_name,
            d.start_u,
            d.end_u,
+           d.room_id,
            NULL::text AS reported_ip
       FROM devices_with_details d
 "#;
@@ -76,6 +77,7 @@ independent_hosts AS (
            NULL::text AS cabinet_name,
            NULL::integer AS start_u,
            NULL::integer AS end_u,
+           NULL::uuid AS room_id,
            mh.ip AS reported_ip
       FROM monitored_hosts mh
      WHERE mh.device_id IS NULL
@@ -101,6 +103,7 @@ independent_hosts AS (
            NULL::text AS cabinet_name,
            NULL::integer AS start_u,
            NULL::integer AS end_u,
+           NULL::uuid AS room_id,
            NULL::text AS reported_ip
       WHERE FALSE
 ),
@@ -273,6 +276,8 @@ pub async fn get_device_management<P: DbProvider>(
     let status = query.get("status").cloned().unwrap_or_default();
     let device_type = query.get("device_type").cloned().unwrap_or_default();
     let device_id = crate::helpers::parse_optional_uuid(&query, "device_id")?;
+    let org_id = crate::helpers::parse_optional_uuid(&query, "org_id")?;
+    let room_id = crate::helpers::parse_optional_uuid(&query, "room_id")?;
     let sort_by = query.get("sort_by").cloned().unwrap_or_default();
     let sort_order = query.get("sort_order").cloned().unwrap_or_default();
 
@@ -411,6 +416,22 @@ pub async fn get_device_management<P: DbProvider>(
         if let Some(device_id) = device_id {
             builder.push(" AND l.device_id = ");
             builder.push_bind(device_id);
+        }
+        // 组织筛选按组织子树命中房间，再限定设备所属房间（与房间列表口径一致）
+        if let Some(org_id) = org_id {
+            builder.push(
+                " AND l.room_id IN (SELECT r.id FROM rooms r WHERE r.org_id IN (\
+                 WITH RECURSIVE org_tree AS (SELECT id FROM organizations WHERE id = ",
+            );
+            builder.push_bind(org_id);
+            builder.push(
+                " UNION ALL SELECT o.id FROM organizations o \
+                 JOIN org_tree t ON o.parent_id = t.id) SELECT id FROM org_tree))",
+            );
+        }
+        if let Some(room_id) = room_id {
+            builder.push(" AND l.room_id = ");
+            builder.push_bind(room_id);
         }
         match status.as_str() {
             "active" => {
