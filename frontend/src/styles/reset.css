@@ -17,7 +17,7 @@
     font-size: var(--default-font-size);
     line-height: 1.5;
     color: var(--color-text);
-    background-color: #cfe7ae;
+    background-color: var(--color-main-background);
     background-image: var(--wallpaper-current);
     background-position: center;
     background-size: cover;
@@ -27,7 +27,7 @@
   }
 
   [data-theme="dark"] body {
-    background-color: #121a0c;
+    background-color: #1b1d1f;
   }
 
   body.no-wallpaper {

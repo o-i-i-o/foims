@@ -2,8 +2,9 @@
  * IP 地址与 CIDR 工具函数（IPv4/IPv6）。
  *
  * IPv4 八位组拒绝前导零（如 "01"，避免八进制歧义）。
- * 本文件收录前端已接线页面的依赖链（网段弹窗校验、设备网卡 IP 校验）：
- * isIPv6 / isValidIP / isValidIPv4 / isValidIPv6 / isIpInCidr 及其内部实现。
+ * 本文件收录前端已接线页面的依赖链（网段/区域弹窗 CIDR 格式化与校验、
+ * 设备网卡 IP 校验）：isIPv6 / isValidIP / isValidIPv4 / isValidIPv6 /
+ * isIpInCidr / formatCidr 及其内部实现。
  */
 
 /** 判断是否为 IPv6 地址（按是否含冒号粗判，配合 isValidIPv6 使用）。 */
@@ -112,6 +113,89 @@ function ipv6ToInt(ipv6: string): bigint | null {
   }
 
   return result;
+}
+
+/**
+ * 128 位 BigInt → RFC 5952 压缩文本：全小写、去各组前导零、
+ * 最长连续零组（至少两段）压缩为 "::"。
+ */
+function ipv6IntToText(value: bigint): string {
+  const groups: number[] = [];
+  for (let index = 7; index >= 0; index -= 1) {
+    groups.push(Number((value >> BigInt(index * 16)) & 0xffffn));
+  }
+
+  let bestStart = -1;
+  let bestLength = 0;
+  let currentStart = -1;
+  let currentLength = 0;
+  for (let index = 0; index < groups.length; index += 1) {
+    if (groups[index] === 0) {
+      if (currentStart === -1) {
+        currentStart = index;
+      }
+      currentLength += 1;
+      if (currentLength > bestLength) {
+        bestStart = currentStart;
+        bestLength = currentLength;
+      }
+    } else {
+      currentStart = -1;
+      currentLength = 0;
+    }
+  }
+
+  const hex = groups.map((group) => group.toString(16));
+  if (bestLength >= 2) {
+    const left = hex.slice(0, bestStart).join(":");
+    const right = hex.slice(bestStart + bestLength).join(":");
+    return `${left}::${right}`;
+  }
+  return hex.join(":");
+}
+
+/**
+ * 规范化 CIDR 文本：保留前缀长度并将主机位清零为网络地址
+ * （如 "10.0.0.1/24" → "10.0.0.0/24"，"2001:db8::1/64" → "2001:db8::/64"）。
+ * IPv4/IPv6 自动识别；非法格式或缺少 "/前缀" 时原样返回去空白结果。
+ */
+export function formatCidr(cidr: string): string {
+  const text = cidr.trim();
+  const slashIndex = text.indexOf("/");
+  if (slashIndex <= 0) {
+    return text;
+  }
+  const ip = text.slice(0, slashIndex);
+  const prefixText = text.slice(slashIndex + 1);
+  // 前缀长度仅接受无前导零的十进制整数（"0" 除外）
+  if (!/^(0|[1-9]\d{0,2})$/.test(prefixText)) {
+    return text;
+  }
+  const prefix = Number.parseInt(prefixText, 10);
+
+  if (isValidIPv4(ip) && prefix <= 32) {
+    const value = ipv4ToInt(ip);
+    if (value === null) {
+      return text;
+    }
+    const mask = prefix === 0 ? 0n : ((1n << 32n) - 1n) ^ ((1n << BigInt(32 - prefix)) - 1n);
+    const network = value & mask;
+    const octets = [24n, 16n, 8n, 0n].map((shift) => Number((network >> shift) & 0xffn));
+    return `${octets.join(".")}/${prefix}`;
+  }
+
+  // 带 zone 后缀的不算合法 CIDR
+  if (isValidIPv6(ip) && !ip.includes("%") && prefix <= 128) {
+    const value = ipv6ToInt(ip);
+    if (value === null) {
+      return text;
+    }
+    const max = (1n << 128n) - 1n;
+    const mask = prefix === 0 ? 0n : max ^ ((1n << BigInt(128 - prefix)) - 1n);
+    return `${ipv6IntToText(value & mask)}/${prefix}`;
+  }
+
+  return text;
 }
 
 /** IPv4 CIDR（如 "192.168.1.0/24"）→ {start, end} 数值范围，非法返回 null。 */

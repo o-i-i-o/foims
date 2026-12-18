@@ -58,8 +58,8 @@
     --color-info-border: rgb(0 100 122 / 24%);
 
     /* Surfaces and borders */
-    --color-main-background: #f7faf0;
-    --color-bg: #f1f6e8;
+    --color-main-background: #f5f6f7;
+    --color-bg: #f2f3f5;
     --color-bg-white: #fff;
     --color-bg-secondary: rgb(76 118 10 / 7%);
     --color-bg-hover: rgb(76 118 10 / 9%);
@@ -71,9 +71,9 @@
     --color-border-dark: rgb(76 106 16 / 22%);
     --color-border-maxcontrast: #6b7d5e;
 
-    --glass-surface: rgb(251 254 245 / 62%);
+    --glass-surface: rgb(250 251 252 / 62%);
     --glass-surface-strong: rgb(253 255 249 / 86%);
-    --glass-surface-soft: rgb(246 252 238 / 52%);
+    --glass-surface-soft: rgb(249 250 251 / 52%);
     --glass-card: rgb(255 255 255 / 43%);
     --glass-table: rgb(251 254 247 / 76%);
     --glass-control: rgb(255 255 255 / 48%);
@@ -94,8 +94,8 @@
       rgb(24 33 13 / 70%)
     );
     --auth-glow-opacity: 1;
-    --wallpaper-hidden: linear-gradient(135deg, #f2f9e2, #cfe5aa);
-    --wallpaper-hidden-color: #f2f9e2;
+    --wallpaper-hidden: linear-gradient(135deg, #f8f9fa, #e9ecef);
+    --wallpaper-hidden-color: #f5f6f7;
     --shadow-modal: 0 24px 70px rgb(30 40 14 / 28%);
 
     /* Controls */
@@ -262,39 +262,41 @@
     --color-info-bg: rgb(70 190 220 / 12%);
     --color-info-border: rgb(142 219 234 / 24%);
 
-    --color-main-background: #161f12;
-    --color-bg: #10170d;
-    --color-bg-white: #1a2413;
-    --color-bg-secondary: rgb(192 235 117 / 8%);
+    /* 暗色主题表面统一为中性深灰（保留品牌色与状态色），
+       最底层（页面底色）与次底层（侧栏/主内容面板）为中深灰 */
+    --color-main-background: #1b1d1f;
+    --color-bg: #16181a;
+    --color-bg-white: #1f2124;
+    --color-bg-secondary: rgb(255 255 255 / 6%);
     --color-bg-hover: rgb(255 255 255 / 8%);
     --color-background-hover: rgb(255 255 255 / 7%);
-    --color-background-dark: rgb(192 235 117 / 10%);
-    --color-background-darker: rgb(192 235 117 / 16%);
-    --color-border: rgb(220 240 200 / 11%);
-    --color-border-light: rgb(220 240 200 / 7%);
-    --color-border-dark: rgb(220 240 200 / 19%);
-    --color-border-maxcontrast: #93a88a;
+    --color-background-dark: rgb(255 255 255 / 9%);
+    --color-background-darker: rgb(255 255 255 / 14%);
+    --color-border: rgb(255 255 255 / 11%);
+    --color-border-light: rgb(255 255 255 / 7%);
+    --color-border-dark: rgb(255 255 255 / 19%);
+    --color-border-maxcontrast: #9aa0a6;
 
-    --glass-surface: rgb(18 27 14 / 64%);
-    --glass-surface-strong: rgb(24 34 18 / 90%);
-    --glass-surface-soft: rgb(15 23 11 / 48%);
-    --glass-card: rgb(200 235 160 / 6%);
-    --glass-table: rgb(21 31 16 / 80%);
-    --glass-control: rgb(220 240 200 / 8%);
+    --glass-surface: rgb(36 38 42 / 64%);
+    --glass-surface-strong: rgb(30 32 35 / 90%);
+    --glass-surface-soft: rgb(27 29 32 / 48%);
+    --glass-card: rgb(255 255 255 / 6%);
+    --glass-table: rgb(28 30 33 / 80%);
+    --glass-control: rgb(255 255 255 / 8%);
     --glass-hover: rgb(255 255 255 / 8%);
     --glass-active: rgb(169 227 75 / 17%);
-    --glass-border: rgb(220 240 200 / 14%);
+    --glass-border: rgb(255 255 255 / 14%);
     --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 7%);
     --glass-shadow:
-      0 20px 55px rgb(0 0 0 / 28%), 0 2px 8px rgb(0 0 0 / 16%),
+      0 20px 55px rgb(0 0 0 / 28%), 0 2px 8px rgb(0 0 0 / 17%),
       var(--glass-highlight);
     --header-background: linear-gradient(
       180deg,
-      rgb(20 29 15 / 94%),
-      rgb(16 23 12 / 88%)
+      rgb(28 30 33 / 94%),
+      rgb(20 22 24 / 88%)
     );
-    --wallpaper-hidden: linear-gradient(135deg, #1b2612, #0c1207);
-    --wallpaper-hidden-color: #121a0c;
+    --wallpaper-hidden: linear-gradient(135deg, #26282b, #17191b);
+    --wallpaper-hidden-color: #1b1d1f;
     --shadow-modal: 0 24px 70px rgb(0 0 0 / 55%);
     --control-shadow: 0 0 0 3px rgb(169 227 75 / 26%);
     --shadow-sm: 0 2px 8px rgb(0 0 0 / 20%);
@@ -345,7 +347,7 @@
   /* 简约风格：保留品牌色与信息层级，以实色表面、清晰边框和弱阴影替代玻璃叠加。
      只覆盖外观 token，不改变布局、字号、状态色和业务组件结构。 */
   [data-appearance="simple"]:root {
-    --color-bg: #f2f5ee;
+    --color-bg: #f2f3f5;
     --color-bg-white: #fff;
     --color-background-hover: #edf3e7;
     --color-background-dark: #edf2e7;
@@ -354,9 +356,9 @@
     --color-border-light: #e6ebe1;
     --color-border-dark: #c5d0bb;
 
-    --glass-surface: #f8fbf5;
+    --glass-surface: #f8f9fa;
     --glass-surface-strong: #fff;
-    --glass-surface-soft: #f3f7ef;
+    --glass-surface-soft: #f2f3f5;
     --glass-card: #fff;
     --glass-table: #fff;
     --glass-control: #fff;
@@ -371,36 +373,36 @@
     --header-background: #26331d;
     --auth-glow-opacity: 0;
     --wallpaper-hidden: none;
-    --wallpaper-hidden-color: #eef3e8;
+    --wallpaper-hidden-color: #eef0f2;
     --shadow-modal: 0 12px 32px rgb(30 40 14 / 14%);
     --shadow-sm: 0 1px 2px rgb(46 60 22 / 6%);
     --shadow-md: 0 2px 8px rgb(46 60 22 / 8%);
   }
 
   [data-appearance="simple"][data-theme="dark"] {
-    --color-bg: #11170f;
-    --color-bg-white: #1b2318;
-    --color-background-hover: #263120;
-    --color-background-dark: #1e281a;
-    --color-background-darker: #2b3824;
-    --color-border: #35422d;
-    --color-border-light: #293423;
-    --color-border-dark: #46573b;
+    --color-bg: #16181a;
+    --color-bg-white: #1f2124;
+    --color-background-hover: #2a2c30;
+    --color-background-dark: #222427;
+    --color-background-darker: #2c2e32;
+    --color-border: #34373c;
+    --color-border-light: #2a2c30;
+    --color-border-dark: #44474d;
 
-    --glass-surface: #182015;
-    --glass-surface-strong: #1d2619;
-    --glass-surface-soft: #141b11;
-    --glass-card: #1b2317;
-    --glass-table: #1b2317;
-    --glass-control: #222c1d;
-    --glass-hover: #273221;
+    --glass-surface: #1f2124;
+    --glass-surface-strong: #25272a;
+    --glass-surface-soft: #191b1e;
+    --glass-card: #1f2124;
+    --glass-table: #1f2124;
+    --glass-control: #26282b;
+    --glass-hover: #2c2e32;
     --glass-active: #2c3a22;
-    --glass-border: #35422d;
+    --glass-border: #34373c;
     --glass-highlight: none;
     --glass-shadow: none;
-    --header-background: #11170f;
+    --header-background: #16181a;
     --wallpaper-hidden: none;
-    --wallpaper-hidden-color: #11170f;
+    --wallpaper-hidden-color: #16181a;
     --shadow-modal: 0 16px 40px rgb(0 0 0 / 36%);
     --shadow-sm: none;
     --shadow-md: 0 2px 8px rgb(0 0 0 / 20%);
@@ -415,9 +417,9 @@
 
   @media (prefers-reduced-transparency: reduce) {
     :root {
-      --glass-surface: #f4f9ec;
+      --glass-surface: #f6f7f8;
       --glass-surface-strong: #f9fdf3;
-      --glass-surface-soft: #eff6e4;
+      --glass-surface-soft: #eef0f2;
       --glass-card: #f7fbf1;
       --glass-table: #f9fcf5;
       --glass-control: #fff;
@@ -429,13 +431,13 @@
     }
 
     [data-theme="dark"] {
-      --glass-surface: #1a2414;
-      --glass-surface-strong: #151e10;
-      --glass-surface-soft: #202b17;
-      --glass-card: #1e2a16;
-      --glass-table: #192312;
-      --glass-control: #24311b;
-      --glass-hover: #2b3a20;
+      --glass-surface: #222427;
+      --glass-surface-strong: #26282b;
+      --glass-surface-soft: #1b1d20;
+      --glass-card: #1f2124;
+      --glass-table: #1d1f22;
+      --glass-control: #282a2d;
+      --glass-hover: #2d2f33;
       --glass-border: var(--color-border);
       --glass-highlight: none;
     }
