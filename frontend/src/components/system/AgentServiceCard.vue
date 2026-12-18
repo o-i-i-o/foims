@@ -295,7 +295,23 @@ async function regenerateToken(): Promise<void> {
         <input id="agent-report-url-override" v-model="agentReportOverride" type="text" :disabled="readonly || !agentDraft.canSave.value" placeholder="agent.example.com" autocomplete="off" :aria-label="t('agent_service.report_url_override')">
       </div>
     </div>
-    <!-- 注册令牌：系统性双栏布局，字段与操作按钮各占一栏 -->
+    <!-- 配置包格式选择：位于注册令牌行之前 -->
+    <div class="form-row form-row-2col">
+      <div class="form-group">
+        <label for="agent-dist-os">{{ t("system.agent_os") }}</label>
+        <select id="agent-dist-os" v-model="distOs" :aria-label="t('system.agent_os')" @change="onOsChange">
+          <option value="linux">linux</option>
+          <option value="windows">windows</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="agent-dist-format">{{ t("system.agent_format") }}</label>
+        <select id="agent-dist-format" v-model="distFormat" :disabled="formats.length <= 1" :aria-label="t('system.agent_format')">
+          <option v-for="format in formats" :key="format" :value="format">{{ format.toUpperCase() }}</option>
+        </select>
+      </div>
+    </div>
+    <!-- 注册令牌与两个操作按钮：置于卡片最后一行 -->
     <div class="form-row form-row-2col">
       <div class="form-group">
         <label for="agent-enrollment-token">{{ t("system.agent_enrollment_token") }}</label>
@@ -316,22 +332,6 @@ async function regenerateToken(): Promise<void> {
             {{ t("system.agent_download_config") }}
           </button>
         </div>
-      </div>
-    </div>
-    <!-- 配置包格式选择：独立占第二行 -->
-    <div class="form-row form-row-2col">
-      <div class="form-group">
-        <label for="agent-dist-os">{{ t("system.agent_os") }}</label>
-        <select id="agent-dist-os" v-model="distOs" :aria-label="t('system.agent_os')" @change="onOsChange">
-          <option value="linux">linux</option>
-          <option value="windows">windows</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label for="agent-dist-format">{{ t("system.agent_format") }}</label>
-        <select id="agent-dist-format" v-model="distFormat" :disabled="formats.length <= 1" :aria-label="t('system.agent_format')">
-          <option v-for="format in formats" :key="format" :value="format">{{ format.toUpperCase() }}</option>
-        </select>
       </div>
     </div>
   </SystemSectionCard>

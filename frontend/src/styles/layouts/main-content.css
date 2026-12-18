@@ -26,6 +26,19 @@
     min-height: 0;
   }
 
+  /* 当前页签含可见分页时去掉滚动容器底部留白，分页组件贴住内容区底边 */
+  .page-scroll:has(
+    > .content-section.active > .pagination-container,
+    > .content-section.active > .tab-content.active > .pagination-container,
+    > .content-section.active
+      > .org-page-layout
+      > .org-detail-panel
+      > .org-detail-list
+      > .pagination-container
+  ) {
+    padding-bottom: 0;
+  }
+
   .content-section.active > .tab-content.active:has(> .pagination-container) {
     flex: 1;
     display: flex;
