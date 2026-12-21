@@ -27,6 +27,16 @@ pub const MAX_OIDS_PER_REQUEST: usize = 20;
 /// 实时采集端口上限：异常设备（大量虚拟接口）下限制单设备 OID 规模。
 pub const MAX_LIVE_PORTS: usize = 128;
 
+/// 实时采集端口允许的 IANA ifType：ethernetCsmacd/fastEthernet/
+/// gigabitEthernet/ieee8023adLag（仅物理以太网与聚合口，子接口等虚拟口不参与）。
+const LIVE_IF_TYPES: [i32; 4] = [6, 62, 117, 161];
+
+/// ifType 是否属于实时采集端口候选（探测端口过滤与配置校验共用同一口径）。
+#[must_use]
+pub fn is_live_if_type(if_type: i32) -> bool {
+    LIVE_IF_TYPES.contains(&if_type)
+}
+
 /// 端口静态元数据（探测期缓存，采集期按 ifIndex 定向 GET）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMeta {
@@ -138,6 +148,8 @@ pub struct LiveSnapshot {
     pub uptime_secs: Option<i64>,
     /// 本轮实际采集流量的端口名（配置端口未命中时回落探测结果首端口）。
     pub monitor_if: Option<String>,
+    /// 已配置采集端口但未在探测端口清单中命中，实际已回落默认端口
+    pub monitor_if_fallback: bool,
     pub ports: Vec<LivePortSnapshot>,
     /// 采集端口的入/出向速率（bit/s），不再是全设备求和。
     pub rx_bps: Option<f64>,

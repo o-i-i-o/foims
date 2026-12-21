@@ -1406,8 +1406,10 @@
     "monitor_port_traffic": "Live Traffic",
     "monitor_port_waiting": "Waiting for live data...",
     "monitor_port_active": "Collecting Port",
+    "monitor_port_unavailable": "Unavailable for live collection",
+    "monitor_port_fallback": "The saved collect port is not in the live-collectable port list (physical or aggregate ports only); traffic has fallen back to the port shown above.",
     "monitor_port_links": "Ports Up",
-    "monitor_port_hint": "Live traffic is collected from the selected port only, one port per device at a time; defaults to the first port. Changes take effect within 1 minute.",
+    "monitor_port_hint": "Live traffic is collected from the selected port only (physical or aggregate ports only), one port per device at a time; defaults to the first online port. Changes take effect within 1 minute.",
     "monitor_port_saved": "Collect port updated",
     "live_updated_at": "Collected At",
     "live_stream_lost": "Live stream disconnected, showing the last snapshot",
@@ -2388,6 +2390,7 @@
       "monitor_port_retrieved": "Collect port config retrieved",
       "monitor_port_saved": "Collect port saved",
       "monitor_port_invalid": "Collect port not found or name too long",
+      "monitor_port_unsupported": "This port does not support live traffic collection (physical or aggregate ports only)",
       "monitor_port_agent_source": "Only SNMP devices support collect port configuration"
     },
     "backup": {

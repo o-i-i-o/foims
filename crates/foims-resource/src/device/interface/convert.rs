@@ -21,8 +21,6 @@ pub(super) fn map_physical_type(if_type: Option<i32>, descr: &str) -> &'static s
     }
 }
 
-/// device_interfaces.name 列宽（VARCHAR(50)，与建表契约一致）
-const INTERFACE_NAME_MAX_CHARS: usize = 50;
 /// device_interfaces.if_name 列宽
 const INTERFACE_IF_NAME_MAX_CHARS: usize = 64;
 /// device_interfaces.if_alias 列宽

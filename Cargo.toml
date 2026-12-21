@@ -1,6 +1,6 @@
 [package]
 name = "foims"
-version = "0.33.77"
+version = "0.33.78"
 edition.workspace = true
 authors = ["oi-io <boss@oi-io.cc>"]
 description = "FOIMS - Organization Infrastructure Management System based on Rust Axum and PostgreSQL"
@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 [workspace]
 members = [
     ".",
-    "crates/foims-collect-service",
+    "crates/foims-collect-server",
     "crates/foims-auth",
     "crates/foims-common",
     "crates/foims-data-management",
@@ -75,7 +75,7 @@ dashmap = "6.2.1"
 flate2 = "1.1.11"
 hex = "0.4.3"
 
-# 本机网卡地址枚举（collect-service 证书 SAN，纯安全封装 getifaddrs）
+# 本机网卡地址枚举（collect-server 证书 SAN，纯安全封装 getifaddrs）
 if-addrs = "0.15"
 
 # 网络 / 哈希 / 并发表 / 配置加载（主程序与 foims-common 共享）
@@ -112,7 +112,7 @@ sha2 = "0.11.1"
 # SQLx
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "uuid", "chrono", "json", "macros"] }
 
-# deb 组包（foims-collect-service 分发下载：control/data tar + flate2 gzip）
+# deb 组包（foims-collect-server 分发下载：control/data tar + flate2 gzip）
 tar = "0.4.46"
 
 # Error handling
@@ -135,7 +135,7 @@ tower-http = { version = "0.7.1", features = ["cors", "compression-full", "trace
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
-# RPM 组包（foims-collect-service 分发下载；免 rpmbuild，不签名故裁掉 pgp）
+# RPM 组包（foims-collect-server 分发下载；免 rpmbuild，不签名故裁掉 pgp）
 rpm = { version = "0.30.2", default-features = false, features = ["payload", "gzip-compression"] }
 
 # HTTP/3 / QUIC（foims-agent mTLS 上报）
@@ -169,7 +169,7 @@ axum = { workspace = true }
 chrono = { workspace = true }
 config = { workspace = true }
 foims-auth = { path = "crates/foims-auth" }
-foims-collect-service = { path = "crates/foims-collect-service" }
+foims-collect-server = { path = "crates/foims-collect-server" }
 # Workspace crates
 foims-common = { path = "crates/foims-common" }
 foims-data-management = { path = "crates/foims-data-management" }

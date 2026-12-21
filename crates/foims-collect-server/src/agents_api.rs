@@ -20,6 +20,8 @@ use foims_common::net::escape_like;
 use foims_common::pagination::{Pagination, paged_response};
 use foims_common::provider::ConfigProvider;
 use foims_common::{ApiResponse, AppError, msg};
+use foims_snmp::core::INTERFACE_NAME_MAX_CHARS;
+use foims_snmp::live::is_live_if_type;
 
 use crate::live_api::LiveProvider;
 use crate::metrics_aggregator::MetricsAggregator;
@@ -32,9 +34,6 @@ pub trait MetricsProvider {
 /// 曲线数据抽样上限：超过该点数按均匀步长抽取，避免前端渲染卡顿
 ///（8760h=1 年窗口的 1h 桶层最坏 8760 点，抽样后 600 点仍可分辨趋势）
 const HISTORY_MAX_POINTS: usize = 600;
-
-/// 采集端口名长度上限（与 device_interfaces.name VARCHAR(50) 对齐）
-const MAX_INTERFACE_NAME_LEN: usize = 50;
 
 /// GET /api/agents 查询参数。
 #[derive(Debug, Deserialize)]
@@ -403,12 +402,15 @@ pub async fn load_host_device_id(
 }
 
 /// 设备端口选项与当前采集端口（`monitored` 行）。
+///
+/// 选项只返回实时采集支持的端口类型（与探测端过滤同口径）；`current`
+/// 仍按 `monitored` 行原值返回，历史配置的不可采端口由前端标记为不可用。
 async fn load_monitor_ports(
     pool: &sqlx::PgPool,
     device_id: Uuid,
 ) -> Result<(Option<String>, Vec<Value>), AppError> {
     let rows = sqlx::query(
-        r#"SELECT name, status, speed, monitored
+        r#"SELECT name, if_type, status, speed, monitored
              FROM device_interfaces
             WHERE device_id = $1
             ORDER BY sort_order, name"#,
@@ -423,6 +425,12 @@ async fn load_monitor_ports(
         let monitored = row.get::<bool, _>("monitored");
         if monitored {
             current = Some(name.clone());
+        }
+        if !row
+            .get::<Option<i32>, _>("if_type")
+            .is_some_and(is_live_if_type)
+        {
+            continue;
         }
         ports.push(json!({
             "name": name,
@@ -455,7 +463,8 @@ pub async fn get_monitor_port<S: ConfigProvider>(
 
 /// PUT /api/agents/{id}/monitor-port：设置实时流量采集端口（每设备最多一个）。
 ///
-/// 只改 `device_interfaces.monitored`，不落指标库；实时采集 worker 在下一轮
+/// 只接受端口台账中存在且属于实时可采类型（物理口/聚合口）的端口；只改
+/// `device_interfaces.monitored`，不落指标库；实时采集 worker 在下一轮
 /// 重载（≤60s）比对到端口变化后自行重建，无需重启服务。
 pub async fn put_monitor_port<S: ConfigProvider>(
     State(state): State<Arc<S>>,
@@ -472,24 +481,33 @@ pub async fn put_monitor_port<S: ConfigProvider>(
     let wanted = normalize_monitor_if(body.if_name.as_deref());
     if wanted
         .as_deref()
-        .is_some_and(|name| name.chars().count() > MAX_INTERFACE_NAME_LEN)
+        .is_some_and(|name| name.chars().count() > INTERFACE_NAME_MAX_CHARS)
     {
         return Err(AppError::Validation(msg(
             "server.agent.monitor_port_invalid",
         )));
     }
     if let Some(name) = wanted.as_deref() {
-        let exists =
-            sqlx::query("SELECT 1 FROM device_interfaces WHERE device_id = $1 AND name = $2")
-                .bind(device_id)
-                .bind(name)
-                .fetch_optional(&pool)
-                .await?
-                .is_some();
-        if !exists {
-            return Err(AppError::Validation(msg(
-                "server.agent.monitor_port_invalid",
-            )));
+        let if_type = sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT if_type FROM device_interfaces WHERE device_id = $1 AND name = $2",
+        )
+        .bind(device_id)
+        .bind(name)
+        .fetch_optional(&pool)
+        .await?;
+        match if_type {
+            None => {
+                return Err(AppError::Validation(msg(
+                    "server.agent.monitor_port_invalid",
+                )));
+            }
+            // 实时流量只支持物理口/聚合口，子接口等虚拟口即便在端口台账里也不可采
+            Some(if_type) if !if_type.is_some_and(is_live_if_type) => {
+                return Err(AppError::Validation(msg(
+                    "server.agent.monitor_port_unsupported",
+                )));
+            }
+            Some(_) => {}
         }
     }
 

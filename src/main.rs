@@ -89,7 +89,7 @@ async fn main() -> std::io::Result<()> {
     // 按错误凭据静默失效。
     if let Some(db_pool) = pool.as_ref()
         && let Err(error) =
-            foims_collect_service::config_store::load_into(&mut config, &db_pool.get_conn()).await
+            foims_collect_server::config_store::load_into(&mut config, &db_pool.get_conn()).await
     {
         foims_common::log_error!("system.config_db_load_failed", error = error);
         std::process::exit(1);
@@ -97,7 +97,7 @@ async fn main() -> std::io::Result<()> {
 
     let shared_config: SharedConfig = Arc::new(ArcSwap::from_pointee(config.clone()));
     let config_notifier = Arc::new(ConfigNotifier::new());
-    let reload_status = Arc::new(foims_collect_service::ServiceReloadStatus::new());
+    let reload_status = Arc::new(foims_collect_server::ServiceReloadStatus::new());
 
     record_start_time();
     foims_common::log_info!("system.start_time_initialized");
@@ -115,7 +115,7 @@ async fn main() -> std::io::Result<()> {
     // Trap/Inform 监督任务常驻（未启用也运行），保存配置后经变更信号
     // 即时开启、关闭或重建监听。
     if let Some(db_pool) = pool.as_ref() {
-        foims_collect_service::start_trap_receiver(
+        foims_collect_server::start_trap_receiver(
             db_pool.get_conn(),
             Arc::clone(&shared_config),
             config_notifier.subscribe(),
@@ -207,7 +207,7 @@ async fn main() -> std::io::Result<()> {
     // Agent QUIC mTLS 上报服务：证书或端口失败只在任务内记录，不阻塞主服务。
     // 上报间隔与注册令牌从共享配置读取，配置页修改后即时生效。
     if let (Some(db_pool), Some(runtime)) = (app_state.pool.as_ref(), app_state.alerts.as_ref()) {
-        foims_collect_service::report_server::spawn_report_server_task(
+        foims_collect_server::report_server::spawn_report_server_task(
             db_pool.get_conn(),
             Arc::clone(&app_state.config),
             config_notifier.subscribe(),
@@ -219,7 +219,7 @@ async fn main() -> std::io::Result<()> {
         );
 
         // 5 分钟桶落库：30 秒节拍冲刷到期桶，关闭时先冲刷一次再退出。
-        metrics_flush_handle = Some(tokio::spawn(foims_collect_service::run_metrics_flush_loop(
+        metrics_flush_handle = Some(tokio::spawn(foims_collect_server::run_metrics_flush_loop(
             Arc::clone(&collect.metrics),
             db_pool.get_conn(),
             shutdown.subscribe(),

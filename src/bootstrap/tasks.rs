@@ -12,7 +12,7 @@ use foims::system::task_executors::{
     BackupTaskExecutor, IpStatusSyncTaskExecutor, LogCleanupTaskExecutor, MacSyncTaskExecutor,
     PasswordExpirySyncTaskExecutor, SnmpInventorySyncTaskExecutor, TokenCleanupTaskExecutor,
 };
-use foims_collect_service::tasks::{
+use foims_collect_server::tasks::{
     AGENT_OFFLINE_BASE_INTERVAL_SECS, AgentHistoryCleanupTaskExecutor, AgentIpmiPollTaskExecutor,
     AgentMetricsRollupTaskExecutor, AgentOfflineTaskExecutor, AgentSnmpPollTaskExecutor,
 };
@@ -20,7 +20,7 @@ use foims_collect_service::tasks::{
 /// 注册本进程可用的全部任务执行器。
 pub(crate) fn build_task_registry(
     shared_config: &SharedConfig,
-    metrics_aggregator: &Arc<foims_collect_service::MetricsAggregator>,
+    metrics_aggregator: &Arc<foims_collect_server::MetricsAggregator>,
 ) -> Arc<TaskRegistry> {
     let mut registry = TaskRegistry::new();
     registry.register(Box::new(BackupTaskExecutor));

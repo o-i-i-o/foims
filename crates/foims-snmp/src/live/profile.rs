@@ -14,9 +14,12 @@ use std::collections::BTreeMap;
 use async_snmp::{Oid, Value};
 use thiserror::Error;
 
-use super::{DeviceProfile, PortMeta};
+use super::{DeviceProfile, PortMeta, is_live_if_type};
 use crate::collect::resource::IndexCache;
-use crate::core::{SnmpReader, probe_oid_values};
+use crate::core::{
+    INTERFACE_NAME_MAX_CHARS, SnmpReader, clean_snmp_text, probe_oid_values,
+    truncate_to_column_width,
+};
 use crate::vendor;
 use crate::vendor::registry::RegistryError;
 
@@ -109,9 +112,6 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
 
 // 端口清单
 
-/// 物理以太网 + 聚合口类型（ethernetCsmacd/fastEthernet/gigabitEthernet/ieee8023adLag）。
-const LIVE_IF_TYPES: [u32; 4] = [6, 62, 117, 161];
-
 /// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed 与 ifOperStatus。
 async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
     // 六列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
@@ -132,7 +132,8 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
             types
                 .get(idx)
                 .and_then(Value::as_u32)
-                .is_some_and(|t| LIVE_IF_TYPES.contains(&t))
+                .and_then(|t| i32::try_from(t).ok())
+                .is_some_and(is_live_if_type)
         })
         .collect();
     indexes.sort_unstable();
@@ -140,14 +141,21 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 
     let ports: Vec<PortMeta> = indexes
         .into_iter()
-        .filter_map(|if_index| {
-            let name = names
+        .map(|if_index| {
+            // 名称口径与端口台账同步（device_interfaces.name）一致：
+            // 优先 ifDescr、其次 ifName，截断到列宽，均缺失时以 if{ifIndex} 占位
+            let name = descrs
                 .get(&if_index)
-                .or_else(|| descrs.get(&if_index))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
+                .and_then(|s| clean_snmp_text(Some(s)))
+                .or_else(|| {
+                    names
+                        .get(&if_index)
+                        .and_then(Value::as_str)
+                        .and_then(|s| clean_snmp_text(Some(s)))
+                })
+                .map(|s| truncate_to_column_width(&s, INTERFACE_NAME_MAX_CHARS))
+                .unwrap_or_else(|| format!("if{if_index}"));
             // 速率归一：ifSpeed 饱和值（Gauge32 4294967295）与 0 视为未知，
             // 与趋势路径共用同一口径
             let speed_bps = match high_speeds.get(&if_index).and_then(Value::as_u64) {
@@ -157,12 +165,12 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                     .and_then(Value::as_u64)
                     .and_then(crate::core::speed::normalize_if_speed_bps),
             };
-            Some(PortMeta {
+            PortMeta {
                 if_index,
                 name,
                 speed_bps,
                 oper_up: opers.get(&if_index).and_then(Value::as_u32) == Some(1),
-            })
+            }
         })
         .collect();
     // 端口上限截断在 LiveCollector::new 中执行（需先解析采集端口，
@@ -313,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn 探测_ports截断与去重() {
-        // ifName 缺失时回落 ifDescr；ifType 过滤虚拟口
+        // 名称优先 ifDescr；ifType 过滤虚拟口与子接口
         let data = vec![
             (
                 oid("1.3.6.1.2.1.1.2.0"),
@@ -321,9 +329,12 @@ mod tests {
             ),
             (oid("1.3.6.1.2.1.1.1.0"), snmp_str("Some Generic Device")),
             (oid("1.3.6.1.2.1.2.2.1.2.1"), snmp_str("GE0/0/1")),
+            (oid("1.3.6.1.2.1.31.1.1.1.1.1"), snmp_str("Gi0/0/1")),
             (oid("1.3.6.1.2.1.2.2.1.2.2"), snmp_str("Vlan1")),
+            (oid("1.3.6.1.2.1.2.2.1.2.3"), snmp_str("GE0/0/1.100")),
             (oid("1.3.6.1.2.1.2.2.1.3.1"), Value::Integer(6)),
             (oid("1.3.6.1.2.1.2.2.1.3.2"), Value::Integer(131)),
+            (oid("1.3.6.1.2.1.2.2.1.3.3"), Value::Integer(53)),
         ];
         let profile = probe(&MockSnmpReader::new(data)).await.unwrap();
         assert_eq!(profile.ports.len(), 1);

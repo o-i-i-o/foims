@@ -43,7 +43,7 @@ use foims_models::{
 use foims_snmp::collect::topology::ips::{DeviceIps, get_device_ips_via_snmp};
 use foims_snmp::collect::topology::ports::get_device_ports_via_snmp;
 use foims_snmp::core::DeviceForSnmp;
-use foims_snmp::core::truncate_to_column_width;
+use foims_snmp::core::{INTERFACE_NAME_MAX_CHARS, truncate_to_column_width};
 
 /// 接口联表查询列（含所属设备名），列表与单条查询共用。
 const INTERFACE_WITH_DEVICE_COLUMNS: &str = "di.id, di.device_id, d.name as device_name,

@@ -12,6 +12,7 @@ echo 构建前端
 echo 安装到生产目录
 echo 创建工作目录验证
 sudo mkdir -p /etc/foims/nginx
+sudo mkdir -p /etc/ssl/foims-ca  /etc/ssl/foims-certs  /etc/ssl/foims-import-cas  /etc/ssl/foims-import-certs
 
 echo 删除旧版静态资源
 sudo rm -rf /usr/share/foims/web

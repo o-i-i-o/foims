@@ -22,7 +22,8 @@ pub use session::{
     parse_priv_protocol, snmp_target, test_snmp,
 };
 pub use text::{
-    clean_snmp_text, is_exception_literal, truncate_opt_to_column_width, truncate_to_column_width,
+    INTERFACE_NAME_MAX_CHARS, clean_snmp_text, is_exception_literal, truncate_opt_to_column_width,
+    truncate_to_column_width,
 };
 pub use tuning::{
     DEFAULT_PORT, DEFAULT_VERSION, PROBE_TIMEOUT_SECS, SnmpTuning, build_retry, set_snmp_tuning,

@@ -14,3 +14,4 @@
 - 前端自切换 Vue 3 + Vite 工程起由 frontend/package.json 的 version 字段承载版本号，复用本文件同一套 x/y/z 判级机制，不涉及后端代码的修改不再 bump 根 Cargo.toml；Vite 内容指纹（assets/ 哈希文件名）仅承担构建产物缓存命名
 
 ### 重要！本文件只作为版本记录，禁止智能体全量引用本文档造成上下文超限制
+版本摘要

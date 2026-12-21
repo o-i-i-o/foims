@@ -1,5 +1,8 @@
 //! SNMP 入库文本清理与列宽归一。
 
+/// device_interfaces.name 列宽（VARCHAR(50)，与建表契约一致）。
+pub const INTERFACE_NAME_MAX_CHARS: usize = 50;
+
 /// 按字符数把文本截断到列宽以内，超宽时输出 warn 日志。
 ///
 /// SNMP 采集的 ifName/local_port 可能超过库列宽（interface/local_port

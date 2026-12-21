@@ -29,6 +29,7 @@ fn sample_snapshot(name: &str) -> LiveDeviceSnapshot {
             fans_required: false,
             uptime_secs: Some(3600),
             monitor_if: Some("Gi0/1".to_string()),
+            monitor_if_fallback: false,
             ports: vec![
                 LivePortSnapshot {
                     if_index: 1,

@@ -22,6 +22,7 @@ pub(super) fn summary_row(device: &LiveDeviceSnapshot) -> LiveSummaryRow {
         temperature_c: snapshot.temperature_c,
         uptime_secs: snapshot.uptime_secs,
         monitor_if: snapshot.monitor_if.clone(),
+        monitor_if_fallback: snapshot.monitor_if_fallback,
         rx_bps: snapshot.rx_bps,
         tx_bps: snapshot.tx_bps,
         // 非 Detail 档快照里的端口状态全为 None：此时 up 数未知，置 None

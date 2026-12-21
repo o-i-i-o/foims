@@ -1497,14 +1497,14 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foims"
-version = "0.33.77"
+version = "0.33.78"
 dependencies = [
  "async-trait",
  "axum",
  "chrono",
  "config",
  "foims-auth",
- "foims-collect-service",
+ "foims-collect-server",
  "foims-common",
  "foims-data-management",
  "foims-init",
@@ -1568,8 +1568,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "foims-collect-service"
-version = "0.1.55"
+name = "foims-collect-server"
+version = "0.1.56"
 dependencies = [
  "async-snmp",
  "async-trait",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "foims-resource"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "axum",
  "chrono",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "foims-snmp"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "async-snmp",
  "axum",

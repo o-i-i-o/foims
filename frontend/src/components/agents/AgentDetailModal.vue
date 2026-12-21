@@ -447,6 +447,13 @@ const monitorPortOptions = computed(() => monitorPortQuery.data.value?.ports ?? 
 const selectedPort = ref("");
 const savingPort = ref(false);
 
+/** 已保存端口不在可采选项中（历史配置的子接口/虚拟口），下拉中标记不可用 */
+const selectedPortUnavailable = computed(
+  () =>
+    selectedPort.value !== "" &&
+    !monitorPortOptions.value.some((port) => port.name === selectedPort.value)
+);
+
 watch(
   monitorPortQuery.data,
   (data) => {
@@ -801,6 +808,9 @@ function formatUnit(unit: string): (value: number) => string {
                   @change="onPortChange"
                 >
                   <option value="">{{ t("agents.monitor_port_default") }}</option>
+                  <option v-if="selectedPortUnavailable" :value="selectedPort" disabled>
+                    {{ selectedPort }} · {{ t("agents.monitor_port_unavailable") }}
+                  </option>
                   <option v-for="port in monitorPortOptions" :key="port.name" :value="port.name">
                     {{ port.name }} · {{ port.status }}
                   </option>
@@ -820,6 +830,12 @@ function formatUnit(unit: string): (value: number) => string {
               <dd>{{ liveCollectedAt ? formatDateTime(liveCollectedAt) : "-" }}</dd>
             </dl>
             <p v-if="liveLost" class="agent-detail-hint">{{ t("agents.live_stream_lost") }}</p>
+            <p
+              v-if="liveNetwork?.monitor_if_fallback"
+              class="agent-detail-hint agent-detail-hint-warn"
+            >
+              {{ t("agents.monitor_port_fallback") }}
+            </p>
             <p class="agent-detail-hint">{{ t("agents.monitor_port_hint") }}</p>
           </template>
           <div v-else class="agent-rows">

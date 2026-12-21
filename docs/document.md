@@ -689,7 +689,7 @@ nginx 和后端都限制回环来源，后端还校验 Host。使用服务器本
 | `foims-resource` | 区域、网段、房间、机柜、工位、设备、网口、IP、线路与定位 |
 | `foims-snmp` | SNMP 协议、厂商 profile、采集与识别、实时快照、调试和观测事件 |
 | `foims-ipmi` | BMC RMCP+、SDR/传感器采集 |
-| `foims-collect-service` | Agent 接收与证书、SNMP/IPMI 调度、Trap、告警、实时 API、配置包 |
+| `foims-collect-server` | Agent 接收与证书、SNMP/IPMI 调度、Trap、告警、实时 API、配置包 |
 | `foims-notify` | 站内通知原语、SMTP、Webhook 与外发门面 |
 | `foims-visualization` | 工位/机柜布局与拓扑、自动发现、链路候选 |
 | `foims-scheduler` | cron 调度、任务锁、执行记录与注册 |

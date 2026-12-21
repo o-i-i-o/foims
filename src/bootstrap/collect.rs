@@ -7,16 +7,16 @@ use foims_common::config::Config;
 use foims_common::db::DbPool;
 
 use foims::shutdown::ShutdownSignal;
-use foims_collect_service::{IpmiAlertCoverage, SnmpAlertCoverage};
+use foims_collect_server::{IpmiAlertCoverage, SnmpAlertCoverage};
 
 /// 采集后台任务与 HTTP/SSE 端点共享的进程内状态。
 pub(crate) struct CollectRuntime {
-    pub(crate) live_registry: Arc<foims_collect_service::LiveRegistry>,
-    pub(crate) ipmi_live_registry: Arc<foims_collect_service::IpmiLiveRegistry>,
-    pub(crate) agent_live_registry: Arc<foims_collect_service::AgentLiveRegistry>,
-    pub(crate) live_interest: Arc<foims_collect_service::LiveInterest>,
-    pub(crate) alerts: Option<Arc<foims_collect_service::AlertRuntime>>,
-    pub(crate) metrics: Arc<foims_collect_service::MetricsAggregator>,
+    pub(crate) live_registry: Arc<foims_collect_server::LiveRegistry>,
+    pub(crate) ipmi_live_registry: Arc<foims_collect_server::IpmiLiveRegistry>,
+    pub(crate) agent_live_registry: Arc<foims_collect_server::AgentLiveRegistry>,
+    pub(crate) live_interest: Arc<foims_collect_server::LiveInterest>,
+    pub(crate) alerts: Option<Arc<foims_collect_server::AlertRuntime>>,
+    pub(crate) metrics: Arc<foims_collect_server::MetricsAggregator>,
 }
 
 /// 创建注册表并启动已启用的实时采集。告警恢复与常驻扫描必须先于轮询
@@ -28,12 +28,12 @@ pub(crate) async fn start_collect_runtime(
 ) -> CollectRuntime {
     // SNMP 实时采集：秒级定向 GET 维持内存快照（不落库），供实时展示与
     // Top 榜；趋势仍由 5 分钟全量轮询落库。
-    let live_registry = Arc::new(foims_collect_service::LiveRegistry::new());
+    let live_registry = Arc::new(foims_collect_server::LiveRegistry::new());
     let live_config = config.snmp.live.clone().filter(|live| live.enabled);
 
     // 观察订阅表：前端 SSE 按 scope 登记当前查看的设备，采集 worker
     // 据此切换基线/仪表盘/列表/详情档位。
-    let live_interest = Arc::new(foims_collect_service::LiveInterest::new(
+    let live_interest = Arc::new(foims_collect_server::LiveInterest::new(
         Duration::from_secs(
             config
                 .snmp
@@ -45,12 +45,12 @@ pub(crate) async fn start_collect_runtime(
     ));
 
     // IPMI 实时采集与 SNMP 双路径同构，注册表在同一载荷中按来源区分。
-    let ipmi_live_registry = Arc::new(foims_collect_service::IpmiLiveRegistry::new());
+    let ipmi_live_registry = Arc::new(foims_collect_server::IpmiLiveRegistry::new());
     let ipmi_live_config = config.ipmi.live.clone().filter(|live| live.enabled);
 
     // Agent 上报实时注册表：无 worker，ingest 入库成功后覆盖。
-    let agent_live_registry = Arc::new(foims_collect_service::AgentLiveRegistry::new());
-    let metrics = Arc::new(foims_collect_service::MetricsAggregator::new());
+    let agent_live_registry = Arc::new(foims_collect_server::AgentLiveRegistry::new());
+    let metrics = Arc::new(foims_collect_server::MetricsAggregator::new());
 
     let snmp_coverage = if live_config.is_some() {
         SnmpAlertCoverage::LiveMetrics
@@ -63,7 +63,7 @@ pub(crate) async fn start_collect_runtime(
         IpmiAlertCoverage::PollingSnapshot
     };
     let alerts = pool.map(|db_pool| {
-        Arc::new(foims_collect_service::AlertRuntime::new(
+        Arc::new(foims_collect_server::AlertRuntime::new(
             db_pool.get_conn(),
             snmp_coverage,
             ipmi_coverage,
@@ -77,7 +77,7 @@ pub(crate) async fn start_collect_runtime(
     }
 
     if let (Some(live), Some(db_pool), Some(runtime)) = (live_config, pool, alerts.as_ref()) {
-        foims_collect_service::start_live_poller(
+        foims_collect_server::start_live_poller(
             db_pool.get_conn(),
             live,
             Arc::clone(&live_registry),
@@ -89,7 +89,7 @@ pub(crate) async fn start_collect_runtime(
     }
 
     if let (Some(live), Some(db_pool), Some(runtime)) = (ipmi_live_config, pool, alerts.as_ref()) {
-        foims_collect_service::start_ipmi_live_poller(
+        foims_collect_server::start_ipmi_live_poller(
             db_pool.get_conn(),
             live,
             Arc::clone(&ipmi_live_registry),

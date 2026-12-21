@@ -10,22 +10,22 @@ use axum::response::Response;
 use crate::app_state::AppState;
 use foims_common::{AppError, AppJson};
 
-/// monitored 端口设置的根 crate 包装：collect-service 不反向依赖 resource，
+/// monitored 端口设置的根 crate 包装：collect-server 不反向依赖 resource，
 /// 在此取得与 SNMP 端口落库相同的设备锁，成功后推进人工写入代次。
 pub(super) async fn put_monitor_port(
     State(state): State<Arc<AppState>>,
     admin: foims_auth::extractor::AdminOrSecAdminUser,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
-    body: Json<foims_collect_service::agents_api::MonitorPortBody>,
+    body: Json<foims_collect_server::agents_api::MonitorPortBody>,
 ) -> Result<Response, AppError> {
     let pool = state.pool()?.get_conn();
-    let device_id = foims_collect_service::agents_api::load_host_device_id(&pool, id)
+    let device_id = foims_collect_server::agents_api::load_host_device_id(&pool, id)
         .await?
         .ok_or_else(|| {
             AppError::Validation(foims_common::msg("server.agent.monitor_port_agent_source"))
         })?;
     let manual_write = foims_resource::device::lock_manual_interface_write(device_id).await?;
-    let result = foims_collect_service::agents_api::put_monitor_port::<AppState>(
+    let result = foims_collect_server::agents_api::put_monitor_port::<AppState>(
         State(state),
         admin,
         axum::extract::Path(id),

@@ -59,7 +59,7 @@ foims（bin/lib）             应用组装层：路由装配/系统管理/日�
 ├── crates/foims-x509-management 证书管理
 ├── crates/foims-services        systemd 服务管理（foims/nginx）
 ├── crates/foims-scheduler       定时任务
-└──  crates/foims-collect-service 采集服务（Agent 上报/SNMP/IPMI/Trap/实时快照/配置包）
+└──  crates/foims-collect-server 采集服务（Agent 上报/SNMP/IPMI/Trap/实时快照/配置包）
 ```
 
 - 依赖方向自上而下，禁止反向依赖与环。

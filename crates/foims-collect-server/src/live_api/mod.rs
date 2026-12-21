@@ -44,7 +44,7 @@ const SSE_KEEPALIVE_SECS: u64 = 15;
 /// 单次订阅允许登记的设备上限（主机列表当前页通常远小于该值）。
 const MAX_WATCH_DEVICES: usize = 500;
 
-/// 读取实时注册表的 AppState 能力（避免 collect-service 反向依赖主 crate）。
+/// 读取实时注册表的 AppState 能力（避免 collect-server 反向依赖主 crate）。
 pub trait LiveProvider {
     fn live_registry(&self) -> Arc<LiveRegistry>;
 
@@ -103,6 +103,8 @@ pub struct LiveSummaryRow {
     pub uptime_secs: Option<i64>,
     /// 本轮流量采集端口名（未配置时为首端口）
     pub monitor_if: Option<String>,
+    /// 已配置采集端口但未在探测清单中命中，实际已回落默认端口
+    pub monitor_if_fallback: bool,
     /// 采集端口入/出向速率（bit/s），不再全设备求和
     pub rx_bps: Option<f64>,
     pub tx_bps: Option<f64>,
