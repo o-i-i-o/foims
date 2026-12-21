@@ -91,8 +91,10 @@ cd frontend && npm ci && npm run dev
 ```
 
 - The backend only serves the API (over UDS); static assets and TLS are hosted by nginx:
-  install and configure per [deploy/nginx/foims.conf](deploy/nginx/foims.conf) (adjust
-  `web_dir` and `uds_path` as needed), then run `nginx -t && systemctl reload nginx` and visit the site.
+  the managed site configuration lives at `/etc/foims/nginx/foims.conf` (owned by `foims`),
+  referenced read-only by an `include /etc/foims/nginx/foims.conf;` line in the `http {}` block of
+  `/etc/nginx/nginx.conf`; start from [deploy/nginx/foims.conf](deploy/nginx/foims.conf)
+  (adjust `web_dir` and `uds_path` as needed), then run `nginx -t && systemctl reload nginx` and visit the site.
 
 ### 4. Initialize the System
 - Initialize the database first; this project provides the `scripts/init-pgsql.sh` script to help create the database
@@ -110,7 +112,8 @@ cd frontend && npm ci && npm run dev
    ```
 
 2. **Install the production nginx configuration**
-   - See [deploy/nginx/foims.conf](deploy/nginx/foims.conf): configure `server_name`, the static asset directory, and TLS certificate paths
+   - Install the managed configuration at `/etc/foims/nginx/foims.conf` (owned by `foims`, rewritten by the certificate manager at runtime) and add `include /etc/foims/nginx/foims.conf;` inside the `http {}` block of `/etc/nginx/nginx.conf`; see [deploy/nginx/foims.conf](deploy/nginx/foims.conf)
+   - Configure `server_name`, the static asset directory, and TLS certificate paths
    - TLS certificates can be requested automatically with certbot, or generated as self-signed certificates in "System Settings → Certificate Management" and downloaded for deployment
    - The backend UDS path must match the nginx upstream (default `/run/foims/api.sock`)
 

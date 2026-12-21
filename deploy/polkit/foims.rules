@@ -12,9 +12,6 @@ polkit.addRule(function(action, subject) {
         if (unit == "nginx.service" && (verb == "restart" || verb == "reload")) {
             return polkit.Result.YES;
         }
-        if (unit == "foims-nginx-apply.service" && verb == "start") {
-            return polkit.Result.YES;
-        }
     }
     if (action.id == "org.freedesktop.systemd1.manage-unit-files" &&
         (unit == "foims.service" || unit == "nginx.service") &&

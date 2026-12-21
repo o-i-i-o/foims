@@ -317,7 +317,7 @@ pub async fn import(
 }
 
 /// 在配置/证书生命周期写锁内执行完整操作。删除的 nginx 引用检查与文件
-/// 删除、apply 的配置改写及特权 helper 调用都必须整体处于临界区。
+/// 删除、apply 的配置改写都必须整体处于临界区。
 async fn with_certificate_write_lock<T, F, Fut>(lock: &tokio::sync::Mutex<()>, operation: F) -> T
 where
     F: FnOnce() -> Fut,
@@ -360,43 +360,9 @@ pub async fn delete(
     ))
 }
 
-/// 生产 systemd 沙箱下经固定 root oneshot 单元应用证书。
-/// 申请文件只含已校验的 kind/stem，写入与 systemctl 启动由配置锁串行化。
-async fn apply_via_privileged_helper(
-    kind: CertKind,
-    file_stem: &str,
-) -> Result<Vec<String>, AppError> {
-    let request_path = std::path::Path::new("/run/foims/nginx-apply.request");
-    let body = format!("{}\n{file_stem}\n", kind_name(kind));
-    foims_common::write_atomic(request_path, body.as_bytes()).map_err(|error| {
-        AppError::Internal(msg("server.certificate.nginx_conf_write_failed").with("error", error))
-    })?;
-    let output = tokio::process::Command::new("systemctl")
-        .args(["start", "foims-nginx-apply.service"])
-        .output()
-        .await
-        .map_err(|error| {
-            AppError::Internal(msg("server.certificate.apply_failed").with("error", error))
-        })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Internal(
-            msg("server.certificate.apply_failed").with("error", detail.into_owned()),
-        ));
-    }
-    Ok(vec!["/etc/nginx/conf.d/foims.conf".to_string()])
-}
-
-fn kind_name(kind: CertKind) -> &'static str {
-    match kind {
-        CertKind::Generated => "generated",
-        CertKind::Imported => "imported",
-    }
-}
-
 /// POST /api/system/certificate/{kind}/{file_stem}/apply：把该证书的证书/私钥
-/// 路径整体替换进 nginx 的 foims.conf（系统管理员；kind 非法 400，文件不存在
-/// 404；不自动重启服务，由前端提示用户重启生效）。
+/// 路径整体替换进受管 nginx 配置（/etc/foims/nginx/foims.conf，系统管理员；
+/// kind 非法 400，文件不存在 404；不自动重启服务，由前端提示用户重启生效）。
 pub async fn apply(
     State(state): State<Arc<AppState>>,
     meta: RequestMeta,
@@ -408,18 +374,14 @@ pub async fn apply(
 
     foims_x509_management::validate_stem(&file_stem)?;
     let updated = with_certificate_write_lock(&state.config_write_lock, || async {
-        if std::env::var_os("FOIMS_NGINX_APPLY_HELPER").is_some() {
-            apply_via_privileged_helper(cert_kind, &file_stem).await
-        } else {
-            let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
-            Ok::<Vec<String>, AppError>(
-                result
-                    .updated
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
-            )
-        }
+        let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
+        Ok::<Vec<String>, AppError>(
+            result
+                .updated
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        )
     })
     .await?;
     let details = serde_json::json!({

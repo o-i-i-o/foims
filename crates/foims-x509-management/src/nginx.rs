@@ -1,9 +1,8 @@
 //! 证书应用到 nginx 配置：将选中证书的证书/私钥路径整体替换进
-//! nginx 的 foims.conf（ssl_certificate / ssl_certificate_key 指令）。
-//!
-//! 目标文件按候选目录探测：Debian 系 `sites-available` 与 RHEL 系
-//! `conf.d`，仅处理实际存在的文件；两个候选都不存在时返回未找到
-//! 错误。不负责重载/重启 nginx（由前端提示用户手动重启）。
+//! FOIMS 受管的 nginx 配置 `/etc/foims/nginx/foims.conf`（ssl_certificate /
+//! ssl_certificate_key 指令）。该文件归 foims 服务账户所有并由其直接改写；
+//! `/etc/nginx/nginx.conf` 的 http 块通过 include 只读引用它。
+//! 目标文件不存在时返回未找到错误。不负责重载/重启 nginx（由前端提示用户手动重启）。
 
 use std::path::{Path, PathBuf};
 
@@ -12,23 +11,19 @@ use foims_common::msg;
 use crate::error::CertManagerError;
 use crate::listing::{CertKind, CertPurpose};
 
-/// nginx 配置目录下的目标文件名
-const NGINX_CONF_NAME: &str = "foims.conf";
-
-/// 候选配置目录：Debian 系 sites-available / RHEL 系 conf.d
-const NGINX_CONF_DIRS: [&str; 2] = ["/etc/nginx/sites-available", "/etc/nginx/conf.d"];
+/// FOIMS 受管的 nginx 站点配置路径
+const NGINX_CONF_PATH: &str = "/etc/foims/nginx/foims.conf";
 
 /// 应用结果：实际改写的配置文件路径
 pub struct NginxApplyResult {
     pub updated: Vec<PathBuf>,
 }
 
-/// 将证书对（{stem}.pem + {stem}.key）的路径整体替换进候选 foims.conf。
+/// 将证书对（{stem}.pem + {stem}.key）的路径整体替换进受管 foims.conf。
 ///
 /// 仅 nginx 用途证书可应用（agent 用途证书不参与 nginx 配置，用途由
 /// 文件名前缀派生）；证书与私钥文件必须同时存在（nginx 两者都需要）；
-/// 候选文件仅存在其一时只处理该文件；替换计数为 0（文件均不含证书指令）
-/// 时返回验证错误，避免"应用成功"却什么都没改。
+/// 替换计数为 0（文件不含证书指令）时返回验证错误，避免"应用成功"却什么都没改。
 pub async fn apply_certificate_to_nginx(
     kind: CertKind,
     file_stem: &str,
@@ -56,77 +51,62 @@ pub async fn apply_certificate_to_nginx(
         )));
     }
 
-    let mut existing = Vec::new();
-    for dir in NGINX_CONF_DIRS {
-        let conf = Path::new(dir).join(NGINX_CONF_NAME);
-        if crate::path_exists(&conf).await? {
-            existing.push(conf);
-        }
-    }
-    if existing.is_empty() {
+    let conf = Path::new(NGINX_CONF_PATH);
+    if !crate::path_exists(conf).await? {
         return Err(CertManagerError::NotFound(msg(
             "server.certificate.nginx_conf_not_found",
         )));
     }
 
-    let mut updated = Vec::new();
-    let mut replaced = 0usize;
-    for conf in existing {
-        let lock = crate::file_lock(&conf)?;
-        let _guard = lock.lock().await;
-        let content = tokio::fs::read_to_string(&conf).await.map_err(|e| {
-            CertManagerError::Internal(
-                msg("server.certificate.nginx_conf_read_failed").with("error", e),
-            )
-        })?;
-        let (new_content, count) = replace_cert_directives(&content, &cert_path, &key_path);
-        if count > 0 {
-            crate::write_atomic_file(
-                conf.clone(),
-                new_content.into_bytes(),
-                "server.certificate.nginx_conf_write_failed",
-            )
-            .await?;
-            updated.push(conf);
-        }
-        replaced += count;
-    }
-
+    let lock = crate::file_lock(conf)?;
+    let _guard = lock.lock().await;
+    let content = tokio::fs::read_to_string(conf).await.map_err(|e| {
+        CertManagerError::Internal(
+            msg("server.certificate.nginx_conf_read_failed").with("error", e),
+        )
+    })?;
+    let (new_content, replaced) = replace_cert_directives(&content, &cert_path, &key_path);
     if replaced == 0 {
         return Err(CertManagerError::Validation(msg(
             "server.certificate.apply_no_directive",
         )));
     }
+    crate::write_atomic_file(
+        conf.to_path_buf(),
+        new_content.into_bytes(),
+        "server.certificate.nginx_conf_write_failed",
+    )
+    .await?;
 
-    Ok(NginxApplyResult { updated })
+    Ok(NginxApplyResult {
+        updated: vec![conf.to_path_buf()],
+    })
 }
 
-/// 删除前确认目标证书对未被任一受管 nginx 配置引用。
+/// 删除前确认目标证书对未被受管 nginx 配置引用。
 /// 读取失败必须上抛，不能因权限不足误判“未使用”后删除正在服务的证书。
 pub(crate) async fn ensure_not_referenced_by_nginx(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(), CertManagerError> {
-    for dir in NGINX_CONF_DIRS {
-        let conf = Path::new(dir).join(NGINX_CONF_NAME);
-        if !crate::path_exists(&conf).await? {
-            continue;
-        }
-        let lock = crate::file_lock(&conf)?;
-        let _guard = lock.lock().await;
-        let content = tokio::fs::read_to_string(&conf).await.map_err(|error| {
-            CertManagerError::Internal(
-                msg("server.certificate.nginx_conf_read_failed").with("error", error),
-            )
-        })?;
-        if content.lines().any(|line| {
-            certificate_directive_references(line, cert_path)
-                || certificate_directive_references(line, key_path)
-        }) {
-            return Err(CertManagerError::Validation(msg(
-                "server.certificate.delete_in_use",
-            )));
-        }
+    let conf = Path::new(NGINX_CONF_PATH);
+    if !crate::path_exists(conf).await? {
+        return Ok(());
+    }
+    let lock = crate::file_lock(conf)?;
+    let _guard = lock.lock().await;
+    let content = tokio::fs::read_to_string(conf).await.map_err(|error| {
+        CertManagerError::Internal(
+            msg("server.certificate.nginx_conf_read_failed").with("error", error),
+        )
+    })?;
+    if content.lines().any(|line| {
+        certificate_directive_references(line, cert_path)
+            || certificate_directive_references(line, key_path)
+    }) {
+        return Err(CertManagerError::Validation(msg(
+            "server.certificate.delete_in_use",
+        )));
     }
     Ok(())
 }

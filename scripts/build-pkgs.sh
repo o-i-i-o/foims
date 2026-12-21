@@ -30,7 +30,9 @@
 #   - 证书目录 /etc/ssl/foims-ca、foims-certs、foims-import-certs、
 #     foims-import-cas 同样由 postinst 建目录（foims:foims 0750）：服务单元
 #     的 ReadWritePaths 逐一放行这四个路径，缺失任一目录会导致服务启动失败
-#   - nginx 生产配置安装到 /etc/nginx/conf.d/foims.conf（conffile）；
+#   - nginx 生产配置安装到 /etc/foims/nginx/foims.conf（属主 foims，
+#     服务运行期直接改写证书路径）；postinst 检查并在 /etc/nginx/nginx.conf
+#     的 http 块写入 include /etc/foims/nginx/foims.conf;（幂等）；
 #     nginx/PostgreSQL 不做包级强制依赖（兼容源码编译安装，无 dpkg 包
 #     记录的场景），改为 preinst 强制检查其 systemd 服务单元或运行中
 #     进程，二者均未检出即中止安装；建议 nginx >= 1.28.1（h2c 上游与
@@ -100,8 +102,7 @@ echo ""
 echo "3. 创建目录结构..."
 mkdir -p "$DEBPAK_DIR/usr/bin"
 mkdir -p "$DEBPAK_DIR/var/log/foims"
-mkdir -p "$DEBPAK_DIR/etc/foims"
-mkdir -p "$DEBPAK_DIR/etc/nginx/conf.d"
+mkdir -p "$DEBPAK_DIR/etc/foims/nginx"
 mkdir -p "$DEBPAK_DIR/usr/lib/systemd/system"
 mkdir -p "$DEBPAK_DIR/usr/share/doc/foims"
 mkdir -p "$DEBPAK_DIR/usr/share/man/man1"
@@ -112,11 +113,10 @@ mkdir -p "$DEBPAK_DIR/usr/share/polkit-1/rules.d"
 echo ""
 echo "4. 复制二进制文件..."
 cp -f "target/release/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/"
-cp -f target/release/foims-nginx-apply "$DEBPAK_DIR/usr/bin/"
-chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
+chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
 # strip 可选（最小化环境可能未装 binutils）
 if command -v strip >/dev/null 2>&1; then
-    strip "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
+    strip "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
 fi
 
 echo ""
@@ -160,16 +160,17 @@ if [ "$(grep -c '^secret = "CHANGE_ME_TO_RANDOM_32_PLUS_CHARS"$' "$DEBPAK_DIR/et
 fi
 chmod 640 "$DEBPAK_DIR/etc/foims/config.toml"
 
-# nginx 配置安装到 /etc/nginx/conf.d/（conffile，升级时 dpkg 保留本地修改）。
-# TLS 证书路径指向 /etc/ssl/foims-certs/default_cert.*，由 postinst 用
-# openssl 在安装时自签生成（安装时生成而非打包时预置，避免包内证书
-# 随时间过期）
+# nginx 站点配置安装到 /etc/foims/nginx/foims.conf（服务账户 foims 运行期
+# 直接改写证书路径），作为 conffile 升级时保留本地修改；postinst 负责把
+# include 写入 /etc/nginx/nginx.conf 的 http 块。TLS 证书路径指向
+# /etc/ssl/foims-certs/default_cert.*，由 postinst 用 openssl 在安装时
+# 自签生成（安装时生成而非打包时预置，避免包内证书随时间过期）
 if [ ! -f "deploy/nginx/foims.conf" ]; then
     echo "错误：缺少 deploy/nginx/foims.conf" >&2
     exit 1
 fi
-cp deploy/nginx/foims.conf "$DEBPAK_DIR/etc/nginx/conf.d/foims.conf"
-chmod 644 "$DEBPAK_DIR/etc/nginx/conf.d/foims.conf"
+cp deploy/nginx/foims.conf "$DEBPAK_DIR/etc/foims/nginx/foims.conf"
+chmod 644 "$DEBPAK_DIR/etc/foims/nginx/foims.conf"
 
 # 复制部署说明（nginx/fail2ban 配置与服务文件供运维参考）
 if [ -d "deploy" ]; then
@@ -221,8 +222,6 @@ cp "$PROJECT_DIR/deploy/polkit/foims.rules" \
 echo ""
 echo "7. 安装 systemd service 文件（来源 deploy/services/）..."
 cp "$SERVICE_SRC" "$DEBPAK_DIR/usr/lib/systemd/system/foims.service"
-cp "$PROJECT_DIR/deploy/services/foims-nginx-apply.service" \
-    "$DEBPAK_DIR/usr/lib/systemd/system/foims-nginx-apply.service"
 
 echo ""
 echo "8. 创建 DEBIAN/control 文件..."
@@ -318,6 +317,39 @@ cat > "$DEBPAK_DIR/DEBIAN/postinst" << 'EOF'
 #!/bin/sh
 set -e
 
+NGINX_MAIN_CONF=/etc/nginx/nginx.conf
+FOIMS_NGINX_INCLUDE='include /etc/foims/nginx/foims.conf;'
+
+# 在 /etc/nginx/nginx.conf 的 http 块写入受管站点配置 include（幂等）
+ensure_nginx_include() {
+    [ -f "$NGINX_MAIN_CONF" ] || return 0
+    if grep -Eq '^[[:space:]]*include[[:space:]]+/etc/foims/nginx/foims\.conf;' "$NGINX_MAIN_CONF"; then
+        return 0
+    fi
+    TEMP_CONF=$(mktemp)
+    if ! awk -v inc="$FOIMS_NGINX_INCLUDE" '
+        !inserted {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "http {" || line == "http{") {
+                print
+                print "    " inc
+                inserted = 1
+                next
+            }
+        }
+        { print }
+        END { exit inserted ? 0 : 1 }
+    ' "$NGINX_MAIN_CONF" > "$TEMP_CONF"; then
+        rm -f "$TEMP_CONF"
+        echo "错误：无法在 $NGINX_MAIN_CONF 的 http 块写入 FOIMS include" >&2
+        return 1
+    fi
+    cat "$TEMP_CONF" > "$NGINX_MAIN_CONF"
+    rm -f "$TEMP_CONF"
+}
+
 case "$1" in
     configure)
         # 创建 foims 系统用户
@@ -334,6 +366,18 @@ case "$1" in
         # 创建必要的目录
         install -d -o foims -g foims -m 755 /var/log/foims
         install -d -o foims -g foims -m 755 /etc/foims
+        # 受管 nginx 站点配置目录：属主 foims，服务运行期直接改写配置
+        install -d -o foims -g foims -m 755 /etc/foims/nginx
+        # 旧版把完整站点配置放在 /etc/nginx/conf.d/foims.conf：
+        # 升级时迁入受管路径（保留证书选择）并移除旧文件，避免重复 server 块
+        OLD_NGINX_CONF=/etc/nginx/conf.d/foims.conf
+        if [ -f "$OLD_NGINX_CONF" ]; then
+            if ! grep -Fq "/etc/foims/nginx/foims.conf" "$OLD_NGINX_CONF" \
+                && [ -f /etc/foims/nginx/foims.conf ]; then
+                cp -p "$OLD_NGINX_CONF" /etc/foims/nginx/foims.conf
+            fi
+            rm -f "$OLD_NGINX_CONF"
+        fi
         # 数据库备份目录（初始化向导与定时备份任务的唯一落点）
         install -d -o foims -g foims -m 750 /usr/share/foims/backups
 
@@ -355,6 +399,10 @@ case "$1" in
         if [ -f /etc/foims/config.toml ]; then
             chown foims:foims /etc/foims/config.toml
             chmod 640 /etc/foims/config.toml
+        fi
+        if [ -f /etc/foims/nginx/foims.conf ]; then
+            chown foims:foims /etc/foims/nginx/foims.conf
+            chmod 644 /etc/foims/nginx/foims.conf
         fi
 
         # nginx worker 运行用户自动对齐：nginx worker 进程需能连接 UDS
@@ -408,11 +456,12 @@ FOIMS_EOF
             chmod 600 "$FOIMS_KEY"
         fi
 
-        # nginx 配置校验并重载：配置错误同样使安装失败（conffile 已由 dpkg
-        # 就位；本地管理员删除该文件时跳过校验，尊重现场裁剪）
-        if [ -f /etc/nginx/conf.d/foims.conf ] && command -v nginx >/dev/null 2>&1; then
+        # 写入 nginx.conf include 后校验并重载：配置错误使安装失败
+        # （本地管理员删除受管配置时跳过校验，尊重现场裁剪）
+        ensure_nginx_include
+        if [ -f /etc/foims/nginx/foims.conf ] && command -v nginx >/dev/null 2>&1; then
             nginx -t || {
-                echo "错误：nginx 配置校验失败（/etc/nginx/conf.d/foims.conf）" >&2
+                echo "错误：nginx 配置校验失败（/etc/foims/nginx/foims.conf）" >&2
                 exit 1
             }
             if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx; then
@@ -491,6 +540,11 @@ case "$1" in
         rm -f /etc/systemd/system/foims.service.d/uds-group.conf
         rmdir --ignore-fail-on-non-empty /etc/systemd/system/foims.service.d 2>/dev/null || true
 
+        # 移除安装时写入 /etc/nginx/nginx.conf 的 FOIMS include 行
+        if [ -f /etc/nginx/nginx.conf ]; then
+            sed -i '\#^[[:space:]]*include /etc/foims/nginx/foims\.conf;[[:space:]]*$#d' /etc/nginx/nginx.conf
+        fi
+
         # 删除用户
         if getent passwd foims > /dev/null; then
             deluser --system foims || true
@@ -513,7 +567,7 @@ echo ""
 echo "13. 创建 conffiles 文件..."
 cat > "$DEBPAK_DIR/DEBIAN/conffiles" << 'EOF'
 /etc/foims/config.toml
-/etc/nginx/conf.d/foims.conf
+/etc/foims/nginx/foims.conf
 EOF
 
 echo ""
@@ -594,8 +648,13 @@ Show version information and exit.
 .I /etc/foims/config.toml
 Configuration file.
 .TP
-.I /etc/nginx/conf.d/foims.conf
-nginx reverse proxy configuration (installed as a conffile).
+.I /etc/foims/nginx/foims.conf
+nginx reverse proxy configuration managed by the FOIMS service account
+(the service rewrites certificate paths at runtime).
+.TP
+.I /etc/nginx/nginx.conf
+nginx main configuration; the installer adds
+include /etc/foims/nginx/foims.conf; to its http block.
 .TP
 .I /etc/ssl/foims-certs/
 TLS certificates managed by the built-in certificate manager
@@ -670,13 +729,12 @@ EOF
 
 echo ""
 echo "17. 设置文件权限..."
-chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME" "$DEBPAK_DIR/usr/bin/foims-nginx-apply"
+chmod 755 "$DEBPAK_DIR/usr/bin/$BINARY_NAME"
 chmod 755 "$DEBPAK_DIR/DEBIAN/preinst"
 chmod 755 "$DEBPAK_DIR/DEBIAN/postinst"
 chmod 755 "$DEBPAK_DIR/DEBIAN/prerm"
 chmod 755 "$DEBPAK_DIR/DEBIAN/postrm"
 chmod 644 "$DEBPAK_DIR/usr/lib/systemd/system/foims.service"
-chmod 644 "$DEBPAK_DIR/usr/lib/systemd/system/foims-nginx-apply.service"
 chmod 644 "$DEBPAK_DIR/usr/share/doc/foims/copyright"
 
 # 为特定目录设置权限
@@ -686,8 +744,7 @@ chmod 755 "$DEBPAK_DIR/var/log"
 chmod 755 "$DEBPAK_DIR/var/log/foims"
 chmod 755 "$DEBPAK_DIR/etc"
 chmod 755 "$DEBPAK_DIR/etc/foims"
-chmod 755 "$DEBPAK_DIR/etc/nginx"
-chmod 755 "$DEBPAK_DIR/etc/nginx/conf.d"
+chmod 755 "$DEBPAK_DIR/etc/foims/nginx"
 chmod 755 "$DEBPAK_DIR/usr"
 chmod 755 "$DEBPAK_DIR/usr/lib"
 chmod 755 "$DEBPAK_DIR/usr/lib/systemd"
@@ -708,6 +765,7 @@ chmod 755 "$DEBPAK_DIR/usr/share/polkit-1/rules.d"
 # 为特定文件设置权限
 chmod 644 "$DEBPAK_DIR/usr/share/polkit-1/actions/cc.example.foims.policy"
 chmod 644 "$DEBPAK_DIR/usr/share/polkit-1/rules.d/foims.rules"
+chmod 644 "$DEBPAK_DIR/etc/foims/nginx/foims.conf"
 chmod 644 "$DEBPAK_DIR/usr/share/lintian/overrides/foims"
 
 echo ""
@@ -821,7 +879,17 @@ NOLOGIN=/usr/sbin/nologin
 getent group foims >/dev/null 2>&1 || groupadd -r foims
 id foims >/dev/null 2>&1 || useradd -r -g foims -s "\$NOLOGIN" -d /usr/share/foims -M -c "FOIMS Service Account" foims
 install -d -o foims -g foims -m 755 /var/log/foims /etc/foims
+install -d -o foims -g foims -m 755 /etc/foims/nginx
 install -d -o foims -g foims -m 750 /usr/share/foims/backups
+# 旧版把完整站点配置放在 /etc/nginx/conf.d/foims.conf：
+# 升级时迁入受管路径（保留证书选择）并移除旧文件，避免重复 server 块
+OLD_NGINX_CONF=/etc/nginx/conf.d/foims.conf
+if [ -f "\$OLD_NGINX_CONF" ]; then
+    if ! grep -Fq "/etc/foims/nginx/foims.conf" "\$OLD_NGINX_CONF" && [ -f /etc/foims/nginx/foims.conf ]; then
+        cp -p "\$OLD_NGINX_CONF" /etc/foims/nginx/foims.conf
+    fi
+    rm -f "\$OLD_NGINX_CONF"
+fi
 # 旧版静态资源目录（/opt/foims）已废弃：升级时清理残留
 rm -rf /opt/foims/web /opt/foims/config.toml
 rmdir /opt/foims 2>/dev/null || true
@@ -830,6 +898,10 @@ install -d -o foims -g foims -m 750 /etc/ssl/foims-ca /etc/ssl/foims-certs /etc/
 if [ -f /etc/foims/config.toml ]; then
     chown foims:foims /etc/foims/config.toml
     chmod 640 /etc/foims/config.toml
+fi
+if [ -f /etc/foims/nginx/foims.conf ]; then
+    chown foims:foims /etc/foims/nginx/foims.conf
+    chmod 644 /etc/foims/nginx/foims.conf
 fi
 NGINX_USER=""
 if [ -f /etc/nginx/nginx.conf ]; then
@@ -862,9 +934,36 @@ else
     chmod 644 "\$FOIMS_CERT"
     chmod 600 "\$FOIMS_KEY"
 fi
-if [ -f /etc/nginx/conf.d/foims.conf ] && command -v nginx >/dev/null 2>&1; then
+NGINX_MAIN_CONF=/etc/nginx/nginx.conf
+FOIMS_NGINX_INCLUDE='include /etc/foims/nginx/foims.conf;'
+if [ -f "\$NGINX_MAIN_CONF" ] && ! grep -Eq '^[[:space:]]*include[[:space:]]+/etc/foims/nginx/foims\.conf;' "\$NGINX_MAIN_CONF"; then
+    TEMP_CONF=\$(mktemp)
+    if awk -v inc="\$FOIMS_NGINX_INCLUDE" '
+        !inserted {
+            line = \$0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+\$/, "", line)
+            if (line == "http {" || line == "http{") {
+                print
+                print "    " inc
+                inserted = 1
+                next
+            }
+        }
+        { print }
+        END { exit inserted ? 0 : 1 }
+    ' "\$NGINX_MAIN_CONF" > "\$TEMP_CONF"; then
+        cat "\$TEMP_CONF" > "\$NGINX_MAIN_CONF"
+        rm -f "\$TEMP_CONF"
+    else
+        rm -f "\$TEMP_CONF"
+        echo "错误：无法在 \$NGINX_MAIN_CONF 的 http 块写入 FOIMS include" >&2
+        exit 1
+    fi
+fi
+if [ -f /etc/foims/nginx/foims.conf ] && command -v nginx >/dev/null 2>&1; then
     nginx -t || {
-        echo "错误：nginx 配置校验失败（/etc/nginx/conf.d/foims.conf）" >&2
+        echo "错误：nginx 配置校验失败（/etc/foims/nginx/foims.conf）" >&2
         exit 1
     }
     if systemctl is-active --quiet nginx 2>/dev/null; then
@@ -894,19 +993,21 @@ if [ "\$1" -eq 0 ]; then
     rm -rf /etc/ssl/foims-ca /etc/ssl/foims-certs /etc/ssl/foims-import-certs /etc/ssl/foims-import-cas
     rm -f /etc/systemd/system/foims.service.d/uds-group.conf
     rmdir --ignore-fail-on-non-empty /etc/systemd/system/foims.service.d 2>/dev/null || true
+    if [ -f /etc/nginx/nginx.conf ]; then
+        sed -i '\#^[[:space:]]*include /etc/foims/nginx/foims\.conf;[[:space:]]*\$#d' /etc/nginx/nginx.conf
+    fi
     id foims >/dev/null 2>&1 && userdel foims || true
 fi
 
 %files
 %attr(755,root,root) /usr/bin/foims
-%attr(755,root,root) /usr/bin/foims-nginx-apply
 /usr/share/foims/web
 /var/log/foims
 %dir /etc/foims
+%dir /etc/foims/nginx
 %config(noreplace) /etc/foims/config.toml
-%config(noreplace) /etc/nginx/conf.d/foims.conf
+%config(noreplace) /etc/foims/nginx/foims.conf
 /usr/lib/systemd/system/foims.service
-/usr/lib/systemd/system/foims-nginx-apply.service
 /usr/share/foims/deploy
 /usr/share/foims/scripts
 /usr/share/doc/foims

@@ -89,12 +89,13 @@ cargo build --release
 
 ```bash
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin foims
-sudo install -d -o foims -g foims /etc/foims /var/log/foims \
+sudo install -d -o foims -g foims /etc/foims /etc/foims/nginx /var/log/foims \
   /usr/share/foims/web /usr/share/foims/backups \
   /etc/ssl/foims-ca /etc/ssl/foims-certs \
   /etc/ssl/foims-import-certs /etc/ssl/foims-import-cas
 
 sudo install -m 0755 target/release/foims /usr/bin/foims
+sudo install -m 0644 -o foims -g foims deploy/nginx/foims.conf /etc/foims/nginx/foims.conf
 sudo cp -a frontend/dist/. /usr/share/foims/web/
 sudo cp config.toml.example /etc/foims/config.toml
 sudo chown foims:foims /etc/foims/config.toml
@@ -106,7 +107,7 @@ sudo chmod 0640 /etc/foims/config.toml
 1. 保留 `[jwt].secret` 的示例占位符即可：首次启动会为当前部署生成随机密钥并写回配置；也可通过 `FOIMS_JWT_SECRET` 显式提供。已有自定义密钥不会自动轮换。
 2. 准备 PostgreSQL 数据库与账号，并确认 `[server.listen]` 的 UDS 路径和属组。
 3. 对照 [deploy/services/foims.service](deploy/services/foims.service) 检查运行用户、路径与安全限制；文末命令会复制并注册该单元。
-4. 参考 [deploy/nginx/foims.conf](deploy/nginx/foims.conf) 配置 nginx、TLS 与 UDS；手动准备证书，或先使用 `openssl` 生成临时自签名证书。
+4. 站点配置正文为 `/etc/foims/nginx/foims.conf`（属主 `foims`，证书管理页运行期直接改写），参考 [deploy/nginx/foims.conf](deploy/nginx/foims.conf) 配置 TLS 与 UDS；在 `/etc/nginx/nginx.conf` 的 `http {}` 块内加入 `include /etc/foims/nginx/foims.conf;`。手动准备证书，或先使用 `openssl` 生成临时自签名证书。
 5. 校准 `foims.service` 中的 `User`、`Group`、`SupplementaryGroups` 和 `ReadWritePaths`，确保服务账户能读取配置/证书、写日志与备份。仓库内单元已启用 `ProtectSystem=strict`，并在 `ReadWritePaths` 中放行 `/etc/ssl/foims-ca`、`/etc/ssl/foims-certs`、`/etc/ssl/foims-import-certs`、`/etc/ssl/foims-import-cas`；自行改写时须保留这四项，且确认四个目录都已按上文创建，否则服务会因挂载命名空间初始化失败而无法启动。
 6. 执行 `nginx -t`，然后启动服务：
 
