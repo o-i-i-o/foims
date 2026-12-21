@@ -97,7 +97,7 @@ impl Default for ListenConfig {
 pub struct ServerConfig {
     pub host: String,              // IPv4地址（保留用于公共 URL 解析）
     pub host_ipv6: Option<String>, // IPv6地址（保留用于公共 URL 解析）
-    pub public_url: String,        // 服务器公共URL，用于构建重置链接等
+    pub public_url: String,        // 服务器公开URL，用于构建重置链接等
     pub page_timeout: Option<u64>, // 页面超时时间（分钟）
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>, // CORS允许的源列表

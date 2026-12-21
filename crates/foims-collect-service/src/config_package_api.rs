@@ -217,7 +217,7 @@ fn valid_server_addr(addr: &str) -> bool {
 }
 
 /// 解析配置包内上报地址，优先级：
-/// 1. 公共URL开关开启：主机名取系统配置 server.public_url（未配置则返回
+/// 1. 公开URL开关开启：主机名取系统配置 server.public_url（未配置则返回
 ///    参数错误），端口取监听端口——监听地址/端口可能经代理、NAT 映射，
 ///    并非 agent 可达的真实上报地址；
 /// 2. 开关关闭且填写覆盖地址：仅取主机（纯主机形式，裸 IPv6 拒绝），端口
@@ -499,7 +499,7 @@ mod tests {
             .parse()
             .unwrap();
 
-        // 优先级 1：公共URL开关 → 公共URL主机 + 监听端口
+        // 优先级 1：公开URL开关 → 公开URL主机 + 监听端口
         assert_eq!(
             resolve_report_addr(
                 ReportAddressMode::PublicUrl,
