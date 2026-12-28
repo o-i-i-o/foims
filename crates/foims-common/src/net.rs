@@ -433,6 +433,19 @@ mod tests {
         assert!(!is_secure_from_parts(&http));
 
         assert!(!is_secure_from_parts(&parts_with_headers(&[])));
+
+        // 可信对端（回环或 UDS 无对端）采信转发协议头；非回环直连对端忽略该头
+        let peer_https = "https";
+        let loopback = parts_with_peer(
+            IpAddr::from([127, 0, 0, 1]),
+            &[("X-Forwarded-Proto", peer_https)],
+        );
+        assert!(is_secure_from_parts(&loopback));
+        let remote = parts_with_peer(
+            IpAddr::from([192, 0, 2, 10]),
+            &[("X-Forwarded-Proto", peer_https)],
+        );
+        assert!(!is_secure_from_parts(&remote));
     }
 
     // 可信代理判定

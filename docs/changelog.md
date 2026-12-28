@@ -15,3 +15,4 @@
 
 ### 重要！本文件只作为版本记录，禁止智能体全量引用本文档造成上下文超限制
 版本摘要
+- 认证修复与 HTTPS 统一：删除 HTTP 开发配置 `foims-dev.conf`，`pak.sh`、Vite 代理与现场 nginx 统一走 `foims.conf` HTTPS（消除 HTTP 下 `Secure` Cookie 被拒存导致登录后立即退出，密码找回 `public_url` 示例补全 `https://`）；前端会话失效改为立即跳转并将原因持久化到登录页标题下方首屏可见位置展示，refresh 区分凭证失效与网络/5xx 临时故障，logout 归入公共端点；后端改密在事务行锁内校验旧密码，`is_secure_from_parts` 仅对可信回环/UDS 来源采信 `X-Forwarded-Proto`。

@@ -9,10 +9,11 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
-import { apiGet, redirectToLogin } from "../api/client";
+import { apiGet } from "../api/client";
 import { useAuthStore } from "../stores/auth";
 import { NAV_ITEMS } from "../router/index";
 import { initTooltip } from "../composables/useTooltip";
+import { showToast } from "../composables/useToast";
 import { usePageTimeout } from "../composables/usePageTimeout";
 import { activeSectionTabs, requestSectionSubTab } from "../composables/useSubTabs";
 import { SECTION_SUB_TABS } from "../config/subNavigation";
@@ -161,7 +162,7 @@ watch(
 
 const showChangePassword = ref(false);
 
-/** 登录态复核：失败一律回登录页 */
+/** 登录态复核：401 由 client 统一续期/跳转；网络或服务端临时故障仅提示不清会话 */
 async function verifySession() {
   if (!auth.user) {
     return;
@@ -169,14 +170,16 @@ async function verifySession() {
   try {
     const result = await apiGet<Pick<UserInfo, "id" | "username" | "role">>("/api/auth/me");
     if (!result.success || !result.data) {
-      redirectToLogin();
+      if (result.errorType !== "token_expired") {
+        showToast(result.message || t("api.request_failed"), "error");
+      }
       return;
     }
     // 其他会话调整角色后，以服务端当前 claims 刷新本地快照、菜单与只读能力。
     auth.updateCurrentUser(result.data);
   } catch (error) {
     console.error("检查登录状态失败:", error);
-    redirectToLogin();
+    showToast(t("api.network_error"), "error");
   }
 }
 

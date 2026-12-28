@@ -83,14 +83,23 @@ pub fn get_user_agent_from_parts(parts: &Parts) -> String {
 }
 
 /// 判断请求是否为 HTTPS（基于 X-Forwarded-Proto 头，适用于反代后的 UDS 部署）
+///
+/// 与真实 IP 提取同口径：仅当无 TCP 对端（本机 UDS 代理）或对端为回环地址时
+/// 才采信 `X-Forwarded-Proto`，避免直连后端的客户端伪造协议标记。
 #[must_use]
 pub fn is_secure_from_parts(parts: &Parts) -> bool {
-    parts
-        .headers
-        .get("X-Forwarded-Proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("https"))
-        .unwrap_or(false)
+    let peer_trusted = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| is_trusted_proxy(&ci.0.ip()))
+        .unwrap_or(true);
+    peer_trusted
+        && parts
+            .headers
+            .get("X-Forwarded-Proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("https"))
+            .unwrap_or(false)
 }
 
 /// 可信代理判定：仅信任回环地址（127.0.0.1 / ::1）。

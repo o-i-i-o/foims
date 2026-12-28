@@ -14,8 +14,7 @@
  * 会话续期完全由服务端驱动的 401 重试承担（queryFn 统一走 401 恢复路径）。
  */
 import { i18n } from "../i18n/index";
-import { clearSession } from "../utils/session";
-import { showToast } from "../composables/useToast";
+import { clearSession, saveLoginNotice } from "../utils/session";
 import type { ApiResult, MessageParams } from "../types/api";
 
 function t(key: string, params: Record<string, string> = {}): string {
@@ -44,14 +43,21 @@ function translateServerMessage<T>(data: T): T {
 }
 
 let isRedirecting = false;
-let refreshPromise: Promise<boolean> | null = null;
+let refreshPromise: Promise<RefreshStatus> | null = null;
+
+/** 刷新结果三态：会话续期成功 / 凭证确已失效 / 网络或服务端临时故障 */
+export type RefreshStatus = "ok" | "unauthorized" | "error";
 
 const REFRESH_LOCK_NAME = "foims:auth-refresh";
 const REFRESH_RESULT_KEY = "foims:auth-refresh-result";
 const SESSION_RESTORED_KEY = "foims:session-restored-at";
 interface StoredRefreshResult {
   id: number;
-  success: boolean;
+  status: RefreshStatus;
+}
+
+function isRefreshStatus(value: unknown): value is RefreshStatus {
+  return value === "ok" || value === "unauthorized" || value === "error";
 }
 
 /** 读取跨标签刷新结果；id 用来区分本次调用前已见的旧结果。 */
@@ -62,16 +68,16 @@ function readRefreshResult(): StoredRefreshResult | null {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return null;
     const record = parsed as Record<string, unknown>;
-    if (typeof record.id !== "number" || typeof record.success !== "boolean") return null;
-    return { id: record.id, success: record.success };
+    if (typeof record.id !== "number" || !isRefreshStatus(record.status)) return null;
+    return { id: record.id, status: record.status };
   } catch {
     return null;
   }
 }
 
-function storeRefreshResult(id: number, success: boolean): void {
+function storeRefreshResult(id: number, status: RefreshStatus): void {
   try {
-    const value: StoredRefreshResult = { id, success };
+    const value: StoredRefreshResult = { id, status };
     localStorage.setItem(REFRESH_RESULT_KEY, JSON.stringify(value));
   } catch {
     // 存储被禁用时仍有 Web Lock 内的本标签结果；退化为各标签自行刷新。
@@ -114,6 +120,7 @@ function isPublicAuthEndpoint(url: unknown): boolean {
     normalizedUrl === "/api/auth/forgot-password" ||
     normalizedUrl === "/api/auth/reset-password" ||
     normalizedUrl === "/api/auth/refresh" ||
+    normalizedUrl === "/api/auth/logout" ||
     normalizedUrl === "/api/auth/methods" ||
     normalizedUrl === "/api/auth/init-status" ||
     normalizedUrl === "/api/auth/captcha" ||
@@ -122,41 +129,45 @@ function isPublicAuthEndpoint(url: unknown): boolean {
   );
 }
 
-async function performRefresh(): Promise<boolean> {
+async function performRefresh(): Promise<RefreshStatus> {
   try {
     const response = await fetch("/api/auth/refresh", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" }
     });
+    if (response.status === 401 || response.status === 403) {
+      return "unauthorized";
+    }
     if (!response.ok) {
-      return false;
+      return "error";
     }
     const result: unknown = await response.json();
-    return (result as { success?: unknown }).success === true;
+    return (result as { success?: unknown }).success === true ? "ok" : "unauthorized";
   } catch (error) {
     console.error("令牌刷新失败:", error);
-    return false;
+    return "error";
   }
 }
 
 /** 持锁者实际刷新；排队标签若发现调用后产生的新结果，直接复用。 */
-async function refreshAsLeader(seenResultId: number): Promise<boolean> {
+async function refreshAsLeader(seenResultId: number): Promise<RefreshStatus> {
   const latest = readRefreshResult();
   if (latest && latest.id > seenResultId) {
-    return latest.success;
+    return latest.status;
   }
-  const success = await performRefresh();
+  const status = await performRefresh();
   const nextId = (latest?.id ?? seenResultId) + 1;
-  storeRefreshResult(nextId, success);
-  if (success) {
+  storeRefreshResult(nextId, status);
+  if (status === "ok") {
     // SSE 不走 fetch 拦截器；本标签立即重建，其他标签经 storage 事件重建。
     announceSessionRestored();
   }
-  return success;
+  return status;
 }
 
-export function refreshToken(): Promise<boolean> {
+/** 刷新会话并区分失效与临时故障（仅 unauthorized 表示凭证确实失效） */
+export function refreshSession(): Promise<RefreshStatus> {
   if (refreshPromise) {
     return refreshPromise;
   }
@@ -180,8 +191,16 @@ export function refreshToken(): Promise<boolean> {
   return refreshPromise;
 }
 
-export function redirectToLogin(): void {
+export async function refreshToken(): Promise<boolean> {
+  return (await refreshSession()) === "ok";
+}
+
+/** 跳转登录页；需展示的提示写入 sessionStorage，跨整页跳转后由登录页读取 */
+export function redirectToLogin(message?: string): void {
   clearSession();
+  if (message) {
+    saveLoginNotice(message);
+  }
   window.location.href = "/index.html";
 }
 
@@ -190,7 +209,7 @@ interface RequestOptions extends Omit<RequestInit, "headers"> {
   headers?: Record<string, string>;
 }
 
-/** 401 处理：公共认证端点返回真实错误；其余刷新令牌重试，失败跳登录页 */
+/** 401 处理：公共认证端点返回真实错误；其余刷新令牌重试，仅凭证失效跳登录页 */
 async function handleUnauthorized<T>(
   url: string,
   response: Response,
@@ -201,17 +220,26 @@ async function handleUnauthorized<T>(
     return parseErrorResponse<T>(response, t("api.auth_failed"), "unauthorized");
   }
 
-  const refreshed = await refreshToken();
-  if (refreshed && retryCount < 3) {
+  const status = await refreshSession();
+  if (status === "ok" && retryCount < 3) {
     return request<T>(url, options, retryCount + 1);
   }
 
+  if (status === "error") {
+    // 网络或服务端临时故障：保留会话与当前页面，不把用户踢回登录页
+    return {
+      success: false,
+      message: t("api.network_error"),
+      errorType: "network_error",
+      data: null
+    };
+  }
+
+  // 凭证确实失效：立即跳转，原因写入 sessionStorage 由登录页展示，
+  // 避免旧页面定时器未触发就被整页卸载导致静默退出。
   if (!isRedirecting) {
     isRedirecting = true;
-    showToast(t("api.token_expired"), "error");
-    setTimeout(() => {
-      redirectToLogin();
-    }, 1500);
+    redirectToLogin(t("api.token_expired"));
   }
   return { success: false, message: t("api.token_expired"), errorType: "token_expired", data: null };
 }

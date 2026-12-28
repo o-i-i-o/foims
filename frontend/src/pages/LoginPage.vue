@@ -9,7 +9,7 @@
  */
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick } from "vue";
 import { useI18n } from "vue-i18n";
-import { refreshToken } from "../api/client";
+import { refreshSession } from "../api/client";
 import {
   SSO_LOGIN_URL,
   completeSsoTwoFactor,
@@ -30,7 +30,8 @@ import {
   type LdapTwoFactorBody
 } from "../api/auth";
 import { CA_DOWNLOAD_URL } from "../api/system";
-import { hasSession, setUser, clearSession } from "../utils/session";
+import { hasSession, setUser, clearSession, takeLoginNotice } from "../utils/session";
+import { showToast } from "../composables/useToast";
 import ForgotPasswordModal from "../components/ForgotPasswordModal.vue";
 import ResetPasswordModal from "../components/ResetPasswordModal.vue";
 import AppToast from "../components/AppToast.vue";
@@ -174,12 +175,14 @@ async function checkLoginStatus() {
       return;
     }
     if (response.status === 401) {
-      const refreshed = await refreshToken();
-      if (refreshed) {
+      const status = await refreshSession();
+      if (status === "ok") {
         window.location.href = "/main.html";
         return;
       }
-      clearSession();
+      if (status === "unauthorized") {
+        clearSession();
+      }
     }
   } catch {
     // 登录态探测失败不影响登录页可用性，静默回退到未登录展示
@@ -407,7 +410,8 @@ async function handleSendTwoFactorCode() {
       challenge: tempAuthData.challenge
     });
     if (result.success) {
-      showError("");
+      clearError();
+      showToast(t("login.code_sent"), "success");
       startCountdown(60);
     } else {
       showError(result.message || t("login.code_send_failed"));
@@ -1032,6 +1036,9 @@ onMounted(async () => {
   const ssoUsername = ssoHash.get("sso_username") ?? "";
   cleanUrlParams();
 
+  // 先消费上一次跳转带来的提示，避免已登录自动跳回主界面后残留
+  const loginNotice = takeLoginNotice();
+
   // 重置邮件链接必须优先于已登录会话跳转，否则用户无法在当前浏览器改密。
   if (!resetToken.value) {
     await checkLoginStatus();
@@ -1045,6 +1052,9 @@ onMounted(async () => {
   }
   if (ssoErrorKey) {
     showError(t(ssoErrorKey));
+  } else if (loginNotice) {
+    errorMessage.value = loginNotice;
+    errorVisible.value = true;
   }
 
   // 减少动态效果偏好：不绑定鼠标跟随、不调度眨眼，吉祥物保持静态姿态
@@ -1158,6 +1168,11 @@ onUnmounted(() => {
           <div class="form-header">
             <h1>{{ t("login.welcome") }}</h1>
             <p>{{ t("login.subtitle") }}</p>
+          </div>
+
+          <!-- 错误/会话提示放在标题下方首屏可见位置；表单底部超出右侧面板滚动区会看不到 -->
+          <div class="login-error-message" :class="{ show: errorVisible }" role="alert" aria-live="polite">
+            {{ errorMessage }}
           </div>
 
           <!-- 登录模式 Tabs：密码 / 邮箱 / LDAP / SSO（LDAP 与 SSO 默认隐藏，
@@ -1496,10 +1511,6 @@ onUnmounted(() => {
                 </button>
               </form>
             </div>
-          </div>
-
-          <div class="login-error-message" :class="{ show: errorVisible }" role="alert" aria-live="polite">
-            {{ errorMessage }}
           </div>
 
           <!-- 站点根证书下载入口：CA 证书是公开数据，登录前即可下载；

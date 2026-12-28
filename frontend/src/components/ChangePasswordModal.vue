@@ -48,7 +48,7 @@ async function handleSubmit() {
     showToast(result.message, "success");
     emit("close");
     setTimeout(() => {
-      redirectToLogin();
+      redirectToLogin(result.message);
     }, 1200);
   } else {
     showToast(result.message, "error");

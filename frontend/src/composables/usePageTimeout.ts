@@ -1,12 +1,12 @@
 /**
  * 页面空闲超时（等保要求）：
  * 超时阈值取服务端配置（page_timeout，缺省 30 分钟），用户输入事件重置
- * 计时；超时后先尝试刷新令牌——成功提示会话已刷新，失败提示重新登录并
- * 跳回登录页。
+ * 计时；超时后先尝试刷新令牌——成功提示会话已刷新，会话确已失效时提示重新
+ * 登录并跳回登录页；网络/服务端临时故障保留当前页面并重新计时。
  */
 import { onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
-import { apiGet, redirectToLogin, refreshToken } from "../api/client";
+import { apiGet, redirectToLogin, refreshSession } from "../api/client";
 import { showToast } from "./useToast";
 import type { PageTimeoutConfig } from "../types/api/generated/PageTimeoutConfig";
 
@@ -42,18 +42,20 @@ export function usePageTimeout(): void {
   }
 
   async function handleTimeout(): Promise<void> {
-    const refreshed = await refreshToken();
+    const status = await refreshSession();
 
-    if (refreshed) {
+    if (status === "ok") {
       showToast(t("auth.session_refreshed"), "success");
       resetTimeout();
       return;
     }
+    if (status === "error") {
+      showToast(t("api.network_error"), "warning");
+      resetTimeout();
+      return;
+    }
 
-    showToast(t("auth.session_timeout"), "info");
-    setTimeout(() => {
-      redirectToLogin();
-    }, 2000);
+    redirectToLogin(t("auth.session_timeout"));
   }
 
   onMounted(async () => {

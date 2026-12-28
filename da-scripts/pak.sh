@@ -41,7 +41,21 @@ echo 更新Nginx配置文件
 sudo rm -f /etc/nginx/conf.d/foims-dev.conf
 sudo rm -f /etc/nginx/conf.d/foims.conf
 sudo install -d -o foims -g foims -m 755 /etc/foims/nginx
-sudo install -m 644 -o foims -g foims deploy/nginx/foims-dev.conf /etc/foims/nginx/foims.conf
+
+# 统一使用生产 HTTPS 配置；nginx 启动前必须已有默认证书（与包安装 postinst 同口径幂等生成）
+FOIMS_CERT=/etc/ssl/foims-certs/default_cert.pem
+FOIMS_KEY=/etc/ssl/foims-certs/default_cert.key
+if [ ! -f "$FOIMS_CERT" ] || [ ! -f "$FOIMS_KEY" ] \
+    || ! sudo openssl x509 -checkend 86400 -noout -in "$FOIMS_CERT" >/dev/null 2>&1; then
+    sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$FOIMS_KEY" -out "$FOIMS_CERT" -days 3650 \
+        -subj "/O=FOIMS/CN=$(hostname)" \
+        -addext "subjectAltName=DNS:$(hostname),DNS:localhost,IP:127.0.0.1,IP:::1"
+    sudo chmod 644 "$FOIMS_CERT"
+    sudo chmod 600 "$FOIMS_KEY"
+fi
+
+sudo install -m 644 -o foims -g foims deploy/nginx/foims.conf /etc/foims/nginx/foims.conf
 if [ -f /etc/nginx/nginx.conf ] && ! grep -Eq '^[[:space:]]*include[[:space:]]+/etc/foims/nginx/foims\.conf;' /etc/nginx/nginx.conf; then
     TMP_CONF=$(mktemp)
     if awk -v inc='include /etc/foims/nginx/foims.conf;' '

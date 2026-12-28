@@ -172,16 +172,18 @@ pub async fn change_password<P: AuthProvider>(
     let user_id = Uuid::parse_str(&auth.sub)
         .map_err(|e| AppError::Validation(msg("server.common.user_id_invalid").with("error", e)))?;
 
+    // 密码写入与历史记录同事务提交；先锁用户行再读哈希校验当前密码，
+    // 避免两个并发自助改密同时基于同一旧密码通过校验。
+    let mut tx = conn.begin().await?;
     let (password_hash,): (String,) =
-        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1 FOR UPDATE")
             .bind(user_id)
-            .fetch_optional(&conn)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| AppError::NotFound(msg("server.user.not_found")))?;
 
     let old_for_verify = req.old_password.clone();
-    let hash_for_verify = password_hash;
-    let valid = tokio::task::spawn_blocking(move || verify(&old_for_verify, &hash_for_verify))
+    let valid = tokio::task::spawn_blocking(move || verify(&old_for_verify, &password_hash))
         .await
         .map_err(|e| {
             AppError::Internal(msg("server.auth.password_verify_task_failed").with("error", e))
@@ -202,16 +204,8 @@ pub async fn change_password<P: AuthProvider>(
         )));
     }
 
-    let hashed_password = hash_password(&req.new_password).await?;
-
-    // 密码写入与历史记录同事务提交；先锁用户行再校验当前密码与历史，
-    // 避免两个并发自助改密同时基于旧密码通过复用检查。
-    let mut tx = conn.begin().await?;
-    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
     crate::password_policy::validate_password(&mut tx, user_id, &req.new_password).await?;
+    let hashed_password = hash_password(&req.new_password).await?;
 
     sqlx::query(
         "UPDATE users SET password_hash = $1, tokens_invalidated_at = clock_timestamp(), password_changed_at = clock_timestamp(), updated_at = clock_timestamp(), security_version = security_version + 1 WHERE id = $2",

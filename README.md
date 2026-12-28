@@ -173,7 +173,7 @@ npm ci
 npm run dev        # http://localhost:5173
 ```
 
-Vite 将 `/api` 代理到 `http://localhost` 的 nginx。可参考 [deploy/nginx/foims-dev.conf](deploy/nginx/foims-dev.conf)；该文件是 HTTP 开发配置，不应直接用于公网。生产页面仍由 nginx 托管 `frontend/dist/`。
+Vite 将 `/api` 代理到本机 nginx 的 `https://127.0.0.1`（`secure: false` 以适配自签证书）。开发与生产统一使用 [deploy/nginx/foims.conf](deploy/nginx/foims.conf)（80 端口跳转 443 HTTPS），部署脚本 `da-scripts/pak.sh` 同样安装该配置。Vite 开发入口为 `http://localhost:5173`；生产页面由 nginx 在 HTTPS 下托管 `frontend/dist/`。
 
 ## 配置
 

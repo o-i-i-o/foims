@@ -9,6 +9,7 @@ export type UserInfo = User;
 
 const USER_KEY = "user";
 const REMEMBER_ME_KEY = "rememberMe";
+const LOGIN_NOTICE_KEY = "foims:login-notice";
 
 // 浏览器禁用存储时 localStorage/sessionStorage 访问抛 SecurityError：
 // 读写均需防护，失败时降级进程内副本（刷新后丢失，重新登录即可）
@@ -91,4 +92,16 @@ export function updateUser(updates: Partial<UserInfo>): UserInfo | null {
     return updatedUser;
   }
   return null;
+}
+
+/** 跨整页跳转保留登录提示（sessionStorage 随标签页生命周期存续） */
+export function saveLoginNotice(message: string): void {
+  safeSet(sessionStorage, LOGIN_NOTICE_KEY, message);
+}
+
+/** 取出并消费登录提示，避免后续进入登录页重复展示 */
+export function takeLoginNotice(): string | null {
+  const { ok, value } = safeGet(sessionStorage, LOGIN_NOTICE_KEY);
+  safeRemove(sessionStorage, LOGIN_NOTICE_KEY);
+  return ok ? value : null;
 }
