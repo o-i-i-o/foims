@@ -19,6 +19,7 @@ import { useLiveDevicePorts } from "../../composables/useLiveAgents";
 import { formatBps, formatDateTime } from "../../utils/formatter";
 import { invalidateDeviceWrite, queryKeys } from "../../utils/queryKeys";
 import { useAuthStore } from "../../stores/auth";
+import { canViewAgentMonitoring } from "../../utils/permissions";
 import { useSyncTimer } from "../../composables/useSyncTimer";
 import ModalShell from "../ModalShell.vue";
 import PortDetailModal from "./PortDetailModal.vue";
@@ -38,8 +39,9 @@ const props = withDefaults(
     deviceId: string;
     deviceName?: string;
     embedded?: boolean;
+    readonly?: boolean;
   }>(),
-  { deviceName: "", embedded: false }
+  { deviceName: "", embedded: false, readonly: false }
 );
 
 const emit = defineEmits<{ close: [] }>();
@@ -67,7 +69,7 @@ const cards = computed(() => nicsQuery.data.value ?? []);
 // 仅覆盖运行状态与收/发速率，缺失实时数据时回退库内值
 const { detail: liveDetail } = useLiveDevicePorts(
   props.deviceId,
-  !auth.hiddenSections.includes("agents")
+  canViewAgentMonitoring(auth.role)
 );
 const livePortsByName = computed(() => {
   const map = new Map<string, LivePort>();
@@ -186,6 +188,9 @@ interface PortFormSource {
 const portDetail = ref<PortFormSource | null>(null);
 
 function openPortDetail(iface: NicPort | null): void {
+  if (props.readonly) {
+    return;
+  }
   portDetail.value = {
     portId: iface?.id || "",
     deviceId: props.deviceId,
@@ -254,7 +259,11 @@ async function startSnmpSync(): Promise<void> {
               v-for="iface in sortedPorts(card)"
               :key="iface.id"
               class="port-item"
-              :class="[iface.device_managed ? 'nic-interface' : '', `status-${portStatus(iface)}`]"
+              :class="[
+                iface.device_managed ? 'nic-interface' : '',
+                `status-${portStatus(iface)}`,
+                { 'is-readonly': props.readonly }
+              ]"
               @click="openPortDetail(iface)"
             >
               {{ extractPortLastNumber(iface.name) || (iface.name || "?").slice(0, 3) }}
@@ -267,7 +276,7 @@ async function startSnmpSync(): Promise<void> {
         </p>
       </template>
     </div>
-    <template #footer>
+    <template v-if="!props.readonly" #footer>
       <button type="button" class="btn-primary" @click="openPortDetail(null)">
         {{ t("device.add_device_port") }}
       </button>
@@ -276,6 +285,22 @@ async function startSnmpSync(): Promise<void> {
       </button>
     </template>
 
-    <PortDetailModal v-if="portDetail" :port="portDetail" @close="portDetail = null" @saved="onPortSaved" />
+    <PortDetailModal
+      v-if="portDetail && !props.readonly"
+      :port="portDetail"
+      @close="portDetail = null"
+      @saved="onPortSaved"
+    />
   </ModalShell>
 </template>
+
+<style scoped>
+/* 只读时保留端口悬停详情，但不呈现可点击的编辑入口 */
+.port-item.is-readonly {
+  cursor: default;
+}
+
+.port-item.is-readonly:hover {
+  transform: none;
+}
+</style>

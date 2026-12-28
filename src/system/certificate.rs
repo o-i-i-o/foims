@@ -236,8 +236,8 @@ fn serve_file(content: Vec<u8>, filename: &str, content_type: &str) -> Result<Re
 }
 
 /// POST /api/system/certificate/import：导入证书对（系统管理员；multipart
-/// 字段 cert/key 必填、ca 可选且仅供导出终端根证书使用、purpose 可选声明
-/// 用途（缺省 nginx，非法值 400）；缺失或格式非法 400）。
+/// 字段 cert/key 必填，ca 可选且会在校验通过后替换站点 CA 及旧 CA 私钥，
+/// purpose 可选声明用途（缺省 nginx，非法值 400）；缺失或格式非法 400）。
 pub async fn import(
     State(state): State<Arc<AppState>>,
     meta: RequestMeta,
@@ -316,6 +316,17 @@ pub async fn import(
     ))
 }
 
+/// 在配置/证书生命周期写锁内执行完整操作。删除的 nginx 引用检查与文件
+/// 删除、apply 的配置改写都必须整体处于临界区。
+async fn with_certificate_write_lock<T, F, Fut>(lock: &tokio::sync::Mutex<()>, operation: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let _guard = lock.lock().await;
+    operation().await
+}
+
 /// DELETE /api/system/certificate/{kind}/{file_stem}：删除证书对（系统管理员；
 /// kind 非法 400，文件不存在 404）。
 pub async fn delete(
@@ -327,7 +338,10 @@ pub async fn delete(
     let cert_kind = CertKind::parse(&kind)
         .ok_or_else(|| AppError::Validation(msg("server.certificate.kind_invalid")))?;
 
-    delete_certificate(cert_kind, &file_stem).await?;
+    with_certificate_write_lock(&state.config_write_lock, || {
+        delete_certificate(cert_kind, &file_stem)
+    })
+    .await?;
 
     let details = serde_json::json!({ "kind": kind, "file_stem": file_stem });
     log_op_best_effort(
@@ -347,8 +361,8 @@ pub async fn delete(
 }
 
 /// POST /api/system/certificate/{kind}/{file_stem}/apply：把该证书的证书/私钥
-/// 路径整体替换进 nginx 的 foims.conf（系统管理员；kind 非法 400，文件不存在
-/// 404；不自动重启服务，由前端提示用户重启生效）。
+/// 路径整体替换进受管 nginx 配置（/etc/foims/nginx/foims.conf，系统管理员；
+/// kind 非法 400，文件不存在 404；不自动重启服务，由前端提示用户重启生效）。
 pub async fn apply(
     State(state): State<Arc<AppState>>,
     meta: RequestMeta,
@@ -358,13 +372,18 @@ pub async fn apply(
     let cert_kind = CertKind::parse(&kind)
         .ok_or_else(|| AppError::Validation(msg("server.certificate.kind_invalid")))?;
 
-    let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
-
-    let updated: Vec<String> = result
-        .updated
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    foims_x509_management::validate_stem(&file_stem)?;
+    let updated = with_certificate_write_lock(&state.config_write_lock, || async {
+        let result = apply_certificate_to_nginx(cert_kind, &file_stem).await?;
+        Ok::<Vec<String>, AppError>(
+            result
+                .updated
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        )
+    })
+    .await?;
     let details = serde_json::json!({
         "kind": kind,
         "file_stem": file_stem,
@@ -384,4 +403,46 @@ pub async fn apply(
         (),
         "server.certificate.apply_succeeded",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_certificate_write_lock;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Mutex, oneshot};
+
+    #[tokio::test]
+    async fn 证书写锁_后一操作等待前一操作完整结束() {
+        let lock = Arc::new(Mutex::new(()));
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let first_lock = Arc::clone(&lock);
+        let first = tokio::spawn(async move {
+            with_certificate_write_lock(&first_lock, || async {
+                first_started_tx.send(()).unwrap_or(());
+                release_rx.await.unwrap_or(());
+            })
+            .await;
+        });
+        first_started_rx.await.unwrap_or(());
+
+        let second_lock = Arc::clone(&lock);
+        let second_entered = Arc::new(AtomicBool::new(false));
+        let entered = Arc::clone(&second_entered);
+        let second = tokio::spawn(async move {
+            with_certificate_write_lock(&second_lock, || async {
+                entered.store(true, Ordering::SeqCst);
+            })
+            .await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!second_entered.load(Ordering::SeqCst));
+
+        release_tx.send(()).unwrap_or(());
+        first.await.unwrap_or(());
+        second.await.unwrap_or(());
+        assert!(second_entered.load(Ordering::SeqCst));
+    }
 }

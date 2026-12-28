@@ -1,13 +1,9 @@
 //! 组织层级模板（levels / type_path）校验与解析的唯一权威实现。
 //!
-//! levels 是「类型 → 子类型列表」的树模板，其结构契约（对象/数量/命名/
-//! 子级已定义/唯一根/无环/深度上限）与 type_path 导航规则（根锚点 0 +
-//! 逐级索引子级）同时被组织 API（`foims-organization`）与 CSV 导入
-//! （`foims-data-management`）消费。此前两侧各有一份复刻实现并靠注释约定
-//! 「修改需同步」，本模块将其收敛为单点：任何规则调整只改这里，
-//! 全仓库行为自动一致。
+//! levels 是「类型 → 子类型列表」的树模板；组织 API 与 CSV 导入共用同一套
+//! 结构校验和 type_path 导航规则。
 //!
-//! 错误一律返回既有的 i18n 消息 key（`AppMessage`），由调用方按自身语义
+//! 错误返回 i18n 消息 key（`AppMessage`），由调用方按自身语义
 //! 包装（API 端 `AppError::Validation`/`Internal`，导入端 `DataError::Validation`），
 //! 前端提示保持逐字不变。
 

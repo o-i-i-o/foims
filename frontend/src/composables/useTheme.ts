@@ -1,8 +1,10 @@
 import { computed, ref } from "vue";
 
 export type ThemeMode = "light" | "dark";
+export type AppearanceStyle = "glass" | "simple";
 
 const THEME_KEY = "foims-theme";
+const STYLE_KEY = "foims-appearance";
 const WALLPAPER_KEY = "foims-wallpaper";
 
 function readStoredTheme(): ThemeMode | null {
@@ -26,12 +28,22 @@ function readWallpaper(): boolean {
   }
 }
 
+function readAppearanceStyle(): AppearanceStyle {
+  try {
+    return localStorage.getItem(STYLE_KEY) === "simple" ? "simple" : "glass";
+  } catch {
+    return "glass";
+  }
+}
+
 const storedTheme = ref<ThemeMode | null>(readStoredTheme());
 const resolvedTheme = ref<ThemeMode>(storedTheme.value ?? systemTheme());
+const appearanceStyle = ref<AppearanceStyle>(readAppearanceStyle());
 const wallpaperVisible = ref(readWallpaper());
 
 function applyAppearance(): void {
   document.documentElement.dataset.theme = resolvedTheme.value;
+  document.documentElement.dataset.appearance = appearanceStyle.value;
   document.body.classList.toggle("no-wallpaper", !wallpaperVisible.value);
   document.documentElement.dataset.wallpaper = wallpaperVisible.value ? "visible" : "hidden";
 }
@@ -65,9 +77,23 @@ export function useTheme() {
   }
 
   function toggleWallpaper(): void {
-    wallpaperVisible.value = !wallpaperVisible.value;
+    setWallpaperVisible(!wallpaperVisible.value);
+  }
+
+  function setWallpaperVisible(visible: boolean): void {
+    wallpaperVisible.value = visible;
     try {
-      localStorage.setItem(WALLPAPER_KEY, wallpaperVisible.value ? "1" : "0");
+      localStorage.setItem(WALLPAPER_KEY, visible ? "1" : "0");
+    } catch {
+      // 存储被禁用时仅在当前文档保留选择
+    }
+    applyAppearance();
+  }
+
+  function setAppearanceStyle(style: AppearanceStyle): void {
+    appearanceStyle.value = style;
+    try {
+      localStorage.setItem(STYLE_KEY, style);
     } catch {
       // 存储被禁用时仅在当前文档保留选择
     }
@@ -77,8 +103,11 @@ export function useTheme() {
   return {
     theme: resolvedTheme,
     isDark,
+    appearanceStyle,
     wallpaperVisible,
     setTheme,
+    setAppearanceStyle,
+    setWallpaperVisible,
     toggleTheme,
     toggleWallpaper
   };

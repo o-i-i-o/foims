@@ -1,4 +1,4 @@
-//! 数值变换原语（docs/SNMP模块重构方案.md §5.6 Transform）：
+//! 数值变换原语（Transform）：
 //! 单位换算、精度/除数、行过滤、状态映射。解释器与厂商形态之间的
 //! 唯一换算层——单位统一换算到基准单位（字节 / 摄氏度），不分散在采集模块。
 
@@ -38,7 +38,16 @@ pub fn to_celsius(raw: f64, unit: Option<Unit>, divisor: u64, multiplier: u64) -
     }
     let scaled = raw * multiplier as f64 / divisor as f64;
     let celsius = match unit {
-        None | Some(Unit::Celsius | Unit::Bytes | Unit::Kb | Unit::Mb | Unit::Blocks) => scaled,
+        None
+        | Some(
+            Unit::Celsius
+            | Unit::Bytes
+            | Unit::Kb
+            | Unit::Mb
+            | Unit::Blocks
+            | Unit::Percent
+            | Unit::Rpm,
+        ) => scaled,
         Some(Unit::Milli) => scaled / 1000.0,
         Some(Unit::Micro) => scaled / 1_000_000.0,
         Some(Unit::Fahrenheit) => (scaled - 32.0) * 5.0 / 9.0,

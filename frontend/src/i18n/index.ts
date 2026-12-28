@@ -1,10 +1,8 @@
 /**
  * vue-i18n 实例：语言包为随构建入库的 src/i18n/locales/ zh/en JSON（单一来源）。
  *
- * 语言包历史文案的占位符语法为 {{name}}，vue-i18n 为 {name}；消息中的
- * @ | $ 是 vue-i18n 消息格式的特殊字符（链接消息/复数/字面量），需转义。
- * 导入时统一归一化：{{name}} → {name}，其余特殊字符转义为字面量
- * （已核对现网语言包：花括号仅来自占位符，@ 仅 1 处、| 为 0 处）。
+ * 语言包使用 {{name}} 占位符，导入时转换为 vue-i18n 的 {name}。
+ * 消息中的 @、|、$ 是 vue-i18n 格式特殊字符，统一转义为字面量。
  */
 import { createI18n } from "vue-i18n";
 import zhJson from "./locales/zh.json";

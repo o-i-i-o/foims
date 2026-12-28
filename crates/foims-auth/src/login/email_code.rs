@@ -10,8 +10,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::jwt::JwtUtils;
-use crate::meta::RequestMeta;
+use crate::jwt::{JwtUtils, RememberMe};
+use crate::meta::{AuditOutcome, RequestMeta};
 use crate::provider::AuthProvider;
 use foims_common::AppError;
 use foims_common::AppJson;
@@ -142,9 +142,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
     let req = req.base;
     let email = req.email;
 
-    // 应用层 fail2ban：邮箱验证码同样纳入 IP/账户维度爆破防护（A-5）
-    //（此前仅密码/TOTP 登录有联动，6 位数字码可被不限速爆破）
-    // 用户键统一使用原始输入（trim 后的邮箱）：检查键与记录键为同一标识符
+    // 邮箱验证码纳入 IP/账户维度爆破防护；检查与计数使用同一个 trim 后邮箱。
     let client_ip = meta.ip_address.as_str();
     if crate::app_fail2ban::is_ip_banned(client_ip) {
         let remaining = crate::app_fail2ban::get_ban_remaining(client_ip);
@@ -172,11 +170,12 @@ pub async fn login_with_email_code<P: AuthProvider>(
             Option<String>,
             Option<DateTime<Utc>>,
             String,
+            i64,
             DateTime<Utc>,
             DateTime<Utc>,
         ),
     >(
-        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, created_at, updated_at FROM users WHERE lower(email) = $1",
+        "SELECT id, username, email, phone, role, enabled, two_factor_enabled, two_factor_email_code, two_factor_email_code_expiry, auth_provider, security_version, created_at, updated_at FROM users WHERE lower(email) = $1",
     )
     .bind(&email)
     .fetch_optional(&conn)
@@ -190,7 +189,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
                 &email,
                 "server.login_log.user_not_found",
             );
-            if let Err(e) = log_login(&conn, &email, &meta.ip_address, &meta.user_agent, false, Some("server.login_log.user_not_found")).await {
+            if let Err(e) = log_login(&conn, &email, &meta.ip_address, &meta.user_agent, AuditOutcome::Failure, Some("server.login_log.user_not_found")).await {
                 foims_common::log_warn!("log.login.record_failed", error = e);
             }
             return Err(AppError::Unauthorized(msg("server.auth.email_or_code_invalid")));
@@ -208,6 +207,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
         code,
         expiry,
         auth_provider,
+        security_version,
         created_at,
         updated_at,
     ) = user_row;
@@ -240,7 +240,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.account_disabled"),
         )
         .await
@@ -293,7 +293,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.invalid_email_code"),
         )
         .await
@@ -318,7 +318,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
             &username,
             &meta.ip_address,
             &meta.user_agent,
-            false,
+            AuditOutcome::Failure,
             Some("server.login_log.password_expired"),
         )
         .await
@@ -332,16 +332,21 @@ pub async fn login_with_email_code<P: AuthProvider>(
     let device_fingerprint =
         JwtUtils::generate_device_fingerprint(&meta.user_agent, &meta.ip_address);
 
-    let remember_me = req.remember_me.unwrap_or(false);
+    let remember_me = RememberMe::from_request(req.remember_me);
     let login_tokens = generate_login_tokens(
+        &conn,
         jwt_utils,
-        &id,
-        &username,
-        &role,
+        crate::jwt::TokenSubject {
+            id: &id,
+            username: &username,
+            role: &role,
+            security_version,
+        },
         &device_fingerprint,
         &meta.ip_address,
         remember_me,
-    )?;
+    )
+    .await?;
 
     let user = User {
         id,
@@ -363,7 +368,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
         &username,
         &meta.ip_address,
         &meta.user_agent,
-        true,
+        AuditOutcome::Success,
         None,
     )
     .await
@@ -375,7 +380,7 @@ pub async fn login_with_email_code<P: AuthProvider>(
     crate::app_fail2ban::record_login_success(client_ip, &username);
     foims_common::log_info!("log.login.email_code_success", username = username);
 
-    build_login_response(user, login_tokens, meta.is_secure)
+    build_login_response(user, login_tokens, meta.cookie_security())
 }
 
 /// POST /api/auth/login/send-code：发送邮箱验证码（公开端点；5 分钟有效，

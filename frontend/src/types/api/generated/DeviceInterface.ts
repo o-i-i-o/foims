@@ -46,7 +46,7 @@ native_vlan_id: number | null,
  */
 device_managed: boolean, 
 /**
- * 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+ * 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护）
  */
 last_change_at: string | null, 
 /**

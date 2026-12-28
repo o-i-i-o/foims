@@ -2,9 +2,8 @@
 /**
  * 画布网格底图：细网格 pattern + 覆盖矩形 + 主网格线与坐标标尺。
  *
- * 三张画布（工位/机柜/拓扑）共用同一套网格结构，只有 pattern id 与标尺字号
- * 分母不同。覆盖矩形由视口 composable 反算 letterbox 后传入，网格因此能铺满
- * 任意宽高比的容器，不再需要旧实现在两份 Core 里各写一遍 DOM 同步。
+ * 工位、机柜与拓扑画布共用同一套网格结构，仅 pattern id 与标尺字号不同。
+ * 覆盖矩形由视口 composable 反算 letterbox 后传入，使网格铺满任意宽高比的容器。
  */
 import type { GridRulerData } from "../../utils/visualization/geometry";
 import type { CanvasRect } from "../../types/visualization";

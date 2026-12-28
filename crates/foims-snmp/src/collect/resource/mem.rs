@@ -1,4 +1,4 @@
-//! 内存族执行器（docs/SNMP模块重构方案.md §5.6）：池角色列（used+free /
+//! 内存族执行器：池角色列（used+free /
 //! total−free / total−used）、实体表（usage×size）、百分比（+total 缓存）、
 //! hrStorage Ram 行兜底。
 
@@ -8,22 +8,22 @@ use std::collections::BTreeMap;
 use async_snmp::Value;
 
 use super::{
-    CandidateFailure, ExecArgs, ExecOutput, RowMeta, SelectionRows, get_one, get_one_checked,
-    get_rows, numeric_u64, transform, varbind_text, varbind_value, walk_single_arc,
-    walk_single_arc_checked,
+    CandidateFailure, ExecArgs, ExecOutput, RowIndex, RowMeta, SelectionRows, get_one,
+    get_one_checked, get_rows, numeric_u64, transform, varbind_text, varbind_value,
+    walk_indexed_column, walk_indexed_column_checked,
 };
 use model::{CandidateKind, Column, EntityFields, PercentFields, PoolFields, StorageType};
 
-pub(super) async fn exec<R: crate::core::SnmpReader>(
+pub(crate) async fn exec<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
 ) -> ExecOutput<super::MemReading> {
-    match args.candidate.kind.clone() {
+    match &args.candidate.kind {
         CandidateKind::Pool(fields) => exec_pool(args, fields).await,
         CandidateKind::Entity(fields) => exec_entity(args, fields).await,
         CandidateKind::Percent(fields) => exec_percent(args, fields).await,
         CandidateKind::HrStorage { storage_type } => {
-            if storage_type == StorageType::Ram {
-                super::storage::exec_hr_storage(args, storage_type).await
+            if *storage_type == StorageType::Ram {
+                super::storage::exec_hr_storage(args, *storage_type).await
             } else {
                 Err(CandidateFailure::Unsupported)
             }
@@ -38,7 +38,7 @@ pub(super) async fn exec<R: crate::core::SnmpReader>(
 /// "processor" 的行，否则首行（CISCO 池口径）。
 async fn exec_pool<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
-    fields: PoolFields,
+    fields: &PoolFields,
 ) -> ExecOutput<super::MemReading> {
     let roles: [(&str, &Option<Column>); 4] = [
         ("name", &fields.name),
@@ -55,8 +55,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
     // 定向采样：对已选行 GET 值列（表列取子实例，标量列直取）
     // values 与 roles 等长对齐，未声明角色占位 None（compute_pool 按角色下标取值）
     if let Some(selection) = args.selection {
-        let index = selection.rows.keys().copied().next();
-        let Some(index) = index else {
+        let Some(index) = selection.rows.keys().next() else {
             return Err(CandidateFailure::Empty);
         };
         // 角色列一次批量 GET（≤4 个 OID），避免逐角色串行 RTT
@@ -89,7 +88,8 @@ async fn exec_pool<R: crate::core::SnmpReader>(
                 values[positions[pos_idx]] = varbind_value(&vb);
             }
         }
-        return match compute_pool(&roles, &values) {
+        let value_refs: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
+        return match compute_pool(&roles, &value_refs) {
             Some(reading) => Ok((vec![reading], None)),
             None => Err(CandidateFailure::Empty),
         };
@@ -112,7 +112,8 @@ async fn exec_pool<R: crate::core::SnmpReader>(
             };
             values.push(value);
         }
-        return match compute_pool(&roles, &values) {
+        let value_refs: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
+        return match compute_pool(&roles, &value_refs) {
             Some(mut reading) => {
                 reading.index = "scalar".to_string();
                 Ok((vec![reading], None))
@@ -120,7 +121,7 @@ async fn exec_pool<R: crate::core::SnmpReader>(
             None => Err(CandidateFailure::Invalid),
         };
     }
-    let mut maps: Vec<(&str, BTreeMap<u32, Value>)> = Vec::new();
+    let mut maps: Vec<(&str, BTreeMap<RowIndex, Value>)> = Vec::new();
     let mut scalars: Vec<(&str, Value)> = Vec::new();
     let mut any_indexed = false;
     for (role, col) in roles
@@ -131,9 +132,9 @@ async fn exec_pool<R: crate::core::SnmpReader>(
             // 主值列失败是采集错误，不能按空列继续拼出别的池或回退候选；
             // 仅 name 属于辅助列，允许缺失降级。
             let rows = if role == "name" {
-                walk_single_arc(args.reader, &col.oid).await
+                walk_indexed_column(args.reader, &col.oid).await
             } else {
-                walk_single_arc_checked(args.reader, &col.oid).await?
+                walk_indexed_column_checked(args.reader, &col.oid).await?
             };
             any_indexed = any_indexed || !rows.is_empty();
             maps.push((role, rows));
@@ -149,17 +150,17 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         return Err(CandidateFailure::Empty);
     }
     // 行索引并集
-    let mut indexes: Vec<u32> = Vec::new();
+    let mut indexes: Vec<RowIndex> = Vec::new();
     for (_, rows) in &maps {
-        indexes.extend(rows.keys().copied());
+        indexes.extend(rows.keys().cloned());
     }
     indexes.sort_unstable();
     indexes.dedup();
 
-    let mut chosen: Option<(u32, super::MemReading)> = None;
+    let mut chosen: Option<(RowIndex, super::MemReading)> = None;
     for index in indexes {
         // values 与 roles 等长对齐，未声明角色占位 None
-        let mut values: Vec<Option<Value>> = Vec::with_capacity(roles.len());
+        let mut values: Vec<Option<&Value>> = Vec::with_capacity(roles.len());
         let mut name: Option<String> = None;
         for (role, col) in roles.iter() {
             let Some(col) = col else {
@@ -170,15 +171,14 @@ async fn exec_pool<R: crate::core::SnmpReader>(
                 maps.iter()
                     .find(|(r, _)| r == role)
                     .and_then(|(_, rows)| rows.get(&index))
-                    .cloned()
             } else {
                 scalars
                     .iter()
                     .find(|(r, _)| r == role)
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, value)| value)
             };
             if *role == "name" {
-                name = value.as_ref().and_then(varbind_text);
+                name = value.and_then(varbind_text);
             }
             values.push(value);
         }
@@ -193,12 +193,12 @@ async fn exec_pool<R: crate::core::SnmpReader>(
         let Some(mut reading) = compute_pool(&roles, &values) else {
             continue;
         };
-        reading.name = name.clone();
         // processor 行优先（Cisco 池多行时取 Processor 池，否则首行）
-        if name
+        let processor_row = name
             .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains("processor"))
-        {
+            .is_some_and(|n| n.to_lowercase().contains("processor"));
+        reading.name = name;
+        if processor_row {
             return Ok((
                 vec![reading],
                 Some(SelectionRows::from([(index, RowMeta::Plain)])),
@@ -221,11 +221,11 @@ async fn exec_pool<R: crate::core::SnmpReader>(
 /// 且下标一一对应，未声明角色占位 `None`。
 fn compute_pool(
     roles: &[(&str, &Option<Column>); 4],
-    values: &[Option<Value>],
+    values: &[Option<&Value>],
 ) -> Option<super::MemReading> {
     let get = |role: &str| -> Option<u64> {
         let pos = roles.iter().position(|(r, _)| *r == role)?;
-        let value = values.get(pos)?.as_ref()?;
+        let value = (*values.get(pos)?)?;
         let col = roles[pos].1.as_ref()?;
         Some(transform::to_bytes(
             numeric_u64(value)?,
@@ -259,14 +259,14 @@ fn compute_pool(
 ///（多 DIMM 累计口径）。
 async fn exec_entity<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
-    fields: EntityFields,
+    fields: &EntityFields,
 ) -> ExecOutput<super::MemReading> {
     // 定向采样：usage 列 + 缓存 total（标量列直取原始 OID，表列拼子实例）
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            &[(fields.usage.oid.clone(), fields.usage.indexed)],
-            selection.rows.keys().copied(),
+            &[(&fields.usage.oid, fields.usage.indexed)],
+            selection.rows.keys().cloned(),
         )
         .await?;
         let mut total = 0u64;
@@ -290,11 +290,11 @@ async fn exec_entity<R: crate::core::SnmpReader>(
     // 全量发现：walk usage + size 列，join 后过滤。usage 为标量列时
     // 直接 GET 并以索引 0 落表（与 size/percent 的标量处理一致）
     let usage_rows = if fields.usage.indexed {
-        walk_single_arc_checked(args.reader, &fields.usage.oid).await?
+        walk_indexed_column_checked(args.reader, &fields.usage.oid).await?
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &fields.usage.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -307,11 +307,11 @@ async fn exec_entity<R: crate::core::SnmpReader>(
         (None, None) => return Err(CandidateFailure::Unsupported),
     };
     let sizes = if size_col.indexed {
-        walk_single_arc(args.reader, &size_col.oid).await
+        walk_indexed_column(args.reader, &size_col.oid).await
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &size_col.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -343,20 +343,20 @@ async fn exec_entity<R: crate::core::SnmpReader>(
 }
 
 /// 百分比候选：percent（0-100）+ 可选 total（缓存），多行求和；total 缺失
-/// 时退化为仅百分比口径（修复方案 C2，31 个 profile 的内存链不再整链失效）：
+/// 时退化为仅百分比口径（31 个 profile 的内存链不再整链失效）：
 /// 读数只有 usage_percent（多行取算术平均），used/free/total 为 None，
 /// 消费侧在 total 缺失时只展示百分比、不推算字节。
 async fn exec_percent<R: crate::core::SnmpReader>(
     args: ExecArgs<'_, '_, R>,
-    fields: PercentFields,
+    fields: &PercentFields,
 ) -> ExecOutput<super::MemReading> {
     // 定向采样：Total 行元数据按 pct×total 合成，Plain 行（仅百分比口径）
     // 按算术平均合成
     if let Some(selection) = args.selection {
         let values = get_rows(
             args.reader,
-            &[(fields.percent.oid.clone(), fields.percent.indexed)],
-            selection.rows.keys().copied(),
+            &[(&fields.percent.oid, fields.percent.indexed)],
+            selection.rows.keys().cloned(),
         )
         .await?;
         let mut total = 0u64;
@@ -386,11 +386,11 @@ async fn exec_percent<R: crate::core::SnmpReader>(
 
     // 全量发现：walk percent 列 + 可选 total 列（表列 walk、标量 GET 共用索引 0）
     let percent_rows = if fields.percent.indexed {
-        walk_single_arc_checked(args.reader, &fields.percent.oid).await?
+        walk_indexed_column_checked(args.reader, &fields.percent.oid).await?
     } else {
         let mut map = BTreeMap::new();
         if let Some(value) = get_one(args.reader, &fields.percent.oid).await {
-            map.insert(0u32, value);
+            map.insert(vec![0], value);
         }
         map
     };
@@ -398,11 +398,13 @@ async fn exec_percent<R: crate::core::SnmpReader>(
         return Err(CandidateFailure::Empty);
     }
     let totals = match fields.total.as_ref() {
-        Some(total_col) if total_col.indexed => walk_single_arc(args.reader, &total_col.oid).await,
+        Some(total_col) if total_col.indexed => {
+            walk_indexed_column(args.reader, &total_col.oid).await
+        }
         Some(total_col) => {
             let mut map = BTreeMap::new();
             if let Some(value) = get_one(args.reader, &total_col.oid).await {
-                map.insert(0u32, value);
+                map.insert(vec![0], value);
             }
             map
         }
@@ -504,7 +506,7 @@ mod tests {
     }
 
     /// 池角色取值必须与 roles 下标对齐：未声明角色占位 None 也不能让
-    /// 已声明角色错位（P0-1 回归）。
+    /// 已声明角色错位。
     #[test]
     fn 池角色取值_三种形状不错位() {
         let name: Option<Column> = None;
@@ -518,12 +520,13 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             Some(Value::Integer(60)),
             Some(Value::Integer(40)),
             None,
         ];
+        let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         let reading = compute_pool(&roles, &values).unwrap();
         assert_eq!(
             (reading.used, reading.free, reading.total),
@@ -539,12 +542,13 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             None,
             Some(Value::Integer(40)),
             Some(Value::Integer(100)),
         ];
+        let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         let reading = compute_pool(&roles, &values).unwrap();
         assert_eq!(
             (reading.used, reading.free, reading.total),
@@ -560,12 +564,13 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             None,
             Some(Value::Integer(60)),
             None,
             Some(Value::Integer(100)),
         ];
+        let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         let reading = compute_pool(&roles, &values).unwrap();
         assert_eq!(
             (reading.used, reading.free, reading.total),
@@ -585,12 +590,13 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![
+        let values = [
             Some(Value::OctetString(b"Processor".to_vec().into())),
             Some(Value::Integer(60)),
             Some(Value::Integer(40)),
             None,
         ];
+        let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         let reading = compute_pool(&roles, &values).unwrap();
         assert_eq!(
             (reading.used, reading.free, reading.total),
@@ -610,7 +616,8 @@ mod tests {
             ("free", &free),
             ("total", &total),
         ];
-        let values = vec![None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
+        let values = [None, Some(Value::Integer(0)), Some(Value::Integer(0)), None];
+        let values: Vec<Option<&Value>> = values.iter().map(Option::as_ref).collect();
         assert!(compute_pool(&roles, &values).is_none());
     }
 

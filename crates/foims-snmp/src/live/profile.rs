@@ -1,6 +1,6 @@
 //! 实时探测：识别（vendor::identify）+ 端口清单 + 行索引缓存初始化。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，探测不再包含任何资源组 OID 知识：
+//! 探测不包含资源组 OID 知识：
 //! 识别返回 [`crate::vendor::Identity`]（含解析后的采集计划与平台能力），
 //! 资源组候选在采集轮由 [`crate::collect::resource::ResourceReader`] 解释，
 //! 首轮 walk 的候选/行索引写入 [`DeviceProfile::cache`] 跨轮复用。
@@ -14,22 +14,27 @@ use std::collections::BTreeMap;
 use async_snmp::{Oid, Value};
 use thiserror::Error;
 
-use super::{DeviceProfile, PortMeta};
+use super::{DeviceProfile, PortMeta, is_live_if_type};
 use crate::collect::resource::IndexCache;
-use crate::core::{SnmpReader, probe_oid_values};
+use crate::core::{
+    INTERFACE_NAME_MAX_CHARS, SnmpReader, clean_snmp_text, probe_oid_values,
+    truncate_to_column_width,
+};
 use crate::vendor;
+use crate::vendor::registry::RegistryError;
 
-/// 探测失败：系统组（sysObjectID/sysDescr）无响应，设备不可达。
+/// 探测失败：系统组无响应，或 profile 注册表在运行期不可用。
 #[derive(Debug, Error)]
 pub enum ProbeError {
     #[error("设备系统组无响应: {0}")]
     SystemGroup(String),
+    #[error("SNMP profile 注册表不可用: {0}")]
+    Registry(#[from] RegistryError),
 }
 
 // OID 常量（公共 MIB；资源组 OID 全部由 profile 注册表声明）
 use crate::core::oids::{
-    if_descr, if_hc_in_octets as if_hc_in, if_high_speed, if_name, if_speed, if_type, sys_descr,
-    sys_object_id,
+    if_descr, if_high_speed, if_name, if_oper_status, if_speed, if_type, sys_descr, sys_object_id,
 };
 
 // 探测入口
@@ -40,23 +45,24 @@ pub async fn identify_with_probe<R: SnmpReader>(
     reader: &R,
     object_id: Option<&Oid>,
     descr: Option<&str>,
-) -> vendor::Identity {
-    let identity = vendor::identify(object_id, descr, None);
+) -> Result<vendor::Identity, RegistryError> {
+    let identity = vendor::identify(object_id, descr, None)?;
     if identity.profile.id != vendor::registry::GENERIC_ID {
-        return identity;
+        return Ok(identity);
     }
-    let probe_oids = vendor::registry().probe_oids();
+    let registry = vendor::registry::registry()?;
+    let probe_oids = registry.probe_oids();
     if probe_oids.is_empty() {
-        return identity;
+        return Ok(identity);
     }
     let values = probe_oid_values(reader, probe_oids).await;
     let lookup = |oid: &Oid| values.get(oid).cloned();
-    let probed = vendor::identify(object_id, descr, Some(&lookup));
+    let probed = vendor::identify(object_id, descr, Some(&lookup))?;
     if probed.profile.id != vendor::registry::GENERIC_ID {
         tracing::debug!("SNMP 探测通道识别 profile: {}", probed.profile.id);
-        probed
+        Ok(probed)
     } else {
-        identity
+        Ok(identity)
     }
 }
 
@@ -82,16 +88,9 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
     // 识别：先静态双通道（前缀/关键词/正则）；全未命中且注册表存在探测
     // 规则时，预取探测 OID 值后走探测通道（LibreNMS snmpget 语义，
     // 每探测周期仅此一次 GET 批）
-    let identity = identify_with_probe(reader, object_id.as_ref(), descr).await;
+    let identity = identify_with_probe(reader, object_id.as_ref(), descr).await?;
 
     let ports = discover_ports(reader).await;
-    let use_hc = match ports.first() {
-        Some(port) => match reader.get_many(&[if_hc_in().child(port.if_index)]).await {
-            Ok(vbs) => vbs.first().is_some_and(|vb| !vb.value.is_exception()),
-            Err(_) => false,
-        },
-        None => false,
-    };
 
     tracing::debug!(
         "SNMP 实时探测完成: profile={}, brand={}, platform={}, os_version={}, ports={}",
@@ -106,24 +105,23 @@ pub async fn probe<R: SnmpReader>(reader: &R) -> Result<DeviceProfile, ProbeErro
         identity,
         cache: IndexCache::new(),
         ports,
-        use_hc,
+        // 实际采集口确定后由 LiveCollector 探测该口的 HC 计数器。
+        use_hc: false,
     })
 }
 
 // 端口清单
 
-/// 物理以太网 + 聚合口类型（ethernetCsmacd/fastEthernet/gigabitEthernet/ieee8023adLag）。
-const LIVE_IF_TYPES: [u32; 4] = [6, 62, 117, 161];
-
-/// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed。
+/// 端口静态清单：ifName/ifDescr、ifType、ifHighSpeed/ifSpeed 与 ifOperStatus。
 async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
-    // 五列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
-    let (names, descrs, types, high_speeds, speeds) = tokio::join!(
+    // 六列同属 ifTable/ifXTable，互不依赖：并发下发，避免串行 RTT 叠加
+    let (names, descrs, types, high_speeds, speeds, opers) = tokio::join!(
         walk_column(reader, if_name()),
         walk_column(reader, if_descr()),
         walk_column(reader, if_type()),
         walk_column(reader, if_high_speed()),
         walk_column(reader, if_speed()),
+        walk_column(reader, if_oper_status()),
     );
 
     let mut indexes: Vec<u32> = names
@@ -134,7 +132,8 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
             types
                 .get(idx)
                 .and_then(Value::as_u32)
-                .is_some_and(|t| LIVE_IF_TYPES.contains(&t))
+                .and_then(|t| i32::try_from(t).ok())
+                .is_some_and(is_live_if_type)
         })
         .collect();
     indexes.sort_unstable();
@@ -142,16 +141,23 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 
     let ports: Vec<PortMeta> = indexes
         .into_iter()
-        .filter_map(|if_index| {
-            let name = names
+        .map(|if_index| {
+            // 名称口径与端口台账同步（device_interfaces.name）一致：
+            // 优先 ifDescr、其次 ifName，截断到列宽，均缺失时以 if{ifIndex} 占位
+            let name = descrs
                 .get(&if_index)
-                .or_else(|| descrs.get(&if_index))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
+                .and_then(|s| clean_snmp_text(Some(s)))
+                .or_else(|| {
+                    names
+                        .get(&if_index)
+                        .and_then(Value::as_str)
+                        .and_then(|s| clean_snmp_text(Some(s)))
+                })
+                .map(|s| truncate_to_column_width(&s, INTERFACE_NAME_MAX_CHARS))
+                .unwrap_or_else(|| format!("if{if_index}"));
             // 速率归一：ifSpeed 饱和值（Gauge32 4294967295）与 0 视为未知，
-            // 与趋势路径共用同一口径（修复方案 P0-A/M3）
+            // 与趋势路径共用同一口径
             let speed_bps = match high_speeds.get(&if_index).and_then(Value::as_u64) {
                 Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(1_000_000)),
                 _ => speeds
@@ -159,11 +165,12 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
                     .and_then(Value::as_u64)
                     .and_then(crate::core::speed::normalize_if_speed_bps),
             };
-            Some(PortMeta {
+            PortMeta {
                 if_index,
                 name,
                 speed_bps,
-            })
+                oper_up: opers.get(&if_index).and_then(Value::as_u32) == Some(1),
+            }
         })
         .collect();
     // 端口上限截断在 LiveCollector::new 中执行（需先解析采集端口，
@@ -177,7 +184,14 @@ async fn discover_ports<R: SnmpReader>(reader: &R) -> Vec<PortMeta> {
 ///
 /// 与资源解释器共用同一份单弧 walk 原语，避免两套实现的口径漂移。
 pub(crate) async fn walk_column<R: SnmpReader>(reader: &R, base: Oid) -> BTreeMap<u32, Value> {
-    crate::collect::resource::walk_single_arc(reader, &base).await
+    crate::collect::resource::walk_indexed_column(reader, &base)
+        .await
+        .into_iter()
+        .filter_map(|(mut index, value)| {
+            // ifTable/ifXTable 列均为单段 ifIndex；复合后缀不属于这些列。
+            (index.len() == 1).then(|| (index.remove(0), value))
+        })
+        .collect()
 }
 
 /// 定向 GET 单值（异常值视为缺失）。同样复用资源解释器原语。
@@ -307,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn 探测_ports截断与去重() {
-        // ifName 缺失时回落 ifDescr；ifType 过滤虚拟口
+        // 名称优先 ifDescr；ifType 过滤虚拟口与子接口
         let data = vec![
             (
                 oid("1.3.6.1.2.1.1.2.0"),
@@ -315,9 +329,12 @@ mod tests {
             ),
             (oid("1.3.6.1.2.1.1.1.0"), snmp_str("Some Generic Device")),
             (oid("1.3.6.1.2.1.2.2.1.2.1"), snmp_str("GE0/0/1")),
+            (oid("1.3.6.1.2.1.31.1.1.1.1.1"), snmp_str("Gi0/0/1")),
             (oid("1.3.6.1.2.1.2.2.1.2.2"), snmp_str("Vlan1")),
+            (oid("1.3.6.1.2.1.2.2.1.2.3"), snmp_str("GE0/0/1.100")),
             (oid("1.3.6.1.2.1.2.2.1.3.1"), Value::Integer(6)),
             (oid("1.3.6.1.2.1.2.2.1.3.2"), Value::Integer(131)),
+            (oid("1.3.6.1.2.1.2.2.1.3.3"), Value::Integer(53)),
         ];
         let profile = probe(&MockSnmpReader::new(data)).await.unwrap();
         assert_eq!(profile.ports.len(), 1);

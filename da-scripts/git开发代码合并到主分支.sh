@@ -21,13 +21,6 @@ if [ -n "$COMMITS" ]; then
   exit 1
 fi
 
-# 可选：校验本地master是否和远程origin/master同步
-# git log --oneline origin/master..master
-# if [ -n "$(git log --oneline origin/master..master)" ]; then
-#   echo "本地master比远程新，终止"
-#   exit 1
-# fi
-
 echo "✅ 校验通过，切换到 master"
 git checkout $MASTER_BRANCH
 # 把本地master更新到远程origin/master最新（重要！）

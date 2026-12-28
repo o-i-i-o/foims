@@ -4,7 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use foims_common::config::{INVENTORY_SECTIONS, SharedConfig};
+use foims_common::config::SharedConfig;
+
+use super::task_catalog::INVENTORY_SECTIONS;
+
+mod blocking;
+use blocking::run_scheduled_backup;
 use foims_scheduler::{SchedulerError, SchedulerResult, TaskContext, TaskExecutor};
 use rand::RngExt;
 use tokio::sync::Semaphore;
@@ -23,30 +28,10 @@ pub(crate) fn data_error_message(e: foims_data_management::DataError) -> AppMess
     }
 }
 
-/// 天数类任务（log_cleanup / ip_status_sync）days 的
-/// 合法区间（1..=3650，约 10 年）。与 scheduled_task.rs 的创建/更新校验口径一致：
-/// i64 → i32 直接 `as` 截断会把超大值变成负数（SQL 阈值落到未来导致
-/// 全表误删）或 0（清空全部审计日志），必须先做范围校验。
-const DAYS_CONFIG_RANGE: std::ops::RangeInclusive<i64> = 1..=3650;
-
-/// 解析天数类任务（log_cleanup / ip_status_sync）的
-/// days 配置，越界或缺失时的处理：缺失回落默认 30 天，越界返回校验错误。
+/// 解析天数类任务（log_cleanup / ip_status_sync）的 days 配置。
+/// 唯一规则在 foims-common，创建、更新和执行器不会出现不同的类型/范围口径。
 fn parse_days_config(config: &serde_json::Value) -> Result<i32, SchedulerError> {
-    let days = config
-        .get("days")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(30);
-    if !DAYS_CONFIG_RANGE.contains(&days) {
-        return Err(SchedulerError::Validation(
-            msg("server.common.invalid_param").with("param", "days (1-3650)"),
-        ));
-    }
-    // 已通过 1..=3650 校验，转换不会截断
-    i32::try_from(days).map_err(|e| {
-        SchedulerError::Validation(
-            msg("server.common.invalid_param").with("param", format!("days: {e}")),
-        )
-    })
+    foims_common::db::parse_task_days_config(config).map_err(SchedulerError::Validation)
 }
 
 pub struct BackupTaskExecutor;
@@ -61,16 +46,9 @@ impl TaskExecutor for BackupTaskExecutor {
         let db_config = ctx.db_config.clone();
 
         let result = tokio::task::spawn_blocking(move || {
-            // 备份目录与初始化向导共用 foims-init 的唯一定义，避免两套口径
-            let backup_dir = foims_init::BACKUP_DIR;
-            let path =
-                foims_data_management::backup_to_file(&db_config, backup_dir, "foims_backup")?;
-            foims_data_management::cleanup_old_backup_files(backup_dir, 7)?;
-            let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            Ok::<(String, String), foims_data_management::DataError>((
-                path,
-                format!("{:.2}", file_size as f64 / (1024.0 * 1024.0)),
-            ))
+            // 备份目录与初始化向导共用 foims-init 的唯一定义，避免两套口径。
+            // 清理在 run_scheduled_backup 内无条件执行，不被备份失败短路。
+            run_scheduled_backup(&db_config, foims_init::BACKUP_DIR)
         })
         .await;
 
@@ -132,7 +110,10 @@ impl TaskExecutor for LogCleanupTaskExecutor {
             count = deleted,
             days = days
         );
-        Ok(msg("server.task.log_cleanup_completed"))
+        Ok(msg("server.task.log_cleanup_completed")
+            .with("log_type", "all")
+            .with("days", days)
+            .with("deleted", deleted))
     }
 }
 
@@ -146,32 +127,12 @@ impl TaskExecutor for MacSyncTaskExecutor {
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
         // 设备集合：任务自身 config 持久化的 device_ids 数组（1..=100），
-        // 依次同步、后设备观测覆盖先设备写入；子网缺省同步全部子网
-        let device_ids: Vec<Uuid> = ctx
-            .config
-            .get("device_ids")
-            .cloned()
-            .map(serde_json::from_value::<Vec<Uuid>>)
-            .transpose()
-            .map_err(|e| {
-                SchedulerError::Validation(
-                    msg("server.task.mac_sync_invalid_config").with("error", e),
-                )
-            })?
-            .unwrap_or_default();
-        if device_ids.is_empty() {
-            return Err(SchedulerError::Validation(msg(
-                "server.task.mac_sync_missing_config",
-            )));
-        }
-        let subnet_id = ctx
-            .config
-            .get("subnet_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
+        // 依次同步、后设备观测覆盖先设备写入；子网缺省同步全部子网。
+        let config = super::task_catalog::parse_mac_sync_config(&ctx.config)
+            .map_err(SchedulerError::Validation)?;
 
-        for device_id in &device_ids {
-            foims_resource::ip::pull_ip_details_internal(&ctx.pool, *device_id, subnet_id)
+        for device_id in &config.device_ids {
+            foims_resource::ip::pull_ip_details_internal(&ctx.pool, *device_id, config.subnet_id)
                 .await
                 .map_err(|e| SchedulerError::Execution(foims_common::AppMessage::new(e)))?;
         }
@@ -287,7 +248,6 @@ async fn sync_one_device_inventory(
                 foims_resource::device::sync_entities_from_snmp_inner(pool, device_id).await
             }
             "stp" => foims_resource::device::sync_stp_from_snmp_inner(pool, device_id).await,
-            // 配置白名单校验兜底：未知段名不应出现在此处
             other => {
                 log_warn!("log.task.inventory_sync_unknown_section", section = other);
                 continue;
@@ -312,12 +272,13 @@ async fn sync_one_device_inventory(
     summary
 }
 
-/// SNMP 台账自动同步任务执行器：按 `[snmp.inventory]` 配置周期同步
-/// 端口(+自身 IP)/VLAN/LAG/PoE/CDP/LLDP/实体台账。设备间小并发
+/// SNMP 台账自动同步任务执行器：按任务 cron 周期同步
+/// 端口(+自身 IP)/VLAN/LAG/PoE/CDP/LLDP/实体/STP 台账。设备间小并发
 /// （max_concurrency）、启动抖动（jitter_secs）；单设备单段失败隔离。
 ///
 /// 职责边界：本任务只写设备台账，不做邻居→IP 认领（mac_sync 负责）。
 pub struct SnmpInventorySyncTaskExecutor {
+    /// 仅读取 LLDP 探测超时等 SNMP 基础参数；台账调度参数来自 ctx.config。
     config: SharedConfig,
 }
 
@@ -334,9 +295,10 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
     }
 
     async fn execute(&self, ctx: &TaskContext) -> SchedulerResult<AppMessage> {
-        let inventory = self.config.load().snmp.inventory.clone();
-        // 关闭开关（或显式配置为空段集）时任务 no-op，不产生任何采集与写库
-        if !inventory.enabled || inventory.sections.is_empty() {
+        let inventory = super::task_catalog::parse_inventory_config(&ctx.config)
+            .map_err(SchedulerError::Validation)?;
+        // 显式空段集表示本轮不采集；任务是否启用由 scheduled_tasks.enabled 控制。
+        if inventory.sections.is_empty() {
             log_debug!("log.task.inventory_sync_disabled");
             return Ok(msg("server.task.inventory_sync_disabled"));
         }
@@ -359,6 +321,7 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             SchedulerError::Execution(msg("server.task.inventory_sync_failed").with("error", e))
         })?;
 
+        // LLDP 单次探测超时仍属于 SNMP 基础参数，不属于任务调度配置。
         let lldp_timeout_secs = self.config.load().snmp.lldp_timeout_secs;
         let semaphore = Arc::new(Semaphore::new(inventory.max_concurrency));
         let mut handles: Vec<
@@ -369,8 +332,6 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             let semaphore = Arc::clone(&semaphore);
             let sections = inventory.sections.clone();
             handles.push(tokio::spawn(async move {
-                // 并发许可：信号量仅在 close 时才会出错，本任务从不 close，
-                // 错误分支按执行失败兜底
                 let permit = semaphore.acquire().await.map_err(|e| {
                     SchedulerError::Execution(
                         msg("server.task.inventory_sync_failed").with("error", e),
@@ -418,7 +379,7 @@ impl TaskExecutor for SnmpInventorySyncTaskExecutor {
             );
         }
 
-        // 台账同步后刷新 LLDP/CDP 链路候选（E18 闭环）：仅本轮包含
+        // 台账同步后刷新 LLDP/CDP 链路候选：仅本轮包含
         // lldp/cdp 段时执行；候选刷新失败不影响台账同步结果返回（候选
         // 可由拓扑页手动重生成），仅记日志
         let candidates_refreshed = inventory.sections.iter().any(|s| s == "lldp" || s == "cdp");
@@ -475,12 +436,40 @@ mod tests {
     }
 
     #[test]
-    fn days配置_越界拒绝() {
-        for bad in [0, -1, 3651, i64::MAX] {
+    fn days配置_越界与类型错误均拒绝() {
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(3651),
+            serde_json::json!(i64::MAX),
+            serde_json::Value::Null,
+            serde_json::json!("30"),
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!(30.0),
+        ] {
             assert!(
                 parse_days_config(&serde_json::json!({ "days": bad })).is_err(),
                 "days={bad} 应被拒绝"
             );
         }
+    }
+
+    #[test]
+    fn 定时日志清理_结果参数进入任务日志详情() {
+        // TaskExecutionSummary 是调度器与手动执行共用的 task_logs.details
+        // 构造点；这里直接验证持久化 JSON，避免只检查运行日志。
+        let result: SchedulerResult<AppMessage> = Ok(msg("server.task.log_cleanup_completed")
+            .with("log_type", "all")
+            .with("days", 30)
+            .with("deleted", 7));
+        let summary = foims_scheduler::TaskExecutionSummary::new("log_cleanup", &result);
+        assert_eq!(
+            summary.details["message"]["key"],
+            "server.task.log_cleanup_completed"
+        );
+        assert_eq!(summary.details["message"]["params"]["log_type"], "all");
+        assert_eq!(summary.details["message"]["params"]["days"], "30");
+        assert_eq!(summary.details["message"]["params"]["deleted"], "7");
     }
 }

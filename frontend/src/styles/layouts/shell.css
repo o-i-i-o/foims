@@ -13,11 +13,7 @@
     height: var(--header-height);
     padding: 0 12px;
     border-bottom: 1px solid rgb(255 255 255 / 13%);
-    background: linear-gradient(
-      180deg,
-      rgb(30 40 16 / 82%),
-      rgb(24 33 13 / 70%)
-    );
+    background: var(--header-background);
     color: #fff;
     backdrop-filter: var(--glass-blur-small);
     -webkit-backdrop-filter: var(--glass-blur-small);
@@ -208,6 +204,8 @@
   }
 
   .page-scroll {
+    display: flex;
+    flex-direction: column;
     height: 100%;
     overflow: auto;
     padding: 18px 24px 28px;
@@ -217,6 +215,7 @@
 
   .page-header {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
     gap: 16px;

@@ -56,8 +56,7 @@ fn generate_and_print_verification_code() -> VerificationCode {
 
 pub fn verify_code(provided_code: &str) -> Result<(), AppMessage> {
     // 校验成功即作废（替换为新随机码）：验证码必须一次性使用，
-    // 否则 15 分钟有效期内同一验证码可重复通过 init/clear/create/import
-    // 等多个危险操作的校验（security-review I-2）
+    // 否则 15 分钟有效期内同一验证码可重复通过清库、建库、导入等危险操作校验。
     let mut stored_code = get_verification_code_storage()
         .lock()
         .map_err(|_| msg("server.init.verification.lock_failed"))?;

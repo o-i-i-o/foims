@@ -46,10 +46,10 @@ pub async fn get_net_outlets<P: DbProvider>(
         .transpose()?;
 
     let order_clause = match (sort_by.as_str(), sort_order.as_str()) {
-        ("name", "desc") => "ORDER BY ap.name DESC",
-        ("created_at", "desc") => "ORDER BY ap.created_at DESC",
-        ("created_at", _) => "ORDER BY ap.created_at ASC",
-        _ => "ORDER BY ap.name ASC",
+        ("name", "desc") => "ORDER BY ap.name DESC, ap.id DESC",
+        ("created_at", "desc") => "ORDER BY ap.created_at DESC, ap.id DESC",
+        ("created_at", _) => "ORDER BY ap.created_at ASC, ap.id ASC",
+        _ => "ORDER BY ap.name ASC, ap.id ASC",
     };
 
     let has_room_filter = parsed_room_id.is_some();
@@ -283,11 +283,13 @@ pub async fn delete_net_outlet<P: DbProvider>(
 ) -> Result<Response, AppError> {
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM net_outlets WHERE id = $1")
+    // 与链路创建/改挂共用端点行锁，且先于防删触发器检查与 DELETE。
+    if sqlx::query_scalar::<_, Uuid>("SELECT id FROM net_outlets WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await?;
-    if existing.is_none() {
+        .await?
+        .is_none()
+    {
         return Err(AppError::NotFound(msg("server.net_outlet.not_found")));
     }
 

@@ -33,6 +33,7 @@ pub struct NetOutletWithDetails {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct NetOutletCreate {
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,
@@ -45,6 +46,10 @@ pub struct NetOutletCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct NetOutletUpdate {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::deserialize_trimmed_name_option"
+    )]
     #[validate(length(
         min = 1,
         max = 100,

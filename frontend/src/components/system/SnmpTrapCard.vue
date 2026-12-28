@@ -1,16 +1,16 @@
 <script setup lang="ts">
 /**
- * SNMP 服务配置卡片：Trap 接收（启用开关 / 监听地址与端口 / 冷却窗口 /
- * 接收通道表）与台账自动同步（周期/抖动/并发/同步段）。
+ * SNMP Trap 接收配置卡片：启用开关 / 监听地址与端口 / 冷却窗口 / 接收通道表。
  * 新增按钮统一放表头末列，版本在弹窗内下拉选择，统一落库由"保存"承担。
- * PUT /api/system/config 会整体替换 snmp 段，基础参数与台账同步段原样带回避免丢配置。
+ * PUT /api/system/config 会整体替换 snmp 段，基础参数原样带回避免丢配置。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useQuery } from "@tanstack/vue-query";
 import { getSystemConfig, updateSystemConfig } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useDirtyDraft } from "../../composables/useDirtyDraft";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import SnmpTrapChannelModal from "./SnmpTrapChannelModal.vue";
 import {
@@ -39,23 +39,13 @@ interface TrapSection {
   reload_status?: string | null;
 }
 
-/** 台账自动同步段配置（GET /api/system/config 的 snmp.inventory 段） */
-interface InventorySection {
-  enabled?: boolean;
-  interval_secs?: number;
-  jitter_secs?: number;
-  max_concurrency?: number;
-  sections?: string[] | null;
-}
-
-/** snmp 段配置（本卡片消费基础参数 + trap 段 + 台账同步段） */
+/** snmp 段配置（本卡片消费基础参数 + trap 段） */
 interface SnmpConfigSection {
   timeout_secs?: number;
   retries?: number;
   lldp_timeout_secs?: number;
   mac_scan_timeout_secs?: number;
   trap?: TrapSection | null;
-  inventory?: InventorySection | null;
 }
 
 /** GET/PUT /api/system/config 局部载荷（本卡片仅带 snmp 段） */
@@ -77,12 +67,15 @@ interface ChannelRow {
 
 /** v1/v2c 团体行：username 为备注名，随团体字一并保存 */
 interface CommunityRow {
+  /** 后端稳定行 ID；掩码团体字按它还原，新增行保存前为空 */
+  id: string;
   community: string;
   username: string;
 }
 
 /** GET 配置中的 trap 段 community 条目（后端未生成 ts-rs 类型） */
 interface TrapCommunityConfig {
+  id?: string | null;
   community: string;
   username?: string | null;
 }
@@ -90,7 +83,6 @@ interface TrapCommunityConfig {
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
 
 const { t } = useI18n();
-const queryClient = useQueryClient();
 
 const readonly = isSectionReadonly("system");
 
@@ -117,31 +109,6 @@ const communityRows = ref<CommunityRow[]>([]);
 const trapUsers = ref<TrapUserRow[]>([]);
 const trapEffectiveBind = ref("");
 const trapReloadStatus = ref("");
-
-// 台账自动同步段：enabled/周期/抖动/并发 + 启用的段集合
-const INVENTORY_SECTION_OPTIONS: { key: string; labelKey: string }[] = [
-  { key: "ports", labelKey: "snmp_trap.section_ports" },
-  { key: "vlans", labelKey: "snmp_trap.section_vlans" },
-  { key: "lag", labelKey: "snmp_trap.section_lag" },
-  { key: "poe", labelKey: "snmp_trap.section_poe" },
-  { key: "cdp", labelKey: "snmp_trap.section_cdp" },
-  { key: "lldp", labelKey: "snmp_trap.section_lldp" },
-  { key: "entities", labelKey: "snmp_trap.section_entities" }
-];
-const inventoryEnabled = ref(false);
-const inventoryInterval = ref("3600");
-const inventoryJitter = ref("90");
-const inventoryConcurrency = ref("2");
-const inventorySections = ref<string[]>(INVENTORY_SECTION_OPTIONS.map((option) => option.key));
-
-function toggleInventorySection(key: string): void {
-  const index = inventorySections.value.indexOf(key);
-  if (index >= 0) {
-    inventorySections.value.splice(index, 1);
-  } else {
-    inventorySections.value.push(key);
-  }
-}
 
 // 只读生效状态：后端监督任务写入，保存后经查询刷新展示
 const trapReloadText = computed(() => {
@@ -173,13 +140,14 @@ function buildRow(user: TrapUserConfig | null): TrapUserRow {
   };
 }
 
-watch(
-  () => configQuery.data.value,
-  (data) => {
-    if (!data?.snmp) {
-      return;
-    }
+const trapDraft = useDirtyDraft<SnmpConfigPayload>({
+  data: configQuery.data,
+  isSuccess: configQuery.isSuccess,
+  // 通道新增、编辑、删除直接修改本地行，同样属于必须防止刷新覆盖的用户编辑
+  inputs: [trapEnabled, bindHost, bindPort, cooldown, communityRows, trapUsers],
+  hydrate: (data) => {
     const snmp = data.snmp;
+    if (!snmp) return false;
     snmpBase = {
       timeout_secs: snmp.timeout_secs ?? 5,
       retries: snmp.retries ?? 3,
@@ -193,21 +161,15 @@ watch(
     cooldown.value = String(trap.cooldown_secs ?? 30);
     trapEffectiveBind.value = trap.effective_bind || "";
     trapReloadStatus.value = trap.reload_status || "";
-    const inventory = snmp.inventory || {};
-    inventoryEnabled.value = Boolean(inventory.enabled);
-    inventoryInterval.value = String(inventory.interval_secs ?? 3600);
-    inventoryJitter.value = String(inventory.jitter_secs ?? 90);
-    inventoryConcurrency.value = String(inventory.max_concurrency ?? 2);
-    inventorySections.value = (inventory.sections || []).filter((section) =>
-      INVENTORY_SECTION_OPTIONS.some((option) => option.key === section)
-    );
     communityRows.value = (trap.communities || []).map((row) => ({
+      id: row.id ?? "",
       community: row.community,
       username: row.username ?? ""
     }));
     trapUsers.value = (trap.users || []).map((user) => buildRow(user));
+    return true;
   }
-);
+});
 
 // 合并展示：先列 v1/v2c 团体名（团体名显示在认证密码列，用户名列仅前端值），
 // 再列 v3 用户
@@ -293,7 +255,7 @@ const existingCommunities = computed<string[]>(() => {
   return communityRows.value
     .filter((_, index) => !(state?.kind === "community" && index === state.index))
     .map((row) => row.community.trim())
-    .filter(Boolean);
+    .filter((community) => community !== "" && community !== SNMP_TRAP_PASSWORD_MASK);
 });
 
 function handleChannelConfirm(result: TrapChannelResult): void {
@@ -303,7 +265,11 @@ function handleChannelConfirm(result: TrapChannelResult): void {
   }
   channelModal.value = null;
   if (result.kind === "community") {
-    const row: CommunityRow = { community: result.name, username: result.username ?? "" };
+    const row: CommunityRow = {
+      id: state.index >= 0 ? (communityRows.value[state.index]?.id ?? "") : "",
+      community: result.name,
+      username: result.username ?? ""
+    };
     if (state.index < 0) {
       communityRows.value.push(row);
     } else {
@@ -404,9 +370,10 @@ function collectUsers(): TrapUserPayload[] | null {
 const saving = ref(false);
 
 async function saveSnmpTrapConfig(): Promise<void> {
-  if (saving.value) {
+  if (saving.value || !trapDraft.canSave.value) {
     return;
   }
+  const savedRevision = trapDraft.revision.value;
   const host = bindHost.value.trim();
   const port = Number.parseInt(bindPort.value, 10);
   // 地址与端口分开校验、分别提示（先地址后端口，命中即提示并终止）
@@ -424,19 +391,6 @@ async function saveSnmpTrapConfig(): Promise<void> {
   }
 
   const cooldownSecs = Math.min(Math.max(Number.parseInt(cooldown.value, 10) || 0, 0), 86400);
-  // 台账自动同步段校验（与后端 validate_runtime 同口径）：周期为 60 的倍数
-  // 且 300-3600，抖动钳制在 [0, 周期]，并发 1-64
-  const intervalSecs = Number.parseInt(inventoryInterval.value, 10) || 0;
-  if (intervalSecs < 300 || intervalSecs > 3600 || intervalSecs % 60 !== 0) {
-    showToast(t("snmp_trap.invalid_interval"), "warning");
-    return;
-  }
-  const jitterSecs = Math.min(Math.max(Number.parseInt(inventoryJitter.value, 10) || 0, 0), intervalSecs);
-  const concurrency = Number.parseInt(inventoryConcurrency.value, 10) || 0;
-  if (concurrency < 1 || concurrency > 64) {
-    showToast(t("snmp_trap.invalid_concurrency"), "warning");
-    return;
-  }
   const users = collectUsers();
   if (users === null) {
     return;
@@ -452,25 +406,23 @@ async function saveSnmpTrapConfig(): Promise<void> {
           bind_addr: host,
           port,
           communities: communityRows.value
-            .map((row) => ({ community: row.community.trim(), username: row.username.trim() }))
+            .map((row) => ({
+              id: row.id,
+              community: row.community.trim(),
+              username: row.username.trim()
+            }))
             .filter((row) => row.community !== ""),
           users,
           cooldown_secs: cooldownSecs
-        },
-        inventory: {
-          enabled: inventoryEnabled.value,
-          interval_secs: intervalSecs,
-          jitter_secs: jitterSecs,
-          max_concurrency: concurrency,
-          sections: [...inventorySections.value]
         }
       }
     };
     const result = await updateSystemConfig(payload);
     if (result.success) {
+      // 重新加载以刷新密码占位符（后端对新密码返回 ***）；仅当期间没有新编辑时水合
+      const refreshed = await configQuery.refetch();
+      if (refreshed.isSuccess) trapDraft.markSaved(savedRevision);
       showToast(t("snmp_trap.save_success"), "success");
-      // 重新加载以刷新密码占位符（后端对新密码返回 ***）
-      queryClient.invalidateQueries({ queryKey: ["system-config"] });
     } else {
       showErrorWithDetail(t("snmp_trap.save_failed"), result.message);
     }
@@ -486,9 +438,9 @@ async function saveSnmpTrapConfig(): Promise<void> {
       <div v-if="!readonly" class="card-header-actions">
         <label class="form-switch" for="snmp-trap-enabled">
           <span>{{ t("snmp_trap.enabled") }}</span>
-          <input id="snmp-trap-enabled" v-model="trapEnabled" type="checkbox" :aria-label="t('snmp_trap.enabled')">
+          <input id="snmp-trap-enabled" v-model="trapEnabled" type="checkbox" :disabled="!trapDraft.canSave.value" :aria-label="t('snmp_trap.enabled')">
         </label>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSnmpTrapConfig">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="saving || !trapDraft.canSave.value" @click="saveSnmpTrapConfig">
           {{ t("common.save") }}
         </button>
       </div>
@@ -503,15 +455,15 @@ async function saveSnmpTrapConfig(): Promise<void> {
     <div class="form-row">
       <div class="form-group">
         <label for="snmp-trap-bind-addr">{{ t("snmp_trap.bind_addr") }}</label>
-        <input id="snmp-trap-bind-addr" v-model="bindHost" type="text" placeholder="0.0.0.0" autocomplete="off">
+        <input id="snmp-trap-bind-addr" v-model="bindHost" type="text" :disabled="readonly || !trapDraft.canSave.value" placeholder="0.0.0.0" autocomplete="off">
       </div>
       <div class="form-group">
         <label for="snmp-trap-bind-port">{{ t("snmp_trap.bind_port") }}</label>
-        <input id="snmp-trap-bind-port" v-model="bindPort" type="number" min="162" max="65534" placeholder="162">
+        <input id="snmp-trap-bind-port" v-model="bindPort" type="number" min="162" max="65534" :disabled="readonly || !trapDraft.canSave.value" placeholder="162">
       </div>
       <div class="form-group">
         <label for="snmp-trap-cooldown">{{ t("snmp_trap.cooldown_secs") }}</label>
-        <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" placeholder="30">
+        <input id="snmp-trap-cooldown" v-model="cooldown" type="number" min="0" max="86400" :disabled="readonly || !trapDraft.canSave.value" placeholder="30">
       </div>
     </div>
 
@@ -530,7 +482,7 @@ async function saveSnmpTrapConfig(): Promise<void> {
             <th>{{ t("snmp_trap.priv_protocol") }}</th>
             <th>{{ t("snmp_trap.priv_password") }}</th>
             <th v-if="!readonly" class="th-inline-action">
-              <button type="button" class="btn btn-secondary btn-sm" @click="openAddChannel">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="!trapDraft.canSave.value" @click="openAddChannel">
                 {{ t("snmp_trap.add_channel") }}
               </button>
             </th>
@@ -548,10 +500,10 @@ async function saveSnmpTrapConfig(): Promise<void> {
             <td>{{ row.privProtocol }}</td>
             <td>{{ row.privPassword }}</td>
             <td v-if="!readonly" class="channel-actions-cell">
-              <button type="button" class="btn btn-secondary btn-sm" @click="openEditChannel(row)">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="!trapDraft.canSave.value" @click="openEditChannel(row)">
                 {{ t("common.edit") }}
               </button>
-              <button type="button" class="btn btn-danger btn-sm" @click="removeChannel(row)">
+              <button type="button" class="btn btn-danger btn-sm" :disabled="!trapDraft.canSave.value" @click="removeChannel(row)">
                 {{ t("common.delete") }}
               </button>
             </td>
@@ -560,39 +512,6 @@ async function saveSnmpTrapConfig(): Promise<void> {
       </table>
     </div>
 
-    <!-- 台账自动同步：与设备页手动「同步」共用落库实现，由系统任务按周期驱动 -->
-    <div class="section-title-row">
-      <h3>{{ t("snmp_trap.inventory_title") }}</h3>
-      <label class="form-switch" for="snmp-inventory-enabled">
-        <span>{{ t("snmp_trap.inventory_enabled") }}</span>
-        <input id="snmp-inventory-enabled" v-model="inventoryEnabled" type="checkbox" :aria-label="t('snmp_trap.inventory_enabled')">
-      </label>
-    </div>
-    <div class="form-hint">{{ t("snmp_trap.inventory_hint") }}</div>
-    <div class="form-row">
-      <div class="form-group">
-        <label for="snmp-inventory-interval">{{ t("snmp_trap.inventory_interval") }}</label>
-        <input id="snmp-inventory-interval" v-model="inventoryInterval" type="number" min="300" max="3600" step="60" placeholder="3600">
-      </div>
-      <div class="form-group">
-        <label for="snmp-inventory-jitter">{{ t("snmp_trap.inventory_jitter") }}</label>
-        <input id="snmp-inventory-jitter" v-model="inventoryJitter" type="number" min="0" placeholder="90">
-      </div>
-      <div class="form-group">
-        <label for="snmp-inventory-concurrency">{{ t("snmp_trap.inventory_concurrency") }}</label>
-        <input id="snmp-inventory-concurrency" v-model="inventoryConcurrency" type="number" min="1" max="64" placeholder="2">
-      </div>
-    </div>
-    <div class="users-checkbox-list snmp-inventory-sections">
-      <label v-for="option in INVENTORY_SECTION_OPTIONS" :key="option.key" class="user-checkbox-item">
-        <input
-          type="checkbox"
-          :checked="inventorySections.includes(option.key)"
-          @change="toggleInventorySection(option.key)"
-        >
-        <span class="user-name">{{ t(option.labelKey) }}</span>
-      </label>
-    </div>
   </SystemSectionCard>
 
   <!-- 弹窗置于卡片外：避免继承 .config-card 内 form-row 的四列网格 -->

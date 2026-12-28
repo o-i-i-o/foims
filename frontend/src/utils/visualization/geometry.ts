@@ -1,9 +1,7 @@
 /**
  * 可视化画布的纯几何/布局算法（无 DOM 依赖，可直接单测）。
  *
- * 旧实现把这些计算散落在 SVGDataManager / SVGCore / TopologyVisualization
- * 里，并与 DOM 读写交织（坐标写在 SVG 属性上、保存时再反读）。本模块只做
- * 「输入矩形 → 输出矩形/路径」的纯函数，坐标的唯一真相交给响应式视图模型。
+ * 本模块只做「输入矩形 → 输出矩形/路径」的纯函数，坐标由响应式视图模型维护。
  *
  * 自检脚本：在 frontend/ 下执行 `npm run selfcheck:viz`
  * （Node ≥ 22.6 原生擦除类型，无需额外依赖）。
@@ -540,7 +538,7 @@ export function buildUMarks(capacity: number, uHeight: number, width: number): U
 // 布局持久化投影
 
 /**
- * 由视图模型投影出布局保存项（替代旧实现从 SVG DOM 反读属性）。
+ * 由视图模型投影出布局保存项。
  *
  * 校验与手工录入一致（min=0）：非有限值不入库，负坐标钳制为 0，
  * 宽高必须为正数（0/负值元素无法点击与拖拽，入库即坏数据）。

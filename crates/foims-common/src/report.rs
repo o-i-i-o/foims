@@ -1,12 +1,12 @@
-//! Agent 上报协议类型（docs/agent-design.md §3.3）。
+//! Agent 上报协议类型。
 //!
 //! agent 与服务端共享的请求/响应结构。硬性规则：跨 crate 共享类型
 //! 统一放 `foims-common`，不得复制副本。
 //!
-//! ⚠ 双副本同步义务：agent 拆出为主仓根下独立工作空间 `foims-agent/`，其
-//! `foims-protocol` crate 持有本文件的受控副本（协议侧无 foims 依赖，
-//! 无法引用主仓）。修改本文件的结构与字段时，必须同步修改
-//! `foims-agent/crates/foims-protocol/src/report.rs`，两侧保持逐字一致。
+//! ⚠ 双副本同步义务：Agent 已拆为独立仓库 foims-agent，其 `foims-protocol` crate
+//! 持有本文件的受控副本（协议侧无 foims 依赖，
+//! 无法引用主仓）。修改本文件的结构与字段时，必须同步到 Agent 仓库的
+//! `crates/foims-protocol/src/report.rs`，两侧保持逐字一致。
 
 use serde::{Deserialize, Serialize};
 
@@ -82,7 +82,7 @@ pub struct ReportSensor {
     pub value: f64,
 }
 
-/// `POST /agent/v1/report` 请求体（HTTP/3 + Bearer token，§3.3）。
+/// `POST /agent/v1/report` 请求体（HTTP/3 + Bearer token）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentReport {
     /// 机器唯一标识：优先 /etc/machine-id，回退

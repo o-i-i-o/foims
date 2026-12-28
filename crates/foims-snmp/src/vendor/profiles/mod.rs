@@ -1,4 +1,4 @@
-//! 内置 profile 文件清单（docs/SNMP模块重构方案.md §5.7）。
+//! 内置 profile 文件清单。
 //!
 //! 显式列出：加品牌 = 加一行 + 一个 TOML 文件。不用 build.rs、不用目录
 //! 扫描、不用宏。顺序即描述通道（sysDescr）识别优先级：generic 是兜底层

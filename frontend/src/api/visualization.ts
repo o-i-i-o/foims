@@ -4,14 +4,12 @@
  * 职责边界：
  * - 只负责「组装 URL / 请求体 → 返回 `ApiResult`」，不做通知、不做 i18n、
  *   不做状态管理，也不吞掉四态语义（成功/失败/空/被取代由调用方判定）；
- * - client 层永不 reject，因此本层也不再包 try/catch；
+ * - client 层永不 reject，本层直接返回 ApiResult；
  * - 载荷类型一律取 `types/api/generated/`（ts-rs 生成物），未纳入生成的
  *   手写响应（`room-cabinets`）取 `types/visualization.ts`。
  */
 import { apiDelete, apiGet, apiPost } from "./client";
-import type { DeviceInterface } from "../types/api/generated/DeviceInterface";
 import type { DeviceLldp } from "../types/api/generated/DeviceLldp";
-import type { IpDetailWithNames } from "../types/api/generated/IpDetailWithNames";
 import type { LayoutItem } from "../types/api/generated/LayoutItem";
 import type { LayoutSaveRequest } from "../types/api/generated/LayoutSaveRequest";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
@@ -70,11 +68,6 @@ export const IP_LIST_PATH = "/api/resources/ip";
 /** 按机位 ID 批量取 IP 明细路径：单批 16 柜 × 48U = 768 条，1000 足够覆盖 */
 export function ipsByPositionIdsPath(positionIds: string[]): string {
   return `${IP_LIST_PATH}?page_size=1000&position_ids=${encodeURIComponent(positionIds.join(","))}`;
-}
-
-/** 按机位 ID 批量取 IP 明细 */
-export function getIpsByPositionIds(positionIds: string[]): Promise<ApiResult<Paged<IpDetailWithNames>>> {
-  return apiGet<Paged<IpDetailWithNames>>(ipsByPositionIdsPath(positionIds));
 }
 
 /** 拓扑节点（含设备联查信息），裸数组响应 */
@@ -160,7 +153,7 @@ export function getLinkCandidates(status?: string): Promise<ApiResult<TopologyLi
 /** 手动重新生成链路候选 */
 export function generateLinkCandidates(): Promise<ApiResult<LinkCandidateGenerateResult>> {
   return apiPost<LinkCandidateGenerateResult, Record<string, never>>(
-    "/api/resources/topology/link-candidates/generate",
+    "/api/resources/topology/link-candidates",
     {},
   );
 }
@@ -198,9 +191,6 @@ export function getDeviceLldp(deviceId: string): Promise<ApiResult<DeviceLldp[]>
   );
 }
 
-/** 设备端口类型别名（调用方少一层 import） */
-export type DevicePort = DeviceInterface;
-
 /** 组织树 */
 export function getOrganizationTree(): Promise<ApiResult<OrganizationTreeNode[]>> {
   return apiGet<OrganizationTreeNode[]>("/api/resources/organizations/tree");
@@ -215,7 +205,7 @@ export interface RoomQuery {
 }
 
 /** 构造房间列表路径（`org_id` / `room_type` 过滤由后端执行） */
-export function roomsPath({ orgId = null, roomTypes = null }: RoomQuery = {}): string {
+function roomsPath({ orgId = null, roomTypes = null }: RoomQuery = {}): string {
   const params = new URLSearchParams({ page_size: "1000" });
   if (orgId) {
     params.set("org_id", orgId);

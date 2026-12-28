@@ -36,6 +36,99 @@ use crate::lang::{LocalizedText, NotifyLang};
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// URL 凭据掩码；管理员保存原样回传时按目标 ID 从 DB 还原。
+pub const WEBHOOK_URL_MASK: &str = "***";
+
+/// 判断查询参数名是否承载凭据。覆盖常见 token/key/secret/signature 命名，
+/// 但保留 `webhook`、`type` 等不含凭据的普通参数。
+fn sensitive_query_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.split(['_', '-']).any(|part| {
+        matches!(
+            part,
+            "token" | "key" | "secret" | "password" | "passwd" | "signature" | "sig"
+        )
+    }) {
+        return true;
+    }
+    let compact = lower.replace(['_', '-'], "");
+    ["token", "secret", "password", "passwd", "signature"]
+        .iter()
+        .any(|part| compact.ends_with(part))
+        || matches!(
+            compact.as_str(),
+            "apikey" | "authkey" | "accesskey" | "sign"
+        )
+}
+
+/// 仅遮蔽 URL userinfo 与敏感查询参数；无凭据 URL 原样返回，避免破坏地址。
+#[must_use]
+pub fn mask_webhook_url(raw: &str) -> String {
+    let mut result = raw.to_string();
+    if let Some(scheme_end) = raw.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = raw[authority_start..]
+            .find(['/', '?', '#'])
+            .map_or(raw.len(), |offset| authority_start + offset);
+        if let Some(at) = raw[authority_start..authority_end].rfind('@') {
+            let userinfo_end = authority_start + at;
+            result.replace_range(authority_start..userinfo_end, WEBHOOK_URL_MASK);
+        }
+    }
+
+    let Some(query_start) = result.find('?') else {
+        return result;
+    };
+    let query_end = result[query_start + 1..]
+        .find('#')
+        .map_or(result.len(), |offset| query_start + 1 + offset);
+    let query = result[query_start + 1..query_end].to_string();
+    let mut masked = Vec::new();
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            masked.push(pair.to_string());
+            continue;
+        };
+        let decoded_name = percent_decode(name);
+        if !value.is_empty() && sensitive_query_name(&decoded_name) {
+            masked.push(format!("{name}={WEBHOOK_URL_MASK}"));
+        } else {
+            masked.push(pair.to_string());
+        }
+    }
+    result.replace_range(query_start + 1..query_end, &masked.join("&"));
+    result
+}
+
+/// 保存时还原整段或仅凭据被遮蔽的 URL；明文新地址不动。
+#[must_use]
+pub fn restore_masked_webhook_url(incoming: &str, stored: &str) -> String {
+    if incoming == WEBHOOK_URL_MASK || incoming == mask_webhook_url(stored) {
+        stored.to_string()
+    } else {
+        incoming.to_string()
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(hex) = hex.and_then(|text| u8::from_str_radix(text, 16).ok()) {
+                decoded.push(hex);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 /// Webhook 目标列表在 system_configs 中的存储位置
 const WEBHOOK_CONFIG_TYPE: &str = "webhook";
 const WEBHOOK_TARGETS_KEY: &str = "targets";
@@ -220,6 +313,20 @@ fn http_client() -> &'static Client {
     })
 }
 
+/// reqwest 的 Display 可能包含完整请求 URL（含 token/userinfo），日志只
+/// 保留不含地址的错误分类，避免配置凭据经错误详情落盘或回显。
+fn safe_request_error(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect failed"
+    } else if error.is_request() {
+        "request construction failed"
+    } else {
+        "send failed"
+    }
+}
+
 /// 统一 POST JSON 并判定结果：非 2xx 视为失败；2xx 且响应体可解析出
 /// `errcode != 0` 视为钉钉/企业微信业务拒绝，其余接收方响应体无标准格式，
 /// 以 HTTP 状态为准。
@@ -233,7 +340,11 @@ async fn post_json(url: &str, payload: &serde_json::Value) -> Result<(), AppErro
         .json(payload)
         .send()
         .await
-        .map_err(|e| AppError::Internal(msg("server.webhook.request_failed").with("error", e)))?;
+        .map_err(|e| {
+            AppError::Internal(
+                msg("server.webhook.request_failed").with("error", safe_request_error(&e)),
+            )
+        })?;
     let status = resp.status();
     let text = resp
         .text()
@@ -440,6 +551,34 @@ mod tests {
         assert!(!sign.contains('+'));
         assert!(!sign.contains('/'));
         assert!(!sign.contains('=') || sign.ends_with("%3D"));
+    }
+
+    #[test]
+    fn webhook_url仅遮蔽凭据且可按原值还原() {
+        let cases = [
+            (
+                "https://host/hook?access_token=secret&x=1",
+                "https://host/hook?access_token=***&x=1",
+            ),
+            ("https://user:pass@host/path", "https://***@host/path"),
+            (
+                "https://host/path?x=1&webhook=abc",
+                "https://host/path?x=1&webhook=abc",
+            ),
+            ("https://host/path", "https://host/path"),
+        ];
+        for (raw, expected) in cases {
+            let masked = mask_webhook_url(raw);
+            assert_eq!(masked, expected, "原始 URL: {raw}");
+            assert!(!masked.contains("secret") && !masked.contains("pass@"));
+            if raw.contains("access_token") || raw.contains("user:pass") {
+                assert_eq!(restore_masked_webhook_url(&masked, raw), raw);
+            }
+        }
+        assert_eq!(
+            restore_masked_webhook_url(WEBHOOK_URL_MASK, "https://host/hook?token=a"),
+            "https://host/hook?token=a"
+        );
     }
 
     #[test]

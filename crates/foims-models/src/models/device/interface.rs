@@ -44,7 +44,7 @@ pub struct DeviceInterface {
     pub native_vlan_id: Option<i32>,
     /// 是否由设备模态框托管（在设备编辑界面展示）
     pub device_managed: bool,
-    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护）
     pub last_change_at: Option<DateTime<Utc>>,
     /// 24h 链路翻动次数（snmp_events link_flip；仅 /nics 网络配置查询联出，
     /// 其余查询无该列，FromRow 缺列回默认值）
@@ -77,7 +77,7 @@ pub struct DeviceInterfaceWithDevice {
     pub speed: Option<String>,
     pub native_vlan_id: Option<i32>,
     pub device_managed: bool,
-    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+    /// 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护）
     pub last_change_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -86,11 +86,13 @@ pub struct DeviceInterfaceWithDevice {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceInterfaceCreate {
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
         message = "server.device.validation.interface_name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_interface_path_name"))]
     pub name: String,
     /// 归属网卡；缺省时按端口名前缀自动生成/复用网卡
     pub nic_id: Option<Uuid>,
@@ -130,11 +132,16 @@ pub struct DeviceInterfaceCreate {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct DeviceInterfaceUpdate {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::deserialize_trimmed_name_option"
+    )]
     #[validate(length(
         min = 1,
         max = 50,
         message = "server.device.validation.interface_name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_interface_path_name_option"))]
     pub name: Option<String>,
     pub physical_type: Option<String>,
     pub interface_role: Option<String>,

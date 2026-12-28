@@ -1,6 +1,6 @@
 //! IPMI 采集：SDR 仓库枚举 + 传感器读数聚合 + 电源状态。
 //!
-//! 只做纯采集（无并发/退避/落库，这些在 agent-service 侧）：给定已建立会话的
+//! 只做纯采集（无并发/退避/落库，这些在 collect-server 侧）：给定已建立会话的
 //! client，枚举 SDR 记录、读取温度/风扇/电压传感器，聚合 max_temp 与列表，
 //! 输出与 SNMP 快照同键位的 report JSON（`_ipmi_state` 私有键）。
 
@@ -78,22 +78,32 @@ impl IpmiReading {
     }
 }
 
-/// 温度类传感器聚合：取最高读数，空列表为 `None`（无温度传感器的 BMC）。
+/// 温度读数统一转摄氏；无法识别单位时返回 None，不能把 °F/K 误当 ℃。
+fn temperature_to_celsius(value: f64, unit: &str) -> Option<f64> {
+    match unit.trim() {
+        "°C" => Some(value),
+        "°F" => Some((value - 32.0) * 5.0 / 9.0),
+        "K" => Some(value - 273.15),
+        _ => None,
+    }
+}
+
+/// 温度类传感器聚合：调用方入库前已统一为摄氏，取最高读数，空列表为 None。
 pub fn max_of_temps(temps: &[SensorValue]) -> Option<f64> {
     temps.iter().map(|t| t.value).reduce(f64::max)
 }
 
 /// 在既有会话上执行完整采集（Get Device ID + Chassis Status + SDR 传感器）。
-/// 会话建立/关闭由调用方管理（agent-service 侧的实时 worker 复用会话）。
+/// 会话建立/关闭由调用方管理（collect-server 侧的实时 worker 复用会话）。
 pub async fn collect(client: &mut IpmiClient) -> Result<IpmiReading, IpmiErrorExt> {
     let device = read_device_id(client).await?;
     // 电源状态只有 true/false 两种有效读数；读取失败必须让本轮采集失败并保留
     // 上一份成功快照，绝不能降级成确定的 false（关机可能触发错误业务判断）。
     let power_on = read_power_status(client).await?;
-    let (temps, fans, volts, incomplete) = read_sensors(client).await?;
+    let (temps, fans, volts, scan) = read_sensors(client).await?;
     // 达到记录上限仍未到链尾时，本轮传感器清单不完整。返回错误让调用方保留
     // 上一份完整快照，不能把残缺清单当成当前状态覆盖告警与展示数据。
-    reject_incomplete_sdr(incomplete)?;
+    reject_incomplete_sdr(scan)?;
     let max_temp = max_of_temps(&temps);
     Ok(IpmiReading {
         device,
@@ -105,9 +115,16 @@ pub async fn collect(client: &mut IpmiClient) -> Result<IpmiReading, IpmiErrorEx
     })
 }
 
+/// SDR 遍历结果：达到上限且未到链尾属于截断，不能生成完整快照。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SdrScan {
+    Complete,
+    Truncated,
+}
+
 /// SDR 链未完整遍历时拒绝生成快照；错误 key 由前端/集成层补文案。
-fn reject_incomplete_sdr(incomplete: bool) -> Result<(), IpmiErrorExt> {
-    if !incomplete {
+fn reject_incomplete_sdr(scan: SdrScan) -> Result<(), IpmiErrorExt> {
+    if scan == SdrScan::Complete {
         return Ok(());
     }
     tracing::warn!(
@@ -141,7 +158,15 @@ fn parse_power_status(data: &[u8]) -> Result<bool, IpmiErrorExt> {
 /// 对应的温度/风扇不取值（v1 限制，已在 crate 说明中记录）。
 async fn read_sensors(
     client: &mut IpmiClient,
-) -> Result<(Vec<SensorValue>, Vec<SensorValue>, Vec<SensorValue>, bool), IpmiErrorExt> {
+) -> Result<
+    (
+        Vec<SensorValue>,
+        Vec<SensorValue>,
+        Vec<SensorValue>,
+        SdrScan,
+    ),
+    IpmiErrorExt,
+> {
     let reservation = reserve_sdr_repository(client).await?;
     let mut temps = Vec::new();
     let mut fans = Vec::new();
@@ -177,23 +202,38 @@ async fn read_sensors(
                 let value = calc_sensor_reading(raw, &full) as f64;
                 let unit =
                     ruipmi::sensor_unit_string(full.common.sensor_units_2 & 0x0F).to_string();
-                let sensor = SensorValue {
-                    name: full.name.clone(),
-                    value,
-                    unit,
-                };
-                match kind {
-                    SENSOR_TYPE_TEMPERATURE => temps.push(sensor),
-                    SENSOR_TYPE_FAN => fans.push(sensor),
-                    _ => volts.push(sensor),
+                if kind == SENSOR_TYPE_TEMPERATURE {
+                    let Some(celsius) = temperature_to_celsius(value, &unit) else {
+                        continue;
+                    };
+                    temps.push(SensorValue {
+                        name: full.name.clone(),
+                        value: celsius,
+                        unit: "°C".to_string(),
+                    });
+                } else {
+                    let sensor = SensorValue {
+                        name: full.name.clone(),
+                        value,
+                        unit,
+                    };
+                    if kind == SENSOR_TYPE_FAN {
+                        fans.push(sensor);
+                    } else {
+                        volts.push(sensor);
+                    }
                 }
             }
             SdrRecord::Compact(_) | SdrRecord::Unknown(_) => {}
         }
     }
 
-    let incomplete = guard >= SDR_MAX_RECORDS && record_id != SDR_LAST_RECORD;
-    Ok((temps, fans, volts, incomplete))
+    let scan = if guard >= SDR_MAX_RECORDS && record_id != SDR_LAST_RECORD {
+        SdrScan::Truncated
+    } else {
+        SdrScan::Complete
+    };
+    Ok((temps, fans, volts, scan))
 }
 
 /// Reserve SDR Repository：返回 2 字节 reservation_id（后续 Get SDR 需携带）。
@@ -340,6 +380,29 @@ mod tests {
     }
 
     #[test]
+    fn 温度单位统一转换为摄氏() {
+        assert_eq!(temperature_to_celsius(45.0, "°C"), Some(45.0));
+        assert!((temperature_to_celsius(122.0, "°F").unwrap_or_default() - 50.0).abs() < 1e-9);
+        assert!((temperature_to_celsius(323.15, "K").unwrap_or_default() - 50.0).abs() < 1e-9);
+        assert_eq!(temperature_to_celsius(50.0, ""), None);
+        assert_eq!(temperature_to_celsius(50.0, "RPM"), None);
+
+        let temps = vec![
+            sensor("CPU", 122.0, "°F"),
+            sensor("INLET", 323.15, "K"),
+            sensor("SB", 45.0, "°C"),
+        ];
+        let converted: Vec<_> = temps
+            .into_iter()
+            .filter_map(|sensor| {
+                temperature_to_celsius(sensor.value, &sensor.unit).map(|value| (sensor.name, value))
+            })
+            .collect();
+        assert_eq!(converted.len(), 3);
+        assert_eq!(max_of_temps(&[sensor("CPU", 50.0, "°C")]), Some(50.0));
+    }
+
+    #[test]
     fn to_report_uses_shared_temp_key_and_private_ipmi_state() {
         let report = reading(vec![sensor("CPU", 55.0, "°C")]).to_report();
         // 顶层 temp 与 SNMP 快照同键位，供通用告警评估与历史曲线读取
@@ -372,10 +435,11 @@ mod tests {
 
     #[test]
     fn incomplete_sdr_rejects_snapshot_with_dedicated_error() {
-        let error = reject_incomplete_sdr(true)
+        let error = reject_incomplete_sdr(SdrScan::Truncated)
             .err()
             .unwrap_or_else(|| panic!("SDR 不完整时必须返回错误，保留上一份完整快照"));
         assert_eq!(error.message().key(), "server.ipmi.error.sdr_incomplete");
-        reject_incomplete_sdr(false).unwrap_or_else(|e| panic!("完整 SDR 不应报错: {e}"));
+        reject_incomplete_sdr(SdrScan::Complete)
+            .unwrap_or_else(|e| panic!("完整 SDR 不应报错: {e}"));
     }
 }

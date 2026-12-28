@@ -73,8 +73,7 @@ pub async fn batch_create_ip_details<P: DbProvider>(
 
     let mut tx = state.pool()?.get_conn().begin().await?;
 
-    // 批量预取设备、房间绑定、网卡与网段：整个批次固定次数的基础查询，
-    // 不再为每条记录重复查询设备房间和网段摘要。
+    // 整批预取设备、房间绑定、网卡与网段，避免逐行查询。
     let device_ids: Vec<Uuid> = valid_requests
         .iter()
         .filter_map(|(_, ip_req, _, _)| ip_req.device_id)
@@ -95,6 +94,11 @@ pub async fn batch_create_ip_details<P: DbProvider>(
         .collect();
 
     let device_rooms = load_device_rooms(&mut tx, &device_ids).await?;
+    let expected_rooms: Vec<(Uuid, Uuid)> = device_rooms
+        .iter()
+        .filter_map(|(device_id, room_id)| room_id.map(|room_id| (*device_id, room_id)))
+        .collect();
+    crate::helpers::lock_device_rooms_for_ip_write(&mut tx, &expected_rooms).await?;
     let room_ids: Vec<Uuid> = device_rooms
         .values()
         .filter_map(|room_id| *room_id)
@@ -168,11 +172,15 @@ pub async fn batch_create_ip_details<P: DbProvider>(
         }
 
         let requested = ip_req.device_interface_id;
-        let requested_valid =
-            requested.is_some_and(|iid| requested_interfaces.get(&iid) == Some(&device_id));
+        let requested_match =
+            if requested.is_some_and(|iid| requested_interfaces.get(&iid) == Some(&device_id)) {
+                crate::helpers::RequestedInterfaceMatch::Matched
+            } else {
+                crate::helpers::RequestedInterfaceMatch::MissingOrForeign
+            };
         let Some(interface_id) = choose_device_interface(
             requested,
-            requested_valid,
+            requested_match,
             default_interfaces.get(&device_id).copied(),
         ) else {
             let error_key = if requested.is_some() {

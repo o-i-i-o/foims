@@ -1,12 +1,11 @@
 /**
  * 服务端载荷 → 画布视图模型（纯函数，无 DOM 依赖）。
  *
- * 旧实现边读接口边画 DOM，坐标只存在于 SVG 属性上，保存时再反读；Vue 化后
  * 视图模型是坐标的唯一真相：本模块把「接口载荷 + 已保存布局」投影成带
  * `rect` 的节点数组，渲染层只负责按 `rect` 输出声明式模板。
  *
  * 三态语义（成功/无布局/失败）不在此判定：本模块只在调用方确认拿到
- * 布局数据后组装视图，异常坐标按各自的历史回退策略就地修正。
+ * 布局数据后组装视图，异常坐标按各自的回退策略就地修正。
  */
 import {
   computeCabinetLayout,
@@ -88,8 +87,8 @@ export interface WorkstationCanvas {
 /**
  * 工位画布视图模型。
  *
- * 坐标优先级：已保存且合法 → 使用；否则按 4 列网格回退（与旧实现一致，
- * 保证新增工位在已有布局的房间内仍有可点击落点）。
+ * 坐标优先级：已保存且合法 → 使用；否则按 4 列网格回退（保证新增工位在
+ * 已有布局的房间内仍有可点击落点）。
  */
 export function buildWorkstationCanvas(input: WorkstationCanvasInput): WorkstationCanvas {
   const { workstations, layout, ipDetails } = input;

@@ -6,7 +6,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { apiPost, redirectToLogin } from "../api/client";
-import { clearSession, getUser, type UserInfo } from "../utils/session";
+import { clearSession, getUser, updateUser, type UserInfo } from "../utils/session";
 import { getHiddenSections, getReadOnlySections } from "../utils/roleCapabilities";
 import { i18n } from "../i18n/index";
 
@@ -26,6 +26,11 @@ export const useAuthStore = defineStore("auth", () => {
     user.value ? i18n.global.t("auth.welcome", { username: user.value.username }) : ""
   );
 
+  /** 将 /auth/me 的最新资料同步到持久化快照与响应式 store。 */
+  function updateCurrentUser(updates: Partial<UserInfo>): void {
+    user.value = updateUser(updates) ?? (user.value ? { ...user.value, ...updates } : null);
+  }
+
   /** 清空本地会话并跳转登录页 */
   function localLogout(): void {
     clearSession();
@@ -39,5 +44,14 @@ export const useAuthStore = defineStore("auth", () => {
     localLogout();
   }
 
-  return { user, role, hiddenSections, readOnlySections, displayName, localLogout, logout };
+  return {
+    user,
+    role,
+    hiddenSections,
+    readOnlySections,
+    displayName,
+    updateCurrentUser,
+    localLogout,
+    logout
+  };
 });

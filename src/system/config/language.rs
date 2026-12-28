@@ -87,5 +87,6 @@ pub async fn update_language_setting(
 
     state.store_config(Arc::new(current_config));
 
+    // 订阅器的 target 过滤与文件层在启动时构建，保存后需重启才改变控制台/文件语言。
     Ok(foims_common::ok_json((), "server.system.language_updated"))
 }

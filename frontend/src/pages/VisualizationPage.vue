@@ -11,7 +11,7 @@
  * - 机柜分批渲染在途时 `cabinetSettled=false`，此时拒绝整表保存（否则会把尚未
  *   渲染的机柜从布局里抹掉）。
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import WorkstationCanvas from "../components/visualization/WorkstationCanvas.vue";
 import CabinetCanvas from "../components/visualization/CabinetCanvas.vue";
@@ -22,6 +22,7 @@ import ConnectionDetailModal from "../components/visualization/ConnectionDetailM
 import ContainerCoordModal from "../components/visualization/ContainerCoordModal.vue";
 import DeviceDetailPanel from "../components/visualization/DeviceDetailPanel.vue";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import OrgRoomFilter from "../components/OrgRoomFilter.vue";
 import PageActions from "../components/PageActions.vue";
 import WorkstationModal from "../components/workstation/WorkstationModal.vue";
 import CabinetModal from "../components/cabinet/CabinetModal.vue";
@@ -35,8 +36,6 @@ import {
   deleteWorkstationLayout,
   createTopologyConnection,
   getCabinetPositionLayout,
-  getOrganizationTree,
-  getRooms,
   getRoomCabinets,
   getTopologyConnections,
   getTopologyNodes,
@@ -78,12 +77,8 @@ import {
   groupTopologyNodes,
   mapIpDetailsByWorkstation,
 } from "../utils/visualization/viewModel";
-import {
-  collectOrgSubtreeIds,
-  flattenOrgTree,
-  organizationOptionLabel,
-  roomsQuery,
-} from "../utils/visualization/resources";
+import { collectOrgSubtreeIds } from "../utils/organization";
+import { resolveRoomTypes } from "../utils/visualization/resources";
 import type { IpDetailWithNames } from "../types/api/generated/IpDetailWithNames";
 import type { LayoutItem } from "../types/api/generated/LayoutItem";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
@@ -104,6 +99,8 @@ import type { WorkstationSavedPayload } from "../components/workstation/Workstat
 import type { CabinetWithNetworks } from "../types/api/generated/CabinetWithNetworks";
 import type { CabinetPosition } from "../types/api/generated/CabinetPosition";
 import type { Workstation } from "../types/api/generated/Workstation";
+import { isSectionReadonly } from "../utils/roleCapabilities";
+import { useAuthStore } from "../stores/auth";
 
 defineOptions({ name: "VisualizationPage" });
 
@@ -114,6 +111,8 @@ type ContainerKind = "room" | "cabinet";
 type LayoutLoadState = "saved" | "empty" | "stale" | "error";
 
 const { t } = useI18n();
+const auth = useAuthStore();
+const readonly = computed(() => isSectionReadonly("visualization", auth.role));
 
 /** 画布页签不参与 hash 深链，侧栏通过一次性请求切换 */
 const { activeTab } = useSubTabs({
@@ -121,7 +120,7 @@ const { activeTab } = useSubTabs({
   sectionName: "visualization",
   tabs: VISUALIZATION_TABS,
   syncQuery: false,
-  // 三个画布均按页签懒加载；离开拓扑页签时关闭已打开的连线详情弹窗
+  // 工位/机柜画布由页签内 OrgRoomFilter 挂载时自动载入，拓扑页签单独懒加载
   onSwitch: (tabId) => {
     if (tabId === "global-visualization") {
       void ensureTopologyLoaded();
@@ -130,30 +129,18 @@ const { activeTab } = useSubTabs({
     if (connectionDetail.value) {
       connectionDetail.value = null;
     }
-    if (tabId === "workstation-visualization") {
-      void ensureWorkstationLoaded();
-    } else {
-      void ensureCabinetLoaded();
-    }
   }
 });
 
 const orgTree = ref<OrganizationTreeNode[]>([]);
-const orgOptions = computed(() => flattenOrgTree(orgTree.value));
+
+function onOrgTreeChange(tree: OrganizationTreeNode[]): void {
+  orgTree.value = tree;
+}
 
 /** 拓扑分组标题的本地化文案（视图模型不依赖 i18n，由本页注入） */
 function topologyGroupLabels(): { noCabinet: string } {
   return { noCabinet: t("viz.group_no_cabinet") };
-}
-
-async function loadOrganizationTree(): Promise<void> {
-  const result = await getOrganizationTree();
-  if (!result.success) {
-    notifyLoadFailure(showToast, result.message, "获取组织树");
-    orgTree.value = [];
-    return;
-  }
-  orgTree.value = resultArray(result);
 }
 
 // 工位画布
@@ -161,7 +148,6 @@ async function loadOrganizationTree(): Promise<void> {
 const workstationOrgId = ref("");
 /** 房间类型过滤（空串 = 办公类全集） */
 const workstationRoomType = ref("");
-const workstationRooms = ref<Room[]>([]);
 const workstationRoomId = ref("");
 const workstationNodes = ref<WorkstationCanvasNode[]>([]);
 const workstationDoor = ref<DoorCanvasNode | null>(null);
@@ -169,11 +155,9 @@ const workstationFitKey = ref(0);
 
 /** 工位渲染代次：切换房间时旧响应丢弃，避免画布混入两个房间的工位 */
 let workstationToken = 0;
-/** 工位画布首次加载标记：页签懒加载，切回不重复请求 */
-let workstationLoaded = false;
 let workstationAutoSaveTimer: number | null = null;
 
-/** 自动保存成功的瞬时"已保存"徽标：2s 消退，连续保存重置计时（替代此前静默成功无感知） */
+/** 自动保存成功后显示 2s 的“已保存”徽标，连续保存重置计时。 */
 const layoutSavedFlash = ref<"workstation" | "topology" | null>(null);
 let layoutFlashTimer: number | null = null;
 
@@ -307,54 +291,28 @@ async function autoDrawWorkstations(roomId: string): Promise<void> {
   workstationFitKey.value += 1;
 }
 
-async function refreshWorkstationRooms(): Promise<void> {
-  const result = await getRooms(roomsQuery(workstationRoomType.value || "office", workstationOrgId.value || null));
-  if (!result.success) {
-    notifyLoadFailure(showToast, result.message, "获取房间列表");
-    workstationRooms.value = [];
+watch(workstationRoomId, (roomId) => {
+  if (!roomId) {
     clearWorkstationCanvas();
-    return;
-  }
-  workstationRooms.value = result.data?.items ?? [];
-  const first = workstationRooms.value[0];
-  if (!first) {
-    showToast(t("viz.no_rooms_found"), "info");
-    clearWorkstationCanvas();
-    return;
-  }
-  await loadWorkstationRoom(first.id);
-}
-
-/** 首次进入工位页签时加载房间与首房布局；切回不重复请求 */
-async function ensureWorkstationLoaded(): Promise<void> {
-  if (workstationLoaded) {
-    return;
-  }
-  // 先置位再加载：页签来回切换时同一批请求不重复发起
-  workstationLoaded = true;
-  await refreshWorkstationRooms();
-}
-
-function onWorkstationRoomChange(event: Event): void {
-  const roomId = (event.target as HTMLSelectElement).value;
-  if (!roomId || roomId === workstationRoomId.value) {
     return;
   }
   void loadWorkstationRoom(roomId);
+});
+
+function onWorkstationRoomsChange(rooms: Room[]): void {
+  if (rooms.length === 0) {
+    showToast(t("viz.no_rooms_found"), "info");
+    clearWorkstationCanvas();
+  }
 }
 
-function onWorkstationOrgChange(event: Event): void {
-  workstationOrgId.value = (event.target as HTMLSelectElement).value;
-  void refreshWorkstationRooms();
-}
-
-function onWorkstationRoomTypeChange(event: Event): void {
-  workstationRoomType.value = (event.target as HTMLSelectElement).value;
-  void refreshWorkstationRooms();
+function onWorkstationRoomsError(): void {
+  clearWorkstationCanvas();
 }
 
 /** 拖动落定：同步写回视图模型（预览与数据必须同帧一致），再防抖保存 */
 function onWorkstationNodeCommit(id: string, rect: CanvasRect): void {
+  if (readonly.value) return;
   const node = workstationNodes.value.find((item) => item.id === id);
   if (!node) {
     return;
@@ -364,6 +322,7 @@ function onWorkstationNodeCommit(id: string, rect: CanvasRect): void {
 }
 
 function onDoorCommit(id: string, rect: CanvasRect): void {
+  if (readonly.value) return;
   const door = workstationDoor.value;
   if (!door || door.id !== id) {
     return;
@@ -374,6 +333,7 @@ function onDoorCommit(id: string, rect: CanvasRect): void {
 
 /** 工位拖拽自动保存：600ms 内连续拖动只落一次，成功不提示 */
 function scheduleWorkstationAutoSave(): void {
+  if (readonly.value) return;
   if (workstationAutoSaveTimer !== null) {
     window.clearTimeout(workstationAutoSaveTimer);
   }
@@ -384,6 +344,7 @@ function scheduleWorkstationAutoSave(): void {
 }
 
 async function saveWorkstationLayout(options: { silent?: boolean } = {}): Promise<void> {
+  if (readonly.value) return;
   if (!workstationRoomId.value) {
     if (!options.silent) {
       showToast(t("viz.select_room_first"), "warning");
@@ -420,6 +381,7 @@ async function saveWorkstationLayout(options: { silent?: boolean } = {}): Promis
 }
 
 async function autoDrawWorkstationFromToolbar(): Promise<void> {
+  if (readonly.value) return;
   if (!workstationRoomId.value) {
     showToast(t("viz.select_room_first"), "warning");
     return;
@@ -432,7 +394,6 @@ async function autoDrawWorkstationFromToolbar(): Promise<void> {
 
 const cabinetOrgId = ref("");
 const cabinetRoomType = ref("");
-const cabinetRooms = ref<Room[]>([]);
 const cabinetRoomId = ref("");
 const cabinetNodes = ref<CabinetCanvasNode[]>([]);
 const cabinetTotalWidth = ref(0);
@@ -444,8 +405,6 @@ const cabinetSize = ref({ width: 0, height: 0 });
 const cabinetSettled = ref(true);
 
 let cabinetToken = 0;
-/** 机柜画布首次加载标记：页签懒加载，切回不重复请求 */
-let cabinetLoaded = false;
 let cabinetRelayoutTimer: number | null = null;
 /** 最近一次渲染输入：容器 resize 后本地重排复用 */
 let lastCabinetInput: { cabinets: RoomCabinet[]; layout: LayoutItem[] } | null = null;
@@ -600,50 +559,23 @@ async function loadCabinetRoom(roomId: string): Promise<LayoutLoadState> {
   return "saved";
 }
 
-async function refreshCabinetRooms(): Promise<void> {
-  const result = await getRooms(roomsQuery(cabinetRoomType.value || "datacenter", cabinetOrgId.value || null));
-  if (!result.success) {
-    notifyLoadFailure(showToast, result.message, "获取房间列表");
-    cabinetRooms.value = [];
+watch(cabinetRoomId, (roomId) => {
+  if (!roomId) {
     clearCabinetCanvas();
-    return;
-  }
-  cabinetRooms.value = result.data?.items ?? [];
-  const first = cabinetRooms.value[0];
-  if (!first) {
-    showToast(t("viz.no_rooms_found"), "info");
-    clearCabinetCanvas();
-    return;
-  }
-  await loadCabinetRoom(first.id);
-}
-
-/** 首次进入机柜页签时加载房间与首房布局；切回不重复请求 */
-async function ensureCabinetLoaded(): Promise<void> {
-  if (cabinetLoaded) {
-    return;
-  }
-  // 先置位再加载：页签来回切换时同一批请求不重复发起
-  cabinetLoaded = true;
-  await refreshCabinetRooms();
-}
-
-function onCabinetRoomChange(event: Event): void {
-  const roomId = (event.target as HTMLSelectElement).value;
-  if (!roomId || roomId === cabinetRoomId.value) {
     return;
   }
   void loadCabinetRoom(roomId);
+});
+
+function onCabinetRoomsChange(rooms: Room[]): void {
+  if (rooms.length === 0) {
+    showToast(t("viz.no_rooms_found"), "info");
+    clearCabinetCanvas();
+  }
 }
 
-function onCabinetOrgChange(event: Event): void {
-  cabinetOrgId.value = (event.target as HTMLSelectElement).value;
-  void refreshCabinetRooms();
-}
-
-function onCabinetRoomTypeChange(event: Event): void {
-  cabinetRoomType.value = (event.target as HTMLSelectElement).value;
-  void refreshCabinetRooms();
+function onCabinetRoomsError(): void {
+  clearCabinetCanvas();
 }
 
 /**
@@ -669,6 +601,7 @@ function onCabinetResize(size: { width: number; height: number }): void {
 }
 
 function onCabinetCommit(id: string, rect: CanvasRect): void {
+  if (readonly.value) return;
   const node = cabinetNodes.value.find((item) => item.id === id);
   if (!node) {
     return;
@@ -686,6 +619,7 @@ async function reloadCabinetRoom(): Promise<void> {
 }
 
 async function autoDrawCabinetFromToolbar(): Promise<void> {
+  if (readonly.value) return;
   if (!cabinetRoomId.value) {
     showToast(t("viz.select_room_first"), "warning");
     return;
@@ -711,6 +645,7 @@ async function autoDrawCabinetFromToolbar(): Promise<void> {
 }
 
 async function saveCabinetLayout(options: { silent?: boolean } = {}): Promise<void> {
+  if (readonly.value) return;
   if (!cabinetSettled.value) {
     showToast(t("viz.rendering_in_progress"), "warning");
     return;
@@ -864,15 +799,38 @@ function findGroupLabel(kind: ContainerKind, key: string): string {
   return "";
 }
 
-function onTopologyOrgChange(event: Event): void {
-  topologyOrgId.value = (event.target as HTMLSelectElement).value;
-  topologyOrgFilter.value = topologyOrgId.value
-    ? collectOrgSubtreeIds(orgTree.value, topologyOrgId.value)
-    : null;
+watch(topologyOrgId, (orgId) => {
+  topologyOrgFilter.value = orgId ? collectOrgSubtreeIds(orgTree.value, orgId) : null;
   topologyFitKey.value += 1;
+});
+
+/** 捕获阶段阻断只读写交互：拖拽、资源编辑点击与连线锚点不会进入画布逻辑。 */
+function guardReadonlyCanvasPointer(event: PointerEvent): void {
+  if (!readonly.value || !(event.target instanceof Element)) {
+    return;
+  }
+  if (
+    event.target.closest(
+      ".workstation-element, .door-element, .cabinet-element, .topology-device-node, .topology-container-group, .port-anchor",
+    )
+  ) {
+    event.stopPropagation();
+  }
+}
+
+/** 机位详情使用 click 而非拖拽落定，只读时需在捕获阶段单独阻断。 */
+function guardReadonlyCanvasClick(event: MouseEvent): void {
+  if (
+    readonly.value &&
+    event.target instanceof Element &&
+    event.target.closest(".cabinet-position-element, .topology-connection-group")
+  ) {
+    event.stopPropagation();
+  }
 }
 
 function onTopologyNodeDragEnd(deviceId: string, rect: CanvasRect): void {
+  if (readonly.value) return;
   const node = topologyNodes.value.find((item) => item.device_id === deviceId);
   if (!node) {
     return;
@@ -894,6 +852,7 @@ function onTopologyContainerDragEnd(
   fixedGroupKey: string | null,
   offset: { x: number; y: number },
 ): void {
+  if (readonly.value) return;
   const members = visibleTopologyNodes.value.filter((node) =>
     fixedGroupKey ? cabinetGroupKeyOf(node) === fixedGroupKey : roomGroupKey(node.room_id) === fixedKey,
   );
@@ -915,6 +874,7 @@ function onTopologyContainerDragEnd(
 
 /** 拖拽自动保存：500ms 内连续拖动只落一次 */
 function scheduleTopologyAutoSave(): void {
+  if (readonly.value) return;
   if (topologyAutoSaveTimer !== null) {
     window.clearTimeout(topologyAutoSaveTimer);
   }
@@ -925,6 +885,7 @@ function scheduleTopologyAutoSave(): void {
 }
 
 async function saveTopologyLayout(options: { silent?: boolean } = {}): Promise<void> {
+  if (readonly.value) return;
   const nodes = visibleTopologyNodes.value.map((node) => ({
     device_id: node.device_id,
     x: node.rect.x,
@@ -952,6 +913,7 @@ async function saveTopologyLayout(options: { silent?: boolean } = {}): Promise<v
 }
 
 function autoLayoutTopology(): void {
+  if (readonly.value) return;
   if (topologyNodes.value.length === 0) {
     showToast(t("viz.no_nodes_to_layout"), "warning");
     return;
@@ -963,6 +925,7 @@ function autoLayoutTopology(): void {
 }
 
 async function autoDiscoverTopologyFromToolbar(): Promise<void> {
+  if (readonly.value) return;
   const result = await autoDiscoverTopology();
   if (!result.success) {
     showErrorWithDetail(t("viz.auto_discover_failed"), result.message);
@@ -978,6 +941,7 @@ async function autoDiscoverTopologyFromToolbar(): Promise<void> {
 }
 
 function toggleConnectionMode(): void {
+  if (readonly.value) return;
   connectionMode.value = !connectionMode.value;
   topologyCanvas.value?.setConnectionMode(connectionMode.value);
 }
@@ -997,6 +961,7 @@ async function onConnectionComplete(
   targetDeviceId: string,
   targetPortId: string | null,
 ): Promise<void> {
+  if (readonly.value) return;
   if (isDuplicatePair(sourceDeviceId, targetDeviceId)) {
     showToast(t("server.visualization.connection_duplicate"), "warning");
     return;
@@ -1021,6 +986,7 @@ async function onConnectionComplete(
 
 /** 连线弹窗创建成功：关闭弹窗并重载（连线端点位置以最新数据为准） */
 async function onConnectionCreated(): Promise<void> {
+  if (readonly.value) return;
   connectionCreateOpen.value = false;
   await loadTopology();
 }
@@ -1063,6 +1029,8 @@ const containerCoord = reactive({
 });
 
 function openDeviceDetail(deviceId: string): void {
+  // 当前详情弹窗含坐标保存/移出拓扑写控件；只读角色不打开，避免展示无效写入口。
+  if (readonly.value) return;
   const node = topologyNodes.value.find((item) => item.device_id === deviceId);
   devicePanel.deviceId = deviceId;
   devicePanel.deviceName = node?.device_name || deviceId;
@@ -1071,6 +1039,7 @@ function openDeviceDetail(deviceId: string): void {
 }
 
 function onDevicePositionSave(x: number, y: number): void {
+  if (readonly.value) return;
   const node = topologyNodes.value.find((item) => item.device_id === devicePanel.deviceId);
   if (!node) {
     return;
@@ -1087,6 +1056,7 @@ function onDevicePositionSave(x: number, y: number): void {
 }
 
 function openContainerCoord(kind: ContainerKind, key: string, box: CanvasRect): void {
+  if (readonly.value) return;
   containerCoord.open = true;
   containerCoord.kind = kind;
   containerCoord.key = key;
@@ -1096,6 +1066,7 @@ function openContainerCoord(kind: ContainerKind, key: string, box: CanvasRect): 
 }
 
 function onContainerCoordSave(x: number, y: number): void {
+  if (readonly.value) return;
   const { kind, key } = containerCoord;
   containerCoord.open = false;
   const members = visibleTopologyNodes.value.filter((node) =>
@@ -1116,22 +1087,27 @@ function onContainerCoordSave(x: number, y: number): void {
 }
 
 function onConnectionClick(connectionId: string): void {
+  // 详情弹窗含删除入口；只读角色仅保留画布连线展示。
+  if (readonly.value) return;
   const connection = topologyConnections.value.find((item) => item.id === connectionId);
   connectionDetail.value = connection ?? null;
 }
 
 async function onConnectionDeleted(): Promise<void> {
+  if (readonly.value) return;
   connectionDetail.value = null;
   await loadTopology();
 }
 
 /** 设备详情面板请求移除：交给确认弹窗，确认后才真正删除 */
 function requestRemoveDevice(): void {
+  if (readonly.value) return;
   confirmDeviceId.value = devicePanel.deviceId;
   confirmTarget.value = "remove-device";
 }
 
 async function removeTopologyDevice(deviceId: string): Promise<void> {
+  if (readonly.value) return;
   const result = await deleteTopologyNode(deviceId);
   if (!result.success) {
     showErrorWithDetail(t("viz.node_delete_failed"), result.message);
@@ -1163,6 +1139,10 @@ const confirmMessage = computed(() => {
 });
 
 async function runConfirm(): Promise<void> {
+  if (readonly.value) {
+    confirmTarget.value = null;
+    return;
+  }
   const target = confirmTarget.value;
   confirmTarget.value = null;
   if (target === "workstation-layout") {
@@ -1175,6 +1155,7 @@ async function runConfirm(): Promise<void> {
 }
 
 async function deleteWorkstationLayoutConfirmed(): Promise<void> {
+  if (readonly.value) return;
   if (!workstationRoomId.value) {
     showToast(t("viz.select_room_first"), "warning");
     return;
@@ -1189,6 +1170,7 @@ async function deleteWorkstationLayoutConfirmed(): Promise<void> {
 }
 
 async function deleteCabinetLayoutConfirmed(): Promise<void> {
+  if (readonly.value) return;
   if (!cabinetRoomId.value) {
     showToast(t("viz.select_room_first"), "warning");
     return;
@@ -1213,6 +1195,7 @@ const cabinetModal = reactive({ open: false, cabinet: null as CabinetWithNetwork
 const cabinetPositionModal = reactive({ open: false, position: null as CabinetPosition | null });
 
 async function openWorkstationEditor(id: string, position: CanvasPosition = null): Promise<void> {
+  if (readonly.value) return;
   try {
     const result = await apiGet<Workstation>(`/api/resources/workstations/${encodeURIComponent(id)}`);
     if (!result.success) {
@@ -1229,6 +1212,7 @@ async function openWorkstationEditor(id: string, position: CanvasPosition = null
 }
 
 async function openCabinetEditor(id: string): Promise<void> {
+  if (readonly.value) return;
   try {
     const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${encodeURIComponent(id)}`);
     if (!result.success || !result.data) {
@@ -1244,6 +1228,7 @@ async function openCabinetEditor(id: string): Promise<void> {
 }
 
 async function openCabinetPositionEditor(id: string): Promise<void> {
+  if (readonly.value) return;
   try {
     const result = await apiGet<CabinetPosition>(`/api/resources/positions/${encodeURIComponent(id)}`);
     if (!result.success) {
@@ -1264,6 +1249,7 @@ async function openCabinetPositionEditor(id: string): Promise<void> {
  * （工位被移到其他房间时，节点随重载从本画布移除）。
  */
 async function onWorkstationSaved(payload: WorkstationSavedPayload): Promise<void> {
+  if (readonly.value) return;
   const node = workstationNodes.value.find((item) => item.id === payload.id);
   if (node && payload.x !== null && payload.y !== null) {
     node.rect = {
@@ -1278,29 +1264,35 @@ async function onWorkstationSaved(payload: WorkstationSavedPayload): Promise<voi
   }
 }
 
-// 初始化
-
-let initialized = false;
-
-async function initPage(): Promise<void> {
-  if (initialized) {
-    return;
-  }
-  initialized = true;
-  await loadOrganizationTree();
-  // 只加载当前页签的画布：隐藏页签不做全量加载（工位会拉全量 IP、
-  // 机柜会在 0 高度下按猜测尺寸分批渲染），首次切换时再由 onSwitch 补齐
-  if (activeTab.value === "workstation-visualization") {
-    await ensureWorkstationLoaded();
-  } else if (activeTab.value === "cabinet-visualization") {
-    await ensureCabinetLoaded();
-  } else {
-    await ensureTopologyLoaded();
-  }
-}
-
 onMounted(() => {
-  void initPage();
+  // 工位/机柜由 OrgRoomFilter 挂载后自动加载；仅拓扑画布需要主动拉取
+  if (activeTab.value === "global-visualization") {
+    void ensureTopologyLoaded();
+  }
+});
+
+// /auth/me 刷新为只读后：作废待保存计时器、退出连线模式并关闭写操作弹窗。
+watch(readonly, (value) => {
+  if (!value) return;
+  if (workstationAutoSaveTimer !== null) {
+    window.clearTimeout(workstationAutoSaveTimer);
+    workstationAutoSaveTimer = null;
+  }
+  if (topologyAutoSaveTimer !== null) {
+    window.clearTimeout(topologyAutoSaveTimer);
+    topologyAutoSaveTimer = null;
+  }
+  connectionMode.value = false;
+  topologyCanvas.value?.setConnectionMode(false);
+  connectionCreateOpen.value = false;
+  linkCandidatesOpen.value = false;
+  connectionDetail.value = null;
+  devicePanel.open = false;
+  containerCoord.open = false;
+  confirmTarget.value = null;
+  workstationModal.open = false;
+  cabinetModal.open = false;
+  cabinetPositionModal.open = false;
 });
 
 // 保底：页面卸载时清掉未落库的防抖计时器与徽标计时器（避免离开页面后又发保存请求）
@@ -1325,121 +1317,98 @@ onBeforeUnmount(() => {
     id="visualization"
     class="content-section active visualization-page"
     :aria-label="t('nav.visualization')"
+    @pointerdown.capture="guardReadonlyCanvasPointer"
+    @click.capture="guardReadonlyCanvasClick"
   >
     <!-- 页面级动作与画布筛选/缩放统一出口到页头右侧，不再占用第二行工具栏 -->
     <PageActions>
       <template v-if="activeTab === 'workstation-visualization'">
-        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawWorkstationFromToolbar">
-          {{ t('visualization.auto_draw') }}
-        </button>
-        <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'workstation-layout'">
-          {{ t('visualization.delete_layout') }}
-        </button>
-        <select
-          class="form-control"
-          :aria-label="t('organization.filter_label')"
-          :value="workstationOrgId"
-          @change="onWorkstationOrgChange"
+        <template v-if="!readonly">
+          <button type="button" class="btn btn-primary btn-sm" @click="autoDrawWorkstationFromToolbar">
+            {{ t('visualization.auto_draw') }}
+          </button>
+          <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'workstation-layout'">
+            {{ t('visualization.delete_layout') }}
+          </button>
+        </template>
+        <OrgRoomFilter
+          v-model:org-id="workstationOrgId"
+          v-model:room-id="workstationRoomId"
+          :room-types="resolveRoomTypes(workstationRoomType || 'office')"
+          auto-select-first-room
+          @rooms-change="onWorkstationRoomsChange"
+          @rooms-error="onWorkstationRoomsError"
+          @org-tree-change="onOrgTreeChange"
         >
-          <option value="">{{ t('organization.select_org') }}</option>
-          <option v-for="org in orgOptions" :key="org.id" :value="org.id">
-            {{ organizationOptionLabel(org) }}
-          </option>
-        </select>
-        <select
-          class="form-control"
-          :aria-label="t('room.type')"
-          :value="workstationRoomType"
-          @change="onWorkstationRoomTypeChange"
-        >
-          <option v-for="option in WORKSTATION_ROOM_TYPES" :key="option.value" :value="option.value">
-            {{ t(option.labelKey) }}
-          </option>
-        </select>
-        <select
-          class="form-control"
-          :aria-label="t('room.select_room')"
-          :value="workstationRoomId"
-          @change="onWorkstationRoomChange"
-        >
-          <option value="">{{ t('room.select_room') }}</option>
-          <option v-for="room in workstationRooms" :key="room.id" :value="room.id">
-            {{ room.name }}
-          </option>
-        </select>
+          <select
+            v-model="workstationRoomType"
+            class="form-control"
+            :aria-label="t('room.type')"
+          >
+            <option v-for="option in WORKSTATION_ROOM_TYPES" :key="option.value" :value="option.value">
+              {{ t(option.labelKey) }}
+            </option>
+          </select>
+        </OrgRoomFilter>
         <!-- 自动保存成功瞬时反馈（2s 消退） -->
         <Transition name="save-flash">
           <span v-if="layoutSavedFlash === 'workstation'" class="save-flash" role="status">{{ t('viz.layout_saved_flash') }}</span>
         </Transition>
       </template>
       <template v-else-if="activeTab === 'cabinet-visualization'">
-        <button type="button" class="btn btn-primary btn-sm" @click="autoDrawCabinetFromToolbar">
-          {{ t('visualization.auto_draw') }}
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" @click="saveCabinetLayout()">
-          {{ t('visualization.save_layout') }}
-        </button>
-        <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'cabinet-layout'">
-          {{ t('visualization.delete_layout') }}
-        </button>
-        <select
-          class="form-control"
-          :aria-label="t('organization.filter_label')"
-          :value="cabinetOrgId"
-          @change="onCabinetOrgChange"
+        <template v-if="!readonly">
+          <button type="button" class="btn btn-primary btn-sm" @click="autoDrawCabinetFromToolbar">
+            {{ t('visualization.auto_draw') }}
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" @click="saveCabinetLayout()">
+            {{ t('visualization.save_layout') }}
+          </button>
+          <button type="button" class="btn btn-danger btn-sm" @click="confirmTarget = 'cabinet-layout'">
+            {{ t('visualization.delete_layout') }}
+          </button>
+        </template>
+        <OrgRoomFilter
+          v-model:org-id="cabinetOrgId"
+          v-model:room-id="cabinetRoomId"
+          :room-types="resolveRoomTypes(cabinetRoomType || 'datacenter')"
+          auto-select-first-room
+          @rooms-change="onCabinetRoomsChange"
+          @rooms-error="onCabinetRoomsError"
+          @org-tree-change="onOrgTreeChange"
         >
-          <option value="">{{ t('organization.select_org') }}</option>
-          <option v-for="org in orgOptions" :key="org.id" :value="org.id">
-            {{ organizationOptionLabel(org) }}
-          </option>
-        </select>
-        <select
-          class="form-control"
-          :aria-label="t('room.type')"
-          :value="cabinetRoomType"
-          @change="onCabinetRoomTypeChange"
-        >
-          <option v-for="option in CABINET_ROOM_TYPES" :key="option.value" :value="option.value">
-            {{ t(option.labelKey) }}
-          </option>
-        </select>
-        <select
-          class="form-control"
-          :aria-label="t('room.select_room')"
-          :value="cabinetRoomId"
-          @change="onCabinetRoomChange"
-        >
-          <option value="">{{ t('room.select_room') }}</option>
-          <option v-for="room in cabinetRooms" :key="room.id" :value="room.id">
-            {{ room.name }}
-          </option>
-        </select>
+          <select
+            v-model="cabinetRoomType"
+            class="form-control"
+            :aria-label="t('room.type')"
+          >
+            <option v-for="option in CABINET_ROOM_TYPES" :key="option.value" :value="option.value">
+              {{ t(option.labelKey) }}
+            </option>
+          </select>
+        </OrgRoomFilter>
       </template>
       <template v-else-if="activeTab === 'global-visualization'">
-        <button type="button" class="btn btn-primary btn-sm" @click="connectionCreateOpen = true">
-          {{ t('viz.create_connection') }}
-        </button>
-        <button type="button" class="btn btn-info btn-sm" @click="autoDiscoverTopologyFromToolbar">
-          {{ t('visualization.auto_discover') }}
-        </button>
-        <button type="button" class="btn btn-info btn-sm" @click="linkCandidatesOpen = true">
+        <template v-if="!readonly">
+          <button type="button" class="btn btn-primary btn-sm" @click="connectionCreateOpen = true">
+            {{ t('viz.create_connection') }}
+          </button>
+          <button type="button" class="btn btn-info btn-sm" @click="autoDiscoverTopologyFromToolbar">
+            {{ t('visualization.auto_discover') }}
+          </button>
+        </template>
+        <button v-if="!readonly" type="button" class="btn btn-info btn-sm" @click="linkCandidatesOpen = true">
           {{ t('viz.candidates_title') }}
         </button>
-        <button type="button" class="btn btn-primary btn-sm" @click="autoLayoutTopology">
+        <button v-if="!readonly" type="button" class="btn btn-primary btn-sm" @click="autoLayoutTopology">
           {{ t('visualization.auto_layout') }}
         </button>
-        <select
-          class="form-control"
-          :aria-label="t('organization.filter_label')"
-          :value="topologyOrgId"
-          @change="onTopologyOrgChange"
-        >
-          <option value="">{{ t('organization.select_org') }}</option>
-          <option v-for="org in orgOptions" :key="org.id" :value="org.id">
-            {{ organizationOptionLabel(org) }}
-          </option>
-        </select>
+        <OrgRoomFilter
+          v-model:org-id="topologyOrgId"
+          :show-room="false"
+          @org-tree-change="onOrgTreeChange"
+        />
         <button
+          v-if="!readonly"
           type="button"
           class="btn btn-warning btn-sm"
           :class="{ 'active-mode': connectionMode }"
@@ -1548,6 +1517,7 @@ onBeforeUnmount(() => {
 
     <ConnectionCreateModal
       v-if="connectionCreateOpen"
+      :readonly="readonly"
       :nodes="topologyNodes"
       :connections="topologyConnections"
       @created="onConnectionCreated"

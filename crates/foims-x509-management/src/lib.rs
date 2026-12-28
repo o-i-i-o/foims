@@ -10,11 +10,9 @@
 //!
 //! 证书用途（[`CertPurpose`]：nginx / agent）随文件名前缀持久化，决定
 //! 签发 EKU 与可用操作：nginx 用途可应用到 nginx 配置（ServerAuth），
-//! agent 用途为 ClientAuth、不参与 nginx 配置；历史命名（create_ / import_
-//! 前缀）按 nginx 用途兜底。
+//! agent 用途为 ClientAuth、不参与 nginx 配置；create_/import_ 前缀及未知前缀按 nginx 用途处理。
 //!
-//! 本 crate 只提供库函数（文件系统 + 解析），HTTP 提取与操作日志由
-//! 主 crate 的 handler 层负责，与 foims-visualization 的分工方式一致。
+//! 本 crate 只提供文件系统与解析能力，HTTP 提取和操作日志由主 crate handler 负责。
 
 mod ca;
 mod error;
@@ -34,14 +32,14 @@ use x509_parser::certificate::X509Certificate;
 
 pub use ca::{
     CA_DIR, CaInfo, CaStatus, GenerateCaRequest, IMPORT_CA_DIR, ROOT_CA_ID, ca_status, generate_ca,
-    import_ca, list_cas, read_ca_cert_pem, set_ca_cert_only,
+    import_ca, list_cas, read_ca_cert_pem,
 };
 pub use error::CertManagerError;
 pub use generate::{GenerateCertRequest, generate_certificate};
 pub use import::{CertificateImportRequest, import_certificate_with_ca};
 pub use listing::{CertFileInfo, CertKind, CertPurpose, CertificateInventory, list_certificates};
 pub use nginx::apply_certificate_to_nginx;
-pub use transfer::delete_certificate;
+pub use transfer::{delete_certificate, validate_stem};
 
 /// 生成的自签名证书目录
 pub const GENERATED_CERTS_DIR: &str = "/etc/ssl/foims-certs";

@@ -15,7 +15,9 @@
  */
 import { onUnmounted, ref, watch, type Ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { getRunLogs, runtimeLogsUrl } from "../api/logs";
+import { apiGet, refreshToken } from "../api/client";
+import { runLogsUrl, runtimeLogsUrl, type RunLogsResponse } from "../api/logs";
+import { cancelSseRecovery, noteSseOpen, recoverFatalSse } from "../utils/sseRecovery";
 
 /** 通知防抖间隔：新日志成批到达（如启动阶段）时只触发一次重新拉取 */
 const REFRESH_DEBOUNCE_MS = 300;
@@ -31,9 +33,41 @@ export function useLiveLogs(enabled: Ref<boolean>) {
 
   let source: EventSource | null = null;
   let refreshTimer: number | undefined;
+  let refreshSeq = 0;
+  let refreshController: AbortController | null = null;
+  const recoveryKey = {};
+
+  /** 使在途日志 GET 失效：代次兜底防止忽略 AbortSignal 的请求晚到写回。 */
+  function invalidateRefresh(): void {
+    refreshSeq += 1;
+    refreshController?.abort();
+    refreshController = null;
+  }
 
   async function refresh(): Promise<void> {
-    const result = await getRunLogs(locale.value);
+    if (!enabled.value || paused.value) {
+      return;
+    }
+    const seq = ++refreshSeq;
+    const requestLocale = locale.value;
+    refreshController?.abort();
+    const controller = new AbortController();
+    refreshController = controller;
+    const result = await apiGet<RunLogsResponse>(runLogsUrl(requestLocale), {
+      signal: controller.signal
+    });
+    if (
+      seq !== refreshSeq ||
+      controller.signal.aborted ||
+      requestLocale !== locale.value ||
+      !enabled.value ||
+      paused.value
+    ) {
+      return;
+    }
+    if (refreshController === controller) {
+      refreshController = null;
+    }
     if (result.success && Array.isArray(result.data?.lines)) {
       logs.value = result.data.lines;
     }
@@ -58,6 +92,7 @@ export function useLiveLogs(enabled: Ref<boolean>) {
       }
       connecting.value = false;
       connected.value = true;
+      noteSseOpen(recoveryKey);
     });
     next.addEventListener("error", () => {
       if (source !== next) {
@@ -65,8 +100,21 @@ export function useLiveLogs(enabled: Ref<boolean>) {
       }
       connected.value = false;
       // 网络类错误浏览器会自动重连（readyState=CONNECTING），保持「连接中」；
-      // 仅致命错误（CLOSED，如鉴权失败）才落到「未连接」
-      connecting.value = next.readyState !== EventSource.CLOSED;
+      // 仅致命错误（CLOSED，如鉴权失败）才落到「未连接」并主动刷新重建。
+      const closed = next.readyState === EventSource.CLOSED;
+      connecting.value = !closed;
+      if (closed) {
+        recoverFatalSse(
+          recoveryKey,
+          next,
+          () => {
+            close();
+            open();
+          },
+          () => source === next && enabled.value,
+          refreshToken
+        );
+      }
     });
     next.addEventListener("notify", () => {
       if (source !== next) {
@@ -82,11 +130,14 @@ export function useLiveLogs(enabled: Ref<boolean>) {
   }
 
   function close(): void {
+    cancelSseRecovery(recoveryKey);
     source?.close();
     source = null;
     connected.value = false;
     connecting.value = false;
     clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    invalidateRefresh();
   }
 
   // 页签激活/界面语言切换：重建通知流并按新语言重新拉取文件尾部
@@ -102,7 +153,11 @@ export function useLiveLogs(enabled: Ref<boolean>) {
   );
   // 恢复接收时立即补拉最新日志（暂停期间的通知被忽略，画面停在旧内容）
   watch(paused, (value) => {
-    if (!value) {
+    if (value) {
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+      invalidateRefresh();
+    } else if (enabled.value) {
       void refresh();
     }
   });

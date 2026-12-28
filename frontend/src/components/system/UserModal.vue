@@ -75,7 +75,8 @@ watch(
     passwordExpiryDays.value = String(user.password_expiry_days ?? 0);
     password.value = "";
     passwordConfirm.value = "";
-  }
+  },
+  { immediate: true }
 );
 
 const step = ref<"account" | "2fa">("account");

@@ -1,7 +1,7 @@
 //! 实时采集调度层：探测（profile::probe）→ 单设备采集器（LiveCollector）
 //! → 快照（LiveSnapshot）。
 //!
-//! 按 docs/SNMP模块重构方案.md §5.1，本层只剩调度与快照，不含 OID 知识：
+//! 本层只负责调度与快照，不含 OID 知识：
 //! 资源组（CPU/内存/温度）解释 [`crate::collect::resource::ResourceReader`]，
 //! 候选选择与行索引缓存在探测期建立的 [`crate::collect::resource::IndexCache`]
 //! 中跨轮复用。SNMP 读操作抽象（[`SnmpReader`]）由 core 提供，
@@ -27,12 +27,24 @@ pub const MAX_OIDS_PER_REQUEST: usize = 20;
 /// 实时采集端口上限：异常设备（大量虚拟接口）下限制单设备 OID 规模。
 pub const MAX_LIVE_PORTS: usize = 128;
 
+/// 实时采集端口允许的 IANA ifType：ethernetCsmacd/fastEthernet/
+/// gigabitEthernet/ieee8023adLag（仅物理以太网与聚合口，子接口等虚拟口不参与）。
+const LIVE_IF_TYPES: [i32; 4] = [6, 62, 117, 161];
+
+/// ifType 是否属于实时采集端口候选（探测端口过滤与配置校验共用同一口径）。
+#[must_use]
+pub fn is_live_if_type(if_type: i32) -> bool {
+    LIVE_IF_TYPES.contains(&if_type)
+}
+
 /// 端口静态元数据（探测期缓存，采集期按 ifIndex 定向 GET）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMeta {
     pub if_index: u32,
     pub name: String,
     pub speed_bps: Option<u64>,
+    /// 探测时 ifOperStatus=1；未知不代表 down，只用于默认采集口排序。
+    pub oper_up: bool,
 }
 
 /// 设备实时画像：识别结果（profile/brand/caps + 解析后采集计划）、
@@ -43,7 +55,7 @@ pub struct DeviceProfile {
     /// 探测期初始化的候选/索引缓存（资源组解释器跨轮复用）。
     pub cache: IndexCache,
     pub ports: Vec<PortMeta>,
-    /// 设备是否支持 ifXTable 64 位计数器（探测期单点验证）。
+    /// 实际流量采集口是否支持 ifXTable 64 位计数器（建连后定向验证）。
     pub use_hc: bool,
 }
 
@@ -112,8 +124,10 @@ pub struct LiveSensorSnapshot {
     pub name: String,
     /// 类型契约词：temperature/voltage/fan/power/...
     pub kind: String,
-    /// 读数：温度 ℃、风扇 RPM、电压 V 等（单位由 kind 决定）
+    /// 读数：温度 ℃、风扇 RPM 或转速百分比、电压 V 等。
     pub value: f64,
+    /// 展示单位（rpm/%/℃等），由采集候选的单位声明决定。
+    pub unit: String,
 }
 
 /// 单设备实时快照（只进内存，不落库）。
@@ -134,6 +148,8 @@ pub struct LiveSnapshot {
     pub uptime_secs: Option<i64>,
     /// 本轮实际采集流量的端口名（配置端口未命中时回落探测结果首端口）。
     pub monitor_if: Option<String>,
+    /// 已配置采集端口但未在探测端口清单中命中，实际已回落默认端口
+    pub monitor_if_fallback: bool,
     pub ports: Vec<LivePortSnapshot>,
     /// 采集端口的入/出向速率（bit/s），不再是全设备求和。
     pub rx_bps: Option<f64>,

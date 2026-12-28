@@ -2,6 +2,7 @@
 //! 写盘前校验并注入只读生效状态。
 
 use crate::app_state::AppState;
+use config::ConfigError;
 use foims_common::AppError;
 use foims_common::config::Config;
 use foims_common::{log_error, log_info, msg};
@@ -145,7 +146,7 @@ pub(super) fn validate_config_for_save(config: &Config) -> Result<(), AppError> 
     // USM 最小长度（8 字节）。非法配置在监听器重建时只会被静默跳过，表现
     // 为「保存成功但收不到 Trap」，必须在保存时拒绝；`***` 为掩码占位，
     // 实际密码在写库时按用户名还原
-    let mask = foims_agent_service::config_store::SECRET_MASK;
+    let mask = foims_collect_server::config_store::SECRET_MASK;
     for user in &config.snmp.trap.users {
         if user.username.trim().is_empty() {
             return Err(AppError::Validation(
@@ -202,7 +203,7 @@ pub(super) fn validate_config_for_save(config: &Config) -> Result<(), AppError> 
 /// `snmp.trap` / `agent` 与注册令牌。
 pub(super) async fn load_effective_config(state: &AppState) -> Result<Config, AppError> {
     let pool = state.pool.as_ref().map(|pool| pool.get_conn());
-    foims_agent_service::config_store::load_effective(pool.as_ref()).await
+    foims_collect_server::config_store::load_effective(pool.as_ref()).await
 }
 
 /// 序列化配置文件：`[snmp.trap]` 与 `[agent]` 已迁移至数据库，不再写入文件。
@@ -224,12 +225,12 @@ fn serialize_config_file(config: &Config) -> Result<String, AppError> {
     })
 }
 
-/// 向 GET 配置 JSON 的 `snmp.trap` / `agent` 段注入只读生效状态（决策 D-4）。
+/// 向 GET 配置 JSON 的 `snmp.trap` / `agent` 段注入只读生效状态。
 /// 字段不属于 [`Config`]，不参与写回与持久化。
 pub(super) fn inject_reload_status(
     root: &mut serde_json::Value,
     path: &[&str],
-    snapshot: foims_agent_service::reload_status::ReloadSnapshot,
+    snapshot: foims_collect_server::reload_status::ReloadSnapshot,
 ) {
     let Some(section) = path.iter().try_fold(root, |value, key| value.get_mut(*key)) else {
         return;
@@ -247,27 +248,33 @@ pub(super) fn inject_reload_status(
     );
 }
 
-pub(super) async fn save_config_to_file(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) async fn save_config_to_file(config: &Config) -> Result<(), ConfigError> {
     let config_path = foims_common::config::get_config_file_path();
     log_info!("log.config.save_start", path = config_path);
 
-    let toml_str = serialize_config_file(config)?;
+    let toml_str = serialize_config_file(config).map_err(|e| ConfigError::Foreign(Box::new(e)))?;
     log_info!("log.config.toml_length", count = toml_str.len());
 
     let write_path = config_path.clone();
     let contents = toml_str.clone().into_bytes();
     tokio::task::spawn_blocking(move || foims_common::write_atomic(&write_path, &contents))
-        .await??;
+        .await
+        .map_err(|e| ConfigError::Foreign(Box::new(e)))?
+        .map_err(|e| ConfigError::Foreign(Box::new(e)))?;
     log_info!("log.config.file_written");
 
-    let verify_content = tokio::fs::read_to_string(&config_path).await?;
+    let verify_content = tokio::fs::read_to_string(&config_path)
+        .await
+        .map_err(|e| ConfigError::Foreign(Box::new(e)))?;
     if verify_content != toml_str {
         log_error!(
             "log.config.verify_mismatch",
             expected = toml_str.len(),
             actual = verify_content.len()
         );
-        return Err("config file verification failed: content mismatch after write".into());
+        return Err(ConfigError::Message(
+            "config file verification failed: content mismatch after write".to_string(),
+        ));
     }
     log_info!("log.config.verify_read", count = verify_content.len());
 

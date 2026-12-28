@@ -113,8 +113,7 @@ pub async fn test_ipmi_connection<P: DbProvider>(
     match test_ipmi(&params).await {
         Ok(()) => {
             let success = msg("server.device.ipmi.test_success");
-            // 保留既有 data.summary 字段结构，但值改为规范 i18n key，
-            // 不再由后端生成中文设备摘要；前端仍只需读取成功状态与 message。
+            // data.summary 保存 i18n key，由前端翻译。
             Ok(foims_common::ok_json(
                 serde_json::json!({ "summary": success.key() }),
                 success,

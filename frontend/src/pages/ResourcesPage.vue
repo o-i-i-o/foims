@@ -15,6 +15,7 @@ import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
 import { onThSort, onThSortKeydown, seqIndex, sortAria, sortClass, usePagedList } from "../composables/usePagedList";
 import { useSubTabs } from "../composables/useSubTabs";
+import { useCsvTransfer } from "../composables/useCsvTransfer";
 import { RESOURCE_TABS } from "../config/subNavigation";
 import { formatDateTime, formatPowerValue, getRoomTypeName } from "../utils/formatter";
 import { getDeviceTypeName } from "../config/deviceOptions";
@@ -31,6 +32,7 @@ import type { RoomWithNetworks } from "../types/api/generated/RoomWithNetworks";
 import type { DependencyNode } from "../types/api/generated/DependencyNode";
 import { fetchDeleteDependencies, type DependencyGuardKind } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import CsvImportResultModal from "../components/CsvImportResultModal.vue";
 import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import Pagination from "../components/Pagination.vue";
@@ -39,11 +41,12 @@ import ThSearch from "../components/ThSearch.vue";
 import SimpleListModal from "../components/SimpleListModal.vue";
 import NetworkModal from "../components/network/NetworkModal.vue";
 import NetworkRegionModal from "../components/network/NetworkRegionModal.vue";
-import DeviceSnmpModal from "../components/device/DeviceSnmpModal.vue";
 import CableLabelPrintModal from "../components/cable/CableLabelPrintModal.vue";
 import CablePrintArea from "../components/cable/CablePrintArea.vue";
 import type { RoomBrief } from "../types/api/contracts";
 import { invalidateDeviceWrite, queryKeys } from "../utils/queryKeys";
+import { isSectionReadonly } from "../utils/roleCapabilities";
+import { useAuthStore } from "../stores/auth";
 
 // 重弹窗（编辑器级，源码 ≥15KB）拆独立 chunk：defineAsyncComponent + 模板既有
 // v-if 条件挂载 = 打开弹窗时才下载执行，进资源页首渲染无需解析全部弹窗代码；
@@ -78,12 +81,61 @@ const CableLinkModal = defineAsyncComponent({
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+const auth = useAuthStore();
+const readonly = computed(() => isSectionReadonly("resources", auth.role));
+
+/** 最后一次删除预检优先：旧响应不得覆盖新选择的资源或重新打开弹窗。 */
+let deleteGuardSeq = 0;
+/** 三类编辑详情共用代次：连续点击不同资源时只打开最后一次请求。 */
+let editDetailSeq = 0;
 
 const { activeTab } = useSubTabs({
   storageKey: "foims_subtab_resources",
   sectionName: "resources",
   tabs: RESOURCE_TABS
 });
+
+// 数据导入导出：资源管理各子页按当前页签直接导入导出单表 CSV（后端要求
+// 系统管理员，入口按系统分区可写能力控制；网络区域与网段分属两张表）
+const canTransferData = computed(() => !isSectionReadonly("system", auth.role));
+type ResourceTabId = (typeof RESOURCE_TABS)[number]["id"];
+const RESOURCE_EXPORT_TABLES: Record<ResourceTabId, string> = {
+  "network-regions": "network_regions",
+  networks: "network_cidrs",
+  rooms: "rooms",
+  cabinets: "cabinets",
+  devices: "devices",
+  "cable-links": "cable_links"
+};
+const exportTable = computed(() => RESOURCE_EXPORT_TABLES[activeTab.value]);
+
+/** 导入成功后的缓存刷新：覆盖资源页全部列表及连带查询 */
+function invalidateAfterImport(): void {
+  const keys = [
+    queryKeys.networkRegions,
+    queryKeys.networks,
+    queryKeys.rooms,
+    queryKeys.cabinets,
+    queryKeys.devices,
+    queryKeys.deviceManagement,
+    queryKeys.cableLinks,
+    queryKeys.ip
+  ];
+  for (const key of keys) {
+    void queryClient.invalidateQueries({ queryKey: key });
+  }
+}
+
+const {
+  setImportFileInput,
+  importing,
+  importResultVisible,
+  importResults,
+  exporting,
+  triggerImportCsv,
+  handleImportFile,
+  exportCsvData
+} = useCsvTransfer({ mode: "table", onImported: invalidateAfterImport });
 
 // 网络区域页签
 
@@ -242,14 +294,12 @@ onMounted(async () => {
   const editId = route.query.edit_device;
   if (typeof editId === "string" && editId) {
     activeTab.value = "devices";
-    await editDevice(editId);
+    if (!readonly.value) {
+      await editDevice(editId);
+    }
     await router.replace({ query: { ...route.query, edit_device: undefined } });
   }
 });
-// 设备 SNMP 汇聚弹窗：原设备行的端口/MAC表/LLDP/硬件清单/VLAN/CDP/LAG/PoE/
-// 观测事件 9 个 SNMP 入口收敛为单按钮唤起，弹窗内以标签切换（deviceId +
-// deviceName 供标题与各子功能接口调用）
-const snmpHub = reactive({ open: false, deviceId: "", deviceName: "" });
 // 线路弹窗：linkId 为 "" = 新增，非空 = 编辑（弹窗内取详情回填）
 const cableLinkModal = reactive({ open: false, linkId: "" });
 // 标签打印弹窗：items 取当前页列表数据（行内单行打印直接经 CablePrintArea）
@@ -276,8 +326,8 @@ const blockedDelete = reactive<{ open: boolean; name: string; nodes: DependencyN
 });
 
 /**
- * 删除预检：有关联资源时弹依赖树模态框，无关联（或预检请求失败）走
- * 原确认框——预检失败不能阻断删除尝试，最终由服务端事务内拦截兜底。
+ * 有关联资源时展示依赖树；无关联或预检失败时继续删除确认。
+ * 预检失败不阻断操作，最终关联约束由服务端事务校验。
  */
 async function guardDelete(
   kind: DependencyGuardKind,
@@ -285,7 +335,20 @@ async function guardDelete(
   name: string,
   confirm: () => void
 ): Promise<void> {
+  if (readonly.value) {
+    return;
+  }
+  const seq = ++deleteGuardSeq;
+  // 新操作开始即收起上一项的结果，避免旧弹窗停留在新操作等待期间。
+  blockedDelete.open = false;
+  deletingRegion.value = null;
+  deletingNetwork.value = null;
+  deletingRoom.value = null;
+  deletingCabinet.value = null;
   const nodes = await fetchDeleteDependencies(kind, id);
+  if (seq !== deleteGuardSeq || readonly.value) {
+    return;
+  }
   if (!nodes || nodes.length === 0) {
     confirm();
     return;
@@ -309,35 +372,67 @@ function deleteCabinet(cabinet: CabinetWithNetworks): void {
   void guardDelete("cabinets", cabinet.id, cabinet.name, () => (deletingCabinet.value = cabinet));
 }
 
+function openCreateDevice(): void {
+  if (readonly.value) return;
+  editDetailSeq += 1;
+  deviceModal.device = null;
+  deviceModal.open = true;
+}
+
+function openCreateCableLink(): void {
+  if (readonly.value) return;
+  cableLinkModal.linkId = "";
+  cableLinkModal.open = true;
+}
+
+function requestDeleteDevice(device: DeviceWithDetails): void {
+  if (!readonly.value) deletingDevice.value = device;
+}
+
+function requestDeleteCableLink(link: CableLinkWithDetails): void {
+  if (!readonly.value) deletingCableLink.value = link;
+}
+
 function openRegionModal(region: NetworkRegion | null = null): void {
+  if (readonly.value) return;
   regionModal.region = region;
   regionModal.open = true;
 }
 
 function openNetworkModal(network: Network | null = null): void {
+  if (readonly.value) return;
   networkModal.network = network;
   networkModal.open = true;
 }
 
 function openRoomModal(room: RoomBrief | null = null): void {
+  if (readonly.value) return;
+  if (!room) editDetailSeq += 1;
   roomModal.room = room;
   roomModal.open = true;
 }
 
 function openCabinetModal(cabinet: CabinetWithNetworks | null = null): void {
+  if (readonly.value) return;
+  if (!cabinet) editDetailSeq += 1;
   cabinetModal.cabinet = cabinet;
   cabinetModal.open = true;
 }
 
 // 编辑设备：先取完整详情（含 cards 与 snmp_configured/ipmi_configured），成功后打开弹窗回显
 async function editDevice(id: string): Promise<void> {
+  if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<DeviceEditData>(`/api/resources/devices/${id}`);
-  if (!result.success || !result.data) {
-    showErrorWithDetail(t("device.load_failed"), result.message);
+  if (seq !== editDetailSeq || readonly.value) return;
+  if (result.success && result.data) {
+    deviceModal.device = result.data;
+    deviceModal.open = true;
     return;
   }
-  deviceModal.device = result.data;
-  deviceModal.open = true;
+  if (!result.success) {
+    showErrorWithDetail(t("device.load_failed"), result.message);
+  }
 }
 
 // 行内单行打印：直接以该行两端编号调起打印（不经弹窗）；
@@ -351,6 +446,7 @@ function printRowLabels(item: CableLinkWithDetails): void {
 
 // 编辑线路：详情由 CableLinkModal 内部查询回填
 function editCableLink(id: string): void {
+  if (readonly.value) return;
   cableLinkModal.linkId = id;
   cableLinkModal.open = true;
 }
@@ -367,7 +463,10 @@ function openCableLabelPrintModal(): void {
 
 // 编辑房间：先取轻量 brief（一次并行查询取齐基础字段与子项），成功后打开弹窗
 async function editRoom(id: string): Promise<void> {
+  if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<RoomBrief>(`/api/resources/rooms/${id}/brief`);
+  if (seq !== editDetailSeq || readonly.value) return;
   if (!result.success || !result.data) {
     showErrorWithDetail(t("room.fetch_failed"), result.message);
     return;
@@ -377,7 +476,10 @@ async function editRoom(id: string): Promise<void> {
 
 // 编辑机柜：完整详情含机位/配线架子项，成功后打开弹窗
 async function editCabinet(id: string): Promise<void> {
+  if (readonly.value) return;
+  const seq = ++editDetailSeq;
   const result = await apiGet<CabinetWithNetworks>(`/api/resources/cabinets/${id}`);
+  if (seq !== editDetailSeq || readonly.value) return;
   if (!result.success || !result.data) {
     showErrorWithDetail(t("cabinet.load_failed"), result.message);
     return;
@@ -556,26 +658,63 @@ function linkTypeLabel(type: string): string {
   return labels[type] || type;
 }
 
-/** 设备位置列：工位优先，其次机柜+U 区间（两者皆有才显示区间） */
+/** 设备位置列：房间（工位）或房间（机柜 + U 区间）；仅绑定房间时显示房间 */
 function deviceLocationText(item: DeviceWithDetails): string {
+  if (!item.room_name) {
+    return "-";
+  }
   if (item.workstation_name) {
-    return `${t("device.workstation")}: ${item.workstation_name}`;
+    return t("ip.location_with_workstation", {
+      room: item.room_name,
+      workstation: item.workstation_name
+    });
   }
   if (item.cabinet_name) {
     const uRange =
       item.start_u != null && item.end_u != null ? ` ${item.start_u}-${item.end_u}U` : "";
-    return `${t("device.position")}: ${item.cabinet_name}${uRange}`;
+    return t("ip.location_with_position", {
+      room: item.room_name,
+      position: `${item.cabinet_name}${uRange}`
+    });
   }
-  return "-";
+  return item.room_name;
 }
 
 /** 排序列头公共类绑定与表头排序守卫：共享 composable（usePagedList.js） */
+
+// /auth/me 刷新为只读角色时，立即关闭已打开的写弹窗并作废旧预检结果。
+watch(readonly, (value) => {
+  if (!value) return;
+  deleteGuardSeq += 1;
+  regionModal.open = false;
+  networkModal.open = false;
+  roomModal.open = false;
+  cabinetModal.open = false;
+  deviceModal.open = false;
+  cableLinkModal.open = false;
+  blockedDelete.open = false;
+  deletingRegion.value = null;
+  deletingNetwork.value = null;
+  deletingRoom.value = null;
+  deletingCabinet.value = null;
+  deletingDevice.value = null;
+  deletingCableLink.value = null;
+});
 
 </script>
 
 <template>
   <section id="resources" class="content-section active" :aria-label="t('nav.resources')">
     <PageActions>
+      <template v-if="canTransferData">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData(exportTable)">
+          {{ t("import_export.export_data") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="importing" @click="triggerImportCsv">
+          {{ t("import_export.import_data") }}
+        </button>
+      </template>
+      <template v-if="!readonly">
       <button v-if="activeTab === 'network-regions'" type="button" class="btn btn-primary btn-sm" @click="openRegionModal()">
         {{ t("network.add_region") }}
       </button>
@@ -588,13 +727,16 @@ function deviceLocationText(item: DeviceWithDetails): string {
       <button v-else-if="activeTab === 'cabinets'" type="button" class="btn btn-primary btn-sm" @click="openCabinetModal()">
         {{ t("cabinet.add_cabinet") }}
       </button>
-      <button v-else-if="activeTab === 'devices'" type="button" class="btn btn-primary btn-sm" @click="deviceModal.device = null; deviceModal.open = true">
+      <button v-else-if="activeTab === 'devices'" type="button" class="btn btn-primary btn-sm" @click="openCreateDevice">
         {{ t("device.add") }}
       </button>
-      <button v-else-if="activeTab === 'cable-links'" type="button" class="btn btn-primary btn-sm" @click="cableLinkModal.linkId = ''; cableLinkModal.open = true">
+      <button v-else-if="activeTab === 'cable-links'" type="button" class="btn btn-primary btn-sm" @click="openCreateCableLink">
         {{ t("cable_link.add") }}
       </button>
+      </template>
     </PageActions>
+    <!-- 隐藏文件选择框：资源管理仅支持单表 CSV 导入，导入按钮触发点击 -->
+    <input :ref="setImportFileInput" type="file" accept=".csv" hidden @change="handleImportFile">
 
     <!-- 网络区域页签 -->
     <div
@@ -608,7 +750,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="network-regions-table" class="data-table" :aria-label="t('resources.network_regions')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th
                 class="sortable"
                 :class="sortClass(regions, 'name')"
@@ -630,15 +772,15 @@ function deviceLocationText(item: DeviceWithDetails): string {
               >
                 {{ t("network.ipv6_cidrs") }}
               </th>
-              <th>{{ t("common.description") }}</th>
+              <th class="col-left">{{ t("common.description") }}</th>
               <th
-                class="sortable col-center"
+                class="sortable"
                 :class="sortClass(regions, 'created_at')"
                 @click="onThSort($event, regions, 'created_at')" tabindex="0" :aria-sort="sortAria(regions, 'created_at')" @keydown="onThSortKeydown($event, regions, 'created_at')"
               >
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -650,7 +792,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
             </tr>
             <template v-else>
               <tr v-for="(region, index) in regions.items" :key="region.id">
-                <td class="index-column">{{ seqIndex(regions, index) }}</td>
+                <td>{{ seqIndex(regions, index) }}</td>
                 <td>{{ region.name }}</td>
                 <td>
                   <template v-if="region.ipv4_cidrs && region.ipv4_cidrs.length > 0">
@@ -664,11 +806,12 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </template>
                   <template v-else>-</template>
                 </td>
-                <td>{{ region.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(region.created_at) }}</td>
-                <td class="col-center">
+                <td class="col-left">{{ region.description || "-" }}</td>
+                <td>{{ formatDateTime(region.created_at) }}</td>
+                <td>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -678,6 +821,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -709,7 +853,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="networks-table" class="data-table" :aria-label="t('resources.network_segments')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable th-searchable" :class="sortClass(networks, 'name')" @click="onThSort($event, networks, 'name')" tabindex="0" :aria-sort="sortAria(networks, 'name')" @keydown="onThSortKeydown($event, networks, 'name')">
                 <span>{{ t("common.name") }}</span>
                 <ThSearch v-model="networkFilters.name" :aria-label="t('common.name')" />
@@ -726,10 +870,10 @@ function deviceLocationText(item: DeviceWithDetails): string {
                 <span>{{ t("network.ipv6_cidr") }}</span>
                 <ThSearch v-model="networkFilters.ipv6" :aria-label="t('network.ipv6_cidr')" />
               </th>
-              <th class="sortable col-center" :class="sortClass(networks, 'created_at')" @click="onThSort($event, networks, 'created_at')" tabindex="0" :aria-sort="sortAria(networks, 'created_at')" @keydown="onThSortKeydown($event, networks, 'created_at')">
+              <th class="sortable" :class="sortClass(networks, 'created_at')" @click="onThSort($event, networks, 'created_at')" tabindex="0" :aria-sort="sortAria(networks, 'created_at')" @keydown="onThSortKeydown($event, networks, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -741,13 +885,13 @@ function deviceLocationText(item: DeviceWithDetails): string {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in networks.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(networks, index) }}</td>
+                <td>{{ seqIndex(networks, index) }}</td>
                 <td>{{ item.name }}</td>
                 <td>{{ item.network_region }}</td>
                 <td>{{ item.ipv4_cidr || "-" }}</td>
                 <td>{{ item.ipv6_cidr || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
                     class="icon-btn btn-usage"
@@ -759,6 +903,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -768,6 +913,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -799,25 +945,25 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="rooms-table" class="data-table" :aria-label="t('resources.rooms')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(rooms, 'name')" @click="onThSort($event, rooms, 'name')" tabindex="0" :aria-sort="sortAria(rooms, 'name')" @keydown="onThSortKeydown($event, rooms, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(rooms, 'room_type')" @click="onThSort($event, rooms, 'room_type')" tabindex="0" :aria-sort="sortAria(rooms, 'room_type')" @keydown="onThSortKeydown($event, rooms, 'room_type')">
+              <th class="sortable" :class="sortClass(rooms, 'room_type')" @click="onThSort($event, rooms, 'room_type')" tabindex="0" :aria-sort="sortAria(rooms, 'room_type')" @keydown="onThSortKeydown($event, rooms, 'room_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable" :class="sortClass(rooms, 'org_name')" @click="onThSort($event, rooms, 'org_name')" tabindex="0" :aria-sort="sortAria(rooms, 'org_name')" @keydown="onThSortKeydown($event, rooms, 'org_name')">
                 {{ t("organization.parent_org") }}
               </th>
-              <th class="col-center">{{ t("room.workstation_count") }}</th>
-              <th class="col-center">{{ t("room.power") }}</th>
-              <th class="col-center">{{ t("room.power_supply") }}</th>
+              <th>{{ t("room.workstation_count") }}</th>
+              <th>{{ t("room.power") }}</th>
+              <th>{{ t("room.power_supply") }}</th>
               <th>{{ t("room.networks") }}</th>
-              <th>{{ t("common.description") }}</th>
-              <th class="sortable col-center" :class="sortClass(rooms, 'created_at')" @click="onThSort($event, rooms, 'created_at')" tabindex="0" :aria-sort="sortAria(rooms, 'created_at')" @keydown="onThSortKeydown($event, rooms, 'created_at')">
+              <th class="col-left">{{ t("common.description") }}</th>
+              <th class="sortable" :class="sortClass(rooms, 'created_at')" @click="onThSort($event, rooms, 'created_at')" tabindex="0" :aria-sort="sortAria(rooms, 'created_at')" @keydown="onThSortKeydown($event, rooms, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
+              <th>
                 {{ t("common.actions") }}
               </th>
             </tr>
@@ -831,16 +977,16 @@ function deviceLocationText(item: DeviceWithDetails): string {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in rooms.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(rooms, index) }}</td>
+                <td>{{ seqIndex(rooms, index) }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ getRoomTypeName(item.room_type) }}</td>
+                <td>{{ getRoomTypeName(item.room_type) }}</td>
                 <!-- 所属组织：非空外键，联查恒有值 -->
                 <td>{{ item.org_name }}</td>
-                <td class="col-center">{{ item.workstation_count ?? "0" }}</td>
+                <td>{{ item.workstation_count ?? "0" }}</td>
                 <!-- 当前功率：该房间全部设备功耗之和（固定以瓦显示） -->
-                <td class="col-center">{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
+                <td>{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
                 <!-- 电源功率：供电上限（未设置显示 "-"） -->
-                <td class="col-center">{{ formatPowerValue(item.total_power_watts, "W") }}</td>
+                <td>{{ formatPowerValue(item.total_power_watts, "W") }}</td>
                 <td>
                   <template v-if="item.networks && item.networks.length > 0">
                     <div v-for="network in item.networks" :key="network.id">
@@ -849,11 +995,12 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </template>
                   <template v-else>-</template>
                 </td>
-                <td>{{ item.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td class="col-left">{{ item.description || "-" }}</td>
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -881,6 +1028,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -912,24 +1060,24 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="cabinets-table" class="data-table" :aria-label="t('resources.cabinets')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(cabinets, 'room_name')" @click="onThSort($event, cabinets, 'room_name')" tabindex="0" :aria-sort="sortAria(cabinets, 'room_name')" @keydown="onThSortKeydown($event, cabinets, 'room_name')">
                 {{ t("cabinet.room") }}
               </th>
               <th class="sortable" :class="sortClass(cabinets, 'name')" @click="onThSort($event, cabinets, 'name')" tabindex="0" :aria-sort="sortAria(cabinets, 'name')" @keydown="onThSortKeydown($event, cabinets, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(cabinets, 'capacity')" @click="onThSort($event, cabinets, 'capacity')" tabindex="0" :aria-sort="sortAria(cabinets, 'capacity')" @keydown="onThSortKeydown($event, cabinets, 'capacity')">
+              <th class="sortable" :class="sortClass(cabinets, 'capacity')" @click="onThSort($event, cabinets, 'capacity')" tabindex="0" :aria-sort="sortAria(cabinets, 'capacity')" @keydown="onThSortKeydown($event, cabinets, 'capacity')">
                 {{ t("cabinet.capacity") }}
               </th>
-              <th class="col-center">{{ t("cabinet.power") }}</th>
-              <th class="col-center">{{ t("cabinet.power_supply") }}</th>
-              <th class="col-center">{{ t("cabinet.position_count") }}</th>
-              <th>{{ t("common.description") }}</th>
-              <th class="sortable col-center" :class="sortClass(cabinets, 'created_at')" @click="onThSort($event, cabinets, 'created_at')" tabindex="0" :aria-sort="sortAria(cabinets, 'created_at')" @keydown="onThSortKeydown($event, cabinets, 'created_at')">
+              <th>{{ t("cabinet.power") }}</th>
+              <th>{{ t("cabinet.power_supply") }}</th>
+              <th>{{ t("cabinet.position_count") }}</th>
+              <th class="col-left">{{ t("common.description") }}</th>
+              <th class="sortable" :class="sortClass(cabinets, 'created_at')" @click="onThSort($event, cabinets, 'created_at')" tabindex="0" :aria-sort="sortAria(cabinets, 'created_at')" @keydown="onThSortKeydown($event, cabinets, 'created_at')">
                 {{ t("common.created_at") }}
               </th>
-              <th class="col-center">
+              <th>
                 {{ t("common.actions") }}
               </th>
             </tr>
@@ -943,20 +1091,21 @@ function deviceLocationText(item: DeviceWithDetails): string {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in cabinets.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(cabinets, index) }}</td>
+                <td>{{ seqIndex(cabinets, index) }}</td>
                 <td>{{ item.room_name || "-" }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ item.capacity ?? "-" }}</td>
+                <td>{{ item.capacity ?? "-" }}</td>
                 <!-- 当前功率：柜内机位关联设备功耗之和（固定以瓦显示） -->
-                <td class="col-center">{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
+                <td>{{ formatPowerValue(item.allocated_power_watts ?? 0, "W") }}</td>
                 <!-- 电源功率：供电上限（未设置显示 "-"） -->
-                <td class="col-center">{{ formatPowerValue(item.total_power_watts, "W") }}</td>
-                <td class="col-center">{{ item.position_count ?? 0 }}</td>
-                <td>{{ item.description || "-" }}</td>
-                <td class="col-center">{{ formatDateTime(item.created_at) }}</td>
-                <td class="col-center">
+                <td>{{ formatPowerValue(item.total_power_watts, "W") }}</td>
+                <td>{{ item.position_count ?? 0 }}</td>
+                <td class="col-left">{{ item.description || "-" }}</td>
+                <td>{{ formatDateTime(item.created_at) }}</td>
+                <td>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -975,6 +1124,7 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
@@ -1006,11 +1156,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="devices-table" class="data-table" :aria-label="t('resources.devices')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
+              <th>{{ t("common.index") }}</th>
               <th class="sortable" :class="sortClass(devices, 'name')" @click="onThSort($event, devices, 'name')" tabindex="0" :aria-sort="sortAria(devices, 'name')" @keydown="onThSortKeydown($event, devices, 'name')">
                 {{ t("common.name") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(devices, 'device_type')" @click="onThSort($event, devices, 'device_type')" tabindex="0" :aria-sort="sortAria(devices, 'device_type')" @keydown="onThSortKeydown($event, devices, 'device_type')">
+              <th class="sortable" :class="sortClass(devices, 'device_type')" @click="onThSort($event, devices, 'device_type')" tabindex="0" :aria-sort="sortAria(devices, 'device_type')" @keydown="onThSortKeydown($event, devices, 'device_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable" :class="sortClass(devices, 'brand')" @click="onThSort($event, devices, 'brand')" tabindex="0" :aria-sort="sortAria(devices, 'brand')" @keydown="onThSortKeydown($event, devices, 'brand')">
@@ -1019,36 +1169,31 @@ function deviceLocationText(item: DeviceWithDetails): string {
               <th class="sortable" :class="sortClass(devices, 'model')" @click="onThSort($event, devices, 'model')" tabindex="0" :aria-sort="sortAria(devices, 'model')" @keydown="onThSortKeydown($event, devices, 'model')">
                 {{ t("device.model") }}
               </th>
-              <th class="col-center">{{ t("device.power_watts") }}</th>
+              <th>{{ t("device.power_watts") }}</th>
               <th>{{ t("device.location") }}</th>
-              <th class="sortable" :class="sortClass(devices, 'room_name')" @click="onThSort($event, devices, 'room_name')" tabindex="0" :aria-sort="sortAria(devices, 'room_name')" @keydown="onThSortKeydown($event, devices, 'room_name')">
-                {{ t("device.room") }}
-              </th>
-              <th>{{ t("common.description") }}</th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="devices.isError">
-              <td colspan="10" class="text-center">{{ devices.errorMessage }}</td>
+              <td colspan="8" class="text-center">{{ devices.errorMessage }}</td>
             </tr>
             <tr v-else-if="devices.items.length === 0">
-              <td colspan="10" class="text-center">{{ t("common.no_data") }}</td>
+              <td colspan="8" class="text-center">{{ t("common.no_data") }}</td>
             </tr>
             <template v-else>
               <tr v-for="(item, index) in devices.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(devices, index) }}</td>
+                <td>{{ seqIndex(devices, index) }}</td>
                 <td>{{ item.name }}</td>
-                <td class="col-center">{{ getDeviceTypeName(t, item.device_type) }}</td>
+                <td>{{ getDeviceTypeName(t, item.device_type) }}</td>
                 <td>{{ item.brand || "-" }}</td>
                 <td>{{ item.model || "-" }}</td>
-                <td class="col-center">{{ item.power_watts ?? "-" }}</td>
+                <td>{{ item.power_watts ?? "-" }}</td>
                 <td>{{ deviceLocationText(item) }}</td>
-                <td>{{ item.room_name || "-" }}</td>
-                <td>{{ item.description || "-" }}</td>
-                <td class="col-center">
+                <td>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -1058,19 +1203,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
-                    class="icon-btn btn-secondary"
-                    :data-tooltip="t('device.snmp_hub.title')"
-                    :aria-label="t('device.snmp_hub.title')"
-                    @click="snmpHub.deviceId = item.id; snmpHub.deviceName = item.name || ''; snmpHub.open = true"
-                  >
-                    <NavIcon name="snmp" />
-                  </button>
-                  <button
-                    type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingDevice = item"
+                    @click="requestDeleteDevice(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -1098,12 +1235,12 @@ function deviceLocationText(item: DeviceWithDetails): string {
         <table id="cable-links-table" class="data-table" :aria-label="t('resources.cable_links')">
           <thead>
             <tr>
-              <th class="index-column">{{ t("common.index") }}</th>
-              <th class="col-center">{{ t("cable_link.a_endpoint_type") }}</th>
+              <th>{{ t("common.index") }}</th>
+              <th>{{ t("cable_link.a_endpoint_type") }}</th>
               <th>{{ t("cable_link.a_endpoint_no") }}</th>
-              <th class="col-center">{{ t("cable_link.b_endpoint_type") }}</th>
+              <th>{{ t("cable_link.b_endpoint_type") }}</th>
               <th>{{ t("cable_link.b_endpoint_no") }}</th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'link_type')" @click="onThSort($event, cableLinks, 'link_type')" tabindex="0" :aria-sort="sortAria(cableLinks, 'link_type')" @keydown="onThSortKeydown($event, cableLinks, 'link_type')">
+              <th class="sortable" :class="sortClass(cableLinks, 'link_type')" @click="onThSort($event, cableLinks, 'link_type')" tabindex="0" :aria-sort="sortAria(cableLinks, 'link_type')" @keydown="onThSortKeydown($event, cableLinks, 'link_type')">
                 {{ t("common.type") }}
               </th>
               <th class="sortable th-inline-action" :class="sortClass(cableLinks, 'cable_label')" @click="onThSort($event, cableLinks, 'cable_label')" tabindex="0" :aria-sort="sortAria(cableLinks, 'cable_label')" @keydown="onThSortKeydown($event, cableLinks, 'cable_label')">
@@ -1119,13 +1256,13 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   <NavIcon name="printer" />
                 </button>
               </th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'length_m')" @click="onThSort($event, cableLinks, 'length_m')" tabindex="0" :aria-sort="sortAria(cableLinks, 'length_m')" @keydown="onThSortKeydown($event, cableLinks, 'length_m')">
+              <th class="sortable" :class="sortClass(cableLinks, 'length_m')" @click="onThSort($event, cableLinks, 'length_m')" tabindex="0" :aria-sort="sortAria(cableLinks, 'length_m')" @keydown="onThSortKeydown($event, cableLinks, 'length_m')">
                 {{ t("cable_link.length_m") }}
               </th>
-              <th class="sortable col-center" :class="sortClass(cableLinks, 'tested')" @click="onThSort($event, cableLinks, 'tested')" tabindex="0" :aria-sort="sortAria(cableLinks, 'tested')" @keydown="onThSortKeydown($event, cableLinks, 'tested')">
+              <th class="sortable" :class="sortClass(cableLinks, 'tested')" @click="onThSort($event, cableLinks, 'tested')" tabindex="0" :aria-sort="sortAria(cableLinks, 'tested')" @keydown="onThSortKeydown($event, cableLinks, 'tested')">
                 {{ t("cable_link.tested") }}
               </th>
-              <th class="col-center">{{ t("common.actions") }}</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -1137,18 +1274,19 @@ function deviceLocationText(item: DeviceWithDetails): string {
             </tr>
             <template v-else>
               <tr v-for="(item, index) in cableLinks.items" :key="item.id">
-                <td class="index-column">{{ seqIndex(cableLinks, index) }}</td>
-                <td class="col-center">{{ endpointTypeLabel(item.a_endpoint_type) }}</td>
+                <td>{{ seqIndex(cableLinks, index) }}</td>
+                <td>{{ endpointTypeLabel(item.a_endpoint_type) }}</td>
                 <td>{{ item.a_endpoint_label || "-" }}</td>
-                <td class="col-center">{{ endpointTypeLabel(item.b_endpoint_type) }}</td>
+                <td>{{ endpointTypeLabel(item.b_endpoint_type) }}</td>
                 <td>{{ item.b_endpoint_label || "-" }}</td>
-                <td class="col-center">{{ linkTypeLabel(item.link_type) }}</td>
+                <td>{{ linkTypeLabel(item.link_type) }}</td>
                 <td>{{ item.cable_label || "-" }}</td>
-                <td class="col-center">{{ item.length_m != null ? `${item.length_m}m` : "-" }}</td>
-                <td class="col-center">{{ item.tested ? t("cable_link.tested_yes") : t("cable_link.tested_no") }}</td>
-                <td class="col-center">
+                <td>{{ item.length_m != null ? `${item.length_m}m` : "-" }}</td>
+                <td>{{ item.tested ? t("cable_link.tested_yes") : t("cable_link.tested_no") }}</td>
+                <td>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-edit"
                     :data-tooltip="t('common.edit')"
                     :aria-label="t('common.edit')"
@@ -1167,10 +1305,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
                   </button>
                   <button
                     type="button"
+                    v-if="!readonly"
                     class="icon-btn btn-delete"
                     :data-tooltip="t('common.delete')"
                     :aria-label="t('common.delete')"
-                    @click="deletingCableLink = item"
+                    @click="requestDeleteCableLink(item)"
                   >
                     <NavIcon name="trash" />
                   </button>
@@ -1270,12 +1409,6 @@ function deviceLocationText(item: DeviceWithDetails): string {
       @close="deviceModal.open = false"
       @saved="invalidateDeviceWrite(queryClient)"
     />
-    <DeviceSnmpModal
-      v-if="snmpHub.open"
-      :device-id="snmpHub.deviceId"
-      :device-name="snmpHub.deviceName"
-      @close="snmpHub.open = false"
-    />
     <!-- 线路编辑弹窗：保存后仅 emit("saved")，需在此关闭并失效列表 -->
     <CableLinkModal
       v-if="cableLinkModal.open"
@@ -1312,6 +1445,11 @@ function deviceLocationText(item: DeviceWithDetails): string {
       danger
       @confirm="deleteCableLinkMutation.mutate(deletingCableLink.id)"
       @cancel="deletingCableLink = null"
+    />
+    <CsvImportResultModal
+      :open="importResultVisible"
+      :results="importResults"
+      @close="importResultVisible = false"
     />
   </section>
 </template>

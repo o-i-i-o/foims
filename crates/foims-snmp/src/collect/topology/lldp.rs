@@ -128,7 +128,7 @@ pub async fn get_lldp_neighbors_via_snmp(
     let mut chassis_subtype_map: HashMap<(String, String), u8> = HashMap::new();
     let mut port_subtype_map: HashMap<(String, String), u8> = HashMap::new();
 
-    // E8：管理地址（lldpRemManAddrTable）。地址是索引的一部分：
+    // 管理地址（lldpRemManAddrTable）。地址是索引的一部分：
     // TimeMark.LocalPortNum.RemIndex.ManAddrSubtype.ManAddr，其中 ManAddr
     // 的 OID 编码为「地址长度 + 地址字节弧」（Subtype 已单列地址族）。
     // 因此遍历 subtype 列（col 1），从 OID 尾部解析地址，不能读 col 2
@@ -272,7 +272,7 @@ pub async fn get_lldp_neighbors_via_snmp(
     let neighbors: Vec<foims_models::LldpNeighbor> = neighbor_data
         .into_iter()
         .map(|(key, mut n)| {
-            // E8：管理地址按 (本地端口号, 邻居索引) 键回填（与 rem 表实例
+            // 管理地址按 (本地端口号, 邻居索引) 键回填（与 rem 表实例
             // 键同源，man_addr 表索引同为 lldpRemLocalPortNum/lldpRemIndex）
             if let Some(addr) = man_addrs.get(&key) {
                 n.neighbor_mgmt_address = addr.clone();

@@ -20,7 +20,7 @@ export interface SmtpServerDraft {
   /** 是否已有落库密码（决定密码输入框 placeholder 口径） */
   hasPassword: boolean;
   from: string;
-  secure: boolean;
+  tlsMode: "none" | "ssl" | "starttls";
 }
 
 /** 弹窗确认回传：表单可编辑字段（id 由列表侧维护） */
@@ -32,7 +32,7 @@ export interface SmtpServerFormResult {
   username: string;
   password: string;
   from: string;
-  secure: boolean;
+  tlsMode: "none" | "ssl" | "starttls";
 }
 
 const props = withDefaults(
@@ -50,8 +50,7 @@ const host = ref(props.server?.host ?? "");
 const port = ref(props.server?.port ?? "587");
 const username = ref(props.server?.username ?? "");
 const password = ref("");
-// 配置只持久化布尔 secure，无法区分 SSL/STARTTLS；已有配置按 SSL 回显
-const secureType = ref(props.server?.secure ? "ssl" : "none");
+const secureType = ref(props.server?.tlsMode ?? "none");
 const from = ref(props.server?.from ?? "");
 
 /** 确认：原生校验通过后回传表单结果，由列表侧写回草稿 */
@@ -73,7 +72,7 @@ function handleConfirm(): void {
     username: username.value,
     password: password.value,
     from: from.value,
-    secure: secureType.value !== "none"
+    tlsMode: secureType.value
   });
 }
 </script>

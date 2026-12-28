@@ -64,6 +64,27 @@ fn test_device_create_name_and_hostname_invalid() -> Result<(), serde_json::Erro
 }
 
 #[test]
+fn test_device_names_trim_and_reject_blank() -> Result<(), serde_json::Error> {
+    let mut json = valid_device_create_json();
+    json["name"] = serde_json::json!("  核心交换机  ");
+    let trimmed: DeviceCreate = serde_json::from_value(json)?;
+    assert_eq!(trimmed.name, "核心交换机");
+
+    for blank in ["   ", "\t\n"] {
+        let mut invalid = valid_device_create_json();
+        invalid["name"] = serde_json::json!(blank);
+        let req: DeviceCreate = serde_json::from_value(invalid)?;
+        assert!(req.validate().is_err(), "纯空白设备名应拒绝: {blank:?}");
+    }
+
+    let update: DeviceUpdate = serde_json::from_value(serde_json::json!({ "name": " 新名称 " }))?;
+    assert_eq!(update.name.as_deref(), Some("新名称"));
+    let blank_update: DeviceUpdate = serde_json::from_value(serde_json::json!({ "name": "  " }))?;
+    assert!(blank_update.validate().is_err());
+    Ok(())
+}
+
+#[test]
 fn test_device_update_null_clears_optional_uuid() -> Result<(), serde_json::Error> {
     // workstation_id / position_id 双层 Option：null → Some(None) 清除绑定
     use serde::de::Error as _;

@@ -41,8 +41,7 @@ export interface FetchAllPagesDeps<T> {
 export async function fetchAllPages<T>({ apiGet, showToast, path, what }: FetchAllPagesDeps<T>): Promise<T[]> {
   const sep = path.includes("?") ? "&" : "?";
 
-  // 递归逐页拉取：失败与到达末页需短路终止（保留顺序拉取语义），
-  // 以递归替代 for+await；页数上限 5，递归深度有界
+  // 顺序拉取，失败或到达末页即停；递归深度由 MAX_PAGES 限制。
   const fetchFrom = async (page: number, items: T[]): Promise<T[]> => {
     const result = await apiGet(`${path}${sep}page=${page}&page_size=${PAGE_SIZE}`);
     const pageItems = result.data?.items;
@@ -60,7 +59,6 @@ export async function fetchAllPages<T>({ apiGet, showToast, path, what }: FetchA
       return items;
     }
     if (page === MAX_PAGES) {
-      // 还有后续页但已达拉取上限：提示数据可能不完整
       showToast(i18n.global.t("viz.data_page_limit_exceeded"), "warning");
       return items;
     }

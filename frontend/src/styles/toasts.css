@@ -1,13 +1,12 @@
 @layer components {
-  /* ============================================================
+  /*
    Toast 通知样式（自包含）
    - 不依赖外部 @keyframes，避免在未加载
      全局动画定义的页面（如 init 初始化页）上动画
      失效、出现闪烁/突兀出现的问题。
    - 显隐由 AppToast.vue 的 TransitionGroup（name="toast"）驱动
      （toast-enter / toast-leave 过渡类 + transition）。
-   ============================================================ */
-
+   */
   .toast-container {
     position: fixed;
     top: calc(var(--header-height) + 12px);

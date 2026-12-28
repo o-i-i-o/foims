@@ -2,13 +2,14 @@
 /**
  * 网络区域新增/编辑弹窗：
  * 名称 + IPv4/IPv6 CIDR 动态行（至少保留一行，末行删除改为清空）+ 描述。
- * CIDR 动态行以响应式数组维护。
+ * CIDR 动态行以响应式数组维护，失焦/提交时自动将主机位清零为网络地址。
  */
 import { reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { apiPost, apiPut } from "../../api/client";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { formatCidr } from "../../utils/network";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
 import type { NetworkRegion } from "../../types/api/generated/NetworkRegion";
@@ -45,6 +46,14 @@ function addRow(list: string[]): void {
   list.push("");
 }
 
+/** 失焦自动格式化 CIDR：主机位清零为网络地址 */
+function formatCidrRow(list: string[], index: number): void {
+  const value = list[index];
+  if (value !== undefined) {
+    list[index] = formatCidr(value);
+  }
+}
+
 /**
  * 删除一行：多行时移除；仅剩末行时清空输入，
  * 行数不减保证始终有输入位
@@ -57,9 +66,9 @@ function removeRow(list: string[], index: number): void {
   }
 }
 
-/** 收集 CIDR 值：去空格、滤空串，全空返回 null */
+/** 收集 CIDR 值：自动格式化并去空格、滤空串，全空返回 null */
 function collectCidrs(list: string[]): string[] | null {
-  const values = list.map((v) => v.trim()).filter((v) => v.length > 0);
+  const values = list.map((v) => formatCidr(v)).filter((v) => v.length > 0);
   return values.length > 0 ? values : null;
 }
 
@@ -114,7 +123,7 @@ function submit(): void {
           <span class="group-label">{{ t("network.ipv4_cidrs") }}</span>
           <div class="cidr-input-list">
             <div v-for="(_, index) in ipv4Cidrs" :key="`v4-${index}`" class="cidr-input-row">
-              <input v-model="ipv4Cidrs[index]" type="text" class="cidr-input" :placeholder="t('network.cidr_ipv4_example')">
+              <input v-model="ipv4Cidrs[index]" type="text" class="cidr-input" :placeholder="t('network.cidr_ipv4_example')" @blur="formatCidrRow(ipv4Cidrs, index)">
               <div class="cidr-btn-group">
                 <button type="button" class="btn btn-icon-sm btn-success cidr-add-btn" :aria-label="t('common.add')" @click="addRow(ipv4Cidrs)">+</button>
                 <button type="button" class="btn btn-icon-sm btn-danger cidr-remove-btn" :aria-label="t('common.delete')" @click="removeRow(ipv4Cidrs, index)">×</button>
@@ -126,7 +135,7 @@ function submit(): void {
           <span class="group-label">{{ t("network.ipv6_cidrs") }}</span>
           <div class="cidr-input-list">
             <div v-for="(_, index) in ipv6Cidrs" :key="`v6-${index}`" class="cidr-input-row">
-              <input v-model="ipv6Cidrs[index]" type="text" class="cidr-input" :placeholder="t('network.cidr_ipv6_example')">
+              <input v-model="ipv6Cidrs[index]" type="text" class="cidr-input" :placeholder="t('network.cidr_ipv6_example')" @blur="formatCidrRow(ipv6Cidrs, index)">
               <div class="cidr-btn-group">
                 <button type="button" class="btn btn-icon-sm btn-success cidr-add-btn" :aria-label="t('common.add')" @click="addRow(ipv6Cidrs)">+</button>
                 <button type="button" class="btn btn-icon-sm btn-danger cidr-remove-btn" :aria-label="t('common.delete')" @click="removeRow(ipv6Cidrs, index)">×</button>

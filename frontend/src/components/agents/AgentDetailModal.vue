@@ -6,7 +6,7 @@
  * 详情与历史各走一条 useQuery；曲线为声明式渲染，无延迟测量时序依赖
  * （SVG 按 viewBox 等比缩放，容器宽度不影响绘制）。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref, unref, watch, type Ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { apiGet, apiPut } from "../../api/client";
@@ -105,6 +105,8 @@ interface RawMetrics {
     label?: string | null;
     kind?: string | null;
     value?: number | string | null;
+    /** SNMP 新数据携带 rpm/%/℃；旧记录缺失时按类型使用默认单位 */
+    unit?: string | null;
   }> | null;
   /** IPMI 主机专用：BMC 传感器与电源状态（SNMP/Agent 行无此键） */
   _ipmi_state?: IpmiState | null;
@@ -149,9 +151,19 @@ type HistoryRangeKey = (typeof HISTORY_RANGES)[number]["key"];
 
 const props = defineProps<{
   agentId: number | string;
+  /** 已关联的台账设备 ID：提供时在主机观测详情后追加该设备的全部 IP 明细 */
+  deviceId?: string | null;
+  monitoringEnabled?: Ref<boolean> | boolean;
 }>();
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{
+  close: [];
+  selectedChange: [selected: { hostId: string; source: string; status: string }];
+  toggleEnabled: [next: "active" | "disabled"];
+  deleteSelected: [];
+}>();
+
+const monitoringEnabled = computed(() => unref(props.monitoringEnabled ?? true));
 
 const { t } = useI18n();
 
@@ -189,6 +201,7 @@ function sourceBadgeText(source: string | null | undefined): string | null {
 
 const detailQuery = useQuery({
   queryKey: computed(() => ["agent-detail", viewId.value]),
+  enabled: monitoringEnabled,
   queryFn: async (): Promise<AgentDetail | null> => {
     const result = await apiGet<AgentDetail>(`/api/agents/${viewId.value}`);
     if (!result.success) {
@@ -207,6 +220,7 @@ const historyHours = computed(
 
 const historyQuery = useQuery({
   queryKey: computed(() => ["agent-history", viewId.value, historyRange.value]),
+  enabled: monitoringEnabled,
   queryFn: async (): Promise<AgentHistoryPoint[]> => {
     const result = await apiGet<{ items?: AgentHistoryPoint[] }>(
       `/api/agents/${viewId.value}/history?hours=${historyHours.value}`
@@ -221,19 +235,31 @@ const historyQuery = useQuery({
 
 const agent = computed(() => detailQuery.data.value);
 
+watch(
+  agent,
+  current => {
+    if (!current) return;
+    emit("selectedChange", {
+      hostId: String(viewId.value),
+      source: current.source ?? "",
+      status: current.status
+    });
+  },
+  { immediate: true }
+);
+
 const raw = computed<RawMetrics>(() => agent.value?.raw_metrics ?? {});
 
-// ===== 实时快照（秒级 CPU/内存/磁盘/温度/流量）：只读内存注册表，不落库 =====
 // 弹窗自带一条 SSE 订阅：SNMP/IPMI 主机按 device_id 匹配（同设备两路快照
 // 独立，按行来源优先），Agent 主机按 monitored_hosts.id 匹配
-const { devices: liveDevices, connected: liveConnected } = useLiveAgents();
+const { devices: liveDevices, connected: liveConnected } = useLiveAgents(monitoringEnabled);
 
 // SNMP 网络卡（链路状态/采集端口流量）只在 Detail 档采集：弹窗打开期间为
 // 当前设备单独登记详情订阅，关闭即释放，避免为整页设备采样全端口
 const detailDeviceId = computed(() =>
   agent.value?.source === "snmp" ? (agent.value?.device_id ?? "") : ""
 );
-const { detail: snmpDetail } = useLiveDevicePorts(detailDeviceId);
+const { detail: snmpDetail } = useLiveDevicePorts(detailDeviceId, monitoringEnabled);
 
 /** 快照新鲜窗口：采样与 SSE 节拍均为 1s，留 10s 容忍丢包/短暂重连 */
 const LIVE_FRESH_MS = 10_000;
@@ -248,6 +274,11 @@ const liveSeenAt = ref(0);
 const nowTick = useNowTick();
 
 const live = computed(() => {
+  // SNMP 详情流本身携带完整 summary；优先使用它，避免共享列表订阅未覆盖
+  // 当前设备（如同 IP 的隐藏来源）时，详情已有数据却被判为不新鲜。
+  if (agent.value?.source === "snmp" && snmpDetail.value) {
+    return snmpDetail.value.summary;
+  }
   const deviceId = agent.value?.device_id;
   if (deviceId) {
     // 同设备可能存在 SNMP 与 IPMI 两路快照（各自独立采集），按行来源优先匹配
@@ -346,10 +377,10 @@ const displayMemPct = computed(() => liveMemPct.value ?? agent.value?.mem_usage_
 const displayMemUsed = computed(() => liveMemUsed.value ?? raw.value.memory?.used ?? null);
 const displayMemTotal = computed(() => liveMemTotal.value ?? raw.value.memory?.total ?? null);
 
-// ===== IPMI 硬件视图：BMC 无 CPU/内存/磁盘/网络语义，详情改展温度/风扇/电压与电源状态 =====
+// BMC 不提供 CPU/内存/磁盘/网络语义，详情只展示温度、风扇、电压与电源状态
 const isIpmi = computed(() => agent.value?.source === "ipmi");
 
-// ===== 同 IP 双来源切换：主页面去重只保留 rank 最优行（在线优先，同态再按来源），被隐藏侧经此查看 =====
+// 同 IP 的多个采集来源在主列表去重，被隐藏的来源可在此切换查看
 const siblings = computed(() => agent.value?.siblings ?? []);
 
 /** 切换查看同 IP 的另一来源数据（弹窗不关闭，各查询随 viewId 重新拉取） */
@@ -407,7 +438,7 @@ const monitorPortQuery = useQuery({
     }
     return result.data;
   },
-  enabled: computed(() => agent.value?.source === "snmp")
+  enabled: computed(() => monitoringEnabled.value && agent.value?.source === "snmp")
 });
 
 const monitorPortOptions = computed(() => monitorPortQuery.data.value?.ports ?? []);
@@ -415,6 +446,13 @@ const monitorPortOptions = computed(() => monitorPortQuery.data.value?.ports ?? 
 /** 下拉当前值：空串 = 未指定，采集器回落设备首端口 */
 const selectedPort = ref("");
 const savingPort = ref(false);
+
+/** 已保存端口不在可采选项中（历史配置的子接口/虚拟口），下拉中标记不可用 */
+const selectedPortUnavailable = computed(
+  () =>
+    selectedPort.value !== "" &&
+    !monitorPortOptions.value.some((port) => port.name === selectedPort.value)
+);
 
 watch(
   monitorPortQuery.data,
@@ -577,22 +615,34 @@ function sensorText(sensor: NonNullable<RawMetrics["sensors"]>[number]): {
     kindLabel = t("agents.sensor_fan");
   }
   let value: string;
+  const unit = String(sensor.unit || "").trim();
   if (sensor.value == null) {
     value = "-";
   } else if (kind === "temp") {
-    value = `${Number(sensor.value).toFixed(1)} ℃`;
+    value = `${Number(sensor.value).toFixed(1)} ${unit || "℃"}`;
   } else if (kind === "fan") {
-    value = `${Math.round(Number(sensor.value))} RPM`;
+    const displayUnit = unit || "RPM";
+    const numeric = Number(sensor.value);
+    const text = /%/.test(displayUnit)
+      ? numeric.toFixed(1)
+      : String(Math.round(numeric));
+    value = `${text} ${displayUnit}`;
   } else {
-    value = String(sensor.value);
+    value = `${String(sensor.value)}${unit ? ` ${unit}` : ""}`;
   }
   return { kindLabel, value };
 }
 
-/** 风扇转速文案：RPM 取整 */
-function formatFanRpm(value: number): string {
-  const rpm = Number(value);
-  return Number.isFinite(rpm) ? `${Math.round(rpm)} RPM` : "-";
+/** 实时风扇文案：RPM 取整，转速百分比保留一位小数 */
+function formatFanValue(fan: { value: number; unit: string }): string {
+  const value = Number(fan.value);
+  if (!Number.isFinite(value)) {
+    return "-";
+  }
+  if (fan.unit === "%") {
+    return `${value.toFixed(1)} %`;
+  }
+  return `${Math.round(value)} ${fan.unit || "RPM"}`;
 }
 
 /** 曲线 min/max 标注数值：整数去小数，其余保留一位 */
@@ -758,6 +808,9 @@ function formatUnit(unit: string): (value: number) => string {
                   @change="onPortChange"
                 >
                   <option value="">{{ t("agents.monitor_port_default") }}</option>
+                  <option v-if="selectedPortUnavailable" :value="selectedPort" disabled>
+                    {{ selectedPort }} · {{ t("agents.monitor_port_unavailable") }}
+                  </option>
                   <option v-for="port in monitorPortOptions" :key="port.name" :value="port.name">
                     {{ port.name }} · {{ port.status }}
                   </option>
@@ -777,6 +830,12 @@ function formatUnit(unit: string): (value: number) => string {
               <dd>{{ liveCollectedAt ? formatDateTime(liveCollectedAt) : "-" }}</dd>
             </dl>
             <p v-if="liveLost" class="agent-detail-hint">{{ t("agents.live_stream_lost") }}</p>
+            <p
+              v-if="liveNetwork?.monitor_if_fallback"
+              class="agent-detail-hint agent-detail-hint-warn"
+            >
+              {{ t("agents.monitor_port_fallback") }}
+            </p>
             <p class="agent-detail-hint">{{ t("agents.monitor_port_hint") }}</p>
           </template>
           <div v-else class="agent-rows">
@@ -785,25 +844,25 @@ function formatUnit(unit: string): (value: number) => string {
               <thead>
                 <tr>
                   <th>{{ t("agents.nets_table.iface") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.status") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.speed") }}</th>
-                  <th class="col-center">↓ {{ t("agents.nets_table.rx") }}</th>
-                  <th class="col-center">↑ {{ t("agents.nets_table.tx") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.errors") }}</th>
-                  <th class="col-center">{{ t("agents.nets_table.discards") }}</th>
+                  <th>{{ t("agents.nets_table.status") }}</th>
+                  <th>{{ t("agents.nets_table.speed") }}</th>
+                  <th>↓ {{ t("agents.nets_table.rx") }}</th>
+                  <th>↑ {{ t("agents.nets_table.tx") }}</th>
+                  <th>{{ t("agents.nets_table.errors") }}</th>
+                  <th>{{ t("agents.nets_table.discards") }}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="(net, index) in raw.nets" :key="index">
                   <td>{{ net.iface || "-" }}</td>
-                  <td class="col-center">
+                  <td>
                     <span class="status-badge" :class="netStatusClass(net.status)">{{ net.status || "-" }}</span>
                   </td>
-                  <td class="col-center">{{ net.speed_mbps != null ? `${net.speed_mbps} Mbps` : "-" }}</td>
-                  <td class="col-center">{{ formatBps(net.rx_bps) }}</td>
-                  <td class="col-center">{{ formatBps(net.tx_bps) }}</td>
-                  <td class="col-center">{{ netErrDelta(net.errors) }}</td>
-                  <td class="col-center">{{ netDiscDelta(net.errors) }}</td>
+                  <td>{{ net.speed_mbps != null ? `${net.speed_mbps} Mbps` : "-" }}</td>
+                  <td>{{ formatBps(net.rx_bps) }}</td>
+                  <td>{{ formatBps(net.tx_bps) }}</td>
+                  <td>{{ netErrDelta(net.errors) }}</td>
+                  <td>{{ netDiscDelta(net.errors) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -821,7 +880,7 @@ function formatUnit(unit: string): (value: number) => string {
             <div v-for="(fan, index) in liveFanRows" :key="`lf-${index}`" class="agent-sensor-row">
               <span class="agent-sensor-label">{{ fan.name || t("agents.sensor_fan") }}</span>
               <span class="agent-sensor-kind">{{ t("agents.live_realtime") }}</span>
-              <span class="agent-sensor-value">{{ formatFanRpm(fan.value) }}</span>
+              <span class="agent-sensor-value">{{ formatFanValue(fan) }}</span>
             </div>
             <p v-if="fanFault" class="agent-detail-empty agent-fan-fault">
               {{ t("agents.sensor_fan_fault") }}
@@ -880,6 +939,36 @@ function formatUnit(unit: string): (value: number) => string {
           <AgentSparkline :series="sparkSeries.net" :format-value="formatBps" :aria-label="t('agents.chart_net')" />
         </div>
       </div>
+    </template>
+
+    <section v-if="props.deviceId" class="agent-detail-card agent-detail-network">
+      <h4 class="agent-detail-card-title">{{ t("devices_management.network_tab") }}</h4>
+      <slot />
+    </section>
+
+    <template v-if="agent && monitoringEnabled" #footer>
+      <button
+        v-if="agent.source === 'agent' && agent.status === 'active'"
+        type="button"
+        class="btn btn-warning"
+        @click="emit('toggleEnabled', 'disabled')"
+      >
+        {{ t("agents.btn_disable") }}
+      </button>
+      <button
+        v-else-if="agent.source === 'agent' && agent.status === 'disabled'"
+        type="button"
+        class="btn btn-success"
+        @click="emit('toggleEnabled', 'active')"
+      >
+        {{ t("agents.btn_enable") }}
+      </button>
+      <button type="button" class="btn btn-danger" @click="emit('deleteSelected')">
+        {{ t("common.delete") }}
+      </button>
+      <button type="button" class="btn btn-secondary" @click="emit('close')">
+        {{ t("common.close") }}
+      </button>
     </template>
   </ModalShell>
 </template>

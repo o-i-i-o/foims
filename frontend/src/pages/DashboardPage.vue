@@ -7,12 +7,13 @@
  * 兜底与主端点同源依赖数据库，失败场景下同样不可用，仅会以 0 掩盖错误。
  * 查询统一 TanStack Query（staleTime 60s）。
  */
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref, type MaybeRefOrGetter } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import { apiGet } from "../api/client";
 import { useAuthStore } from "../stores/auth";
+import { canViewAgentMonitoring } from "../utils/permissions";
 import {
   getOperationTypeText,
   getRoomTypeName,
@@ -22,6 +23,7 @@ import {
   formatTime
 } from "../utils/formatter";
 import { useLiveAgents } from "../composables/useLiveAgents";
+import { useNowTick } from "../composables/useNowTick";
 import NavIcon from "../components/NavIcon.vue";
 import type { AlertThresholds } from "../types/api/generated/AlertThresholds";
 import type { LiveSummaryRow } from "../types/api/generated/LiveSummaryRow";
@@ -36,13 +38,15 @@ import type { RoomWithNetworks } from "../types/api/generated/RoomWithNetworks";
 const { t } = useI18n();
 const router = useRouter();
 const auth = useAuthStore();
+const canViewMonitoring = computed(() => canViewAgentMonitoring(auth.role));
 
 const CACHE_TTL = 60 * 1000;
 
 /** 榜单查询工厂：分页接口归一为 items 数组（data 归一为非空数组以保持模板旧语义） */
-function useTopList<T>(tag: string, url: string) {
+function useTopList<T>(tag: string, url: string, enabled?: MaybeRefOrGetter<boolean>) {
   const query = useQuery({
     queryKey: [tag],
+    enabled,
     queryFn: async (): Promise<T[]> => {
       const result = await apiGet<Paged<T>>(url);
       if (!result.success) {
@@ -94,7 +98,13 @@ const networksQuery = useTopList<NetworkTopItem>("dashboard-top-networks", "/api
 const ipsQuery = useTopList<IpDetailWithNames>("dashboard-top-ips", "/api/resources/ip?page_size=5");
 const roomsQuery = useTopList<RoomWithNetworks>("dashboard-top-rooms", "/api/resources/rooms?page_size=5");
 const cabinetsQuery = useTopList<CabinetWithNetworks>("dashboard-top-cabinets", "/api/resources/cabinets?page_size=5");
-const logsQuery = useTopList<OperationLog>("dashboard-top-logs", "/api/logs/operation?page_size=5");
+// 操作日志仅 admin/auditor 可读：其他角色不发请求，也不渲染错误卡片。
+const canReadLogs = computed(() => auth.role === "admin" || auth.role === "auditor");
+const logsQuery = useTopList<OperationLog>(
+  "dashboard-top-logs",
+  "/api/logs/operation?page_size=5",
+  canReadLogs
+);
 
 /** IP 榜单条目的归属行：区域 / 子网 */
 function ipRegionText(ip: IpDetailWithNames): string {
@@ -176,16 +186,18 @@ const hostMetricsQuery = useQuery({
     return result.data;
   },
   // 主机监控分区不可见角色不请求（该端点仅 admin/secadmin 可访问）
-  enabled: computed(() => !auth.hiddenSections.includes("agents")),
+  enabled: canViewMonitoring,
   staleTime: CACHE_TTL
 });
 
 const { devices: liveDevices, connected: liveConnected } = useLiveAgents(
-  !auth.hiddenSections.includes("agents"),
+  canViewMonitoring,
   { scope: "dashboard" }
 );
 const hostMetricActive = ref<HostMetricKey>("cpu");
 const hostOnlyAbnormal = ref(false);
+// 手动固定页签或悬停暂停轮播后，陈旧标记仍随共享秒级时钟更新。
+const nowTick = useNowTick();
 
 // 阈值复用主机告警配置（CPU/内存/温度；流量无阈值）
 const thresholdsQuery = useQuery({
@@ -197,7 +209,7 @@ const thresholdsQuery = useQuery({
     }
     return result.data;
   },
-  enabled: computed(() => !auth.hiddenSections.includes("agents")),
+  enabled: canViewMonitoring,
   staleTime: CACHE_TTL
 });
 
@@ -258,7 +270,7 @@ const liveByIp = computed(() => {
 const hostLoadItems = computed<HostLoadItem[]>(() => {
   const metric = hostMetricActive.value;
   const threshold = hostThreshold(metric);
-  const now = Date.now();
+  const now = nowTick.value;
   const items: HostLoadItem[] = [];
 
   // agent 快照：流量页签无此来源（只有 SNMP 实时推送带速率）
@@ -411,6 +423,14 @@ function trafficText(item: HostLoadItem): string {
  * 卡片点击跳转（声明式事件处理）：命中卡片内页签等按钮时不跳转；
  * 携带 tab 的卡片以 query 形式深链，目标分区迁移后按 query 定位页签。
  */
+function openDeviceNetwork(event: MouseEvent, deviceId: string): void {
+  const target = event.target as Element;
+  if (target.closest("a") || target.closest("button")) {
+    return;
+  }
+  void router.push({ name: "device_management", query: { device_id: deviceId } });
+}
+
 function openSection(event: MouseEvent, name: string, tab?: string): void {
   // 事件目标由卡片内 DOM 触发，按 Element 收窄以使用 closest 守卫
   const target = event.target as Element;
@@ -439,21 +459,21 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
         </div>
       </article>
       <!-- ip 区无页签结构，点击直接跳转设备详情页 -->
-      <article class="stat-card clickable" @click="openSection($event, 'ip')">
-        <div class="stat-icon"><NavIcon name="ip" /></div>
+      <article class="stat-card clickable" @click="openSection($event, 'device_management')">
+        <div class="stat-icon"><NavIcon name="agents" /></div>
         <div class="stat-content">
           <h3>{{ t("dashboard.total_ip_addresses") }}</h3>
           <div class="stat-value">{{ statValues.ips }}</div>
         </div>
       </article>
-      <article class="stat-card stat-success clickable" @click="openSection($event, 'ip')">
+      <article class="stat-card stat-success clickable" @click="openSection($event, 'device_management')">
         <div class="stat-icon"><NavIcon name="check" /></div>
         <div class="stat-content">
           <h3>{{ t("dashboard.active_ips") }}</h3>
           <div class="stat-value">{{ statValues.active }}</div>
         </div>
       </article>
-      <article class="stat-card stat-info clickable" @click="openSection($event, 'logs')">
+      <article v-if="canReadLogs" class="stat-card stat-info clickable" @click="openSection($event, 'logs')">
         <div class="stat-icon"><NavIcon name="chart" /></div>
         <div class="stat-content">
           <h3>{{ t("dashboard.today_operations") }}</h3>
@@ -466,9 +486,9 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
       <!-- 主机负载：CPU/内存/温度/流量 四页签轮播，agent 快照与 SNMP 实时
            快照合并展示（同一设备实时值优先），超阈值标红、可只看异常 -->
       <article
-        v-if="!auth.hiddenSections.includes('agents')"
+        v-if="canViewMonitoring"
         class="dashboard-card host-metrics-card"
-        @click="openSection($event, 'agents')"
+        @click="openSection($event, 'device_management')"
         @mouseenter="onCardMouseEnter"
         @mouseleave="onCardMouseLeave"
       >
@@ -537,9 +557,9 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
         </div>
       </article>
 
-      <article class="dashboard-card" @click="openSection($event, 'ip')">
+      <article class="dashboard-card" @click="openSection($event, 'device_management')">
         <header class="dashboard-card-header">
-          <h3><span class="card-icon"><NavIcon name="ip" /></span><span>{{ t("dashboard.recent_ips") }}</span></h3>
+          <h3><span class="card-icon"><NavIcon name="agents" /></span><span>{{ t("dashboard.recent_ips") }}</span></h3>
         </header>
         <div class="dashboard-card-body">
           <ul class="top-list">
@@ -549,9 +569,14 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
             <li v-else-if="ipsQuery.isError.value" class="empty-list-item">{{ ipsQuery.error.value?.message }}</li>
             <li v-else-if="ipsQuery.data.value.length === 0" class="empty-list-item">{{ t("dashboard.no_ip_data") }}</li>
             <template v-else>
-              <li v-for="ip in ipsQuery.data.value" :key="ip.ip_address">
+              <li
+                v-for="ip in ipsQuery.data.value"
+                :key="ip.id"
+                class="clickable-row"
+                @click="openDeviceNetwork($event, ip.device_id)"
+              >
                 <div class="item-name">
-                  <span class="item-icon"><NavIcon name="ip" /></span>
+                  <span class="item-icon"><NavIcon name="agents" /></span>
                   <div>
                     <div>{{ ip.ip_address || "-" }}</div>
                     <div class="item-meta">{{ ip.hostname || ip.device_name || "-" }}</div>
@@ -565,7 +590,7 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
         </div>
       </article>
 
-      <article class="dashboard-card" @click="openSection($event, 'logs')">
+      <article v-if="canReadLogs" class="dashboard-card" @click="openSection($event, 'logs')">
         <header class="dashboard-card-header">
           <h3><span class="card-icon"><NavIcon name="logs" /></span><span>{{ t("dashboard.recent_logs") }}</span></h3>
         </header>
@@ -957,7 +982,6 @@ function openSection(event: MouseEvent, name: string, tab?: string): void {
   white-space: nowrap;
 }
 
-/* 加载骨架条 shimmer 动画占位 */
 .skeleton {
   display: inline-block;
   width: 100%;

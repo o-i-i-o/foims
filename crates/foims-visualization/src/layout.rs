@@ -16,6 +16,19 @@ pub type VisualizationError = AppError;
 
 pub(crate) use foims_common::ok_json;
 
+/// 同一资源在一次全量布局保存中只能出现一次，避免 UPSERT 顺序决定最终坐标。
+fn ensure_unique_layout_ids(ids: &[Uuid], param: &str) -> Result<(), VisualizationError> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(VisualizationError::Validation(
+                msg("server.common.invalid_param").with("param", param),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // 布局管理函数
 
 /// 保存前锁定房间父行，并确认房间存在。
@@ -63,6 +76,11 @@ pub async fn save_layout(
             .iter()
             .filter(|item| item.element_type == "workstation")
             .collect();
+        let workstation_ids = workstation_items
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        ensure_unique_layout_ids(&workstation_ids, "layout.workstation_id")?;
         let element_items: Vec<_> = req
             .layout
             .iter()
@@ -81,10 +99,7 @@ pub async fn save_layout(
         lock_room_for_layout(&mut tx, room_id).await?;
 
         // 归属校验（与 cabinet 分支同型）：全部工位必须实际属于该房间，
-        // 防止跨房间工位被 UPSERT 进当前房间布局（重复 id 去重后再比对）
-        let workstation_ids: std::collections::HashSet<Uuid> =
-            workstation_items.iter().map(|item| item.id).collect();
-        let workstation_ids: Vec<Uuid> = workstation_ids.into_iter().collect();
+        // 防止跨房间工位被 UPSERT 进当前房间布局。
         if !workstation_ids.is_empty() {
             let existing_ids: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM workstations
@@ -180,14 +195,8 @@ pub async fn save_layout(
         let mut tx = pool.begin().await?;
         lock_room_for_layout(&mut tx, room_id).await?;
 
-        // id 先去重：重复条目会使 COUNT != len 误判为"归属非法"
-        //（workstation 分支同口径）
-        let mut cabinet_ids: Vec<Uuid> = Vec::with_capacity(req.layout.len());
-        for item in &req.layout {
-            if !cabinet_ids.contains(&item.id) {
-                cabinet_ids.push(item.id);
-            }
-        }
+        let cabinet_ids: Vec<Uuid> = req.layout.iter().map(|item| item.id).collect();
+        ensure_unique_layout_ids(&cabinet_ids, "layout.cabinet_ids")?;
         let existing_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM cabinets
              WHERE id = ANY($1) AND room_id = $2 FOR UPDATE",
@@ -569,6 +578,13 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000"
         );
         assert!(req.layout.is_empty());
+    }
+
+    #[test]
+    fn 布局重复资源id显式拒绝() {
+        let id = Uuid::new_v4();
+        assert!(ensure_unique_layout_ids(&[id, id], "device_id").is_err());
+        assert!(ensure_unique_layout_ids(&[id, Uuid::new_v4()], "device_id").is_ok());
     }
 
     #[test]

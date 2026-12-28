@@ -108,6 +108,8 @@ pub async fn create_room<P: DbProvider>(
         .await?;
     }
 
+    crate::room::validate_room_final_state(&mut tx, id).await?;
+
     tx.commit().await?;
 
     let room = Room {

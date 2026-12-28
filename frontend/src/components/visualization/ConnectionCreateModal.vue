@@ -1,8 +1,5 @@
 <script setup lang="ts">
 /**
- * 创建拓扑连线弹窗（移植自 modals/visualization/topology-connection-modal.html +
- * visualizationManager.openTopologyConnectionModal）。
- *
  * 行为契约：
  * - 手动物理连线只需两端设备；逻辑连线（链路聚合）额外要求两侧各选成员端口；
  * - 端口下拉在切换到逻辑类型或切换设备时重新加载，带独立代次序号：
@@ -30,6 +27,8 @@ const props = defineProps<{
   nodes: TopologyNodeWithDevice[];
   /** 已有连线（重复预检） */
   connections: TopologyConnectionView[];
+  /** 只读兜底：禁止提交，正常入口也已由页面隐藏 */
+  readonly?: boolean;
 }>();
 
 const emit = defineEmits<{ close: []; created: [] }>();
@@ -123,6 +122,7 @@ function isDuplicate(sourceId: string, targetId: string): boolean {
 }
 
 async function submit(): Promise<void> {
+  if (props.readonly) return;
   const sourceId = sourceDeviceId.value;
   const targetId = targetDeviceId.value;
   if (!sourceId || !targetId) {
@@ -246,6 +246,7 @@ async function submit(): Promise<void> {
 
     <template #footer>
       <button
+        v-if="!readonly"
         type="submit"
         class="btn-primary"
         form="topology-connection-form"

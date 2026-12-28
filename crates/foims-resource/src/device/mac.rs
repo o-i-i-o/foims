@@ -26,6 +26,13 @@ use foims_snmp::events::record_events;
 /// snmp_neighbor_entries.interface 列宽（VARCHAR(50)，与建表契约一致）
 const INTERFACE_MAX_CHARS: usize = 50;
 
+/// 无 FDB 学习口证据时的三层邻居发现来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NeighborDiscoverySource {
+    Arp,
+    Ndp,
+}
+
 /// 邻居本机学习口归属决策结果。
 pub(crate) struct LocalAttribution {
     /// 主归属接口 ifIndex（None = 未解析出本机接口）
@@ -36,7 +43,7 @@ pub(crate) struct LocalAttribution {
     pub local_port_count: i32,
 }
 
-/// 邻居本机学习口归属决策（纯函数，报告 §7.5）：
+/// 邻居本机学习口归属决策（纯函数）：
 ///
 /// 1. LLDP 证据优先：邻居 chassis MAC 命中本机 LLDP 邻居表 → 该邻居口即
 ///    学习口（物理口，最可信）；
@@ -47,7 +54,7 @@ pub(crate) fn decide_local_attribution(
     lldp_if_index: Option<i32>,
     fdb_candidates: &[i32],
     arp_if_index: Option<i32>,
-    via_ndp: bool,
+    discovery_source: NeighborDiscoverySource,
 ) -> LocalAttribution {
     if let Some(if_index) = lldp_if_index {
         return LocalAttribution {
@@ -65,7 +72,10 @@ pub(crate) fn decide_local_attribution(
     }
     LocalAttribution {
         local_if_index: arp_if_index,
-        local_source: if via_ndp { "ndp" } else { "arp" },
+        local_source: match discovery_source {
+            NeighborDiscoverySource::Arp => "arp",
+            NeighborDiscoverySource::Ndp => "ndp",
+        },
         local_port_count: 0,
     }
 }
@@ -216,7 +226,11 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .bind(device_id)
     .fetch_all(&conn)
     .await?;
-    let baseline = old_rows.is_empty();
+    let diff_mode = if old_rows.is_empty() {
+        foims_snmp::collect::topology::neighbor_table::NeighborDiffMode::InitialBaseline
+    } else {
+        foims_snmp::collect::topology::neighbor_table::NeighborDiffMode::Incremental
+    };
     let known_macs: HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT mac_address FROM device_interfaces WHERE mac_address IS NOT NULL AND mac_address <> ''",
     )
@@ -225,7 +239,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
     .into_iter()
     .map(|mac| normalize_mac(&mac))
     .collect();
-    let obs_events = diff_neighbor_entries(&old_rows, &entries, &known_macs, baseline);
+    let obs_events = diff_neighbor_entries(&old_rows, &entries, &known_macs, diff_mode);
 
     let now = Utc::now();
     let mut upserted_count = 0usize;
@@ -285,7 +299,11 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
             lldp_if_by_mac.get(&mac_norm).copied(),
             &candidates,
             entry.if_index,
-            entry.ip_address.contains(':'),
+            if entry.ip_address.contains(':') {
+                NeighborDiscoverySource::Ndp
+            } else {
+                NeighborDiscoverySource::Arp
+            },
         );
         let local_interface_id = attribution
             .local_if_index
@@ -299,9 +317,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
             .interface
             .as_deref()
             .map(|iface| truncate_to_column_width(iface, INTERFACE_MAX_CHARS));
-        // 逐行 SAVEPOINT：单行 upsert 失败仅回滚该行（ROLLBACK TO + RELEASE），
-        // 事务保持可用后继续处理后续行，恢复"sync_partial 部分成功"语义；
-        // 此前任一行失败会令 PostgreSQL 事务进入 aborted 状态，后续语句全部失败
+        // 每行使用 SAVEPOINT，单行失败后事务仍可提交其余记录。
         let query = sqlx::query(
             r"INSERT INTO snmp_neighbor_entries (id, device_id, ip_address, mac_address, interface, vlan_id, local_if_index, local_interface_id, local_source, local_port_count, created_at, updated_at)
                VALUES ($1, $2, CAST($3 AS INET), $4, $5, $6, $7, $8, $9, $10, $11, $11)
@@ -344,11 +360,7 @@ pub async fn get_device_mac_table<P: ConfigProvider>(
         }
     }
 
-    // 删除本次同步中未出现的陈旧记录（A2：采集成功即以太表为准，
-    // 空表时数组为空，NOT IN 恒真→全部清理；此前 `!seen_ips.is_empty()`
-    // 守卫会让设备清空邻居表后旧行永不清理，陈旧行持续触发
-    // neighbor_removed 事件不收敛）。按 (IP, MAC) 对保留：同 IP 多 MAC
-    // （VIP/多宿主机/IP 复用）全部保留，只删本轮未观测到的组合。
+    // 完整采集后按 (IP, MAC) 对清理未观测组合；空表会清除该设备全部旧邻居。
     sqlx::query(
         r"DELETE FROM snmp_neighbor_entries
            WHERE device_id = $1
@@ -471,7 +483,8 @@ mod tests {
 
     #[test]
     fn 归属_lldp_证据优先于_fdb() {
-        let result = decide_local_attribution(Some(5), &[3, 7], Some(100), false);
+        let result =
+            decide_local_attribution(Some(5), &[3, 7], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(5));
         assert_eq!(result.local_source, "lldp");
         assert_eq!(result.local_port_count, 0);
@@ -479,7 +492,8 @@ mod tests {
 
     #[test]
     fn 归属_fdb_主端口取_ifindex_最小() {
-        let result = decide_local_attribution(None, &[7, 3, 5], Some(100), false);
+        let result =
+            decide_local_attribution(None, &[7, 3, 5], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(3));
         assert_eq!(result.local_source, "fdb");
         assert_eq!(result.local_port_count, 3);
@@ -487,11 +501,11 @@ mod tests {
 
     #[test]
     fn 归属_无证据时降级_arp() {
-        let result = decide_local_attribution(None, &[], Some(100), false);
+        let result = decide_local_attribution(None, &[], Some(100), NeighborDiscoverySource::Arp);
         assert_eq!(result.local_if_index, Some(100));
         assert_eq!(result.local_source, "arp");
 
-        let ndp = decide_local_attribution(None, &[], Some(101), true);
+        let ndp = decide_local_attribution(None, &[], Some(101), NeighborDiscoverySource::Ndp);
         assert_eq!(ndp.local_source, "ndp");
     }
 

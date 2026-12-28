@@ -26,7 +26,7 @@ const { t } = useI18n();
       <table class="data-table">
         <thead>
           <tr>
-            <th class="index-column">{{ t("common.index") }}</th>
+            <th>{{ t("common.index") }}</th>
             <th v-for="column in columns" :key="column">{{ column }}</th>
           </tr>
         </thead>
@@ -36,7 +36,7 @@ const { t } = useI18n();
           </tr>
           <template v-else>
             <tr v-for="(row, index) in rows" :key="index">
-              <td class="index-column">{{ index + 1 }}</td>
+              <td>{{ index + 1 }}</td>
               <td v-for="(cell, cellIndex) in row" :key="cellIndex">{{ cell }}</td>
             </tr>
           </template>

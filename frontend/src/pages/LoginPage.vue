@@ -32,6 +32,7 @@ import {
 import { CA_DOWNLOAD_URL } from "../api/system";
 import { hasSession, setUser, clearSession } from "../utils/session";
 import ForgotPasswordModal from "../components/ForgotPasswordModal.vue";
+import ResetPasswordModal from "../components/ResetPasswordModal.vue";
 import AppToast from "../components/AppToast.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { i18n, changeLanguage } from "../i18n/index";
@@ -73,6 +74,16 @@ const errorMessage = ref("");
 const errorVisible = ref(false);
 
 const showForgotModal = ref(false);
+const resetToken = ref(new URLSearchParams(window.location.search).get("token") ?? "");
+const showResetModal = ref(resetToken.value !== "");
+
+function closeResetModal(): void {
+  showResetModal.value = false;
+  resetToken.value = "";
+  const url = new URL(window.location.href);
+  url.searchParams.delete("token");
+  window.history.replaceState({}, "", url);
+}
 
 const currentLanguage = ref(i18n.global.locale.value);
 
@@ -591,8 +602,6 @@ function startCountdown(seconds: number): void {
   }, 1000);
 }
 
-// 动画角色（移植自 example-files/animatedlogin.html，命令式实现）
-
 // 角色状态类全集（挂在 .character 根上，静态几何由 login.css 状态类供给）
 const CHAR_STATES = ["error", "look-away", "show-pwd", "face-each-other", "typing"];
 
@@ -674,7 +683,7 @@ function resolveCharState(isShowingPwd: boolean, isLookingAway: boolean): string
 }
 
 // 清除元素上的行内样式属性：进入 CSS 状态类管辖的静态分支前调用，
-// 防止此前鼠标跟随帧写下的内联值压过类规则
+// 防止鼠标跟随动画留下的内联样式压过类规则
 function clearInlineStyles(el: HTMLElement | null | undefined, ...props: string[]): void {
   if (!el) {
     return;
@@ -1023,7 +1032,10 @@ onMounted(async () => {
   const ssoUsername = ssoHash.get("sso_username") ?? "";
   cleanUrlParams();
 
-  await checkLoginStatus();
+  // 重置邮件链接必须优先于已登录会话跳转，否则用户无法在当前浏览器改密。
+  if (!resetToken.value) {
+    await checkLoginStatus();
+  }
   await setupAuthMethods();
   setupCaDownload();
 
@@ -1501,6 +1513,12 @@ onUnmounted(() => {
       </div>
 
       <ForgotPasswordModal v-if="showForgotModal" @close="showForgotModal = false" />
+      <ResetPasswordModal
+        v-if="showResetModal && resetToken"
+        :token="resetToken"
+        @close="closeResetModal"
+        @succeeded="closeResetModal"
+      />
     </div>
   </div>
 </template>

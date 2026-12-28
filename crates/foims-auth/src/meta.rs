@@ -71,6 +71,59 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestMeta {
     }
 }
 
+/// 登录与管理操作的审计结果；落库时仍映射为原有的 success 布尔列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Success,
+    Failure,
+}
+
+impl AuditOutcome {
+    #[must_use]
+    pub const fn as_bool(self) -> bool {
+        matches!(self, Self::Success)
+    }
+}
+
+/// 审计结果参数边界，接受枚举或 bool 形式的成功/失败结果。
+pub trait AuditResult {
+    fn audit_outcome(&self) -> AuditOutcome;
+}
+
+impl AuditResult for AuditOutcome {
+    fn audit_outcome(&self) -> AuditOutcome {
+        *self
+    }
+}
+
+impl AuditResult for bool {
+    fn audit_outcome(&self) -> AuditOutcome {
+        if *self {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        }
+    }
+}
+
+/// Cookie 是否带 Secure 属性，由请求的实际传输安全状态决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSecurity {
+    HttpsOnly,
+    Http,
+}
+
+impl RequestMeta {
+    #[must_use]
+    pub fn cookie_security(&self) -> CookieSecurity {
+        if self.is_secure {
+            CookieSecurity::HttpsOnly
+        } else {
+            CookieSecurity::Http
+        }
+    }
+}
+
 pub struct OperationLogParams<'a> {
     pub ip_address: &'a str,
     pub user_id: Option<Uuid>,
@@ -78,6 +131,7 @@ pub struct OperationLogParams<'a> {
     pub resource_type: &'a str,
     pub resource_id: Option<&'a Uuid>,
     pub details: &'a serde_json::Value,
+    /// 数据库 operation_logs.success 原布尔字段；新调用方可用 AuditOutcome。
     pub success: bool,
 }
 
@@ -116,6 +170,31 @@ pub async fn log_op_best_effort(
     resource_id: Option<&Uuid>,
     details: &serde_json::Value,
 ) {
+    log_op_result_best_effort(
+        pool,
+        meta,
+        action,
+        resource_type,
+        resource_id,
+        details,
+        AuditOutcome::Success,
+    )
+    .await;
+}
+
+/// 尽力而为记录成功或失败的管理操作。批量导入/导出即使返回错误，也属于
+/// 需要留痕的高风险操作，不能统一写成 success=true。
+pub async fn log_op_result_best_effort(
+    pool: &sqlx::PgPool,
+    meta: &RequestMeta,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<&Uuid>,
+    details: &serde_json::Value,
+    result: impl AuditResult,
+) {
+    let outcome = result.audit_outcome();
+    let success = outcome.as_bool();
     if let Err(e) = log_system_operation(
         pool,
         OperationLogParams {
@@ -125,7 +204,7 @@ pub async fn log_op_best_effort(
             resource_type,
             resource_id,
             details,
-            success: true,
+            success,
         },
     )
     .await
@@ -135,7 +214,7 @@ pub async fn log_op_best_effort(
 
     // 审计外发（syslog）：旁路尽力而为，未启用（未注册钩子）时内部直接跳过
     let forward_message = format!(
-        "op action={action} resource={resource_type} ip={} user={} details={details}",
+        "op success={success} action={action} resource={resource_type} ip={} user={} details={details}",
         meta.ip_address,
         meta.user_id()
             .map(|u| u.to_string())
@@ -155,6 +234,7 @@ mod tests {
             sub: sub.to_string(),
             username: "tester".to_string(),
             role: "admin".to_string(),
+            sv: 0,
             exp: 4_102_444_800,
             iat: 1_700_000_000,
             iss: "foims".to_string(),

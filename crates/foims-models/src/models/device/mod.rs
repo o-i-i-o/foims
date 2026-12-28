@@ -13,6 +13,7 @@
 mod create;
 mod entity;
 mod interface;
+mod management;
 mod nic;
 mod snmp;
 mod template;
@@ -21,6 +22,7 @@ mod update;
 pub use create::*;
 pub use entity::*;
 pub use interface::*;
+pub use management::*;
 pub use nic::*;
 pub use snmp::*;
 pub use template::*;

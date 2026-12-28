@@ -1,29 +1,27 @@
 <script setup lang="ts">
 /**
  * 数据管理页签：
- * Agent 上报服务 / SNMP Trap 接收 / 导入导出（CSV 校验含 magic bytes
- * 双重防线）/ 配置文件备份恢复 / 日志管理五张卡片。
+ * Agent 服务 / SNMP Trap / CSV 导入导出 / 配置备份恢复 / 日志管理卡片。
+ * 台账自动同步入口位于「定时任务」页签的 SNMP 台账同步任务中。
  */
 import { ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   backupSystemConfig,
-  downloadCsvExport,
   downloadDatabaseExport,
   downloadImportTemplate,
-  importCsvData,
-  restoreSystemConfig,
-  type ImportResultRow
+  restoreSystemConfig
 } from "../../api/system";
 import { isSectionReadonly } from "../../utils/roleCapabilities";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
+import { useCsvTransfer } from "../../composables/useCsvTransfer";
 import AgentServiceCard from "./AgentServiceCard.vue";
 import SnmpTrapCard from "./SnmpTrapCard.vue";
 import LogsManagementCard from "./LogsManagementCard.vue";
 import SystemSectionCard from "./SystemSectionCard.vue";
 import { downloadBlobResult } from "../../utils/download";
 import ConfirmModal from "../ConfirmModal.vue";
-import ModalShell from "../ModalShell.vue";
+import CsvImportResultModal from "../CsvImportResultModal.vue";
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: false });
 
@@ -31,88 +29,10 @@ const { t } = useI18n();
 
 const readonly = isSectionReadonly("system");
 
-// 导入文件大小上限（与后端一致）
-const MAX_IMPORT_SIZE = 50 * 1024 * 1024;
-
-const importFileInput = ref<HTMLInputElement | null>(null);
-const importing = ref(false);
-// 导入结果明细弹窗（后端逐表返回插入/更新行数）
-const importResultVisible = ref(false);
-const importResults = ref<ImportResultRow[]>([]);
+// CSV 导入导出逻辑与资源管理各子页共用
+const { setImportFileInput, importing, importResultVisible, importResults, exporting, triggerImportCsv, handleImportFile, exportCsvData } = useCsvTransfer();
 
 const exportType = ref("all");
-const exporting = ref(false);
-
-// 前端校验上传文件的真实类型：扩展名 + magic bytes（zip 为 PK 头，
-// csv 须为不含 NUL 的 UTF-8 文本），与后端校验形成双重防线
-async function validateImportFile(file: File): Promise<boolean> {
-  const name = file.name.toLowerCase();
-  const isZipName = name.endsWith(".zip");
-  const isCsvName = name.endsWith(".csv");
-  if (!isZipName && !isCsvName) {
-    showToast(t("import_export.invalid_file_type"), "error");
-    return false;
-  }
-  if (file.size > MAX_IMPORT_SIZE) {
-    showToast(t("import_export.file_too_large"), "error");
-    return false;
-  }
-  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-  const isZipContent = head[0] === 0x50 && head[1] === 0x4b;
-  if (isZipContent !== isZipName) {
-    showToast(t("import_export.invalid_file_type"), "error");
-    return false;
-  }
-  if (isCsvName) {
-    const text = await file.slice(0, 64 * 1024).text();
-    if (text.includes("\u0000")) {
-      showToast(t("import_export.invalid_file_type"), "error");
-      return false;
-    }
-  }
-  return true;
-}
-
-function triggerImportCsv(): void {
-  const input = importFileInput.value;
-  if (!input) {
-    return;
-  }
-  // 清空上次选择，保证重复选择同一文件也触发 change
-  input.value = "";
-  input.click();
-}
-
-async function handleImportFile(event: Event): Promise<void> {
-  // 模板 change 事件目标恒为文件输入框（边界断言）
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file || importing.value) {
-    return;
-  }
-  if (!(await validateImportFile(file))) {
-    return;
-  }
-  importing.value = true;
-  try {
-    const formData = new FormData();
-    formData.append("file", file);
-    showToast(t("import_export.importing"), "info");
-    // 导入 CSV 模块数据（ZIP 内多个 表名.csv，或按表头识别的单个 CSV）
-    const result = await importCsvData(formData);
-    if (result.success) {
-      importResults.value = result.data?.results ?? [];
-      if (importResults.value.length > 0) {
-        importResultVisible.value = true;
-      }
-      showToast(t("import_export.import_success"), "success");
-    } else {
-      showErrorWithDetail(t("import_export.import_failed"), result.message);
-    }
-  } finally {
-    importing.value = false;
-  }
-}
 
 async function downloadTemplate(): Promise<void> {
   const result = await downloadImportTemplate();
@@ -121,27 +41,6 @@ async function downloadTemplate(): Promise<void> {
     return;
   }
   downloadBlobResult(result, "template.zip");
-}
-
-async function exportCsvData(): Promise<void> {
-  if (exporting.value) {
-    return;
-  }
-  exporting.value = true;
-  try {
-    // 按模块导出 CSV 数据（ZIP 打包，每张业务表一个 表名.csv）
-    const result = await downloadCsvExport(exportType.value);
-    if (!result.success) {
-      showErrorWithDetail(t("import_export.export_failed"), result.message);
-      return;
-    }
-    downloadBlobResult(
-      result,
-      `foims-export-${exportType.value}-${new Date().toISOString().slice(0, 10)}.zip`
-    );
-  } finally {
-    exporting.value = false;
-  }
 }
 
 async function exportDatabase(): Promise<void> {
@@ -270,7 +169,7 @@ async function confirmRestoreConfig(): Promise<void> {
                 <option value="cable-link">{{ t("data-management.module_cable_link") }}</option>
                 <option value="visualization">{{ t("data-management.module_visualization") }}</option>
               </select>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="exporting" @click="exportCsvData">
+              <button type="button" class="btn btn-primary btn-sm" :disabled="exporting" @click="exportCsvData(exportType)">
                 {{ t("data-management.export_csv") }}
               </button>
             </div>
@@ -296,25 +195,14 @@ async function confirmRestoreConfig(): Promise<void> {
           </div>
         </div>
         <!-- 隐藏文件选择框：导入/恢复按钮触发点击 -->
-        <input ref="importFileInput" type="file" accept=".zip,.csv" hidden @change="handleImportFile">
+        <input :ref="setImportFileInput" type="file" accept=".zip,.csv" hidden @change="handleImportFile">
         <input ref="configFileInput" type="file" accept=".json,application/json" hidden @change="handleRestoreFile">
       </SystemSectionCard>
 
       <LogsManagementCard :active="props.active" />
     </div>
 
-    <ModalShell
-      v-if="importResultVisible"
-      :title="t('data-management.import_result')"
-      size="lg"
-      @close="importResultVisible = false"
-    >
-      <div class="import-result-list">
-        <div v-for="(item, index) in importResults" :key="index" class="import-result-item">
-          {{ t("import_export.result_item", { table: item.table || "", inserted: item.inserted ?? 0, updated: item.updated ?? 0 }) }}
-        </div>
-      </div>
-    </ModalShell>
+    <CsvImportResultModal :open="importResultVisible" :results="importResults" @close="importResultVisible = false" />
 
     <!-- 恢复配置：覆盖磁盘配置属破坏性操作，二次确认后提交 -->
     <ConfirmModal

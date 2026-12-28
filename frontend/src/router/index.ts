@@ -35,9 +35,8 @@ const SECTION_COMPONENTS = {
   dashboard: () => import("../pages/DashboardPage.vue"),
   organization: () => import("../pages/OrganizationPage.vue"),
   resources: () => import("../pages/ResourcesPage.vue"),
-  ip: () => import("../pages/IpPage.vue"),
   visualization: () => import("../pages/VisualizationPage.vue"),
-  agents: () => import("../pages/AgentsPage.vue"),
+  device_management: () => import("../pages/DeviceManagementPage.vue"),
   logs: () => import("../pages/LogsPage.vue"),
   system: () => import("../pages/SystemPage.vue")
 } satisfies Record<string, RouteRecordRaw["component"]>;
@@ -49,9 +48,8 @@ export const NAV_ITEMS: NavItem[] = [
   { name: "dashboard", title: "nav.dashboard", icon: "dashboard" },
   { name: "organization", title: "nav.organization", icon: "organization" },
   { name: "resources", title: "nav.resources", icon: "resources" },
-  { name: "ip", title: "nav.ip_detail", icon: "ip" },
   { name: "visualization", title: "nav.visualization", icon: "visualization" },
-  { name: "agents", title: "nav.agents", icon: "agents" },
+  { name: "device_management", title: "nav.device_management", icon: "agents" },
   { name: "logs", title: "nav.logs", icon: "logs" },
   { name: "system", title: "nav.system", icon: "system" }
 ];

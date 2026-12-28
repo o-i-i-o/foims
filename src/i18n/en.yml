@@ -48,6 +48,7 @@ log:
     ingest_batch: "Agent batch report stored: agent_id={{agent_id}}, frames={{frames}}, dropped={{dropped}}"
     ingest_db_error: "Failed to store agent report: {{error}}"
     metrics_flush_failed: "Failed to flush downsampled metric buckets: {{error}}"
+    metrics_host_removed: "Host no longer exists, dropped its pending metric buckets: host={{host_id}}, buckets={{buckets}}"
     ingest_invalid_frames: "Agent batch report contained invalid frames, dropped: invalid={{invalid}}, total={{total}}"
     package_failed: "Failed to build agent config package: {{detail}}"
     package_material_read_failed: "Failed to read config package material: {{path}}: {{error}}"
@@ -61,6 +62,7 @@ log:
     report_stopped: "Agent report service stopped"
   backup:
     backup_file_remove_failed: "Failed to remove incomplete backup file: {{path}}: {{error}}"
+    pg_dump_cleanup_failed: "Failed to reap the pg_dump child process or stderr reader: {{error}}"
     dir_permission_failed: "Failed to set backup directory permissions for {{path}}: {{error}}"
   certificate:
     ca_material_read_failed: "Failed to read CA material ({{kind}} {{path}}): {{error}}"
@@ -113,6 +115,7 @@ log:
     pool_exhausted: "Pool fully exhausted! All {{total}} connections in use, waiting: {{waiting}}"
     pool_near_exhausted: "Pool nearly exhausted, possible leak! Active: {{active}}/{{total}}, utilization: {{utilization}}%, threshold: {{threshold}}%"
     pool_status: "Pool status - active: {{active}}, idle: {{idle}}, waiting: {{waiting}}, size: {{size}}"
+    pgpass_remove_failed: "Failed to remove the temporary database password file; it may still contain sensitive data: {{path}}: {{error}}"
     system_time_abnormal: "System clock abnormal: {{error}}, using 0 as timestamp"
   debug:
     target_required: "Target address is required"
@@ -188,6 +191,7 @@ log:
     database_detail: "Database error detail: {{detail}}"
     internal_detail: "Internal error detail: {{detail}}"
   fail2ban:
+    auth_log_dir_create_failed: "Failed to create auth log directory {{path}}; will still try to open the log file: {{error}}"
     auth_log_open_failed: "Failed to open auth log file {{path}}: {{error}}"
     auth_log_write_failed: "Failed to write auth log: {{error}}"
     ip_banned: "IP {{ip}} failed login {{count}} times, banned for {{seconds}} seconds"
@@ -200,10 +204,12 @@ log:
     template_spec_missing: "Import template skipped unknown table (spec drift, check spec.rs): {{table}}"
     template_write_failed: "Failed to write import template table, skipped: {{table}}: {{error}}"
   init:
-    config_tmp_chmod_failed: "Failed to set permissions on the config temp file: {{{error}}}"
-    config_tmp_remove_failed: "Failed to remove the config temp file: {{{error}}}"
+    config_commit_confirmed_after_error: "Config write returned an error, but re-reading disk confirmed that init mode is disabled; treating it as committed"
+    config_commit_unknown: "Config write failed and the init switch could not be re-read. The administrator was not deleted automatically; inspect config and users manually: user_id={{user_id}}, username={{username}}"
     pgisready_check_failed: "Failed to check pg_isready status"
     admin_create_failed: "Failed to create the admin user"
+    admin_rollback_done: "Failed to disable init mode; the administrator created in this attempt was removed and initialization can be retried: user_id={{user_id}}, username={{username}}"
+    admin_rollback_failed: "Failed to disable init mode and roll back the administrator created in this attempt; users may exist while init mode remains enabled. Manual inspection required: user_id={{user_id}}, username={{username}}, detail={{{detail}}}"
     creating_admin: "Creating admin user"
     db:
       status_check_failed: "Database status check failed: {{{error}}}"

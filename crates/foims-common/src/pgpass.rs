@@ -51,7 +51,7 @@ fn random_suffix() -> String {
 /// 0600 权限的临时 pgpass 文件，`Drop` 时自动删除。
 ///
 /// 以 `create_new` 原子创建：避免「先写后 chmod」窗口期内其他本地用户
-/// 读取到明文口令（security-review I-6）。
+/// 读取到明文口令。
 pub struct PgPassFile {
     path: PathBuf,
 }
@@ -65,6 +65,20 @@ impl PgPassFile {
         username: &str,
         password: &str,
     ) -> Result<Self, AppMessage> {
+        // pgpass 是逐行格式，CR/LF 会增加字段或伪造新行；除初始化入口的
+        // 显式校验外，这里对所有调用路径再做一次统一防线。
+        for (field, value) in [
+            ("host", host),
+            ("database", database),
+            ("username", username),
+            ("password", password),
+        ] {
+            if value.contains(['\r', '\n']) {
+                return Err(msg("server.common.invalid_param")
+                    .with("param", format!("database.{field} (CR/LF forbidden)")));
+            }
+        }
+        let host = crate::db::normalize_postgres_host(host);
         let pgpass_path = std::env::temp_dir().join(format!(
             ".pgpass_foims_{}_{}_{}_{}",
             sanitize_component(username),
@@ -80,25 +94,31 @@ impl PgPassFile {
             escape_field(username),
             escape_field(password)
         );
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .mode(0o600)
-                .write(true)
-                .create_new(true)
-                .open(&pgpass_path)
-                .map_err(|e| msg("server.common.pgpass_write_failed").with("error", e))?;
-            file.write_all(pgpass_content.as_bytes())
-                .map_err(|e| msg("server.common.pgpass_write_failed").with("error", e))?;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&pgpass_path, &pgpass_content)
-                .map_err(|e| msg("server.common.pgpass_write_failed").with("error", e))?;
-        }
-        Ok(Self { path: pgpass_path })
+        let file = options
+            .open(&pgpass_path)
+            .map_err(|e| msg("server.common.pgpass_write_failed").with("error", e))?;
+        Self::write_content(pgpass_path, file, pgpass_content.as_bytes())
+    }
+
+    /// 打开成功后立即由 [`PgPassFile`] 接管路径；写入失败时先关闭句柄，
+    /// 再由 Drop 删除可能已包含部分口令的文件。
+    fn write_content(
+        path: PathBuf,
+        mut writer: impl std::io::Write,
+        content: &[u8],
+    ) -> Result<Self, AppMessage> {
+        let pgpass = Self { path };
+        let write_result = writer.write_all(content);
+        drop(writer);
+        write_result.map_err(|e| msg("server.common.pgpass_write_failed").with("error", e))?;
+        Ok(pgpass)
     }
 
     /// 以共享配置中的数据库连接信息创建 pgpass 临时文件。
@@ -120,7 +140,17 @@ impl PgPassFile {
 
 impl Drop for PgPassFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            // 删除失败会留下含数据库口令的临时文件，必须记录路径供运维清理；
+            // Drop 无法向调用方传播错误，且不能panic影响原有业务返回。
+            crate::log_warn!(
+                "log.db.pgpass_remove_failed",
+                path = self.path.display(),
+                error = error
+            );
+        }
     }
 }
 
@@ -188,6 +218,59 @@ mod tests {
 
         drop(pgpass);
         assert!(!path.exists(), "drop 后应自动删除 pgpass 文件");
+    }
+
+    #[test]
+    fn pgpass主机_去除ipv6url方括号() {
+        let pgpass = PgPassFile::create("[::1]", 5432, "foims", "user", "pw")
+            .unwrap_or_else(|e| panic!("创建 IPv6 pgpass 失败: {e}"));
+        let content = std::fs::read_to_string(pgpass.path())
+            .unwrap_or_else(|e| panic!("读取 pgpass 失败: {e}"));
+        assert_eq!(content, "\\:\\:1:5432:foims:user:pw\n");
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected write failure",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pgpass写入失败时删除已创建文件() {
+        let path = std::env::temp_dir().join(format!(
+            "foims-pgpass-write-failure-{}.tmp",
+            random_suffix()
+        ));
+        std::fs::write(&path, b"partial")
+            .unwrap_or_else(|error| panic!("准备 pgpass 测试文件失败: {error}"));
+        let result = PgPassFile::write_content(path.clone(), FailingWriter, b"secret");
+        assert!(result.is_err(), "写入失败必须向上返回");
+        assert!(!path.exists(), "写入失败后不得遗留含口令的临时文件");
+    }
+
+    #[test]
+    fn pgpass字段_拒绝回车换行() {
+        for password in ["first\nsecond", "first\rsecond", "first\r\nsecond"] {
+            let error = PgPassFile::create("dbhost", 5432, "foims", "user", password)
+                .err()
+                .unwrap_or_else(|| panic!("含 CR/LF 的口令必须拒绝"));
+            assert_eq!(error.key(), "server.common.invalid_param");
+            assert!(
+                error
+                    .params()
+                    .iter()
+                    .all(|(_, value)| !value.contains("first"))
+            );
+        }
     }
 
     #[test]

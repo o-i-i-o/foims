@@ -2,7 +2,7 @@
 //! 以及房间/机柜下子资源（工位、机位、信息点、配线架）的整体同步请求。
 
 use super::ip::IpDetail;
-use super::room::{deserialize_trimmed_name, deserialize_trimmed_name_option};
+use crate::models::{deserialize_trimmed_name, deserialize_trimmed_name_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -50,6 +50,7 @@ pub struct WorkstationCreate {
         max = 50,
         message = "server.workstation.validation.name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     pub room_id: Uuid,
     /// 管理人（可空；有值时必须是房间所属组织内员工，存在性与同组织在 handler 内校验）
@@ -67,6 +68,7 @@ pub struct WorkstationUpdate {
         max = 50,
         message = "server.workstation.validation.name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_path_name_option"))]
     pub name: Option<String>,
     pub room_id: Option<Uuid>,
     /// 双层 Option：字段缺失不修改、JSON null 清空管理人、值则换人（缺省保留原值）
@@ -91,6 +93,7 @@ pub struct WorkstationSyncItem {
         max = 50,
         message = "server.workstation.validation.name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     /// 管理人（可空，从房间所属组织人员中选择）
     pub manager_employee_id: Option<Uuid>,
@@ -102,6 +105,7 @@ pub struct CabinetSyncItem {
     pub id: Option<Uuid>,
     #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(min = 1, max = 50, message = "server.cabinet.validation.name_length"))]
+    #[validate(custom(function = "crate::models::validate_path_name"))]
     pub name: String,
     #[validate(range(
         min = 1,
@@ -115,6 +119,7 @@ pub struct CabinetSyncItem {
 #[ts(export)]
 pub struct NetOutletSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,
@@ -201,6 +206,7 @@ pub struct CabinetPositionsSync {
 #[ts(export)]
 pub struct PatchPanelSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,

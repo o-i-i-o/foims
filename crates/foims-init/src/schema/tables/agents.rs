@@ -1,10 +1,8 @@
 //! 主机监控（monitored_hosts）与指标历史（host_metrics_history）表结构创建。
 //!
-//! 设计 docs/agent-design.md §5.2：agent 首报凭共享注册令牌鉴权后自动注册
-//! （INSERT ... ON CONFLICT (machine_id) DO UPDATE），行初始 active，无
-//! pending/激活流程，亦无 per-install token（token_hash 列已移除，上报
-//! 鉴权比对系统配置的 enrollment_token 哈希）；唯一性用 partial unique
-//! index（仅对已回填 machine_id 行生效）。host_metrics_history 存 JSONB
+//! agent 凭共享注册令牌首报后自动注册（ON CONFLICT machine_id 更新），
+//! 行初始 active；上报鉴权比对系统配置的 enrollment_token 哈希。
+//! machine_id 的 partial unique index 仅约束已回填行。host_metrics_history 存 JSONB
 //! 全量指标供详情页曲线渲染，保留期由调度任务清理。
 //!
 //! source 区分数据来源：'agent'（FOIMS Agent 主动上报）/'snmp'（服务端
@@ -115,9 +113,33 @@ pub async fn create(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             threshold SMALLINT NOT NULL,
             exceed_count BIGINT NOT NULL DEFAULT 0,
             notify_ids TEXT NOT NULL DEFAULT '',
+            resolved_notify_pending BOOLEAN NOT NULL DEFAULT FALSE,
             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
             PRIMARY KEY (host_id, metric)
         )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r"CREATE TABLE IF NOT EXISTS agent_report_frames (
+            host_id UUID NOT NULL REFERENCES monitored_hosts(id) ON DELETE CASCADE,
+            frame_hash BYTEA NOT NULL,
+            report JSONB NOT NULL,
+            collected_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            aggregated BOOLEAN NOT NULL DEFAULT FALSE,
+            received_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (host_id, frame_hash)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // 崩溃遗留的待补偿帧只占未聚合部分；按认领时间顺序批量恢复。
+    sqlx::query(
+        r"CREATE INDEX IF NOT EXISTS idx_agent_report_frames_pending
+            ON agent_report_frames (received_at)
+            WHERE NOT aggregated",
     )
     .execute(pool)
     .await?;

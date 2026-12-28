@@ -14,7 +14,7 @@ use foims_common::db::DbPool;
 use foims_common::rate_limit::RateLimiter;
 use foims_common::{AppError, DbProvider, msg};
 use foims_data_management::{DataError, DataProvider, DataResult};
-use foims_scheduler::TaskRegistry;
+use foims_scheduler::{RunningScheduler, TaskRegistry};
 use sqlx::PgPool;
 
 use crate::shutdown::ShutdownSignal;
@@ -27,36 +27,37 @@ pub struct AppState {
     /// 配置变更通知器：Trap/Agent 监督任务据此重建一次性构建的监听器。
     pub config_notifier: Arc<ConfigNotifier>,
     /// Trap/Agent 配置热重载状态（GET /api/system/config 只读展示）。
-    pub reload_status: Arc<foims_agent_service::ServiceReloadStatus>,
-    /// 进程启动时的配置快照。仅供 `AuthProvider::config()` trait 实现——
-    /// 该 trait（foims-auth，签名 `fn config(&self) -> &Config`）要求按引用
-    /// 返回，无法从共享槽出借；其内部唯一读取点为重置链接的 public_url。
+    pub reload_status: Arc<foims_collect_server::ServiceReloadStatus>,
+    /// 进程启动时的配置快照。供 `AuthProvider::config()` trait 实现及
+    /// 需与启动期保持一致的限流开关读取；可热更新配置应走共享槽。
     startup_config: Config,
     pub pool: Option<DbPool>,
     pub jwt_utils: JwtUtils,
     pub task_registry: Arc<TaskRegistry>,
+    /// 已启动的调度器句柄；初始化模式或调度器启动失败时为 None。
+    /// 句柄只负责唤醒，不持有后台任务的所有权。
+    pub scheduler: Option<Arc<RunningScheduler>>,
     /// SNMP 实时快照注册表（只驻内存；实时列表与 SSE 端点读取，
-    /// 写入方为 agent-service 的实时采集 worker）。
-    pub live_registry: Arc<foims_agent_service::LiveRegistry>,
+    /// 写入方为 collect-server 的实时采集 worker）。
+    pub live_registry: Arc<foims_collect_server::LiveRegistry>,
     /// 实时观察订阅表：SSE 连接登记观察范围，采集 worker 据此切换档位。
-    pub live_interest: Arc<foims_agent_service::LiveInterest>,
+    pub live_interest: Arc<foims_collect_server::LiveInterest>,
     /// IPMI 实时快照注册表（结构对齐 `live_registry`，按 device_id 键）。
-    pub ipmi_live_registry: Arc<foims_agent_service::IpmiLiveRegistry>,
+    pub ipmi_live_registry: Arc<foims_collect_server::IpmiLiveRegistry>,
     /// Agent 上报实时快照注册表（按 machine_id 键，ingest 入库成功后写入）。
-    pub agent_live_registry: Arc<foims_agent_service::AgentLiveRegistry>,
+    pub agent_live_registry: Arc<foims_collect_server::AgentLiveRegistry>,
+    /// 与上报/采集路径共享的趋势聚合器；删除主机时清理其内存桶。
+    pub metrics: Arc<foims_collect_server::MetricsAggregator>,
     /// 告警 episode 运行时（阈值缓存 + 状态机 + 落库通知）：初始化模式无
     /// 连接池时为 None，告警评估与配置补扫随之缺席。
-    pub alerts: Option<Arc<foims_agent_service::AlertRuntime>>,
+    pub alerts: Option<Arc<foims_collect_server::AlertRuntime>>,
     /// 优雅关闭信号：serve 失败等进程内业务路径可请求本进程优雅退出，
     /// 与 OS 信号共用同一关闭流程。
     pub shutdown: ShutdownSignal,
     /// 请求限流器：预鉴权中间件按 IP 计数；已认证请求由鉴权中间件之后
     /// 的钩子经 `charge_user` 补记用户维度桶（见 routes/mod.rs）。
     pub rate_limiter: RateLimiter,
-    /// 配置文件写锁：config.toml 的「读-改-写盘」端点（系统配置/关闭
-    /// 初始化模式/语言/会话与页面超时/恢复配置）必须互斥执行，防止
-    /// 并发写盘互相覆盖。
-    /// 经 Arc 共享，Clone 后各实例指向同一把锁。
+    /// config.toml 读改写互斥锁，防止并发写盘互相覆盖；Clone 后共享同一把锁。
     pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -69,14 +70,16 @@ impl AppState {
         config: Config,
         shared_config: SharedConfig,
         config_notifier: Arc<ConfigNotifier>,
-        reload_status: Arc<foims_agent_service::ServiceReloadStatus>,
+        reload_status: Arc<foims_collect_server::ServiceReloadStatus>,
         pool: Option<DbPool>,
         task_registry: Arc<TaskRegistry>,
-        live_registry: Arc<foims_agent_service::LiveRegistry>,
-        ipmi_live_registry: Arc<foims_agent_service::IpmiLiveRegistry>,
-        agent_live_registry: Arc<foims_agent_service::AgentLiveRegistry>,
-        alerts: Option<Arc<foims_agent_service::AlertRuntime>>,
-        live_interest: Arc<foims_agent_service::LiveInterest>,
+        scheduler: Option<Arc<RunningScheduler>>,
+        live_registry: Arc<foims_collect_server::LiveRegistry>,
+        ipmi_live_registry: Arc<foims_collect_server::IpmiLiveRegistry>,
+        agent_live_registry: Arc<foims_collect_server::AgentLiveRegistry>,
+        metrics: Arc<foims_collect_server::MetricsAggregator>,
+        alerts: Option<Arc<foims_collect_server::AlertRuntime>>,
+        live_interest: Arc<foims_collect_server::LiveInterest>,
         shutdown: ShutdownSignal,
         rate_limiter: RateLimiter,
     ) -> Result<Self, String> {
@@ -89,9 +92,11 @@ impl AppState {
             pool,
             jwt_utils,
             task_registry,
+            scheduler,
             live_registry,
             ipmi_live_registry,
             agent_live_registry,
+            metrics,
             alerts,
             live_interest,
             shutdown,
@@ -103,6 +108,12 @@ impl AppState {
     #[must_use]
     pub fn config_snapshot(&self) -> Arc<Config> {
         self.config.load_full()
+    }
+
+    /// 限流配置标注为重启生效，用户桶补记必须与预鉴权中间件使用同一启动值。
+    #[must_use]
+    pub fn rate_limit_enabled(&self) -> bool {
+        self.startup_config.rate_limit.enabled
     }
 
     /// 刷新共享配置槽，并同步进程级 SNMP 超时/重试参数。
@@ -136,26 +147,32 @@ impl foims_common::ConfigProvider for AppState {
     }
 }
 
-impl foims_agent_service::AlertProvider for AppState {
-    fn alert_runtime(&self) -> Option<Arc<foims_agent_service::AlertRuntime>> {
+impl foims_collect_server::MetricsProvider for AppState {
+    fn metrics_aggregator(&self) -> Arc<foims_collect_server::MetricsAggregator> {
+        Arc::clone(&self.metrics)
+    }
+}
+
+impl foims_collect_server::AlertProvider for AppState {
+    fn alert_runtime(&self) -> Option<Arc<foims_collect_server::AlertRuntime>> {
         self.alerts.clone()
     }
 }
 
-impl foims_agent_service::LiveProvider for AppState {
-    fn live_registry(&self) -> Arc<foims_agent_service::LiveRegistry> {
+impl foims_collect_server::LiveProvider for AppState {
+    fn live_registry(&self) -> Arc<foims_collect_server::LiveRegistry> {
         self.live_registry.clone()
     }
 
-    fn ipmi_live_registry(&self) -> Arc<foims_agent_service::IpmiLiveRegistry> {
+    fn ipmi_live_registry(&self) -> Arc<foims_collect_server::IpmiLiveRegistry> {
         self.ipmi_live_registry.clone()
     }
 
-    fn agent_live_registry(&self) -> Arc<foims_agent_service::AgentLiveRegistry> {
+    fn agent_live_registry(&self) -> Arc<foims_collect_server::AgentLiveRegistry> {
         self.agent_live_registry.clone()
     }
 
-    fn live_interest(&self) -> Arc<foims_agent_service::LiveInterest> {
+    fn live_interest(&self) -> Arc<foims_collect_server::LiveInterest> {
         self.live_interest.clone()
     }
 

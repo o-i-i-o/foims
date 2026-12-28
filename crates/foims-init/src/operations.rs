@@ -5,7 +5,13 @@ use sqlx::PgPool;
 
 use crate::config::get_backup_dir;
 use crate::types::DatabaseConfig;
-use crate::utils::{PgPassFile, build_pg_url};
+use crate::utils::build_pg_url;
+
+mod backup_sync;
+
+#[cfg(test)]
+use backup_sync::backup_failure;
+use backup_sync::create_and_dump_database;
 
 /// 校验标识符（数据库名）：非空且仅允许字母、数字和下划线。
 pub fn validate_identifier(name: &str) -> Result<(), AppMessage> {
@@ -159,97 +165,14 @@ pub async fn backup_database(config: &DatabaseConfig) -> Result<String, AppMessa
 
     // 时间戳精度到毫秒：同一秒内的并发备份（初始化向导与手动触发
     // 重叠）不再共用同名文件；同名冲突再按 _1.._99 递增重试
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f");
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
 
     let config = config.clone();
-    // pg_dump 经 stdout 管道输出：备份文件由程序侧以 create_new + 0600
-    // 原子创建并写入，避免"先按 umask(0644) 落盘、成功后才补 chmod"
-    // 的暴露窗口；pg_dump 失败时不产生半成品文件
-    let output = tokio::task::spawn_blocking(move || {
-        let pgpass = PgPassFile::create(
-            &config.host,
-            config.port,
-            &config.database,
-            &config.username,
-            &config.password,
-        )?;
-
-        std::process::Command::new("pg_dump")
-            .arg("-h")
-            .arg(&config.host)
-            .arg("-p")
-            .arg(config.port.to_string())
-            .arg("-U")
-            .arg(&config.username)
-            .arg("-d")
-            .arg(&config.database)
-            .arg("--no-owner")
-            .arg("--no-acl")
-            .arg("--clean")
-            .arg("--if-exists")
-            .env("PGPASSFILE", pgpass.path())
-            .output()
-            .map_err(|e| msg("server.init.db.pg_dump_exec_failed").with("error", e))
+    let backup_file = tokio::task::spawn_blocking(move || {
+        create_and_dump_database(&backup_dir, &timestamp, &config)
     })
     .await
     .map_err(|e| msg("server.init.db.pg_dump_task_failed").with("error", e))??;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(msg("server.init.db.backup_failed").with("error", stderr));
-    }
-
-    let sql_content = output.stdout;
-    if sql_content.is_empty() {
-        return Err(msg("server.init.db.backup_failed").with("error", "pg_dump produced no output"));
-    }
-
-    // create_new + 0600 写入：文件创建即仅属主可读写；
-    // 同一毫秒内并发备份的文件名冲突按 _1.._99 有界递增重试
-    //（与 data-management backup.rs 同口径），写入失败时删除残留的
-    // 部分文件，不留可读取的半成品备份
-    #[cfg(unix)]
-    let (backup_file, write_result): (String, std::io::Result<()>) = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut handle = None;
-        let mut candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
-        for seq in 0..=99u32 {
-            if seq > 0 {
-                candidate = format!("{backup_dir}/foims_backup_{timestamp}_{seq}.sql");
-            }
-            match std::fs::OpenOptions::new()
-                .mode(0o600)
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    handle = Some(file);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(msg("server.init.db.backup_failed").with("error", e));
-                }
-            }
-        }
-        let Some(mut file) = handle else {
-            return Err(msg("server.init.db.backup_failed")
-                .with("error", "backup filename conflict exceeded retry limit"));
-        };
-        (candidate, file.write_all(&sql_content))
-    };
-    #[cfg(not(unix))]
-    let (backup_file, write_result): (String, std::io::Result<()>) = {
-        let candidate = format!("{backup_dir}/foims_backup_{timestamp}.sql");
-        let result = std::fs::write(&candidate, &sql_content);
-        (candidate, result)
-    };
-    if let Err(e) = write_result {
-        let _ = tokio::fs::remove_file(&backup_file).await;
-        return Err(msg("server.init.db.backup_failed").with("error", e));
-    }
 
     foims_common::log_info!("log.init.db.backup_created", path = backup_file);
     Ok(backup_file)
@@ -355,23 +278,92 @@ pub async fn create_database(config: &DatabaseConfig) -> Result<(), AppMessage> 
     Ok(())
 }
 
+/// 按 FOIMS 结构清单规划 public 清理；任何未知关系都会中止，且不返回
+/// 可执行的 DROP 列表，保证调用方在预检阶段不会删掉部分表。
+fn plan_foims_cleanup(
+    relations: &[(String, String)],
+    known_tables: &[&str],
+    known_views: &[&str],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let tables = known_tables
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let views = known_views
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut unknown = Vec::new();
+    let mut tables_to_drop = Vec::new();
+    let mut views_to_drop = Vec::new();
+
+    for (name, kind) in relations {
+        match kind.as_str() {
+            "r" | "p" if tables.contains(name.as_str()) => tables_to_drop.push(name.clone()),
+            "v" if views.contains(name.as_str()) => views_to_drop.push(name.clone()),
+            _ => unknown.push(format!("{name}({kind})")),
+        }
+    }
+
+    if unknown.is_empty() {
+        Ok((tables_to_drop, views_to_drop))
+    } else {
+        Err(format!(
+            "检测到 public 中不在 FOIMS 结构清单内的表、视图或外部关系：{}；未执行任何 DROP，请先备份并人工确认",
+            unknown.join(", ")
+        ))
+    }
+}
+
 pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     // 整段在同一连接上顺序执行：SET session_replication_role 是会话级设置，
     // 若每条语句各自从池中取连接，DROP 可能落在未 SET 的连接上因 FK 失败，
-    // 恢复 'origin' 也可能落在别的连接，使池内残留 replica 模式连接、
-    // 触发器/FK 对该连接静默失效（security-review D-1）
+    // 恢复 'origin' 也可能落在别的连接，使池内残留 replica 模式连接并绕过触发器/FK。
     let mut conn = pool.acquire().await?;
 
-    let tables: Vec<String> = sqlx::query_scalar(
-        r"
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-    ",
+    // 清库只处理 public 中属于 FOIMS 的表，不删除同库其他应用或扩展的 schema。
+    // 其他用户 schema 中存在关系时直接失败；整库重建会先备份再 DROP DATABASE。
+    let non_public_relations: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'public')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        "#,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if non_public_relations > 0 {
+        return Err(sqlx::Error::Protocol(
+            "检测到 public 之外的用户 schema 对象；清表接口仅处理 FOIMS public 表，请先备份并使用整库重建"
+                .to_string(),
+        ));
+    }
+
+    let relations: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT c.relname, c.relkind::text
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        ORDER BY c.relname
+        "#,
     )
     .fetch_all(&mut *conn)
     .await?;
+    // 直接复用结构校验的必需表/视图清单，避免清库另维护一份易漂移名单。
+    let (tables, views) = plan_foims_cleanup(
+        &relations,
+        &crate::check::get_required_tables(),
+        &crate::check::get_required_views(),
+    )
+    .map_err(sqlx::Error::Protocol)?;
 
-    if !tables.is_empty() {
+    if !tables.is_empty() || !views.is_empty() {
         // 会话级 SET 失败降级继续而非中止：session_replication_role 仅
         // 超级用户可设置，应用账号（非超管）清库时该语句恒定失败，
         // 直接中止会让清库不可用；DROP 带 CASCADE 仍能正常完成，
@@ -391,10 +383,19 @@ pub async fn drop_all_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         // 再归还连接，避免任一 DROP 失败时连接以 replica 状态回到池中，
         // 后续借用该连接的语句静默跳过 FK 与触发器
         let drop_result: Result<(), sqlx::Error> = async {
+            // 先删已知视图，再删表；表上的 CASCADE 也会清掉依赖对象。
+            for view in &views {
+                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP VIEW IF EXISTS public.")
+                    .push(quote_ident(view))
+                    .push(" CASCADE")
+                    .build()
+                    .execute(&mut *conn)
+                    .await?;
+            }
             for table in &tables {
-                // 表名来自 information_schema，quote_ident 加固后经
-                // QueryBuilder push 拼接（DROP TABLE 不支持参数绑定）
-                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TABLE IF EXISTS ")
+                // 表名只可能来自 FOIMS 白名单，quote_ident 后经 QueryBuilder
+                // 拼接；DROP TABLE 不支持参数绑定。
+                sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP TABLE IF EXISTS public.")
                     .push(quote_ident(table))
                     .push(" CASCADE")
                     .build()
@@ -558,6 +559,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn 备份失败诊断_保留主错误并追加清理失败() {
+        let cleanup_target = std::env::temp_dir().join(format!(
+            "foims-backup-cleanup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&cleanup_target).unwrap_or_else(|e| panic!("创建测试目录失败: {e}"));
+
+        let cleanup_target_text = cleanup_target.to_string_lossy().into_owned();
+        let message = backup_failure(&cleanup_target_text, "pg_dump timed out");
+        // 先移除测试目录再断言，确保后续断言失败也不会遗留临时目录。
+        std::fs::remove_dir(&cleanup_target).unwrap_or_else(|e| panic!("删除测试目录失败: {e}"));
+
+        assert_eq!(message.key(), "server.init.db.backup_failed");
+        let error = message
+            .params()
+            .iter()
+            .find(|(name, _)| name == "error")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("备份错误应包含 error 参数"));
+        assert!(error.contains("pg_dump timed out"), "主错误被覆盖: {error}");
+        assert!(
+            error.contains("failed to remove incomplete backup"),
+            "缺少清理失败诊断: {error}"
+        );
+    }
+
     /// 各分类对应固定的回传消息 key
     #[test]
     fn 连接错误分类_消息key映射() {
@@ -580,6 +608,42 @@ mod tests {
     }
 
     /// CREATE DATABASE 失败文本按标准消息样本归类
+    #[test]
+    fn 清库规划只接受白名单表和视图() {
+        let relations = vec![
+            ("users".to_string(), "r".to_string()),
+            ("devices_with_details".to_string(), "v".to_string()),
+        ];
+        let (tables, views) = plan_foims_cleanup(
+            &relations,
+            &crate::check::get_required_tables(),
+            &crate::check::get_required_views(),
+        )
+        .unwrap_or_else(|e| panic!("FOIMS 自身关系应允许清理: {e}"));
+        assert_eq!(tables, vec!["users"]);
+        assert_eq!(views, vec!["devices_with_details"]);
+
+        for unknown in [
+            ("cron_job", "r"),
+            ("foreign_partition", "p"),
+            ("external_table", "f"),
+            ("materialized_view", "m"),
+        ] {
+            let relations = vec![
+                ("users".to_string(), "r".to_string()),
+                (unknown.0.to_string(), unknown.1.to_string()),
+            ];
+            let error = plan_foims_cleanup(
+                &relations,
+                &crate::check::get_required_tables(),
+                &crate::check::get_required_views(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("未知关系 {} 必须拒绝", unknown.0));
+            assert!(error.contains(unknown.0), "错误应指出未知关系: {error}");
+        }
+    }
+
     #[test]
     fn 建库错误分类_标准消息样本() {
         let io_err = std::io::Error::other("ERROR: permission denied to create database");

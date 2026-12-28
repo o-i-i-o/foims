@@ -21,9 +21,9 @@ import { readPowerWattsInput } from "../../utils/power";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
 import NavIcon from "../NavIcon.vue";
+import EmployeeSelect from "../org/EmployeeSelect.vue";
 import NetworkConfigRow from "./NetworkConfigRow.vue";
 import type { CabinetSyncItem } from "../../types/api/generated/CabinetSyncItem";
-import type { Employee } from "../../types/api/generated/Employee";
 import type { OrganizationTreeNode } from "../../types/api/generated/OrganizationTreeNode";
 import type { Room } from "../../types/api/generated/Room";
 import type { RoomCreate } from "../../types/api/generated/RoomCreate";
@@ -44,6 +44,8 @@ const emit = defineEmits<{ close: []; saved: [] }>();
 
 const { t } = useI18n();
 const queryClient = useQueryClient();
+// 新建主记录成功后立即记住 ID：后续子项失败重试必须走 PUT，不能再次 POST。
+const createdRoomId = ref<string | null>(null);
 
 /** 房间表单状态（roomType 保持 string：select v-model 会回写 string 值） */
 interface RoomFormState {
@@ -251,22 +253,7 @@ const orgOptions = computed<OrgOptionRow[]>(() => {
   return flat;
 });
 
-// 工位管理人候选：当前房间所属组织下的员工（组织为空时不发请求）
-const employeesQuery = useQuery({
-  queryKey: computed(() => ["room-employees", form.orgId]),
-  enabled: computed(() => Boolean(form.orgId)),
-  queryFn: async (): Promise<Employee[] | null> => {
-    const result = await apiGet<Employee[]>(`/api/resources/employees?org_id=${form.orgId}`);
-    if (!result.success) {
-      throw new Error(result.message || t("common.load_failed"));
-    }
-    return result.data;
-  }
-});
-
-const employeeOptions = computed(() =>
-  Array.isArray(employeesQuery.data.value) ? employeesQuery.data.value : []
-);
+// 工位管理人通过 EmployeeSelect 按组织远程搜索；已选值由组件单独回显。
 
 /** 组织变更：工位管理人必须属于房间所属组织，候选人随组织切换，已选值清空重选 */
 function onOrgChange(): void {
@@ -358,7 +345,7 @@ const saveMutation = useMutation({
       description: form.description.trim() || null
     };
 
-    let roomId = props.room?.id;
+    let roomId = props.room?.id ?? createdRoomId.value;
     if (roomId) {
       const result = await apiPut<unknown, RoomCreate>(`/api/resources/rooms/${roomId}`, roomData);
       if (!result.success) {
@@ -369,10 +356,13 @@ const saveMutation = useMutation({
       if (!result.success) {
         throw new Error(result.message || t("room.save_failed"));
       }
-      roomId = result.data?.id;
-      if (!roomId) {
+      const createdId = result.data?.id;
+      if (!createdId) {
         throw new Error(t("room.no_id_returned"));
       }
+      roomId = createdId;
+      createdRoomId.value = createdId;
+      showToast(t("room.main_saved_retry_hint"), "info");
     }
 
     // 同步子项（工位/机柜，按房型构造；缺省键与显式 null 在 serde Option 下等价）
@@ -514,8 +504,8 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("network.region") }}</span>
-            <span>{{ t("network.subnet") }}</span>
+            <span>{{ t("network.region") }}<span class="required">*</span></span>
+            <span>{{ t("network.subnet") }}<span class="required">*</span></span>
             <span class="dyn-columns-actions" />
           </div>
           <NetworkConfigRow
@@ -545,7 +535,7 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("workstation.name") }}</span>
+            <span>{{ t("workstation.name") }}<span class="required">*</span></span>
             <span>{{ t("workstation.manager") }}</span>
             <span class="dyn-columns-actions" />
           </div>
@@ -560,16 +550,16 @@ function submit(): void {
                     v-model="ws.name"
                     type="text"
                     :placeholder="t('workstation.name')"
+                    :aria-label="t('workstation.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group">
-                  <select v-model="ws.managerEmployeeId" autocomplete="off">
-                    <option value="">{{ t("workstation.manager_unset") }}</option>
-                    <option v-for="emp in employeeOptions" :key="emp.id" :value="emp.id">
-                      {{ emp.name }}
-                    </option>
-                  </select>
+                  <EmployeeSelect
+                    v-model="ws.managerEmployeeId"
+                    :org-id="form.orgId"
+                  />
                 </div>
                 <div class="form-group room-children-actions">
                   <button
@@ -603,8 +593,8 @@ function submit(): void {
         </div>
         <div class="dyn-list">
           <div class="dyn-columns-header" aria-hidden="true">
-            <span>{{ t("cabinet.name") }}</span>
-            <span>{{ t("cabinet.capacity") }}</span>
+            <span>{{ t("cabinet.name") }}<span class="required">*</span></span>
+            <span>{{ t("cabinet.capacity") }}<span class="required">*</span></span>
             <span class="dyn-columns-actions" />
           </div>
           <div v-if="childCabinets.length === 0" class="text-center hint-text">
@@ -618,7 +608,9 @@ function submit(): void {
                     v-model="cab.name"
                     type="text"
                     :placeholder="t('cabinet.name')"
+                    :aria-label="t('cabinet.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group">
@@ -628,6 +620,8 @@ function submit(): void {
                     min="1"
                     max="48"
                     :placeholder="t('cabinet.capacity')"
+                    :aria-label="t('cabinet.capacity')"
+                    required
                   >
                 </div>
                 <div class="form-group room-children-actions">
@@ -662,6 +656,10 @@ function submit(): void {
           </button>
         </div>
         <div class="dyn-list">
+          <div v-if="netOutlets.length > 0" class="dyn-columns-header" aria-hidden="true">
+            <span>{{ t("net_outlet.name") }}<span class="required">*</span></span>
+            <span class="dyn-columns-actions" />
+          </div>
           <div v-if="netOutlets.length === 0" class="text-center hint-text">
             {{ t("common.no_data") }}
           </div>
@@ -673,7 +671,9 @@ function submit(): void {
                     v-model="outlet.name"
                     type="text"
                     :placeholder="t('net_outlet.name')"
+                    :aria-label="t('net_outlet.name')"
                     autocomplete="off"
+                    required
                   >
                 </div>
                 <div class="form-group room-net-outlets-actions">

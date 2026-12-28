@@ -1,5 +1,5 @@
 //! 定向 GET 采集器：按探测期缓存的索引逐轮拉取状态/流量，资源组经
-//! [`ResourceReader`] 解释 profile 采集计划，输出 [`LiveSnapshot`]。
+//! [`CpuSeeding`] 与 [`ResourceReader`] 解释 profile 采集计划，输出 [`LiveSnapshot`]。
 //!
 //! 端口/uptime 组单请求按 [`MAX_OIDS_PER_REQUEST`] 分块后并发发送；任一分块
 //! 失败只丢该块数据（`partial`），全部分块失败才把 `responded` 置 false 交给
@@ -16,7 +16,7 @@ use super::{
     DeviceProfile, LiveCounters, LivePortSnapshot, LiveSampleSpec, LiveSensorSnapshot,
     LiveSnapshot, MAX_LIVE_PORTS, MAX_OIDS_PER_REQUEST, PortCounters, PortMeta,
 };
-use crate::collect::resource::ResourceReader;
+use crate::collect::resource::{CpuSeeding, ResourceReader};
 use crate::collect::topology::traffic::{
     DEFAULT_SPEED_CAP_BPS, MIN_KNOWN_SPEED_BPS, iface_rate_bps,
 };
@@ -42,8 +42,10 @@ enum ReadKind {
 /// 单设备实时采集器：持有设备画像、采集端口与上一轮计数器状态。
 pub struct LiveCollector {
     profile: DeviceProfile,
-    /// 流量采集端口：配置端口未命中时回落探测结果首端口
+    /// 流量采集端口：配置端口未命中时选择首个 up 口，再回落首端口
     target: Option<PortMeta>,
+    /// 配置的采集端口未命中，实际已回落默认端口
+    monitor_if_fallback: bool,
     prev: Option<LiveCounters>,
 }
 
@@ -51,7 +53,7 @@ impl LiveCollector {
     pub fn new(mut profile: DeviceProfile, monitor_if: Option<&str>) -> Self {
         // 先在完整端口清单中解析采集端口，再截断，保证配置端口不会因
         // ifIndex 排序落在上限之外而被丢弃（否则会静默回落到首端口）
-        let target = resolve_target(&profile.ports, monitor_if);
+        let (target, monitor_if_fallback) = resolve_target(&profile.ports, monitor_if);
         if profile.ports.len() > MAX_LIVE_PORTS {
             profile.ports.truncate(MAX_LIVE_PORTS);
             if let Some(target) = &target
@@ -67,12 +69,33 @@ impl LiveCollector {
         Self {
             profile,
             target,
+            monitor_if_fallback,
             prev: None,
         }
     }
 
     pub fn profile(&self) -> &DeviceProfile {
         &self.profile
+    }
+
+    pub fn monitor_if(&self) -> Option<&str> {
+        self.target.as_ref().map(|port| port.name.as_str())
+    }
+
+    /// 按最终选中的流量口验证 HC 计数器。不能用任意首端口代替：堆叠或
+    /// 不同接口板的能力可能不同，误判会让高速口退回不可恢复的 32 位差值。
+    pub async fn detect_counter_width(&mut self, client: &Client<UdpHandle>) {
+        let Some(index) = self.target.as_ref().map(|port| port.if_index) else {
+            return;
+        };
+        let oid = crate::core::oids::if_hc_in_octets().child(index);
+        self.profile.use_hc = match client.get_many(std::slice::from_ref(&oid)).await {
+            Ok(response) => response
+                .varbinds
+                .first()
+                .is_some_and(|vb| !vb.value.is_exception()),
+            Err(_) => false,
+        };
     }
 
     /// 采集一轮：按 `spec` 选择端口状态/流量，资源组（CPU/内存/温度）
@@ -211,7 +234,7 @@ impl LiveCollector {
             identity.plan,
             identity.caps,
             None,
-            false,
+            CpuSeeding::SkipWithoutPrevious,
             &self.profile.cache,
         );
         let cpu_usage_pct = reader
@@ -241,6 +264,7 @@ impl LiveCollector {
                     name: s.name.unwrap_or(s.index),
                     kind: s.kind.key().to_string(),
                     value: s.value,
+                    unit: s.unit.to_string(),
                 })
                 .collect()
         } else {
@@ -259,6 +283,7 @@ impl LiveCollector {
             fans_required: identity.profile.fans_required,
             uptime_secs,
             monitor_if: self.target.as_ref().map(|port| port.name.clone()),
+            monitor_if_fallback: self.monitor_if_fallback,
             ports,
             rx_bps: rx_total,
             tx_bps: tx_total,
@@ -385,29 +410,40 @@ async fn fetch(
     (values, responded, failed)
 }
 
-/// 解析采集端口：精确名 → 忽略大小写 → 去分隔符归一；均未命中回落首端口。
-fn resolve_target(ports: &[PortMeta], monitor_if: Option<&str>) -> Option<PortMeta> {
+/// 解析采集端口：精确名 → 忽略大小写 → 去分隔符归一；均未命中回落默认端口，
+/// 并标记回落（供前端提示配置端口不在实时可采端口清单中）。
+fn resolve_target(ports: &[PortMeta], monitor_if: Option<&str>) -> (Option<PortMeta>, bool) {
     let Some(name) = monitor_if.map(str::trim).filter(|name| !name.is_empty()) else {
-        return ports.first().cloned();
+        return (default_target(ports), false);
     };
     if let Some(hit) = ports.iter().find(|port| port.name == name) {
-        return Some(hit.clone());
+        return (Some(hit.clone()), false);
     }
     if let Some(hit) = ports
         .iter()
         .find(|port| port.name.eq_ignore_ascii_case(name))
     {
-        return Some(hit.clone());
+        return (Some(hit.clone()), false);
     }
     let key = normalize_port_name(name);
     if let Some(hit) = ports
         .iter()
         .find(|port| normalize_port_name(&port.name) == key)
     {
-        return Some(hit.clone());
+        return (Some(hit.clone()), false);
     }
-    tracing::debug!("SNMP 实时采集端口 {name} 未在探测结果中命中，回落首端口");
-    ports.first().cloned()
+    tracing::debug!("SNMP 实时采集端口 {name} 未在探测结果中命中，回落默认端口");
+    (default_target(ports), true)
+}
+
+/// 未显式配置时优先选择 link-up 的端口，避免默认取到空位/down 口后
+/// 长期只显示 0 速率；全部 down 或状态未知时仍取首个物理口。
+fn default_target(ports: &[PortMeta]) -> Option<PortMeta> {
+    ports
+        .iter()
+        .find(|port| port.oper_up)
+        .or_else(|| ports.first())
+        .cloned()
 }
 
 /// 端口名归一：仅保留字母数字并转小写（"Gi0/1" 与 "gi0-1" 等价）。
@@ -429,27 +465,39 @@ mod tests {
                 if_index: 1,
                 name: "Gi0/1".to_string(),
                 speed_bps: None,
+                oper_up: false,
             },
             PortMeta {
                 if_index: 2,
                 name: "Gi0/2".to_string(),
                 speed_bps: None,
+                oper_up: true,
             },
         ];
         assert_eq!(
-            resolve_target(&ports, Some("gi0/2")).map(|port| port.if_index),
+            resolve_target(&ports, Some("gi0/2"))
+                .0
+                .map(|port| port.if_index),
             Some(2)
         );
+        assert!(!resolve_target(&ports, Some("gi0/2")).1);
         // 去分隔符归一后命中首端口（Gi0-1 与 Gi0/1 等价）
         assert_eq!(
-            resolve_target(&ports, Some("Gi0-1")).map(|port| port.if_index),
+            resolve_target(&ports, Some("Gi0-1"))
+                .0
+                .map(|port| port.if_index),
             Some(1)
         );
-        // 未命中回落首端口；空清单无目标
         assert_eq!(
-            resolve_target(&ports, Some("不存在")).map(|port| port.if_index),
-            Some(1)
+            resolve_target(&ports, None).0.map(|port| port.if_index),
+            Some(2),
+            "未配置时应选择首个 up 口"
         );
-        assert!(resolve_target(&[], Some("Gi0/1")).is_none());
+        assert!(!resolve_target(&ports, None).1);
+        // 未命中回落默认端口并标记回落；空清单无目标
+        let (target, fallback) = resolve_target(&ports, Some("不存在"));
+        assert_eq!(target.map(|port| port.if_index), Some(2));
+        assert!(fallback);
+        assert!(resolve_target(&[], Some("Gi0/1")).0.is_none());
     }
 }

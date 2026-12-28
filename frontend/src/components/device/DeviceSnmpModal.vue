@@ -7,8 +7,10 @@
  *   Esc 栈，仅内联 body/footer），层级由本弹窗统一承载；
  * - 仅挂载当前标签对应的子组件（v-if），切换时按需加载，避免一次性触发 9 路请求。
  */
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
+import { useAuthStore } from "../../stores/auth";
+import { canWriteResource } from "../../utils/permissions";
 import ModalShell from "../ModalShell.vue";
 import UnifiedDevicePortsModal from "./UnifiedDevicePortsModal.vue";
 import NeighborModal from "./NeighborModal.vue";
@@ -28,6 +30,8 @@ const props = defineProps<{ deviceId: string; deviceName?: string }>();
 const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
+const auth = useAuthStore();
+const readonly = computed(() => !canWriteResource(auth.role));
 
 // 标签元数据：id 决定挂载哪个子组件，labelKey 为标签文案 i18n 键（与设备行原按钮同源）
 const TABS = [
@@ -47,7 +51,7 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]["id"];
 
-const activeTab = ref<TabId>("ports");
+const activeTab = ref<TabId>(readonly.value ? "mac" : "ports");
 </script>
 
 <template>
@@ -76,15 +80,16 @@ const activeTab = ref<TabId>("ports");
       embedded
       :device-id="props.deviceId"
       :device-name="props.deviceName"
+      :readonly="readonly"
     />
-    <NeighborModal v-else-if="activeTab === 'mac'" embedded :device-id="props.deviceId" />
-    <LldpModal v-else-if="activeTab === 'lldp'" embedded :device-id="props.deviceId" />
-    <EntityModal v-else-if="activeTab === 'entity'" embedded :device-id="props.deviceId" />
-    <VlanLedgerModal v-else-if="activeTab === 'vlan'" embedded :device-id="props.deviceId" />
-    <CdpModal v-else-if="activeTab === 'cdp'" embedded :device-id="props.deviceId" />
-    <LagModal v-else-if="activeTab === 'lag'" embedded :device-id="props.deviceId" />
-    <PoeModal v-else-if="activeTab === 'poe'" embedded :device-id="props.deviceId" />
-    <StpModal v-else-if="activeTab === 'stp'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
+    <NeighborModal v-else-if="activeTab === 'mac'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <LldpModal v-else-if="activeTab === 'lldp'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <EntityModal v-else-if="activeTab === 'entity'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <VlanLedgerModal v-else-if="activeTab === 'vlan'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <CdpModal v-else-if="activeTab === 'cdp'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <LagModal v-else-if="activeTab === 'lag'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <PoeModal v-else-if="activeTab === 'poe'" embedded :device-id="props.deviceId" :readonly="readonly" />
+    <StpModal v-else-if="activeTab === 'stp'" embedded :device-id="props.deviceId" :device-name="props.deviceName" :readonly="readonly" />
     <QualityModal v-else-if="activeTab === 'quality'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
     <SnmpHealthModal v-else-if="activeTab === 'health'" embedded :device-id="props.deviceId" :device-name="props.deviceName" />
     <SnmpEventsModal v-else-if="activeTab === 'events'" embedded :device-id="props.deviceId" />

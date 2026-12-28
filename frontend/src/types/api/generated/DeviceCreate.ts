@@ -4,7 +4,7 @@ import type { NetworkCardSyncItem } from "./NetworkCardSyncItem";
 export type DeviceCreate = { name: string, hostname: string | null, 
 /**
  * 白名单 desktop/laptop/printer/server/network_device/switch/camera/phone/other；
- * template_id 命中时以模板的类型/品牌/型号为准
+ * template_id 仅提供类型/品牌/型号默认值，请求显式提交的值优先
  */
 device_type: string | null, brand: string | null, model: string | null, serial_number: string | null, workstation_id: string | null, position_id: string | null, room_id: string, template_id: string | null, seller: string | null, 
 /**

@@ -220,6 +220,11 @@ export function downloadCsvExport(moduleType: string): Promise<ApiResult<unknown
   return apiGet(`/api/system/import-export/export/csv?type=${encodeURIComponent(moduleType)}`);
 }
 
+/** 按单表导出 CSV 数据（直接下发 CSV，不再打包 ZIP） */
+export function downloadTableCsvExport(table: string): Promise<ApiResult<unknown>> {
+  return apiGet(`/api/system/import-export/export/csv?table=${encodeURIComponent(table)}`);
+}
+
 /** 整库导出（SQL 备份） */
 export function downloadDatabaseExport(): Promise<ApiResult<unknown>> {
   return apiGet("/api/system/import-export/export/database");

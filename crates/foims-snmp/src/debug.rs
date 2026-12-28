@@ -48,28 +48,27 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
 
     let version = req
         .snmp_version
-        .clone()
         .unwrap_or_else(|| DEFAULT_VERSION.to_string());
-    let params = SnmpParams {
-        ip: ip.to_string(),
-        port: req.snmp_port.unwrap_or(DEFAULT_PORT),
-        version: version.clone(),
-        community: req.snmp_community.clone(),
-        username: req.snmp_username.clone(),
-        auth_proto: req.snmp_auth_protocol.clone(),
-        auth_pass: req.snmp_auth_password.clone(),
-        priv_proto: req.snmp_priv_protocol.clone(),
-        priv_pass: req.snmp_priv_password.clone(),
-        timeout_secs: PROBE_TIMEOUT_SECS,
-        retries: snmp_tuning().retries,
-    };
-
     foims_common::log_info!(
         "log.device.snmp.test_request",
         device_id = "",
         ip = ip.to_string(),
         version = version
     );
+
+    let params = SnmpParams {
+        ip: ip.to_string(),
+        port: req.snmp_port.unwrap_or(DEFAULT_PORT),
+        version,
+        community: req.snmp_community,
+        username: req.snmp_username,
+        auth_proto: req.snmp_auth_protocol,
+        auth_pass: req.snmp_auth_password,
+        priv_proto: req.snmp_priv_protocol,
+        priv_pass: req.snmp_priv_password,
+        timeout_secs: PROBE_TIMEOUT_SECS,
+        retries: snmp_tuning().retries,
+    };
 
     let client = open_session(&params).await.map_err(|e| {
         AppError::Snmp(
@@ -78,7 +77,7 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
     })?;
 
     let rows = match op.as_str() {
-        "walk" => run_walk(&client, oids[0].clone()).await?,
+        "walk" => run_walk(&client, &oids[0]).await?,
         _ => run_get(&client, &oids).await?,
     };
 
@@ -125,9 +124,9 @@ async fn run_get(
 /// 设备对大重复数 GETBULK 静默丢包时排障结果不再整段缺失。
 async fn run_walk(
     client: &Client<async_snmp::transport::UdpHandle>,
-    base: async_snmp::Oid,
+    base: &async_snmp::Oid,
 ) -> Result<Vec<SnmpDebugRow>, AppError> {
-    let varbinds = walk_varbinds(client, &base).await.map_err(|e| {
+    let varbinds = walk_varbinds(client, base).await.map_err(|e| {
         AppError::Snmp(msg("server.debug.snmp.failed").with("error", e.log_detail()))
     })?;
     Ok(varbinds

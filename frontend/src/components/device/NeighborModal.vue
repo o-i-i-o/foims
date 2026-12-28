@@ -19,7 +19,7 @@ import LocateModal from "./LocateModal.vue";
 import type { DeviceWithDetails } from "../../types/api/generated/DeviceWithDetails";
 import type { SnmpMac } from "../../types/api/generated/SnmpMac";
 
-const props = defineProps<{ deviceId: string; embedded?: boolean }>();
+const props = defineProps<{ deviceId: string; embedded?: boolean; readonly?: boolean }>();
 
 const emit = defineEmits<{ close: [] }>();
 
@@ -141,7 +141,7 @@ function sortEntries(list: SnmpMac[], type: "ipv4" | "ipv6"): SnmpMac[] {
         const av = aParts[i];
         const bv = bParts[i];
         if (av !== bv) {
-          // 缺段（畸形数据）时以 NaN 兜底，与原实现 undefined 参与减法的结果一致
+          // 畸形地址缺段时得到 NaN，比较结果保持稳定。
           return (av ?? Number.NaN) - (bv ?? Number.NaN);
         }
       }
@@ -262,7 +262,7 @@ loadData();
       </div>
       <div v-else-if="phase === 'empty'" class="modal-loading">
         <p class="mac-lldp-text-muted">{{ t("device.no_mac_data") }}</p>
-        <button type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncMacData)">
+        <button v-if="!props.readonly" type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncMacData)">
           <NavIcon name="refresh" />
         </button>
       </div>
@@ -291,6 +291,7 @@ loadData();
             </button>
           </div>
           <button
+            v-if="!props.readonly"
             type="button"
             class="icon-btn btn-primary"
             :data-tooltip="t('device.sync_from_snmp')"

@@ -1,13 +1,12 @@
 //! JWT 签发/验签、请求令牌提取与令牌黑名单。
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{Duration, Utc};
 use dashmap::DashMap;
 use foims_common::config::{Config, parse_duration};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use rand::RngExt;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
+#[cfg(test)]
 use uuid::Uuid;
 
 use foims_common::{log_error, log_info, log_warn};
@@ -17,11 +16,54 @@ static GLOBAL_TOKEN_CACHE: LazyLock<Arc<DashMap<String, TokenCacheValue>>> =
 
 type TokenCacheValue = (JwtClaims, chrono::DateTime<Utc>);
 
+mod issue;
+mod request;
+
+pub use issue::TokenSubject;
+pub(crate) use request::resolve_valid_user_id;
+pub use request::{
+    cleanup_expired_revoked_tokens, extract_cookie_from_parts, extract_token_from_parts,
+    get_client_info_from_parts, is_token_revoked, revoke_token,
+};
+
+/// 登录时是否选择“保持登录”。该意图写入 refresh claim 并决定续期时长；
+/// JWT 线上负载仍是原来的 `remember_me: true/false`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RememberMe {
+    Enabled,
+    Disabled,
+}
+
+impl RememberMe {
+    #[must_use]
+    pub const fn as_bool(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// 登录请求未提供保持登录选项时按普通会话处理。
+    #[must_use]
+    pub const fn from_request(value: Option<bool>) -> Self {
+        Self::from_claim(value)
+    }
+
+    /// 旧 refresh 令牌没有该 claim 时按非持久会话处理。
+    #[must_use]
+    pub const fn from_claim(claim: Option<bool>) -> Self {
+        match claim {
+            Some(true) => Self::Enabled,
+            Some(false) | None => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct JwtClaims {
-    pub sub: String,                        // 用户 ID
-    pub username: String,                   // 用户名
-    pub role: String,                       // 用户角色
+    pub sub: String,      // 用户 ID
+    pub username: String, // 用户名
+    pub role: String,     // 用户角色
+    /// 签发时的 users.security_version；缺失或与数据库不一致即拒绝。
+    /// 不设 serde(default)：v1 前旧令牌缺少该字段时直接验签失败。
+    pub sv: i64,
     pub exp: usize,                         // 过期时间戳（秒）
     pub iat: usize,                         // 签发时间戳（秒）
     pub iss: String,                        // 签发者
@@ -35,6 +77,14 @@ pub struct JwtClaims {
     /// 存量 refresh 令牌未携带该 claim 时按非持久会话处理。
     #[serde(default)]
     pub remember_me: Option<bool>,
+}
+
+impl JwtClaims {
+    /// 安全版本是令牌有效性的权威依据；iat 不参与吊销比较。
+    #[must_use]
+    pub fn security_version_matches(&self, current: i64) -> bool {
+        self.sv == current
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,97 +180,6 @@ impl JwtUtils {
     }
 
     #[must_use]
-    pub fn generate_secure_secret() -> String {
-        let mut bytes = [0u8; 64]; // 64字节 = 512位
-        let mut rng = rand::rng();
-        rng.fill(&mut bytes);
-        STANDARD.encode(bytes)
-    }
-
-    pub fn generate_access_token(
-        &self,
-        user_id: &Uuid,
-        username: &str,
-        role: &str,
-        device_fingerprint: Option<&str>,
-        ip_address: Option<&str>,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
-        let now = Utc::now();
-        let exp =
-            (now + Duration::seconds(self.config.access_token_expiry as i64)).timestamp() as usize;
-        let iat = now.timestamp() as usize;
-        let jti = Uuid::new_v4().to_string();
-
-        let claims = JwtClaims {
-            sub: user_id.to_string(),
-            username: username.to_string(),
-            role: role.to_string(),
-            exp,
-            iat,
-            iss: self.config.issuer.clone(),
-            jti,
-            aud: self.config.audience.clone(),
-            token_type: "access".to_string(),
-            device_fingerprint: device_fingerprint.map(std::string::ToString::to_string),
-            ip_address: ip_address.map(std::string::ToString::to_string),
-            // access 令牌不参与续期时长判定，保持登录标志仅写入 refresh 令牌
-            remember_me: None,
-        };
-
-        encode(
-            &Header::new(self.config.algorithm),
-            &claims,
-            &self.encoding_key,
-        )
-    }
-
-    pub fn generate_refresh_token(
-        &self,
-        user_id: &Uuid,
-        username: &str,
-        role: &str,
-        device_fingerprint: Option<&str>,
-        ip_address: Option<&str>,
-        remember_me: bool,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
-        let now = Utc::now();
-        // 如果勾选保持登录，使用配置的 Refresh Token 过期时间（通常较长，如7天）
-        // 如果未勾选，使用较短的时间（例如24小时），或者与 Access Token 相同
-        let expiry_seconds = if remember_me {
-            self.config.refresh_token_expiry
-        } else {
-            // 未勾选保持登录，Refresh Token 有效期设为 24 小时
-            86400
-        };
-
-        let exp = (now + Duration::seconds(expiry_seconds as i64)).timestamp() as usize;
-        let iat = now.timestamp() as usize;
-        let jti = Uuid::new_v4().to_string();
-
-        let claims = JwtClaims {
-            sub: user_id.to_string(),
-            username: username.to_string(),
-            role: role.to_string(),
-            exp,
-            iat,
-            iss: self.config.issuer.clone(),
-            jti,
-            aud: self.config.audience.clone(),
-            token_type: "refresh".to_string(),
-            device_fingerprint: device_fingerprint.map(std::string::ToString::to_string),
-            ip_address: ip_address.map(std::string::ToString::to_string),
-            // 显式记录保持登录意图：续期时直接读 claim，替代旧的时长启发式
-            remember_me: Some(remember_me),
-        };
-
-        encode(
-            &Header::new(self.config.algorithm),
-            &claims,
-            &self.encoding_key,
-        )
-    }
-
-    #[must_use]
     pub fn generate_device_fingerprint(user_agent: &str, ip_address: &str) -> String {
         use sha2::{Digest, Sha256};
 
@@ -288,129 +247,13 @@ impl JwtUtils {
     }
 
     #[must_use]
-    pub const fn get_actual_refresh_token_expiry(&self, remember_me: bool) -> u64 {
-        if remember_me {
+    pub const fn get_actual_refresh_token_expiry(&self, remember_me: RememberMe) -> u64 {
+        if remember_me.as_bool() {
             self.config.refresh_token_expiry
         } else {
             86400 // 未勾选保持登录，24 小时
         }
     }
-}
-
-// 从 axum 请求 parts 中提取令牌（优先从 Cookie，其次从 Authorization 头）
-#[must_use]
-pub fn extract_token_from_parts(parts: &axum::http::request::Parts) -> Option<String> {
-    if let Some(token) = extract_cookie_from_parts(parts, "access_token")
-        && !token.is_empty()
-    {
-        return Some(token);
-    }
-
-    // 回退到 Authorization 头（用于向后兼容或 API 调用）
-    parts
-        .headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|auth_str| {
-            if auth_str.starts_with("Bearer ") {
-                // "Bearer "（空令牌）视为未携带令牌，而非返回空串
-                //（A-11：空串令牌应走未认证路径而不是进入验签）
-                auth_str
-                    .strip_prefix("Bearer ")
-                    .filter(|token| !token.is_empty())
-                    .map(std::string::ToString::to_string)
-            } else {
-                None
-            }
-        })
-}
-
-#[must_use]
-pub fn extract_cookie_from_parts(parts: &axum::http::request::Parts, name: &str) -> Option<String> {
-    let cookie_header = parts.headers.get(axum::http::header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-    let prefix = format!("{name}=");
-    for cookie_pair in cookie_str.split(';') {
-        let pair = cookie_pair.trim();
-        if let Some(rest) = pair.strip_prefix(&prefix) {
-            let value = rest.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn get_client_info_from_parts(parts: &axum::http::request::Parts) -> (String, String) {
-    let ip_address = foims_common::net::get_real_ip_from_parts(parts);
-    let user_agent = foims_common::net::get_user_agent_from_parts(parts);
-    (ip_address, user_agent)
-}
-
-// Token 黑名单
-
-pub async fn is_token_revoked(pool: &sqlx::PgPool, token: &str) -> Result<bool, sqlx::Error> {
-    let token_hash = foims_common::net::generate_token_hash(token);
-
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM revoked_tokens WHERE token_hash = $1 AND expiry > NOW()",
-    )
-    .bind(&token_hash)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(count > 0)
-}
-
-/// 校验用户存在性：存在返回 Some(uid)，不存在/未提供返回 None
-///（撤销令牌与操作日志写入共用，避免引用已删除用户导致 FK 报错）
-pub(crate) async fn resolve_valid_user_id(
-    pool: &sqlx::PgPool,
-    user_id: Option<Uuid>,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    if let Some(uid) = user_id {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-            .bind(uid)
-            .fetch_one(pool)
-            .await?;
-        if exists { Ok(Some(uid)) } else { Ok(None) }
-    } else {
-        Ok(None)
-    }
-}
-
-pub async fn revoke_token(
-    pool: &sqlx::PgPool,
-    token: &str,
-    user_id: Option<Uuid>,
-    expiry: chrono::DateTime<chrono::Utc>,
-) -> Result<(), sqlx::Error> {
-    let token_hash = foims_common::net::generate_token_hash(token);
-    let valid_user_id = resolve_valid_user_id(pool, user_id).await?;
-
-    sqlx::query("INSERT INTO revoked_tokens (token_hash, user_id, expiry) VALUES ($1, $2, $3)")
-        .bind(&token_hash)
-        .bind(valid_user_id)
-        .bind(expiry)
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
-pub async fn cleanup_expired_revoked_tokens(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM revoked_tokens WHERE expiry < NOW()")
-        .execute(pool)
-        .await?;
-
-    let deleted_count = result.rows_affected();
-    if deleted_count > 0 {
-        // 仅供 token_cleanup 定时任务调用，例行日志降为 debug 避免刷屏
-        foims_common::log_debug!("log.token.revoked_cleaned", count = deleted_count);
-    }
-
-    Ok(deleted_count)
 }
 
 #[cfg(test)]
@@ -421,6 +264,7 @@ mod tests {
         RateLimitConfig, ServerConfig, SnmpConfig,
     };
     use foims_common::crypto::hash_password;
+    use jsonwebtoken::{Header, encode};
 
     /// 测试专用密钥（满足 32 字符下限）
     const TEST_SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";
@@ -446,7 +290,6 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 host_ipv6: None,
                 public_url: "http://127.0.0.1".to_string(),
-                session_timeout: None,
                 page_timeout: None,
                 cors_allowed_origins: Vec::new(),
                 listen: ListenConfig::default(),
@@ -486,6 +329,7 @@ mod tests {
             sub: Uuid::new_v4().to_string(),
             username: "admin".to_string(),
             role: "admin".to_string(),
+            sv: 0,
             exp,
             iat,
             iss: "foims-server".to_string(),
@@ -521,19 +365,6 @@ mod tests {
         assert!(JwtUtils::validate_secret_strength("一二三四五六七八九十").is_err());
     }
 
-    #[test]
-    fn test_generate_secure_secret_is_random_and_512bit() {
-        let secret1 = JwtUtils::generate_secure_secret();
-        let secret2 = JwtUtils::generate_secure_secret();
-        assert_ne!(secret1, secret2, "两次生成的密钥不应相同");
-        // 64 字节随机数经 Base64 编码后固定 88 字符（512 位熵）
-        assert_eq!(secret1.len(), 88, "Base64(64B) 长度应为 88");
-        let decoded = STANDARD
-            .decode(&secret1)
-            .unwrap_or_else(|e| panic!("生成的密钥应为合法 Base64: {e}"));
-        assert_eq!(decoded.len(), 64, "解码后应为 64 字节");
-    }
-
     // 令牌签发与验签往返
 
     #[test]
@@ -542,9 +373,12 @@ mod tests {
         let user_id = Uuid::new_v4();
         let token = utils
             .generate_access_token(
-                &user_id,
-                "alice",
-                "user",
+                TokenSubject {
+                    id: &user_id,
+                    username: "alice",
+                    role: "user",
+                    security_version: 7,
+                },
                 Some("fp-123"),
                 Some("192.168.1.10"),
             )
@@ -556,6 +390,7 @@ mod tests {
         assert_eq!(claims.sub, user_id.to_string());
         assert_eq!(claims.username, "alice");
         assert_eq!(claims.role, "user");
+        assert_eq!(claims.sv, 7);
         assert_eq!(claims.iss, "foims-server");
         assert_eq!(claims.aud, "foims-client");
         assert_eq!(claims.token_type, "access");
@@ -572,7 +407,17 @@ mod tests {
         let utils = make_jwt_utils();
         let user_id = Uuid::new_v4();
         let token = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, true)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Enabled,
+            )
             .unwrap_or_else(|e| panic!("刷新令牌签发失败: {e}"));
 
         let claims = utils
@@ -590,9 +435,15 @@ mod tests {
     #[test]
     fn test_refresh_token_expiry_without_remember_me() {
         let utils = make_jwt_utils();
-        assert_eq!(utils.get_actual_refresh_token_expiry(true), 604800);
+        assert_eq!(
+            utils.get_actual_refresh_token_expiry(RememberMe::Enabled),
+            604800
+        );
         // 未勾选保持登录固定 24 小时
-        assert_eq!(utils.get_actual_refresh_token_expiry(false), 86400);
+        assert_eq!(
+            utils.get_actual_refresh_token_expiry(RememberMe::Disabled),
+            86400
+        );
         // 访问令牌过期时间来自配置（15m = 900 秒）
         assert_eq!(utils.get_access_token_expiry(), 900);
     }
@@ -686,6 +537,7 @@ mod tests {
             sub: "00000000-0000-0000-0000-000000000001".to_string(),
             username: "中文用户".to_string(),
             role: "user".to_string(),
+            sv: 4,
             exp: now,
             iat: now - 1,
             iss: "foims-server".to_string(),
@@ -715,16 +567,71 @@ mod tests {
         let user_id = Uuid::new_v4();
         // 勾选保持登录：claim 显式为 Some(true)
         let remembered = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, true)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Enabled,
+            )
             .and_then(|token| utils.validate_token(&token))
             .unwrap_or_else(|e| panic!("刷新令牌签发/验签失败: {e}"));
         assert_eq!(remembered.remember_me, Some(true));
         // 未勾选：claim 显式为 Some(false)（与「claim 缺失」可区分）
         let not_remembered = utils
-            .generate_refresh_token(&user_id, "bob", "admin", None, None, false)
+            .generate_refresh_token(
+                TokenSubject {
+                    id: &user_id,
+                    username: "bob",
+                    role: "admin",
+                    security_version: 3,
+                },
+                None,
+                None,
+                RememberMe::Disabled,
+            )
             .and_then(|token| utils.validate_token(&token))
             .unwrap_or_else(|e| panic!("刷新令牌签发/验签失败: {e}"));
         assert_eq!(not_remembered.remember_me, Some(false));
+    }
+
+    #[test]
+    fn 安全版本拒绝旧令牌且同秒当前版本可用() {
+        let now = Utc::now().timestamp() as usize;
+        let mut claims = make_claims(now + 600, now);
+        claims.sv = 7;
+
+        assert!(
+            !claims.security_version_matches(6),
+            "安全更新前签发的旧版本必须拒绝"
+        );
+        assert!(
+            claims.security_version_matches(7),
+            "iat 与吊销时刻同秒时，只要 sv 相同就必须通过版本检查"
+        );
+        claims.sv = 8;
+        assert!(!claims.security_version_matches(7));
+    }
+
+    #[test]
+    fn 缺少安全版本的_v1_前令牌直接验签失败() {
+        let utils = make_jwt_utils();
+        let now = Utc::now().timestamp() as usize;
+        let claims = make_claims(now + 600, now);
+        let mut payload = serde_json::to_value(&claims).expect("序列化 claims");
+        payload
+            .as_object_mut()
+            .expect("claims 为 JSON 对象")
+            .remove("sv");
+        let encoding_key =
+            EncodingKey::from_secret(TEST_SECRET.as_bytes()).expect("测试密钥构建失败");
+        let token = encode(&Header::new(Algorithm::HS256), &payload, &encoding_key)
+            .expect("签发旧格式令牌");
+        assert!(utils.validate_token(&token).is_err());
     }
 
     #[test]
@@ -733,7 +640,7 @@ mod tests {
         // 续期逻辑按非持久会话处理
         let now = Utc::now().timestamp() as usize;
         let payload = format!(
-            r#"{{"sub":"{}","username":"bob","role":"admin","exp":{},"iat":{},"iss":"foims-server","jti":"{}","aud":"foims-client","token_type":"refresh","device_fingerprint":null,"ip_address":null}}"#,
+            r#"{{"sub":"{}","username":"bob","role":"admin","sv":0,"exp":{},"iat":{},"iss":"foims-server","jti":"{}","aud":"foims-client","token_type":"refresh","device_fingerprint":null,"ip_address":null}}"#,
             Uuid::new_v4(),
             now + 600,
             now,

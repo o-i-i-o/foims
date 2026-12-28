@@ -10,13 +10,19 @@
     min-width: 160px;
   }
 
-  /* ==================== 两栏布局：左栏组织树 + 右栏详情面板（4:6） ==================== */
+  /* 两栏布局：左栏组织树 + 右栏详情面板（4:6） */
 
   .org-page-layout {
     display: grid;
     grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
     align-items: stretch;
     gap: var(--space-sm);
+  }
+
+  /* 人员列表含分页：布局撑满内容区，右栏内部分页组件贴底 */
+  .content-section.active:has(.pagination-container) > .org-page-layout {
+    flex: 1 1 auto;
+    min-height: 0;
   }
 
   .org-tree-panel {
@@ -79,6 +85,14 @@
     min-height: 0;
   }
 
+  .org-employee-toolbar {
+    padding: var(--space-sm) var(--space-md) 0;
+  }
+
+  .org-employee-toolbar .form-control {
+    max-width: 320px;
+  }
+
   .org-detail-list-body {
     flex: 1;
     min-height: 0;
@@ -124,7 +138,7 @@
     }
   }
 
-  /* ==================== 树节点 ==================== */
+  /* 树节点 */
 
   .org-node-wrapper {
     position: relative;
@@ -383,13 +397,7 @@
     color: var(--color-text-muted);
   }
 
-  /* ==================== 模板管理 ==================== */
-
-  .org-template-toolbar {
-    display: flex;
-    justify-content: flex-end;
-    margin-bottom: var(--space-md);
-  }
+  /* 模板管理 */
 
   .org-template-list {
     display: flex;
@@ -449,7 +457,7 @@
     flex-shrink: 0;
   }
 
-  /* ==================== 模板编辑器 ==================== */
+  /* 模板编辑器 */
 
   /* 层级树容器：复用资源管理弹窗动态列表（.dyn-list）的卡片视觉，
      此处仅保留纵向排布与最小高度，视觉声明交给 .dyn-list */
@@ -650,7 +658,7 @@
     background: var(--color-primary);
   }
 
-  /* ==================== 响应式 ==================== */
+  /* 响应式 */
 
   @media (width <= 768px) {
     .org-page-layout {

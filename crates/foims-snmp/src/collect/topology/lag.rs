@@ -113,7 +113,7 @@ fn is_aggregate_name(name: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-/// LACP 成员运行态位图 → 聚合口状态文本（E11，纯函数）。
+/// LACP 成员运行态位图 → 聚合口状态文本（纯函数）。
 ///
 /// 位定义（IEEE 802.3 30.7.2.1.20）：collecting(4)/distributing(5) 同时
 /// 置位为正常转发。成员态全量未知 → None（手工聚合无 LACP 数据，不应
@@ -356,7 +356,7 @@ async fn collect_if_stack_members(
 /// 采集聚合口台账（聚合口 + 成员端口名/ifIndex + LACP 运行态）。
 ///
 /// 错误仅来自鉴权构造与会话建立；无聚合口的设备返回空集。
-/// `lacp_state` 按成员 dot3adAggPortActorOperState 聚合（E11），无 LACP
+/// `lacp_state` 按成员 dot3adAggPortActorOperState 聚合，无 LACP
 /// 数据（手工聚合）为 None。
 pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, SnmpError> {
     let client = crate::core::open_session(params).await?;
@@ -490,7 +490,7 @@ pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, Sn
     let if_stack_count = if_stack_members.values().map(Vec::len).sum::<usize>();
     merge_members(&mut members_by_agg, if_stack_members);
 
-    // E11：成员 LACP 运行态（dot3adAggPortActorOperState，末弧=成员 ifIndex）；
+    // 成员 LACP 运行态（dot3adAggPortActorOperState，末弧=成员 ifIndex）；
     // 无 LACP 设备该表为空，成员态全 None → lacp_state 保持 None
     let oper_states: HashMap<u32, Option<u32>> = walk_optional(
         &client,
@@ -539,7 +539,7 @@ pub async fn get_lags_via_snmp(params: &SnmpParams) -> Result<Vec<LagRecord>, Sn
                     .unwrap_or_else(|| m.to_string())
             })
             .collect();
-        // E11：按成员 ifIndex 对齐 LACP 运行态，聚合为整组状态文本
+        // 按成员 ifIndex 对齐 LACP 运行态，聚合为整组状态文本
         let lacp_state = lacp_state_text(
             &member_ifindexes
                 .iter()

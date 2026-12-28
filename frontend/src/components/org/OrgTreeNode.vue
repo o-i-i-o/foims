@@ -25,6 +25,7 @@ interface OrgTreeCtx {
   allExpanded: Ref<boolean>;
   search: Ref<OrgTreeSearchState | null>;
   selectedId: Ref<string>;
+  readonly: Ref<boolean>;
   resolveIcon: (orgType: unknown, templateId: string | null) => string;
   onSelect: (node: OrganizationTreeNode) => void;
   onAction: (node: OrganizationTreeNode, action: string) => void;
@@ -108,7 +109,7 @@ function dispatch(action: string): void {
       </button>
 
       <!-- 操作按钮阻止冒泡：删除等动作不应顺带改变选中节点 -->
-      <span class="org-node-actions" @click.stop>
+      <span v-if="!ctx.readonly.value" class="org-node-actions" @click.stop>
         <button type="button" class="icon-btn btn-add-child" :title="t('organization.add_child')" :aria-label="t('organization.add_child')" @click="dispatch('add-child')">
           <NavIcon name="plusCircle" />
         </button>

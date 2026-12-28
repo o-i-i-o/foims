@@ -253,13 +253,13 @@ onMounted(() => {
       <table class="data-table">
         <thead>
           <tr>
-            <th class="index-column">#</th>
-            <th class="col-center">{{ t("device.snmp_events.col_time") }}</th>
+            <th>#</th>
+            <th>{{ t("device.snmp_events.col_time") }}</th>
             <th>{{ t("device.snmp_events.col_device") }}</th>
-            <th class="col-center">{{ t("device.snmp_events.col_type") }}</th>
+            <th>{{ t("device.snmp_events.col_type") }}</th>
             <th>{{ t("device.snmp_events.col_interface") }}</th>
-            <th class="col-center">{{ t("device.snmp_events.col_severity") }}</th>
-            <th>{{ t("device.snmp_events.col_detail") }}</th>
+            <th>{{ t("device.snmp_events.col_severity") }}</th>
+            <th class="col-left">{{ t("device.snmp_events.col_detail") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -267,17 +267,17 @@ onMounted(() => {
             <td colspan="7" class="text-center">{{ t("common.no_data") }}</td>
           </tr>
           <tr v-for="(event, index) in list.items" v-else :key="event.id">
-            <td class="index-column">{{ seqIndex(list, index) }}</td>
-            <td class="col-center">{{ new Date(event.occurred_at).toLocaleString() }}</td>
+            <td>{{ seqIndex(list, index) }}</td>
+            <td>{{ new Date(event.occurred_at).toLocaleString() }}</td>
             <td>{{ deviceName(event.device_id) }}</td>
-            <td class="col-center">{{ eventTypeLabel(event.event_type) }}</td>
+            <td>{{ eventTypeLabel(event.event_type) }}</td>
             <td>{{ event.interface || "-" }}</td>
-            <td class="col-center">
+            <td>
               <span class="status-badge" :class="severityClass(event.severity)">
                 {{ t(`device.snmp_events.sev_${event.severity}`) }}
               </span>
             </td>
-            <td>{{ detailText(event) || "-" }}</td>
+            <td class="col-left">{{ detailText(event) || "-" }}</td>
           </tr>
         </tbody>
       </table>

@@ -101,11 +101,11 @@ function copyOid(oid: string): void {
         <thead>
           <tr>
             <th>{{ t("device.unknown_devices.object_id") }}</th>
-            <th>{{ t("device.unknown_devices.descr") }}</th>
+            <th class="col-left">{{ t("device.unknown_devices.descr") }}</th>
             <th>{{ t("device.unknown_devices.source_device") }}</th>
-            <th class="col-center">{{ t("device.unknown_devices.hits") }}</th>
-            <th class="col-center">{{ t("device.unknown_devices.last_seen") }}</th>
-            <th class="col-center">{{ t("common.actions") }}</th>
+            <th>{{ t("device.unknown_devices.hits") }}</th>
+            <th>{{ t("device.unknown_devices.last_seen") }}</th>
+            <th>{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -114,7 +114,7 @@ function copyOid(oid: string): void {
           </tr>
           <tr v-for="row in list.items" :key="row.id">
             <td class="mono">{{ row.sys_object_id || "-" }}</td>
-            <td class="unknown-descr">{{ row.sys_descr || "-" }}</td>
+            <td class="unknown-descr col-left">{{ row.sys_descr || "-" }}</td>
             <td>
               <button
                 v-if="props.canOpenSourceDevice && row.last_device_id"
@@ -126,9 +126,9 @@ function copyOid(oid: string): void {
               </button>
               <span v-else>-</span>
             </td>
-            <td class="col-center">{{ row.hit_count }}</td>
-            <td class="col-center">{{ formatTime(row.last_seen) }}</td>
-            <td class="col-center actions-cell">
+            <td>{{ row.hit_count }}</td>
+            <td>{{ formatTime(row.last_seen) }}</td>
+            <td class="actions-cell">
               <button
                 v-if="row.sys_object_id"
                 type="button"
@@ -161,9 +161,12 @@ function copyOid(oid: string): void {
     <Pagination
       :page="list.page"
       :page-size="list.pageSize"
+      :page-size-options="list.pageSizeOptions"
       :total="list.total"
       :total-pages="list.totalPages"
       @page-change="(page) => (list.page = page)"
+      @page-size-change="list.changePageSize"
+      @hover-page="list.prefetch"
     />
     <ConfirmModal
       v-if="deleting"

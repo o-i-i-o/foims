@@ -10,7 +10,9 @@
 #   静态资源 /usr/share/foims/web（nginx 直接托管，入口页与 assets/、icons/ 均在根下）
 #   配置     /etc/foims/config.toml（生产唯一落点）
 #   备份     /usr/share/foims/backups（定时/向导 pg_dump 的唯一落点）
-# /opt/foims 已废弃（旧版静态资源目录，升级时由包脚本清理）。
+#   证书     /etc/ssl/
+#   nginx配置文件 /etc/foims/nginx
+
 # 本单元仅用于生产（开发可用 da-scripts/pak.sh 模拟生产部署）：CONFIG_PATHS 的
 #   相对回退 ./config.toml 仅供开发环境直接运行二进制，与本单元无关。
 #
@@ -31,11 +33,7 @@ Wants=postgresql.service
 Type=simple
 User=foims
 Group=foims
-# 允许 foims 进程将 UDS 的属组改为 nginx 运行组（与 uds_group 配置一致）
 SupplementaryGroups=www-data
-# 不设置 WorkingDirectory（systemd 默认 /）：生产配置只认 /etc/foims/config.toml，
-# 服务不读相对路径资源（静态由 nginx 托管、日志与备份均为绝对路径），
-# 留空可避免 ./config.toml 这类开发路径被意外命中
 ExecStart=/usr/bin/foims
 Restart=always
 RestartSec=5s
@@ -52,12 +50,8 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-# ReadWritePaths 逐项对应运行期写入点：/var/log/foims（日志）、/etc/foims
-# （config.toml 回写与加密密钥）、/usr/share/foims/backups（数据库备份）、
-# /etc/ssl/foims-certs（Agent QUIC 证书自动签发/重签：本机 IP 变化后需
-# 重写 server 证书 SAN，缺失该项会导致证书永不更新、agent 全部握手失败）。
-# 静态资源目录（/usr/share/foims/web）刻意不列入：服务进程不应能改写自身资源。
-ReadWritePaths=/var/log/foims /etc/foims /usr/share/foims/backups /etc/ssl/foims-certs
+# ReadWritePaths 证书管理的四个目录均由安装包 postinst 预先创建,路径缺失会导致本单元挂载命名空间初始化失败。
+ReadWritePaths=/var/log/foims /etc/foims /usr/share/foims/backups /etc/ssl/foims-ca /etc/ssl/foims-certs /etc/ssl/foims-import-certs /etc/ssl/foims-import-cas
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true

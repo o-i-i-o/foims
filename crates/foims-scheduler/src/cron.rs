@@ -54,7 +54,7 @@ pub fn calculate_next_run(cron_expression: &str) -> SchedulerResult<chrono::Date
         .ok_or_else(|| SchedulerError::Validation(msg("server.task.cron_next_run_calc_failed")))
 }
 
-/// 按字段执行与旧实现一致的语法和取值范围校验，并返回具体 i18n 错误。
+/// 校验 cron 字段语法与取值范围，并返回具体 i18n 错误。
 ///
 /// 校验器不判断某个日期是否真实存在，也不参与下次执行时间计算；
 /// 日期是否可触发由 croner 的搜索结果决定。
@@ -129,8 +129,8 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
                     msg("server.task.cron_field_invalid").with("field", field),
                 ));
             }
-            let start = parse_range_bound(range[0], true)?;
-            let end = parse_range_bound(range[1], false)?;
+            let start = parse_range_bound(range[0], RangeBound::Start)?;
+            let end = parse_range_bound(range[1], RangeBound::End)?;
             if !in_bounds(start) || !in_bounds(end) || start > end {
                 return Err(SchedulerError::Validation(
                     msg("server.task.cron_field_invalid").with("field", field),
@@ -158,8 +158,8 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
                 msg("server.task.cron_field_invalid").with("field", field),
             ));
         }
-        let start = parse_range_bound(parts[0], true)?;
-        let end = parse_range_bound(parts[1], false)?;
+        let start = parse_range_bound(parts[0], RangeBound::Start)?;
+        let end = parse_range_bound(parts[1], RangeBound::End)?;
         if !in_bounds(start) || !in_bounds(end) || start > end {
             return Err(SchedulerError::Validation(
                 msg("server.task.cron_field_invalid").with("field", field),
@@ -179,13 +179,18 @@ fn validate_cron_field(field: &str, bounds: (i32, i32)) -> Result<(), SchedulerE
     Ok(())
 }
 
-/// 解析范围端点，`is_start` 决定失败时使用的既有 i18n 键。
-fn parse_range_bound(text: &str, is_start: bool) -> Result<i32, SchedulerError> {
+/// 范围端点位置决定解析失败时使用的既有 i18n 键。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeBound {
+    Start,
+    End,
+}
+
+fn parse_range_bound(text: &str, bound: RangeBound) -> Result<i32, SchedulerError> {
     text.parse().map_err(|_| {
-        let key = if is_start {
-            "server.task.cron_range_start_invalid"
-        } else {
-            "server.task.cron_range_end_invalid"
+        let key = match bound {
+            RangeBound::Start => "server.task.cron_range_start_invalid",
+            RangeBound::End => "server.task.cron_range_end_invalid",
         };
         SchedulerError::Validation(msg(key).with("value", text))
     })

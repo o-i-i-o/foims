@@ -14,7 +14,7 @@ import NavIcon from "../NavIcon.vue";
 import type { DeviceVlan } from "../../types/api/generated/DeviceVlan";
 import type { DeviceWithDetails } from "../../types/api/generated/DeviceWithDetails";
 
-const props = defineProps<{ deviceId: string; embedded?: boolean }>();
+const props = defineProps<{ deviceId: string; embedded?: boolean; readonly?: boolean }>();
 
 const emit = defineEmits<{ close: [] }>();
 
@@ -116,7 +116,7 @@ loadData();
       </div>
       <div v-else-if="phase === 'empty'" class="modal-loading">
         <p class="mac-lldp-text-muted">{{ t("device.vlan_ledger.empty") }}</p>
-        <button type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncData)">
+        <button v-if="!props.readonly" type="button" class="icon-btn btn-primary" :title="t('device.sync_from_snmp')" @click="run(syncData)">
           <NavIcon name="refresh" />
         </button>
       </div>
@@ -151,7 +151,7 @@ loadData();
         {{ t("device.vlan_ledger.stale_hint", { count: staleCount }) }}
       </p>
     </div>
-    <template #footer>
+    <template v-if="!props.readonly" #footer>
       <button type="button" class="btn-primary" :disabled="syncing" @click="run(syncData)">
         {{ label(t("device.sync_from_snmp"), t("common.syncing")) }}
       </button>

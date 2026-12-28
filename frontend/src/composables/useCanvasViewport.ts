@@ -1,10 +1,8 @@
 /**
  * SVG 画布视口（工位 / 机柜 / 拓扑三画布共享）。
  *
- * 旧实现把 viewBox、覆盖矩形、标尺、坐标换算、缩放散落在 SVGCanvasBase 与
- * 各 Core 子类中，靠手写 DOM 属性维护；Vue 化后这些量收敛为响应式状态：
- * `viewBox` 是唯一输入，覆盖矩形与主网格标尺由 computed 派生，SVG 属性交给
- * 模板输出，不再有「先渲染再纠正」的中间态。
+ * `viewBox` 是唯一输入，覆盖矩形与主网格标尺由 computed 派生并经模板输出，
+ * 缩放与坐标换算统一在此维护。
  */
 import { computed, onBeforeUnmount, onMounted, ref, type ComputedRef, type Ref } from "vue";
 import {
@@ -15,7 +13,7 @@ import {
 } from "../utils/visualization/geometry";
 import type { CanvasRect } from "../types/visualization";
 
-/** 缩放比例上下限（与旧 TopologyCore.setZoom 口径一致） */
+/** 缩放比例上下限（三画布共用同一口径） */
 export const MIN_ZOOM_SCALE = 0.05;
 export const MAX_ZOOM_SCALE = 8;
 /** 缩放的视野宽度闸门：超出即忽略，避免一次缩放把画布缩成不可用状态 */
@@ -168,7 +166,7 @@ export function useCanvasViewport(options: CanvasViewportOptions): CanvasViewpor
     if (nextWidth < MIN_ZOOM_WIDTH || nextWidth > MAX_ZOOM_WIDTH) {
       return;
     }
-    // 保持视野自身宽高比（与旧 TopologyCore.setZoom 一致）：以视野中心为锚
+    // 保持视野自身宽高比：以视野中心为锚
     const nextHeight = nextWidth * (current.height / current.width);
     const centerX = current.x + current.width / 2;
     const centerY = current.y + current.height / 2;

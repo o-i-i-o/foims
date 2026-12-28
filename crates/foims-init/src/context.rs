@@ -20,6 +20,24 @@ pub enum RestartMode {
 
 pub type RestartFuture = Pin<Box<dyn Future<Output = Result<RestartMode, String>> + Send>>;
 
+/// 初始化向导的业务状态。
+///
+/// 配置文件仍以 `init.enabled` 的既有 TOML 布尔值持久化；仅在 Rust
+/// 调用边界使用该枚举，避免以裸 `true/false` 表达“开放/关闭初始化”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitMode {
+    /// 初始化接口开放，允许建库、建表和创建首个管理员。
+    Enabled,
+    /// 初始化已完成或被关闭，破坏性接口必须拒绝。
+    Disabled,
+}
+
+impl InitMode {
+    pub(crate) const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 #[derive(Clone)]
 pub struct InitContext {
     /// 数据库连接配置（可热更新）。
@@ -46,13 +64,13 @@ impl InitContext {
     pub fn new(
         db_config: DatabaseConfig,
         config_path: String,
-        init_enabled: bool,
+        init_mode: InitMode,
         restart_fn: Arc<dyn Fn() -> RestartFuture + Send + Sync>,
     ) -> Self {
         Self {
             db_config: Arc::new(ArcSwap::from_pointee(db_config)),
             config_path,
-            init_enabled: Arc::new(AtomicBool::new(init_enabled)),
+            init_enabled: Arc::new(AtomicBool::new(init_mode.is_enabled())),
             restart_armed: Arc::new(AtomicBool::new(false)),
             restart_fn,
         }
@@ -115,9 +133,28 @@ mod tests {
         InitContext::new(
             sample_config("localhost"),
             "/tmp/foims-test-config.toml".to_string(),
-            true,
+            InitMode::Enabled,
             Arc::new(|| Box::pin(async { Ok(RestartMode::Manual) })),
         )
+    }
+
+    #[test]
+    fn new_接受初始化业务枚举() {
+        let enabled = InitContext::new(
+            sample_config("localhost"),
+            "/tmp/foims-test-config.toml".to_string(),
+            InitMode::Enabled,
+            Arc::new(|| Box::pin(async { Ok(RestartMode::Manual) })),
+        );
+        assert!(enabled.init_enabled());
+
+        let disabled = InitContext::new(
+            sample_config("localhost"),
+            "/tmp/foims-test-config.toml".to_string(),
+            InitMode::Disabled,
+            Arc::new(|| Box::pin(async { Ok(RestartMode::Manual) })),
+        );
+        assert!(!disabled.init_enabled());
     }
 
     /// db_config 默认返回构造时传入的配置

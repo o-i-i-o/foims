@@ -38,7 +38,7 @@ function safeRemove(storage: Storage, key: string): void {
   }
 }
 
-export function isRememberMe(): boolean {
+function isRememberMe(): boolean {
   const { ok, value } = safeGet(localStorage, REMEMBER_ME_KEY);
   return ok && value === "true";
 }

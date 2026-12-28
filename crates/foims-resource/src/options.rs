@@ -1,5 +1,4 @@
-//! 下拉选项精简端点：仅返回 id + name，避免下拉场景拉取整行全表
-//!（此前前端以 page_size=1000 触顶全量拉取，列多行宽时序列化开销大）。
+//! 下拉选项精简端点，只返回 id 与 name。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,8 +55,7 @@ pub async fn get_resource_options<P: DbProvider>(
     let cabinet_id = crate::helpers::parse_optional_uuid(&query, "cabinet_id")?;
     let workstation_id = crate::helpers::parse_optional_uuid(&query, "workstation_id")?;
 
-    // devices 资源的过滤参数互斥：room_id / cabinet_id / workstation_id
-    // 同时给出多个时显式 400（并列罗列冲突参数），不再静默忽略其一
+    // devices 的三种位置过滤只能指定一个。
     if resource == "devices" {
         let mut given: Vec<&str> = Vec::with_capacity(3);
         if room_id.is_some() {

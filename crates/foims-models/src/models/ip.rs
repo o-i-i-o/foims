@@ -97,11 +97,13 @@ pub struct IpSyncItem {
 #[ts(export)]
 pub struct PortSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
         message = "server.device.validation.interface_name_length"
     ))]
+    #[validate(custom(function = "crate::models::validate_interface_path_name"))]
     pub name: String,
     pub physical_type: Option<String>,
     pub interface_role: Option<String>,
@@ -126,6 +128,7 @@ pub struct PortSyncItem {
 #[ts(export)]
 pub struct NetworkCardSyncItem {
     pub id: Option<Uuid>,
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 50,
@@ -293,6 +296,34 @@ mod tests {
         assert!(empty.cards.is_empty());
         assert!(empty.validate().is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn test_sync_card_and_port_names_trim_and_validate() {
+        let card: NetworkCardSyncItem = serde_json::from_value(serde_json::json!({
+            "name": " 板卡1 ",
+            "ports": [{ "name": " Gi1/0/1 ", "ips": [] }]
+        }))
+        .unwrap_or_else(|error| panic!("反序列化失败: {error}"));
+        assert_eq!(card.name, "板卡1");
+        assert_eq!(card.ports[0].name, "Gi1/0/1");
+        assert!(card.validate().is_ok());
+
+        let blank_card: NetworkCardSyncItem = serde_json::from_value(serde_json::json!({
+            "name": "   ",
+            "ports": []
+        }))
+        .unwrap_or_else(|error| panic!("反序列化失败: {error}"));
+        assert!(blank_card.validate().is_err());
+
+        for port_name in ["   ", "eth0:1"] {
+            let card: NetworkCardSyncItem = serde_json::from_value(serde_json::json!({
+                "name": "板卡1",
+                "ports": [{ "name": port_name, "ips": [] }]
+            }))
+            .unwrap_or_else(|error| panic!("反序列化失败: {error}"));
+            assert!(card.validate().is_err(), "非法网口名应拒绝: {port_name}");
+        }
     }
 
     #[test]

@@ -222,7 +222,7 @@ pub async fn record_events(
 
     // 抑制过滤 + 落库在同一事务内，并用按设备的事务级咨询锁串行化：
     // 「查询 → 过滤 → 插入」在并发任务间保持原子，避免同设备两轮采集各自
-    // 读到旧快照后双双落库重复通知（审计一 #26）。锁按 device_id 取键，
+    // 读到同一旧快照后重复通知。锁按 device_id 取键，
     // 不同设备之间互不阻塞。
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

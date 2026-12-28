@@ -181,8 +181,8 @@ function editor(): InstanceType<typeof NetworkCardEditor> {
 const templateOptions = ref<DeviceTemplateSummary[]>([]);
 
 async function loadTemplateOptions(): Promise<void> {
-  const result = await apiGet<DeviceTemplateSummary[]>("/api/resources/device-templates");
-  templateOptions.value = result.success && Array.isArray(result.data) ? result.data : [];
+  const result = await apiGet<{ items?: DeviceTemplateSummary[] }>("/api/resources/device-templates");
+  templateOptions.value = result.success && Array.isArray(result.data?.items) ? result.data.items : [];
 }
 
 // 组织树展平为带缩进深度的列表（下拉展示用）
@@ -697,6 +697,10 @@ function submit(): void {
     showToast(t("device.name_required"), "warning");
     return;
   }
+  if (!form.roomId) {
+    showToast(t("device.room_required"), "warning");
+    return;
+  }
   if (form.workstationId && form.positionId) {
     showToast(t("device.position_mutual_exclusive"), "warning");
     return;
@@ -715,8 +719,6 @@ function submit(): void {
   saving.value = true;
   saveMutation.mutate({ cards, powerWatts });
 }
-
-// 初始化
 
 onMounted(async () => {
   // 模板下拉、组织下拉、房间选项（新增路径）互不依赖，并行加载
@@ -855,8 +857,10 @@ onMounted(async () => {
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label for="device-room-id">{{ t("device.room") }}</label>
-          <select id="device-room-id" v-model="form.roomId" @change="onRoomChange">
+          <label for="device-room-id">
+            <span>{{ t("device.room") }}</span><span class="required">*</span>
+          </label>
+          <select id="device-room-id" v-model="form.roomId" required @change="onRoomChange">
             <option value="">{{ t("room.select_room") }}</option>
             <option v-for="room in roomOptions" :key="room.id" :value="room.id">
               {{ room.name }}

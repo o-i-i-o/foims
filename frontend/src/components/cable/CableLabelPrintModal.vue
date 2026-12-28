@@ -70,7 +70,7 @@ function selectedItems(): CableLinkWithDetails[] {
           <thead>
             <tr>
               <!-- 空表头为勾选列：用视觉隐藏文本提供可访问名称 -->
-              <th class="col-center">
+              <th>
                 <span class="sr-only">{{ t("cable_link.print_select_all") }}</span>
               </th>
               <th>{{ t("cable_link.a_endpoint_no") }}</th>
@@ -79,7 +79,7 @@ function selectedItems(): CableLinkWithDetails[] {
           </thead>
           <tbody>
             <tr v-for="(item, index) in props.items" :key="item.id">
-              <td class="col-center">
+              <td>
                 <input
                   type="checkbox"
                   :checked="checked[index]"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 操作日志详情弹窗。
- * log 对象由调用方直接传入（不再经 JSON 序列化挂 data 属性）。
+ * log 对象由调用方直接传入。
  * 样式为 SFC 自包含 + 全局模态壳样式（styles/components/modals.css）。
  */
 import { computed, onBeforeUnmount, ref } from "vue";

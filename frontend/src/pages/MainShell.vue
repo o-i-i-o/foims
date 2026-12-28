@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 主界面壳：顶栏（品牌、账户、语言、主题、壁纸、修改密码、退出）+
+ * 主界面壳：顶栏（品牌、账户、语言、主题、个性化、修改密码、退出）+
  * 侧边栏（收起/展开、RBAC 分组导航）+ 面包屑/页面动作 + RouterView。
  *
  * 分区内容页由 RouterView 按路由懒加载渲染，侧边栏视觉与交互样式
@@ -18,17 +18,20 @@ import { activeSectionTabs, requestSectionSubTab } from "../composables/useSubTa
 import { SECTION_SUB_TABS } from "../config/subNavigation";
 import { useFocusTrap } from "../composables/useFocusTrap";
 import AppToast from "../components/AppToast.vue";
+import AppearanceModal from "../components/AppearanceModal.vue";
 import ChangePasswordModal from "../components/ChangePasswordModal.vue";
 import LanguageMenu from "../components/LanguageMenu.vue";
 import NavIcon from "../components/NavIcon.vue";
 import PageHeader from "../components/PageHeader.vue";
 import { useTheme } from "../composables/useTheme";
+import type { UserInfo } from "../utils/session";
 
 const { t } = useI18n();
 const auth = useAuthStore();
 const route = useRoute();
 const router = useRouter();
-const { isDark, wallpaperVisible, toggleTheme, toggleWallpaper } = useTheme();
+const { isDark, toggleTheme } = useTheme();
+const showAppearance = ref(false);
 
 const expandedGroups = reactive<Record<string, boolean>>({});
 
@@ -102,7 +105,6 @@ function applyCollapsedState(value: boolean) {
 
 const toggleLabel = computed(() => t(collapsed.value ? "nav.expand_sidebar" : "nav.collapse_sidebar"));
 
-/* ---------- 移动端抽屉（≤768px 侧边栏离屏，汉堡按钮唤出） ---------- */
 const mobileOpen = ref(false);
 
 // 抽屉打开期间 Tab 焦点循环约束在侧边栏内（复用弹窗焦点陷阱，随开关启停；桌面端不触发）
@@ -147,6 +149,16 @@ usePageTimeout();
 /** 按角色过滤可见分区（RBAC；路由守卫兜底重定向） */
 const visibleNavItems = computed(() => NAV_ITEMS.filter((item) => !auth.hiddenSections.includes(item.name)));
 
+// /auth/me 更新角色后，当前停留页若刚变为无权访问，立即回仪表盘。
+watch(
+  () => auth.hiddenSections,
+  (hidden) => {
+    if (typeof route.name === "string" && hidden.includes(route.name)) {
+      void router.replace({ name: "dashboard" });
+    }
+  }
+);
+
 const showChangePassword = ref(false);
 
 /** 登录态复核：失败一律回登录页 */
@@ -155,10 +167,13 @@ async function verifySession() {
     return;
   }
   try {
-    const result = await apiGet("/api/auth/me");
-    if (!result.success) {
+    const result = await apiGet<Pick<UserInfo, "id" | "username" | "role">>("/api/auth/me");
+    if (!result.success || !result.data) {
       redirectToLogin();
+      return;
     }
+    // 其他会话调整角色后，以服务端当前 claims 刷新本地快照、菜单与只读能力。
+    auth.updateCurrentUser(result.data);
   } catch (error) {
     console.error("检查登录状态失败:", error);
     redirectToLogin();
@@ -225,14 +240,12 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          class="header-icon-button wallpaper-toggle"
-          :class="{ active: wallpaperVisible }"
-          :aria-pressed="wallpaperVisible"
-          :aria-label="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
-          :data-tooltip="t(wallpaperVisible ? 'common.hide_wallpaper' : 'common.show_wallpaper')"
-          @click="toggleWallpaper"
+          class="header-icon-button appearance-toggle"
+          :aria-label="t('appearance.button')"
+          :data-tooltip="t('appearance.button')"
+          @click="showAppearance = true"
         >
-          <span class="header-icon" aria-hidden="true"><NavIcon name="wallpaper" /></span>
+          <span class="header-icon" aria-hidden="true"><NavIcon name="appearance" /></span>
         </button>
         <LanguageMenu />
         <span class="header-divider" aria-hidden="true"></span>
@@ -349,6 +362,7 @@ onMounted(() => {
     </div>
 
     <AppToast />
+    <AppearanceModal v-if="showAppearance" @close="showAppearance = false" />
     <ChangePasswordModal v-if="showChangePassword" @close="showChangePassword = false" />
   </div>
 </template>

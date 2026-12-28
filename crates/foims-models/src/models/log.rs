@@ -32,7 +32,7 @@ pub struct ScheduledTask {
     pub task_type: String,
     pub cron_expression: String,
     pub enabled: bool,
-    /// 系统内置任务（启动播种写入，前端只读，禁止修改/删除）
+    /// 系统内置任务（稳定名称与类型锁定、禁止删除；Cron、启停和参数可编辑）
     pub is_system: bool,
     pub config: serde_json::Value,
     pub last_run_at: Option<DateTime<Utc>>,
@@ -68,13 +68,12 @@ pub struct ScheduledTaskCreate {
     pub config: Option<serde_json::Value>,
 }
 
+/// 任务更新请求；执行器类型创建后不可变，不在更新范围内。
 #[derive(Debug, Serialize, Deserialize, Clone, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct ScheduledTaskUpdate {
     #[validate(length(min = 1, max = 100, message = "server.task.validation.name_length"))]
     pub name: Option<String>,
-    #[validate(length(min = 1, max = 50, message = "server.task.validation.type_length"))]
-    pub task_type: Option<String>,
     #[validate(length(min = 1, max = 100, message = "server.task.validation.cron_length"))]
     pub cron_expression: Option<String>,
     pub enabled: Option<bool>,

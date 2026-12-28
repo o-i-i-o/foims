@@ -1,15 +1,16 @@
 <script setup lang="ts">
 /**
  * 网段新增/编辑弹窗：
- * 名称/区域/双栈 CIDR/网关/DNS/描述；网关校验（格式合法、与地址族一致、
- * 必须落在对应 CIDR 网段内），DNS 以逗号或空白分隔且最多 5 条。
+ * 名称/区域/双栈 CIDR/网关/DNS/描述；CIDR 失焦/提交自动格式化（主机位清零），
+ * 网关校验（格式合法、与地址族一致、必须落在对应 CIDR 网段内），
+ * DNS 以逗号或空白分隔且最多 5 条。
  */
 import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiGet, apiPost, apiPut } from "../../api/client";
 import { showErrorWithDetail, showToast } from "../../composables/useToast";
-import { isIpInCidr, isValidIPv4, isValidIPv6 } from "../../utils/network";
+import { formatCidr, isIpInCidr, isValidIPv4, isValidIPv6 } from "../../utils/network";
 import { queryKeys } from "../../utils/queryKeys";
 import ModalShell from "../ModalShell.vue";
 import type { Paged } from "../../types/api";
@@ -73,6 +74,11 @@ const regionOptions = computed<NetworkRegion[]>(() => regionsQuery.data.value?.i
 
 const saving = ref(false);
 
+/** 失焦自动格式化 CIDR：主机位清零为网络地址（如 10.0.0.1/24 → 10.0.0.0/24） */
+function normalizeCidrField(field: "ipv4Cidr" | "ipv6Cidr"): void {
+  form[field] = formatCidr(form[field]);
+}
+
 /** DNS 文本解析：逗号/空白分隔，超 5 条提示并返回 null */
 function parseDnsList(dnsStr: string): string[] | null {
   if (!dnsStr?.trim()) {
@@ -103,6 +109,9 @@ async function submit() {
     showToast(t("network.cidr_required"), "warning");
     return;
   }
+  // CIDR 自动格式化：主机位清零为网络地址，再参与网关校验与提交
+  form.ipv4Cidr = formatCidr(form.ipv4Cidr);
+  form.ipv6Cidr = formatCidr(form.ipv6Cidr);
 
   // 网关校验：格式合法、与地址族一致，且必须落在对应 CIDR 网段内
   const gatewayChecks: {
@@ -196,14 +205,33 @@ async function submit() {
           </select>
         </div>
       </div>
+      <div class="form-group form-group-block">
+        <span id="network-cidr-required-hint" class="form-hint">
+          <span>{{ t("network.cidr_required_hint") }}</span><span class="required">*</span>
+        </span>
+      </div>
       <div class="form-row">
         <div class="form-group">
           <label for="network-ipv4-cidr">{{ t("network.ipv4_cidr") }}</label>
-          <input id="network-ipv4-cidr" v-model="form.ipv4Cidr" type="text" placeholder="e.g., 192.168.1.0/24">
+          <input
+            id="network-ipv4-cidr"
+            v-model="form.ipv4Cidr"
+            type="text"
+            placeholder="e.g., 192.168.1.0/24"
+            aria-describedby="network-cidr-required-hint"
+            @blur="normalizeCidrField('ipv4Cidr')"
+          >
         </div>
         <div class="form-group">
           <label for="network-ipv6-cidr">{{ t("network.ipv6_cidr") }}</label>
-          <input id="network-ipv6-cidr" v-model="form.ipv6Cidr" type="text" placeholder="e.g., 2001:db8::/32">
+          <input
+            id="network-ipv6-cidr"
+            v-model="form.ipv6Cidr"
+            type="text"
+            placeholder="e.g., 2001:db8::/32"
+            aria-describedby="network-cidr-required-hint"
+            @blur="normalizeCidrField('ipv6Cidr')"
+          >
         </div>
       </div>
       <div class="form-row">

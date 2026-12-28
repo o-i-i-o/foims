@@ -32,6 +32,7 @@ pub struct DeviceTemplateSummary {
 #[derive(Debug, Serialize, Deserialize, Validate, ts_rs::TS)]
 #[ts(export)]
 pub struct UpdateDeviceTemplateRequest {
+    #[serde(deserialize_with = "crate::models::deserialize_trimmed_name")]
     #[validate(length(
         min = 1,
         max = 100,

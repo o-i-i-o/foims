@@ -71,6 +71,24 @@ fn cleanup_temp_file(temp_path: &Path, original: io::Error) -> io::Error {
     }
 }
 
+/// 取得可打开的父目录；单段相对路径的 `parent()` 为空，需归一为 `.`。
+fn sync_parent_dir(target: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match target.parent() {
+            Some(path) if !path.as_os_str().is_empty() => path,
+            _ => Path::new("."),
+        };
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+    }
+    Ok(())
+}
+
 /// 完整写入并同步临时文件后，通过同文件系统 rename 原子替换目标。
 ///
 /// 新文件在 Unix 上使用 0600；目标已存在时继承其权限，避免替换后改变
@@ -99,12 +117,7 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
 
     // 持久化 rename 本身：文件内容 fsync 只保证 inode 数据，掉电后目录项
     // 仍可能回到旧状态。Unix 上对父目录 fsync 完成最后的崩溃一致性。
-    #[cfg(unix)]
-    {
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let dir = fs::File::open(parent)?;
-        dir.sync_all()?;
-    }
+    sync_parent_dir(target)?;
 
     Ok(())
 }
@@ -168,6 +181,14 @@ mod tests {
         assert_eq!(existing_mode & 0o777, 0o640);
 
         fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("清理测试目录失败: {e}"));
+    }
+
+    #[test]
+    fn 原子写入_单段相对路径的父目录归一为当前目录() {
+        // 复现 config.toml 这类单段相对路径：Path::parent() 返回 Some("")，
+        // 同步前必须归一为 "."，否则 rename 成功后会误报失败。
+        let target = Path::new("config.toml");
+        sync_parent_dir(target).unwrap_or_else(|e| panic!("同步当前目录失败: {e}"));
     }
 
     #[test]

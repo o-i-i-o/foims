@@ -135,7 +135,7 @@ pub async fn get_entities_via_snmp(
 }
 
 /// 实体清单与名称映射同次采集：供同步入口复用名称，避免传感器再走一遍
-/// entPhysicalName 全表。E13 别名映射（entAliasMappingTable）同步 walk：
+/// entPhysicalName 全表。别名映射（entAliasMappingTable）同步 walk：
 /// 实例索引 = 逻辑实体号.ifIndex，值为实体索引，按 ifIndex 归到实体。
 async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, Value>) {
     // 12 项互不依赖：并发下发，避免串行 RTT 叠加（端口/LLDP 采集同口径）
@@ -215,7 +215,7 @@ async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, V
         ),
     );
 
-    // E13：别名映射 ifIndex → 实体索引（实例尾 2 弧 = 逻辑实体号.ifIndex）
+    // 别名映射 ifIndex → 实体索引（实例尾 2 弧 = 逻辑实体号.ifIndex）
     let mut if_to_entity: HashMap<u32, u32> = HashMap::new();
     for (if_index, value) in &alias {
         if let Some(entity) = value_as_i32(Some(value))
@@ -264,7 +264,7 @@ async fn collect_entities(client: &Client) -> (Vec<EntityRecord>, HashMap<u32, V
     (entities, name_map)
 }
 
-/// RFC 3433 entPhySensorType → 计量单位文本（E13）：unknown 类型与
+/// RFC 3433 entPhySensorType → 计量单位文本：unknown 类型与
 /// other/truthvalue 不出单位；未知类型值回退 None。
 fn sensor_unit(sensor_type: Option<i32>) -> Option<&'static str> {
     match sensor_type? {

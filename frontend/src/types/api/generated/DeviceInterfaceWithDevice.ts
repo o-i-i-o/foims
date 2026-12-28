@@ -2,6 +2,6 @@
 
 export type DeviceInterfaceWithDevice = { id: string, device_id: string, device_name: string, nic_id: string | null, name: string, if_index: number | null, if_name: string | null, if_alias: string | null, if_type: number | null, physical_type: string, interface_role: string, mac_address: string | null, vlan_id: number | null, description: string | null, sort_order: number, port_type: string, status: string, speed: string | null, native_vlan_id: number | null, device_managed: boolean, 
 /**
- * 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护，F6）
+ * 最近一次链路状态变化时刻（ifLastChange 换算，SNMP 同步维护）
  */
 last_change_at: string | null, created_at: string, updated_at: string, };

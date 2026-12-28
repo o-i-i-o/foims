@@ -15,6 +15,7 @@ import { listScheduledTasks } from "../../api/scheduledTasks";
 import { formatDate, formatDateTime, formatUptime } from "../../utils/formatter";
 import { showToast } from "../../composables/useToast";
 import { useAuthStore } from "../../stores/auth";
+import { canViewAgentMonitoring } from "../../utils/permissions";
 import type { DashboardStats } from "../../types/api/generated/DashboardStats";
 import type { SystemInfo } from "../../types/api/generated/SystemInfo";
 
@@ -127,7 +128,7 @@ const agentsQuery = useQuery({
   queryKey: ["system-info-agents"],
   queryFn: async () => {
     const [onlineRes, allRes] = await Promise.all([
-      apiGet<PagedTotal>("/api/agents?page=1&page_size=1&status=online"),
+      apiGet<PagedTotal>("/api/agents?page=1&page_size=1&status=active"),
       apiGet<PagedTotal>("/api/agents?page=1&page_size=1")
     ]);
     return {
@@ -135,7 +136,7 @@ const agentsQuery = useQuery({
       total: allRes.success ? (allRes.data?.total ?? null) : null
     };
   },
-  enabled: computed(() => props.active && !auth.hiddenSections.includes("agents"))
+  enabled: computed(() => props.active && canViewAgentMonitoring(auth.role))
 });
 
 const info = computed<Partial<SystemInfo>>(() => infoQuery.data.value ?? {});
@@ -235,7 +236,7 @@ const caText = computed(() => {
 });
 
 const onlineAgentsText = computed(() => {
-  if (auth.hiddenSections.includes("agents")) {
+  if (!canViewAgentMonitoring(auth.role)) {
     return "-";
   }
   if (agentsQuery.isPending.value) {
@@ -294,7 +295,7 @@ function refreshAll(): void {
   void servicesQuery.refetch();
   void statsQuery.refetch();
   void tasksQuery.refetch();
-  if (!auth.hiddenSections.includes("agents")) {
+  if (canViewAgentMonitoring(auth.role)) {
     void agentsQuery.refetch();
   }
 }

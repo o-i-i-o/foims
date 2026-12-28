@@ -1,7 +1,7 @@
 {
   "name": "foims-frontend",
   "private": true,
-  "version": "0.2.19",
+  "version": "0.7.4",
   "type": "module",
   "description": "FOIMS 前端（Vue 3 + Vite，MPA 三入口）",
   "scripts": {
@@ -16,7 +16,7 @@
     "@tanstack/vue-query": "latest",
     "pinia": "latest",
     "vue": "latest",
-    "vue-i18n": "latest",
+    "vue-i18n": "^11.5.0",
     "vue-router": "latest"
   },
   "devDependencies": {

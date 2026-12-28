@@ -56,7 +56,8 @@ watch(
     findtime.value = String(data.findtime ?? "");
     maxRetry.value = String(data.max_retry ?? "");
     bantime.value = String(data.bantime ?? "");
-  }
+  },
+  { immediate: true }
 );
 
 const saving = ref(false);
@@ -177,8 +178,8 @@ function unbanIp(): void {
         <thead>
           <tr>
             <th>{{ t("security.ip_address") }}</th>
-            <th class="col-center">{{ t("security.remaining_seconds") }}</th>
-            <th v-if="!readonly" class="col-center">{{ t("common.actions") }}</th>
+            <th>{{ t("security.remaining_seconds") }}</th>
+            <th v-if="!readonly">{{ t("common.actions") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -187,8 +188,8 @@ function unbanIp(): void {
           </tr>
           <tr v-for="item in bannedIps" v-else :key="item.ip">
             <td>{{ item.ip }}</td>
-            <td class="col-center">{{ item.remaining_seconds }}</td>
-            <td v-if="!readonly" class="col-center">
+            <td>{{ item.remaining_seconds }}</td>
+            <td v-if="!readonly">
               <button
                 type="button"
                 class="icon-btn btn-success"
@@ -212,7 +213,7 @@ function unbanIp(): void {
         <thead>
           <tr>
             <th>{{ t("security.ip_address") }}</th>
-            <th class="col-center">{{ t("security.failure_count") }}</th>
+            <th>{{ t("security.failure_count") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -221,7 +222,7 @@ function unbanIp(): void {
           </tr>
           <tr v-for="item in trackedIps" v-else :key="item.ip">
             <td>{{ item.ip }}</td>
-            <td class="col-center">{{ item.failure_count }}</td>
+            <td>{{ item.failure_count }}</td>
           </tr>
         </tbody>
       </table>
