@@ -1,15 +1,14 @@
 //! 导入子模块共享的规格、行类型、错误转换与依赖。
 
 pub(super) use super::resolve::{
-    ResolvedValues, Resolver, key_tuple, normalize_row_key, upsert_row,
+    ResolvedValues, Resolver, key_tuple, normalize_row_key, parse_own_uuid, upsert_row,
+    validate_topology_row,
 };
 pub(super) use super::rows::{
     CsvRow, TableBundle, TableMeta, detect_by_header, ensure_header_matches, fetch_table_meta,
     parse_csv, validate_value,
 };
-pub(super) use crate::spec::{
-    self, COMPOSITE_NAME_TABLES, Col, DEVICE_SECRET_COLUMNS, TableSpec, Target,
-};
+pub(super) use crate::spec::{self, Col, DEVICE_SECRET_COLUMNS, OWN_UUID_COL, TableSpec, Target};
 pub(super) use crate::types::{DataError, DataProvider, DataResult};
 pub(super) use foims_common::msg;
 pub(super) use sqlx::PgConnection;

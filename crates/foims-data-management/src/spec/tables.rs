@@ -1,9 +1,19 @@
 //! 全部 CSV 表规格及其顺序。
 //!
 //! 数组顺序即同一模块内的导入顺序（被引用表在前）；列定义、业务键和
-//! 引用目标集中在此，避免解析与导出各自维护一份字段清单。
+//! 引用目标集中在此，避免解析与导出各自维护一份字段清单。每张表 CSV
+//! 首列固定为本级 `uuid`；引用列一律使用上级记录 UUID（列名以 `_uuid`
+//! 结尾）。
 
 use super::{Col, TableSpec, Target};
+
+const fn ref_col(csv: &'static str, db: &'static str, table: &'static str) -> Col {
+    Col::Ref {
+        csv,
+        db,
+        target: Target::Table(table),
+    }
+}
 
 /// 全部表的规格。顺序即同一模块内的导入顺序（被引用表在前）。
 pub const TABLE_SPECS: &[TableSpec] = &[
@@ -22,19 +32,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         table: "organizations",
         columns: &[
             Col::Plain("name"),
-            Col::Ref {
-                csv: "parent_path",
-                db: "parent_id",
-                target: Target::OrgPath,
-            },
-            Col::Ref {
-                csv: "template_name",
-                db: "template_id",
-                target: Target::ByName {
-                    table: "org_templates",
-                    name_col: "name",
-                },
-            },
+            ref_col("parent_uuid", "parent_id", "organizations"),
+            ref_col("template_uuid", "template_id", "org_templates"),
             Col::Plain("type_path"),
             Col::Plain("description"),
         ],
@@ -44,11 +43,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "employees",
         columns: &[
-            Col::Ref {
-                csv: "org_path",
-                db: "org_id",
-                target: Target::OrgPath,
-            },
+            ref_col("org_uuid", "org_id", "organizations"),
             Col::Plain("name"),
             Col::Plain("gender"),
             Col::Plain("phone"),
@@ -63,11 +58,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         columns: &[
             Col::Plain("name"),
             Col::Plain("room_type"),
-            Col::Ref {
-                csv: "org_path",
-                db: "org_id",
-                target: Target::OrgPath,
-            },
+            ref_col("org_uuid", "org_id", "organizations"),
             Col::Plain("total_power_watts"),
             Col::Plain("description"),
         ],
@@ -76,39 +67,17 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "workstations",
         columns: &[
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
+            ref_col("room_uuid", "room_id", "rooms"),
             Col::Plain("name"),
-            // 管理人为可空外键：CSV 写员工姓名，按本行房间的组织消歧；
-            // 空单元落 NULL（未指定责任人的工位），非空时必须是本组织员工
-            Col::Ref {
-                csv: "manager",
-                db: "manager_employee_id",
-                target: Target::EmployeeInRoomOrg,
-            },
+            // 管理人为可空外键；空单元落 NULL
+            ref_col("manager_uuid", "manager_employee_id", "employees"),
             Col::Plain("description"),
         ],
         key: &["room_id", "name"],
     },
     TableSpec {
         table: "net_outlets",
-        columns: &[
-            Col::Plain("name"),
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
-        ],
+        columns: &[Col::Plain("name"), ref_col("room_uuid", "room_id", "rooms")],
         key: &["name"],
     },
     // 网络区域模块（含房间-网段绑定）
@@ -125,14 +94,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "network_cidrs",
         columns: &[
-            Col::Ref {
-                csv: "region_name",
-                db: "network_region_id",
-                target: Target::ByName {
-                    table: "network_regions",
-                    name_col: "name",
-                },
-            },
+            ref_col(
+                "network_region_uuid",
+                "network_region_id",
+                "network_regions",
+            ),
             Col::Plain("name"),
             Col::Plain("ipv4_cidr"),
             Col::Plain("ipv6_cidr"),
@@ -147,20 +113,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "room_networks",
         columns: &[
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
-            Col::Info("region_name"),
-            Col::Ref {
-                csv: "network_name",
-                db: "subnet_id",
-                target: Target::Cidr,
-            },
+            ref_col("room_uuid", "room_id", "rooms"),
+            ref_col("subnet_uuid", "subnet_id", "network_cidrs"),
         ],
         key: &["room_id", "subnet_id"],
     },
@@ -168,14 +122,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "cabinets",
         columns: &[
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
+            ref_col("room_uuid", "room_id", "rooms"),
             Col::Plain("name"),
             Col::Plain("capacity"),
             Col::Plain("total_power_watts"),
@@ -186,11 +133,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "positions",
         columns: &[
-            Col::Ref {
-                csv: "cabinet",
-                db: "cabinet_id",
-                target: Target::RoomScoped { table: "cabinets" },
-            },
+            ref_col("cabinet_uuid", "cabinet_id", "cabinets"),
             Col::Plain("name"),
             Col::Plain("start_u"),
             Col::Plain("end_u"),
@@ -201,11 +144,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "patch_panels",
         columns: &[
-            Col::Ref {
-                csv: "cabinet",
-                db: "cabinet_id",
-                target: Target::RoomScoped { table: "cabinets" },
-            },
+            ref_col("cabinet_uuid", "cabinet_id", "cabinets"),
             Col::Plain("name"),
         ],
         key: &["cabinet_id", "name"],
@@ -225,40 +164,16 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "devices",
         columns: &[
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
+            ref_col("room_uuid", "room_id", "rooms"),
             Col::Plain("name"),
             Col::Plain("hostname"),
             Col::Plain("device_type"),
             Col::Plain("brand"),
             Col::Plain("model"),
             Col::Plain("serial_number"),
-            Col::Ref {
-                csv: "workstation",
-                db: "workstation_id",
-                target: Target::RoomScoped {
-                    table: "workstations",
-                },
-            },
-            Col::Ref {
-                csv: "position",
-                db: "position_id",
-                target: Target::Position,
-            },
-            Col::Ref {
-                csv: "template_name",
-                db: "template_id",
-                target: Target::ByName {
-                    table: "device_templates",
-                    name_col: "name",
-                },
-            },
+            ref_col("workstation_uuid", "workstation_id", "workstations"),
+            ref_col("position_uuid", "position_id", "positions"),
+            ref_col("template_uuid", "template_id", "device_templates"),
             Col::Plain("seller"),
             Col::Plain("snmp_version"),
             Col::Plain("snmp_community"),
@@ -280,11 +195,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "snmp_neighbor_entries",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("ip_address"),
             Col::Plain("mac_address"),
             Col::Plain("interface"),
@@ -295,11 +206,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_lldps",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("local_port"),
             Col::Plain("rem_index"),
             Col::Plain("neighbor_chassis_id"),
@@ -313,11 +220,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_nics",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("name"),
             Col::Plain("card_type"),
             Col::Plain("description"),
@@ -328,16 +231,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_interfaces",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
-            Col::Ref {
-                csv: "nic_name",
-                db: "nic_id",
-                target: Target::DeviceNic,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
+            ref_col("nic_uuid", "nic_id", "device_nics"),
             Col::Plain("name"),
             Col::Plain("physical_type"),
             Col::Plain("interface_role"),
@@ -356,18 +251,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "interface_ips",
         columns: &[
-            Col::Info("device"),
-            Col::Ref {
-                csv: "interface_name",
-                db: "device_interface_id",
-                target: Target::DeviceInterface,
-            },
-            Col::Info("region_name"),
-            Col::Ref {
-                csv: "network_name",
-                db: "subnet_id",
-                target: Target::Cidr,
-            },
+            ref_col("interface_uuid", "device_interface_id", "device_interfaces"),
+            ref_col("subnet_uuid", "subnet_id", "network_cidrs"),
             Col::Plain("ip_address"),
             Col::Plain("ip_version"),
             Col::Plain("status"),
@@ -375,16 +260,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         ],
         key: &["ip_address"],
     },
-    // SNMP 台账/观测数据（补齐）：仅引用设备，均无 UUID 导出列；
-    // 时间戳列（created_at/updated_at）不导出，观测值列原样导出导入
+    // SNMP 台账/观测数据（补齐）：仅引用设备；时间戳列不导出，观测值列原样导出导入
     TableSpec {
         table: "device_entities",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("ent_index"),
             Col::Plain("ent_class"),
             Col::Plain("name"),
@@ -404,11 +284,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_sensors",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("ent_index"),
             Col::Plain("sensor_type"),
             Col::Plain("sensor_scale"),
@@ -423,11 +299,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_vlans",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("vlan_id"),
             Col::Plain("name"),
             Col::Plain("member_ports"),
@@ -440,13 +312,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_cdps",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("local_port"),
-            Col::Plain("neighbor_device_id"),
+            ref_col("neighbor_device_uuid", "neighbor_device_id", "devices"),
             Col::Plain("neighbor_port"),
             Col::Plain("neighbor_address"),
             Col::Plain("neighbor_platform"),
@@ -458,11 +326,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_lags",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("agg_ifindex"),
             Col::Plain("agg_name"),
             Col::Plain("member_ifindexes"),
@@ -474,11 +338,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "device_poe_ports",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("if_index"),
             Col::Plain("if_name"),
             Col::Plain("admin_status"),
@@ -491,11 +351,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "snmp_events",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("event_type"),
             Col::Plain("interface"),
             Col::Plain("severity"),
@@ -514,7 +370,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         columns: &[
             Col::Plain("a_endpoint_type"),
             Col::Ref {
-                csv: "a_endpoint",
+                csv: "a_endpoint_uuid",
                 db: "a_endpoint_id",
                 target: Target::Endpoint {
                     type_col: "a_endpoint_type",
@@ -522,7 +378,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
             },
             Col::Plain("b_endpoint_type"),
             Col::Ref {
-                csv: "b_endpoint",
+                csv: "b_endpoint_uuid",
                 db: "b_endpoint_id",
                 target: Target::Endpoint {
                     type_col: "b_endpoint_type",
@@ -546,21 +402,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "workstation_layouts",
         columns: &[
-            Col::Ref {
-                csv: "workstation",
-                db: "workstation_id",
-                target: Target::RoomScoped {
-                    table: "workstations",
-                },
-            },
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
+            ref_col("workstation_uuid", "workstation_id", "workstations"),
+            ref_col("room_uuid", "room_id", "rooms"),
             Col::Plain("x"),
             Col::Plain("y"),
             Col::Plain("width"),
@@ -572,14 +415,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "element_layouts",
         columns: &[
-            Col::Ref {
-                csv: "room_name",
-                db: "room_id",
-                target: Target::ByName {
-                    table: "rooms",
-                    name_col: "name",
-                },
-            },
+            ref_col("room_uuid", "room_id", "rooms"),
             Col::Plain("element_type"),
             Col::Plain("x"),
             Col::Plain("y"),
@@ -592,11 +428,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "cabinet_layouts",
         columns: &[
-            Col::Ref {
-                csv: "cabinet",
-                db: "cabinet_id",
-                target: Target::RoomScoped { table: "cabinets" },
-            },
+            ref_col("cabinet_uuid", "cabinet_id", "cabinets"),
             Col::Plain("x"),
             Col::Plain("y"),
             Col::Plain("width"),
@@ -608,11 +440,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "topology_nodes",
         columns: &[
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
+            ref_col("device_uuid", "device_id", "devices"),
             Col::Plain("x"),
             Col::Plain("y"),
             Col::Plain("width"),
@@ -623,26 +451,18 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "topology_connections",
         columns: &[
-            Col::Ref {
-                csv: "source_device",
-                db: "source_device_id",
-                target: Target::Device,
-            },
-            Col::Ref {
-                csv: "target_device",
-                db: "target_device_id",
-                target: Target::Device,
-            },
-            Col::Ref {
-                csv: "source_port",
-                db: "source_device_port_id",
-                target: Target::DevicePort,
-            },
-            Col::Ref {
-                csv: "target_port",
-                db: "target_device_port_id",
-                target: Target::DevicePort,
-            },
+            ref_col("source_device_uuid", "source_device_id", "devices"),
+            ref_col("target_device_uuid", "target_device_id", "devices"),
+            ref_col(
+                "source_port_uuid",
+                "source_device_port_id",
+                "device_interfaces",
+            ),
+            ref_col(
+                "target_port_uuid",
+                "target_device_port_id",
+                "device_interfaces",
+            ),
             Col::Plain("label"),
             Col::Plain("auto_discovered"),
             Col::Plain("connection_type"),
@@ -661,26 +481,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec {
         table: "topology_connection_members",
         columns: &[
-            Col::Info("source_device"),
-            Col::Info("target_device"),
-            Col::Info("source_port"),
-            Col::Info("target_port"),
-            Col::Info("connection_type"),
-            Col::Ref {
-                csv: "connection",
-                db: "connection_id",
-                target: Target::TopologyConnection,
-            },
-            Col::Ref {
-                csv: "device",
-                db: "device_id",
-                target: Target::Device,
-            },
-            Col::Ref {
-                csv: "port",
-                db: "device_port_id",
-                target: Target::DevicePort,
-            },
+            ref_col("connection_uuid", "connection_id", "topology_connections"),
+            ref_col("device_uuid", "device_id", "devices"),
+            ref_col("port_uuid", "device_port_id", "device_interfaces"),
             Col::Plain("side"),
         ],
         key: &["connection_id", "device_port_id"],

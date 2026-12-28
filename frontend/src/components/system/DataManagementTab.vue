@@ -29,10 +29,8 @@ const { t } = useI18n();
 
 const readonly = isSectionReadonly("system");
 
-// CSV 导入导出逻辑与资源管理各子页共用
+// 系统数据管理仅处理整体数据：导入/导出均为全部模块 ZIP
 const { setImportFileInput, importing, importResultVisible, importResults, exporting, triggerImportCsv, handleImportFile, exportCsvData } = useCsvTransfer();
-
-const exportType = ref("all");
 
 async function downloadTemplate(): Promise<void> {
   const result = await downloadImportTemplate();
@@ -159,17 +157,7 @@ async function confirmRestoreConfig(): Promise<void> {
           <div class="log-stat-card">
             <div class="log-stat-title">{{ t("data-management.csv_export") }}</div>
             <div v-if="!readonly" class="data-manage-card-actions">
-              <select id="export-type" v-model="exportType" class="form-control" :aria-label="t('data-management.export_module')">
-                <option value="all">{{ t("data-management.module_all") }}</option>
-                <option value="organization">{{ t("data-management.module_organization") }}</option>
-                <option value="network">{{ t("data-management.module_network") }}</option>
-                <option value="room">{{ t("data-management.module_room") }}</option>
-                <option value="cabinet">{{ t("data-management.module_cabinet") }}</option>
-                <option value="device">{{ t("data-management.module_device") }}</option>
-                <option value="cable-link">{{ t("data-management.module_cable_link") }}</option>
-                <option value="visualization">{{ t("data-management.module_visualization") }}</option>
-              </select>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="exporting" @click="exportCsvData(exportType)">
+              <button type="button" class="btn btn-primary btn-sm" :disabled="exporting" @click="exportCsvData('all')">
                 {{ t("data-management.export_csv") }}
               </button>
             </div>
@@ -195,7 +183,7 @@ async function confirmRestoreConfig(): Promise<void> {
           </div>
         </div>
         <!-- 隐藏文件选择框：导入/恢复按钮触发点击 -->
-        <input :ref="setImportFileInput" type="file" accept=".zip,.csv" hidden @change="handleImportFile">
+        <input :ref="setImportFileInput" type="file" accept=".zip" hidden @change="handleImportFile">
         <input ref="configFileInput" type="file" accept=".json,application/json" hidden @change="handleRestoreFile">
       </SystemSectionCard>
 

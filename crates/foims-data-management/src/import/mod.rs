@@ -2,9 +2,11 @@
 //!
 //! 导入流程：读取上传文件（ZIP 内多个 `表名.csv` 或单个 CSV）→
 //! 校验真实类型（magic bytes + 扩展名 + UTF-8）→ 严格解析并逐字段清洗 →
-//! 按固定模块顺序（组织→房间→网络区域→机柜→设备→线路→可视化）在
-//! 同一事务内逐表处理：名称引用解析为 UUID、业务键匹配（存在则更新、
-//! 不存在则插入且 UUID 由数据库生成）、专项校验（IP 归属房间网段等）。
+//! 按固定链路顺序（top→root，父表在前：组织→网络区域与网段→房间→机柜
+//! →设备→线路→可视化）在同一事务内逐表处理，支持任意跨模块表子集：
+//! 上级 UUID 引用解析（批内导出 UUID 自动映射到新生成主键，否则校验目标
+//! 存在）、业务键匹配（存在则更新、不存在则插入且 UUID 由数据库生成）、
+//! 专项校验（IP 归属房间网段等）。
 //! 任一步失败则整批回滚，避免半成品数据。
 
 pub mod resolve;
@@ -23,7 +25,7 @@ mod tests;
 
 use support::*;
 
-use crate::modules::MODULES;
+use crate::modules::import_order;
 use axum::extract::Multipart;
 use axum::response::Response;
 use foims_common::ok_json;
@@ -85,6 +87,7 @@ pub async fn import_csv<P: DataProvider>(
     }
 
     let mut summary: Vec<serde_json::Value> = Vec::new();
+    let mut resolver = Resolver::new();
     let mut original_template_levels: HashMap<uuid::Uuid, serde_json::Value> = HashMap::new();
     if touches_templates {
         // 即使本批只有 organizations，也可能通过父子继承引用模板。
@@ -104,236 +107,259 @@ pub async fn import_csv<P: DataProvider>(
     let mut imported_employee_ids: Vec<uuid::Uuid> = Vec::new();
     let mut imported_position_ids: Vec<uuid::Uuid> = Vec::new();
     let mut imported_cabinet_ids: Vec<uuid::Uuid> = Vec::new();
-    // 固定模块顺序：ZIP 内文件顺序不影响导入结果
-    for module in MODULES {
-        for table in module.tables {
-            let Some(spec) = spec::find_spec(table) else {
-                continue;
-            };
-            let Some(bundle) = bundles.iter().find(|b| b.spec.table == *table) else {
-                continue;
-            };
-            if bundle.rows.is_empty() {
-                continue;
-            }
+    // 固定链路顺序（top→root，父表在前）：ZIP 内文件顺序不影响导入结果，
+    // 任意跨模块表子集均按同一依赖链处理。
+    for table in import_order() {
+        let Some(spec) = spec::find_spec(table) else {
+            continue;
+        };
+        let Some(bundle) = bundles.iter().find(|b| b.spec.table == table) else {
+            continue;
+        };
+        if bundle.rows.is_empty() {
+            continue;
+        }
 
-            let meta = fetch_table_meta(&mut tx, table).await?;
-            let mut resolver = Resolver::new();
-            resolver.preload(&mut tx, spec).await?;
-            // 组织模板 levels 与父节点上下文按 id 缓存；仅组织表使用。
-            let mut org_templates: HashMap<String, serde_json::Value> = HashMap::new();
-            let mut org_parents: HashMap<String, (Option<String>, String, Option<String>)> =
-                HashMap::new();
-            let mut inserted = 0u64;
-            let mut updated = 0u64;
-            // 组织树按父路径深度排序，保证父节点先入库：
-            // 根节点 parent_path 为空串（split 计数恒为 1，须特判为 0），
-            // 一级子节点为 1、孙节点为 2，依此类推；同深度保持 CSV 原顺序
-            //（稳定排序）。否则根节点与一级子节点深度相同、顺序随导出
-            // ORDER BY id（UUID 随机）漂移，子节点先入库会因父缺失整批回滚
-            let mut ordered = bundle.rows.clone();
-            if *table == "organizations" {
-                ordered.sort_by_key(|r| {
-                    r.cells
-                        .get("parent_path")
-                        .map(|p| {
-                            if p.is_empty() {
-                                0
-                            } else {
-                                p.split('/').count()
-                            }
-                        })
-                        .unwrap_or(0)
-                });
-            } else if *table == "rooms" {
-                // 已存在房间在事务开始时按 UUID 排序预锁；尚不存在的新房间
-                // 无法预锁，统一按名称 INSERT/UPSERT，避免并发批次交叉等待
-                // 唯一索引记录。
-                ordered.sort_by(|left, right| {
-                    left.cells
-                        .get("name")
-                        .cmp(&right.cells.get("name"))
-                        .then_with(|| left.row_no.cmp(&right.row_no))
-                });
-            }
-
-            // 设备行先完成引用解析，并在任何设备 UPSERT 前统一锁住新旧
-            // 空间父级。主循环复用结果，避免重复加密凭据。
-            let mut resolved_devices: HashMap<usize, ResolvedValues> = HashMap::new();
-            if *table == "devices" {
-                for row in &ordered {
-                    let mut values =
-                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
-                    normalize_row_key(table, &mut values);
-                    resolved_devices.insert(row.row_no, values);
+        let meta = fetch_table_meta(&mut tx, table).await?;
+        // 组织模板 levels 与父节点上下文按 id 缓存；仅组织表使用。
+        let mut org_templates: HashMap<String, serde_json::Value> = HashMap::new();
+        let mut org_parents: HashMap<String, (Option<String>, String, Option<String>)> =
+            HashMap::new();
+        let mut inserted = 0u64;
+        let mut updated = 0u64;
+        // 组织树按批内导出 UUID → 父 UUID 链深度排序，保证父节点先入库：
+        // 根节点或引用存量父节点深度为 0，子节点逐级递增；同深度保持 CSV
+        // 原顺序（稳定排序）。否则导出顺序随 UUID 随机漂移，子节点先入库
+        // 会因父引用未登记映射而解析失败。
+        let mut ordered = bundle.rows.clone();
+        if table == "organizations" {
+            let mut parent_of: HashMap<String, String> = HashMap::new();
+            for row in &bundle.rows {
+                let own = row
+                    .cells
+                    .get(OWN_UUID_COL)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let parent = row
+                    .cells
+                    .get("parent_uuid")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                if own.is_empty() || parent.is_empty() {
+                    continue;
                 }
-                lock_imported_device_parents(&mut tx, resolved_devices.values()).await?;
-                // 与模板删除共用行锁，避免 COUNT 后被 ON DELETE SET NULL。
-                let template_ids = resolved_devices
-                    .values()
-                    .filter_map(|values| {
-                        values
-                            .get("template_id")
-                            .and_then(|value| value.as_deref())
-                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                    })
-                    .collect::<Vec<_>>();
-                foims_resource::device::lock_device_template_rows(&mut tx, &template_ids)
-                    .await
-                    .map_err(DataError::from)?;
-            }
-
-            let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
-            // 线路先解析完整批端点，再统一排序加锁；主循环直接复用结果。
-            let mut resolved_cable_links: HashMap<usize, ResolvedValues> = HashMap::new();
-            if *table == "cable_links" {
-                for row in &ordered {
-                    let mut values =
-                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
-                    normalize_row_key(table, &mut values);
-                    if !seen_keys.insert(key_tuple(spec, &values)) {
-                        return Err(DataError::Validation(
-                            msg("server.import_export.duplicate_key")
-                                .with("table", table)
-                                .with("row", row.row_no),
-                        ));
-                    }
-                    resolved_cable_links.insert(row.row_no, values);
+                if let (Ok(own), Ok(parent)) =
+                    (uuid::Uuid::parse_str(own), uuid::Uuid::parse_str(parent))
+                {
+                    parent_of.insert(own.to_string(), parent.to_string());
                 }
-                lock_imported_cable_link_endpoints(&mut tx, resolved_cable_links.values()).await?;
             }
+            ordered.sort_by_key(|row| {
+                let own = row.cells.get(OWN_UUID_COL).cloned().unwrap_or_default();
+                let mut current = uuid::Uuid::parse_str(&own)
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let mut depth = 0usize;
+                while depth < 1000 {
+                    let Some(parent) = parent_of.get(&current) else {
+                        break;
+                    };
+                    depth += 1;
+                    current = parent.clone();
+                }
+                depth
+            });
+        } else if table == "rooms" {
+            // 已存在房间在事务开始时按 UUID 排序预锁；尚不存在的新房间
+            // 无法预锁，统一按名称 INSERT/UPSERT，避免并发批次交叉等待
+            // 唯一索引记录。
+            ordered.sort_by(|left, right| {
+                left.cells
+                    .get("name")
+                    .cmp(&right.cells.get("name"))
+                    .then_with(|| left.row_no.cmp(&right.row_no))
+            });
+        }
 
-            let mut imported_device_ids: Vec<String> = Vec::new();
-            let mut power_limit_ids: Vec<(String, i32)> = Vec::new();
-            let mut location_room_cache: HashMap<String, Option<bool>> = HashMap::new();
+        // 设备行先完成引用解析，并在任何设备 UPSERT 前统一锁住新旧
+        // 空间父级。主循环复用结果，避免重复加密凭据。
+        let mut resolved_devices: HashMap<usize, ResolvedValues> = HashMap::new();
+        if table == "devices" {
             for row in &ordered {
-                let mut values = if *table == "devices" {
-                    resolved_devices.remove(&row.row_no).ok_or_else(|| {
-                        DataError::Internal(
-                            msg("server.import_export.spec_missing")
-                                .with("table", table)
-                                .with("row", row.row_no),
-                        )
-                    })?
-                } else if *table == "cable_links" {
-                    resolved_cable_links.remove(&row.row_no).ok_or_else(|| {
-                        DataError::Internal(
-                            msg("server.import_export.spec_missing")
-                                .with("table", table)
-                                .with("row", row.row_no),
-                        )
-                    })?
-                } else {
-                    let mut values =
-                        resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
-                    normalize_row_key(table, &mut values);
+                let mut values =
+                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                normalize_row_key(table, &mut values);
+                resolved_devices.insert(row.row_no, values);
+            }
+            lock_imported_device_parents(&mut tx, resolved_devices.values()).await?;
+            // 与模板删除共用行锁，避免 COUNT 后被 ON DELETE SET NULL。
+            let template_ids = resolved_devices
+                .values()
+                .filter_map(|values| {
                     values
-                };
-                // 组织结构校验（与 API 端口径对齐，防止导入病态数据使
-                // 组织相关接口持续报错）：模板 levels 结构、组织 type_path 可解析性
-                match *table {
-                    "org_templates" => validate_template_levels(&values, row)?,
-                    "organizations" => {
-                        validate_org_type_path(
-                            &mut tx,
-                            &mut org_templates,
-                            &mut org_parents,
-                            &mut values,
-                            row,
-                        )
-                        .await?
-                    }
-                    "devices" => {
-                        validate_device_location(&mut tx, &mut location_room_cache, &values, row)
-                            .await?
-                    }
-                    _ => {}
-                }
-                if *table != "cable_links" && !seen_keys.insert(key_tuple(spec, &values)) {
+                        .get("template_id")
+                        .and_then(|value| value.as_deref())
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                })
+                .collect::<Vec<_>>();
+            foims_resource::device::lock_device_template_rows(&mut tx, &template_ids)
+                .await
+                .map_err(DataError::from)?;
+        }
+
+        let mut seen_keys: HashSet<Vec<Option<String>>> = HashSet::new();
+        // 线路先解析完整批端点，再统一排序加锁；主循环直接复用结果。
+        let mut resolved_cable_links: HashMap<usize, ResolvedValues> = HashMap::new();
+        if table == "cable_links" {
+            for row in &ordered {
+                let mut values =
+                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                normalize_row_key(table, &mut values);
+                if !seen_keys.insert(key_tuple(spec, &values)) {
                     return Err(DataError::Validation(
                         msg("server.import_export.duplicate_key")
                             .with("table", table)
                             .with("row", row.row_no),
                     ));
                 }
-                if *table == "interface_ips" {
-                    validate_ip_in_room(&mut tx, &values, row).await?;
-                }
-                let (row_id, is_update) = upsert_row(&mut tx, spec, &meta, &values).await?;
-                if let Ok(id) = uuid::Uuid::parse_str(&row_id) {
-                    match *table {
-                        "network_regions" => imported_region_ids.push(id),
-                        "rooms" => imported_room_ids.push(id),
-                        "room_networks" => {
-                            if let Some(room_id) = values
-                                .get("room_id")
-                                .and_then(|value| value.as_deref())
-                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                            {
-                                imported_room_ids.push(room_id);
-                            }
-                        }
-                        "network_cidrs" => imported_subnet_ids.push(id),
-                        "employees" => imported_employee_ids.push(id),
-                        "positions" => imported_position_ids.push(id),
-                        // 只导入子表、不带 rooms 时，也必须复核目标房间的
-                        // 房型和管理人组织；room_id 已由引用解析为 UUID。
-                        "workstations" | "cabinets" => {
-                            if *table == "cabinets" {
-                                imported_cabinet_ids.push(id);
-                            }
-                            if let Some(room_id) = values
-                                .get("room_id")
-                                .and_then(|value| value.as_deref())
-                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                            {
-                                imported_room_ids.push(room_id);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                validate_import_business_row(&mut tx, spec, &values, &row_id, row).await?;
-                if is_update {
-                    updated += 1;
-                } else {
-                    inserted += 1;
-                }
-                // 功率容量校验（upsert 落库后按 DB 最终状态校验，超限整批
-                // 回滚）：rooms/cabinets 行校验"上限 ≥ 已分配"，devices 行
-                // 校验"含本行后不超上限"。双向覆盖使模块导入顺序不影响
-                // 最终不变量；错误消息沿用 API 端 power_exceeded 系列
-                match *table {
-                    "rooms" | "cabinets" => {
-                        if let Some(total) = values
-                            .get("total_power_watts")
-                            .cloned()
-                            .flatten()
-                            .and_then(|total| total.parse::<i32>().ok())
-                        {
-                            power_limit_ids.push((row_id, total));
-                        }
-                    }
-                    "devices" => imported_device_ids.push(row_id),
-                    _ => {}
-                }
+                resolved_cable_links.insert(row.row_no, values);
             }
-            // 模板可能在本轮稍后的组织行中继续修正路径，因此存量节点的
-            // 兼容性在所有表写入完成后统一复核。
-            match *table {
-                "rooms" => validate_room_power_batch(&mut tx, &power_limit_ids).await?,
-                "cabinets" => validate_cabinet_power_batch(&mut tx, &power_limit_ids).await?,
-                "devices" if !imported_device_ids.is_empty() => {
-                    validate_devices_power(&mut tx, &imported_device_ids).await?;
+            lock_imported_cable_link_endpoints(&mut tx, resolved_cable_links.values()).await?;
+        }
+
+        let mut imported_device_ids: Vec<String> = Vec::new();
+        let mut power_limit_ids: Vec<(String, i32)> = Vec::new();
+        let mut location_room_cache: HashMap<String, Option<bool>> = HashMap::new();
+        for row in &ordered {
+            let mut values = if table == "devices" {
+                resolved_devices.remove(&row.row_no).ok_or_else(|| {
+                    DataError::Internal(
+                        msg("server.import_export.spec_missing")
+                            .with("table", table)
+                            .with("row", row.row_no),
+                    )
+                })?
+            } else if table == "cable_links" {
+                resolved_cable_links.remove(&row.row_no).ok_or_else(|| {
+                    DataError::Internal(
+                        msg("server.import_export.spec_missing")
+                            .with("table", table)
+                            .with("row", row.row_no),
+                    )
+                })?
+            } else {
+                let mut values =
+                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                normalize_row_key(table, &mut values);
+                values
+            };
+            // 组织结构校验（与 API 端口径对齐，防止导入病态数据使
+            // 组织相关接口持续报错）：模板 levels 结构、组织 type_path 可解析性
+            match table {
+                "org_templates" => validate_template_levels(&values, row)?,
+                "organizations" => {
+                    validate_org_type_path(
+                        &mut tx,
+                        &mut org_templates,
+                        &mut org_parents,
+                        &mut values,
+                        row,
+                    )
+                    .await?
+                }
+                "devices" => {
+                    validate_device_location(&mut tx, &mut location_room_cache, &values, row)
+                        .await?
                 }
                 _ => {}
             }
-            summary.push(json!({
-                "table": table,
-                "inserted": inserted,
-                "updated": updated,
-            }));
+            if table != "cable_links" && !seen_keys.insert(key_tuple(spec, &values)) {
+                return Err(DataError::Validation(
+                    msg("server.import_export.duplicate_key")
+                        .with("table", table)
+                        .with("row", row.row_no),
+                ));
+            }
+            if table == "interface_ips" {
+                validate_ip_in_room(&mut tx, &values, row).await?;
+            }
+            let (row_id, is_update) = upsert_row(&mut tx, spec, &meta, &values).await?;
+            if let Some(exported_uuid) = parse_own_uuid(&row.cells, table, row.row_no)? {
+                resolver.register_alias(&exported_uuid, &row_id);
+            }
+            if let Ok(id) = uuid::Uuid::parse_str(&row_id) {
+                match table {
+                    "network_regions" => imported_region_ids.push(id),
+                    "rooms" => imported_room_ids.push(id),
+                    "room_networks" => {
+                        if let Some(room_id) = values
+                            .get("room_id")
+                            .and_then(|value| value.as_deref())
+                            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                        {
+                            imported_room_ids.push(room_id);
+                        }
+                    }
+                    "network_cidrs" => imported_subnet_ids.push(id),
+                    "employees" => imported_employee_ids.push(id),
+                    "positions" => imported_position_ids.push(id),
+                    // 只导入子表、不带 rooms 时，也必须复核目标房间的
+                    // 房型和管理人组织；room_id 已由引用解析为 UUID。
+                    "workstations" | "cabinets" => {
+                        if table == "cabinets" {
+                            imported_cabinet_ids.push(id);
+                        }
+                        if let Some(room_id) = values
+                            .get("room_id")
+                            .and_then(|value| value.as_deref())
+                            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                        {
+                            imported_room_ids.push(room_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            validate_import_business_row(&mut tx, spec, &values, &row_id, row).await?;
+            if is_update {
+                updated += 1;
+            } else {
+                inserted += 1;
+            }
+            // 功率容量校验（upsert 落库后按 DB 最终状态校验，超限整批
+            // 回滚）：rooms/cabinets 行校验"上限 ≥ 已分配"，devices 行
+            // 校验"含本行后不超上限"。双向覆盖使模块导入顺序不影响
+            // 最终不变量；错误消息沿用 API 端 power_exceeded 系列
+            match table {
+                "rooms" | "cabinets" => {
+                    if let Some(total) = values
+                        .get("total_power_watts")
+                        .cloned()
+                        .flatten()
+                        .and_then(|total| total.parse::<i32>().ok())
+                    {
+                        power_limit_ids.push((row_id, total));
+                    }
+                }
+                "devices" => imported_device_ids.push(row_id),
+                _ => {}
+            }
         }
+        // 模板可能在本轮稍后的组织行中继续修正路径，因此存量节点的
+        // 兼容性在所有表写入完成后统一复核。
+        match table {
+            "rooms" => validate_room_power_batch(&mut tx, &power_limit_ids).await?,
+            "cabinets" => validate_cabinet_power_batch(&mut tx, &power_limit_ids).await?,
+            "devices" if !imported_device_ids.is_empty() => {
+                validate_devices_power(&mut tx, &imported_device_ids).await?;
+            }
+            _ => {}
+        }
+        summary.push(json!({
+            "table": table,
+            "inserted": inserted,
+            "updated": updated,
+        }));
     }
 
     if !imported_employee_ids.is_empty() {

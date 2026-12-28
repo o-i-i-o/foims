@@ -186,17 +186,3 @@ fn ip来源仅新增写入而更新保持现态() {
         Some("active")
     );
 }
-
-#[test]
-fn 数据库错误只有未找到会转为引用错误() {
-    let missing = DataError::NotFound(msg("server.common.not_found"));
-    let converted = contextual_lookup_error(missing, "devices", 7, "device", "机房/不存在");
-    let DataError::Validation(message) = converted else {
-        panic!("未找到应转成引用校验错误");
-    };
-    assert_eq!(message.key(), "server.import_export.ref_not_found");
-
-    let database = DataError::Database(msg("server.db.operation_failed"));
-    let kept = contextual_lookup_error(database, "devices", 7, "device", "x");
-    assert!(matches!(kept, DataError::Database(_)));
-}

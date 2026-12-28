@@ -1,21 +1,21 @@
 //! CSV 数据导出与导入模板下载。
 //!
-//! 按模块导出时每张业务表导出为一个 CSV 文件（`表名.csv`）并打包为 ZIP
-//! （全部模块或指定模块）；按 `table` 参数导出单表时直接下发裸 CSV
-//! 文件（不再套 ZIP）。CSV 中外键一律写为业务名称（列定义见
-//! [`crate::spec`]），不含 UUID 与时间戳列；导入端按业务键匹配资源、
-//! UUID 由数据库生成。
+//! 按模块或表集合导出时，每张业务表导出为一个 CSV 文件（`表名.csv`）并
+//! 打包为 ZIP；表顺序按链路从 root 到 top（子表在前）：先导出引用方、
+//! 最后导出被引用的父表（如网段先于网络区域）。支持全部模块、单模块、
+//! 逗号分隔的多个模块（`type`）以及跨模块任意表子集（`tables`）。按
+//! `table` 参数导出单表时直接下发裸 CSV。
+//! 每张表首列为记录本级 UUID，外键列写上级记录UUID（列定义见 [`crate::spec`]），不含时间戳列；
+//！导入端按业务键匹配资源，新记录 UUID 由数据库生成，批内引用经导出 UUID 自动映射。
 //! 设备表中的 SNMP/IPMI 口令与 SNMP community 在导出时一律置空（脱敏），
 //! 不以明文或密文形式离开本实例；IPMI 用户名、端口与认证算法仍随台账导出。
 //! 跨实例迁移需在新实例手工补录秘密，更新既有设备时空秘密不会清除旧值。
 //! 文件带 UTF-8 BOM，便于 Excel 直接打开中文内容。
 
-mod names;
 mod write;
 
-use self::names::load_name_context;
 use self::write::{EXPORT_CHANNEL_DEPTH, ExportCommand, ExportFormat, ResponseHandoff};
-use crate::modules::{MODULES, ModuleDef};
+use crate::modules::{MODULES, ModuleDef, export_order, find_module};
 use crate::spec::find_spec;
 use crate::types::{DataError, DataProvider, DataResult};
 use axum::extract::Query;
@@ -25,7 +25,7 @@ use chrono::Utc;
 use foims_common::msg;
 use serde_json::Value;
 use sqlx::{Connection, PgConnection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
 /// 写入任务异常退出或被运行时取消时统一转换为内部错误。
@@ -53,19 +53,47 @@ fn zip_response(data: Vec<u8>, filename: String) -> Response {
         .into_response()
 }
 
-/// 解析导出类型参数为模块集合。
+/// 拆分逗号分隔参数并去除空白项。
+fn parse_list(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// 解析导出类型参数为模块集合：支持 `all`、单模块、逗号分隔的多模块。
 fn resolve_modules(export_type: &str) -> DataResult<Vec<&'static ModuleDef>> {
-    if export_type == "all" {
-        Ok(MODULES.iter().collect())
-    } else {
-        Ok(vec![crate::modules::find_module(export_type).ok_or_else(
-            || {
-                DataError::Validation(
-                    msg("server.import_export.unknown_export_type").with("type", export_type),
-                )
-            },
-        )?])
+    let names = parse_list(export_type);
+    if names.is_empty() {
+        return Err(DataError::Validation(
+            msg("server.import_export.unknown_export_type").with("type", export_type),
+        ));
     }
+    if names.contains(&"all") {
+        return Ok(MODULES.iter().collect());
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            find_module(name).ok_or_else(|| {
+                DataError::Validation(
+                    msg("server.import_export.unknown_export_type").with("type", name),
+                )
+            })
+        })
+        .collect()
+}
+
+/// 将选中表按导出链路顺序（root → top，子表在前）编排并去重。
+fn order_export_tables(tables: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
+    let mut pending: HashSet<&'static str> = tables.into_iter().collect();
+    let mut ordered = Vec::with_capacity(pending.len());
+    for table in export_order() {
+        if pending.remove(table) {
+            ordered.push(table);
+        }
+    }
+    ordered
 }
 
 /// 按主键游标读取一批表行（JSON 对象），避免整表同时驻留内存。
@@ -112,11 +140,33 @@ struct ExportPlan {
 }
 
 enum ExportTarget {
-    Module(String),
+    Zip(String),
     Table(&'static str),
 }
 
 fn resolve_export_plan(params: &HashMap<String, String>) -> DataResult<ExportPlan> {
+    // 支持跨多个模块挑选任意表子集（`tables` 逗号分隔），导出为 ZIP。
+    if let Some(raw) = params.get("tables").map(String::as_str) {
+        let names = parse_list(raw);
+        if names.is_empty() {
+            return Err(DataError::Validation(
+                msg("server.import_export.unknown_export_table").with("table", raw),
+            ));
+        }
+        let mut selected = Vec::with_capacity(names.len());
+        for name in names {
+            let spec = find_spec(name).ok_or_else(|| {
+                DataError::Validation(
+                    msg("server.import_export.unknown_export_table").with("table", name),
+                )
+            })?;
+            selected.push(spec.table);
+        }
+        return Ok(ExportPlan {
+            tables: order_export_tables(selected),
+            target: ExportTarget::Zip("selected".to_string()),
+        });
+    }
     if let Some(table) = params.get("table").map(String::as_str) {
         let spec = find_spec(table).ok_or_else(|| {
             DataError::Validation(
@@ -130,12 +180,18 @@ fn resolve_export_plan(params: &HashMap<String, String>) -> DataResult<ExportPla
     }
     let export_type = params.get("type").map(String::as_str).unwrap_or("all");
     let selected = resolve_modules(export_type)?;
+    let label = if export_type.contains(',') {
+        "selected".to_string()
+    } else {
+        export_type.to_string()
+    };
     Ok(ExportPlan {
-        tables: selected
-            .iter()
-            .flat_map(|module| module.tables.iter().copied())
-            .collect(),
-        target: ExportTarget::Module(export_type.to_string()),
+        tables: order_export_tables(
+            selected
+                .iter()
+                .flat_map(|module| module.tables.iter().copied()),
+        ),
+        target: ExportTarget::Zip(label),
     })
 }
 
@@ -240,17 +296,14 @@ pub async fn export_csv<P: DataProvider>(
         .execute(&mut *tx)
         .await
         .map_err(DataError::from)?;
-    let ctx = load_name_context(&mut tx).await?;
-
     let (commands_tx, commands_rx) = mpsc::channel(EXPORT_CHANNEL_DEPTH);
     let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
     let format = match &plan.target {
         ExportTarget::Table(_) => ExportFormat::Csv,
-        ExportTarget::Module(_) => ExportFormat::Zip,
+        ExportTarget::Zip(_) => ExportFormat::Zip,
     };
-    let writer = tokio::task::spawn_blocking(move || {
-        write::write_export(ctx, commands_rx, completed_tx, format)
-    });
+    let writer =
+        tokio::task::spawn_blocking(move || write::write_export(commands_rx, completed_tx, format));
 
     let produce_result = produce_export(&mut tx, &plan.tables, &commands_tx).await;
     // 显式关闭生产端：查询失败或提前返回时，写入端在处理完已入队批次后
@@ -300,7 +353,7 @@ pub async fn export_csv<P: DataProvider>(
             "text/csv; charset=utf-8",
             format!("foims_export_{table}_{timestamp}.csv"),
         ),
-        ExportTarget::Module(label) => (
+        ExportTarget::Zip(label) => (
             "application/zip",
             format!("foims_export_{label}_{timestamp}.zip"),
         ),
@@ -326,14 +379,14 @@ pub async fn export_csv<P: DataProvider>(
     Ok(response)
 }
 
-/// GET /api/system/import-export/template：下载所选模块的空 CSV 模板 ZIP
-/// （`type` 缺省 all，未知模块名 400；不访问数据库，表头与导出一致）。
+/// GET /api/system/import-export/template：下载所选模块或表集合的空 CSV
+/// 模板 ZIP（`type` 缺省 all，支持多模块逗号分隔与 `tables` 任意表子集；
+/// 不访问数据库，表头与导出一致）。
 pub async fn download_template(type_param: Query<HashMap<String, String>>) -> DataResult<Response> {
-    let export_type = type_param.get("type").map(String::as_str).unwrap_or("all");
-    let selected = resolve_modules(export_type)?;
+    let plan = resolve_export_plan(&type_param)?;
 
     // 模板虽小，CSV/ZIP 编码仍是同步 CPU/内存工作，统一放到阻塞线程池。
-    let zip_data = tokio::task::spawn_blocking(move || write::build_template_zip(selected))
+    let zip_data = tokio::task::spawn_blocking(move || write::build_template_zip(&plan.tables))
         .await
         .map_err(|error| blocking_task_failed("csv_template_zip", error))??;
 
@@ -369,9 +422,47 @@ mod tests {
     }
 
     #[test]
-    fn 模块导出计划保持模块内表顺序() {
+    fn 模块导出按导出链路从root到top排列() {
         let plan = resolve_export_plan(&params(&[("type", "network")])).unwrap();
-        assert_eq!(plan.tables, vec!["network_regions", "network_cidrs"]);
-        assert!(matches!(plan.target, ExportTarget::Module(label) if label == "network"));
+        assert_eq!(plan.tables, vec!["network_cidrs", "network_regions"]);
+        assert!(matches!(plan.target, ExportTarget::Zip(label) if label == "network"));
+    }
+
+    #[test]
+    fn 多模块表子集按导出链路排序并支持跨模块选择() {
+        let plan = resolve_export_plan(&params(&[(
+            "tables",
+            "network_regions,rooms,network_cidrs,devices,organizations",
+        )]))
+        .unwrap();
+        assert_eq!(
+            plan.tables,
+            vec![
+                "devices",
+                "rooms",
+                "network_cidrs",
+                "network_regions",
+                "organizations",
+            ]
+        );
+        assert!(matches!(plan.target, ExportTarget::Zip(label) if label == "selected"));
+    }
+
+    #[test]
+    fn 多模块导出类型按逗号展开并拒绝未知模块() {
+        let plan = resolve_export_plan(&params(&[("type", "network,room")])).unwrap();
+        assert_eq!(
+            plan.tables,
+            vec![
+                "net_outlets",
+                "workstations",
+                "room_networks",
+                "rooms",
+                "network_cidrs",
+                "network_regions",
+            ]
+        );
+        assert!(resolve_export_plan(&params(&[("type", "network,missing")])).is_err());
+        assert!(resolve_export_plan(&params(&[("tables", "rooms,missing")])).is_err());
     }
 }

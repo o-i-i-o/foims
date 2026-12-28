@@ -62,7 +62,7 @@ pub(super) async fn validate_org_type_path(
     let explicit_template = values.get("template_id").cloned().flatten();
 
     // 根节点 type_path 只能为 "0"。新建根必须显式选择模板；更新既有根
-    // 省略 template_name 时沿用库内模板，避免全量导出缺列场景误伤更新。
+    // 省略 template_uuid 时沿用库内模板，避免全量导出缺列场景误伤更新。
     if parent_id.is_empty() {
         if type_path != "0" {
             return Err(DataError::Validation(
@@ -134,7 +134,7 @@ pub(super) async fn validate_org_type_path(
                     .with("row", row.row_no),
             ));
         }
-        // API 强制子节点继承父模板；CSV 省略 template_name 时自动补齐。
+        // API 强制子节点继承父模板；CSV 省略 template_uuid 时自动补齐。
         values.insert("template_id".to_string(), Some(parent_template.clone()));
         let levels = load_org_template(conn, templates, &parent_template).await?;
         let parent_type = foims_common::org_levels::resolve_type_name(&levels, &parent_path)
@@ -143,7 +143,7 @@ pub(super) async fn validate_org_type_path(
                     msg("server.import_export.template_unresolved")
                         .with("table", "organizations")
                         .with("row", row.row_no)
-                        .with("column", "parent_path")
+                        .with("column", "type_path")
                         .with("value", &parent_path),
                 )
             })?;
@@ -185,7 +185,7 @@ pub(super) fn validate_root_org(
 ) -> Result<(), foims_common::AppMessage> {
     if template_id.is_none() {
         return Err(
-            msg("server.organization.root_template_required").with("column", "template_name")
+            msg("server.organization.root_template_required").with("column", "template_uuid")
         );
     }
     if type_path != "0" {
@@ -205,7 +205,7 @@ pub(super) fn inherit_child_template(
         && explicit != parent_template
     {
         return Err(msg("server.organization.type_path_mismatch")
-            .with("column", "template_name")
+            .with("column", "template_uuid")
             .with("actual", explicit));
     }
     Ok(parent_template.to_string())

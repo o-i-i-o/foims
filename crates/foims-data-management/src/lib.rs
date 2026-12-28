@@ -10,7 +10,6 @@ mod file_response;
 pub mod import;
 pub mod logs;
 pub mod modules;
-pub mod names;
 pub mod spec;
 pub mod types;
 

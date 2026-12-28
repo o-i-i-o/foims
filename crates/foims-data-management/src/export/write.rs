@@ -6,9 +6,7 @@
 //! 提前取消、写入失败、事务提交失败、handler 硬取消和响应构造失败，
 //! 都会经守卫在 blocking 线程删除半成品；响应成功后才改为由文件流接管。
 
-use super::names::{NameContext, info_to_csv, ref_to_csv};
 use crate::import::rows::TableMeta;
-use crate::modules::ModuleDef;
 use crate::spec::{DEVICE_SECRET_COLUMNS, TableSpec, headers};
 use crate::temp_file::remove_temp_file;
 use crate::types::{DataError, DataResult};
@@ -137,38 +135,36 @@ pub(super) fn zip_files(files: Vec<(String, Vec<u8>)>) -> DataResult<Vec<u8>> {
 }
 
 /// 在阻塞线程池中生成空模板 ZIP，保持原有逐表跳过与告警行为。
-pub(super) fn build_template_zip(selected: Vec<&'static ModuleDef>) -> DataResult<Vec<u8>> {
+pub(super) fn build_template_zip(tables: &[&'static str]) -> DataResult<Vec<u8>> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    for module in selected {
-        for table in module.tables {
-            let Some(spec) = crate::spec::TABLE_SPECS.iter().find(|s| s.table == *table) else {
-                // 规格缺失属模块/表清单与 TABLE_SPECS 漂移，留痕排查
-                log_warn!("log.import_export.template_spec_missing", table = table);
-                continue;
-            };
-            let mut out = Cursor::new(Vec::new());
-            // BOM 写入失败按无模板处理（内存写入不会失败）
-            if out.write_all(&[0xEF, 0xBB, 0xBF]).is_err() {
-                continue;
-            }
-            let mut writer = csv::Writer::from_writer(out);
-            if let Err(e) = writer.write_record(headers(spec)) {
+    for table in tables {
+        let Some(spec) = crate::spec::TABLE_SPECS.iter().find(|s| s.table == *table) else {
+            // 规格缺失属模块/表清单与 TABLE_SPECS 漂移，留痕排查
+            log_warn!("log.import_export.template_spec_missing", table = table);
+            continue;
+        };
+        let mut out = Cursor::new(Vec::new());
+        // BOM 写入失败按无模板处理（内存写入不会失败）
+        if out.write_all(&[0xEF, 0xBB, 0xBF]).is_err() {
+            continue;
+        }
+        let mut writer = csv::Writer::from_writer(out);
+        if let Err(e) = writer.write_record(headers(spec)) {
+            log_warn!(
+                "log.import_export.template_write_failed",
+                table = table,
+                error = e
+            );
+            continue;
+        }
+        match writer.into_inner() {
+            Ok(inner) => files.push((format!("{table}.csv"), inner.into_inner())),
+            Err(e) => {
                 log_warn!(
                     "log.import_export.template_write_failed",
                     table = table,
                     error = e
                 );
-                continue;
-            }
-            match writer.into_inner() {
-                Ok(inner) => files.push((format!("{table}.csv"), inner.into_inner())),
-                Err(e) => {
-                    log_warn!(
-                        "log.import_export.template_write_failed",
-                        table = table,
-                        error = e
-                    );
-                }
             }
         }
     }
@@ -243,25 +239,30 @@ fn redact_device_secrets(row: &mut Value) {
 }
 
 /// 将一行写入 CSV writer（调用方负责 BOM 与表头）。
+///
+/// 首列固定输出本级 UUID，后续列按规格顺序输出；引用列直接输出外键 UUID。
 fn write_csv_row<W: Write>(
     writer: &mut csv::Writer<W>,
     spec: &TableSpec,
-    ctx: &NameContext,
     meta: &TableMeta,
     row: &mut Value,
 ) -> DataResult<()> {
     if spec.table == "devices" {
         redact_device_secrets(row);
     }
-    let mut record: Vec<String> = Vec::with_capacity(spec.columns.len());
+    let mut record: Vec<String> = Vec::with_capacity(spec.columns.len() + 1);
+    let own_uuid = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    record.push(escape_csv_formula(own_uuid));
     for col in spec.columns {
         let value = match col {
             crate::spec::Col::Plain(db_col) => value_to_csv(
                 row.get(*db_col).unwrap_or(&Value::Null),
                 meta.columns.get(*db_col).map(|column| column.udt.as_str()),
             ),
-            crate::spec::Col::Ref { csv: _, db, target } => ref_to_csv(ctx, target, row, db)?,
-            crate::spec::Col::Info(csv_col) => info_to_csv(ctx, spec.table, csv_col, row)?,
+            crate::spec::Col::Ref { db, .. } => value_to_csv(
+                row.get(*db).unwrap_or(&Value::Null),
+                meta.columns.get(*db).map(|column| column.udt.as_str()),
+            ),
         };
         record.push(escape_csv_formula(&value));
     }
@@ -279,7 +280,6 @@ enum TableWriteOutcome {
 fn write_table_stream<W: Write>(
     output: &mut W,
     commands: &mut mpsc::Receiver<ExportCommand>,
-    ctx: &NameContext,
     spec: &'static TableSpec,
     meta: &TableMeta,
 ) -> DataResult<TableWriteOutcome> {
@@ -295,7 +295,7 @@ fn write_table_stream<W: Write>(
         match commands.blocking_recv() {
             Some(ExportCommand::Batch(rows)) => {
                 for (_, mut row) in rows {
-                    write_csv_row(&mut csv, spec, ctx, meta, &mut row)?;
+                    write_csv_row(&mut csv, spec, meta, &mut row)?;
                 }
                 csv.flush().map_err(csv_build_failed)?;
             }
@@ -315,27 +315,25 @@ fn write_table_stream<W: Write>(
 fn write_table(
     zip: &mut ZipWriter<File>,
     commands: &mut mpsc::Receiver<ExportCommand>,
-    ctx: &NameContext,
     spec: &'static TableSpec,
     meta: &TableMeta,
     options: SimpleFileOptions,
 ) -> DataResult<TableWriteOutcome> {
     zip.start_file(format!("{}.csv", spec.table).as_str(), options)
         .map_err(zip_create_failed)?;
-    write_table_stream(zip, commands, ctx, spec, meta)
+    write_table_stream(zip, commands, spec, meta)
 }
 
 /// 在阻塞线程池中创建文件并执行导出，完成后等待响应接管或调用方消失。
 pub(super) fn write_export(
-    ctx: NameContext,
     commands: mpsc::Receiver<ExportCommand>,
     completed_tx: oneshot::Sender<CompletedExport>,
     format: ExportFormat,
 ) -> DataResult<()> {
     let (path, file) = create_temp_file("export")?;
     match format {
-        ExportFormat::Zip => run_zip_writer(path, file, ctx, commands, completed_tx),
-        ExportFormat::Csv => run_csv_writer(path, file, ctx, commands, completed_tx),
+        ExportFormat::Zip => run_zip_writer(path, file, commands, completed_tx),
+        ExportFormat::Csv => run_csv_writer(path, file, commands, completed_tx),
     }
 }
 
@@ -376,7 +374,6 @@ fn handoff_completed(
 fn run_zip_writer(
     path: PathBuf,
     file: File,
-    ctx: NameContext,
     mut commands: mpsc::Receiver<ExportCommand>,
     completed_tx: oneshot::Sender<CompletedExport>,
 ) -> DataResult<()> {
@@ -389,7 +386,7 @@ fn run_zip_writer(
     loop {
         match commands.blocking_recv() {
             Some(ExportCommand::BeginTable { spec, meta }) => {
-                match write_table(&mut zip, &mut commands, &ctx, spec, &meta, options)? {
+                match write_table(&mut zip, &mut commands, spec, &meta, options)? {
                     TableWriteOutcome::Completed => {}
                     TableWriteOutcome::ProducerStopped => return Ok(()),
                 }
@@ -413,7 +410,6 @@ fn run_zip_writer(
 fn run_csv_writer(
     path: PathBuf,
     file: File,
-    ctx: NameContext,
     mut commands: mpsc::Receiver<ExportCommand>,
     completed_tx: oneshot::Sender<CompletedExport>,
 ) -> DataResult<()> {
@@ -427,7 +423,7 @@ fn run_csv_writer(
                 if table_written {
                     return Err(csv_build_failed("单 CSV 导出只允许包含一张表"));
                 }
-                match write_table_stream(&mut file, &mut commands, &ctx, spec, &meta)? {
+                match write_table_stream(&mut file, &mut commands, spec, &meta)? {
                     TableWriteOutcome::Completed => table_written = true,
                     TableWriteOutcome::ProducerStopped => return Ok(()),
                 }
@@ -503,9 +499,8 @@ mod tests {
         oneshot::Receiver<CompletedExport>,
     ) {
         let (completed_tx, completed_rx) = oneshot::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            run_zip_writer(path, file, NameContext::default(), commands, completed_tx)
-        });
+        let writer =
+            tokio::task::spawn_blocking(move || run_zip_writer(path, file, commands, completed_tx));
         (writer, completed_rx)
     }
 
@@ -518,9 +513,8 @@ mod tests {
         oneshot::Receiver<CompletedExport>,
     ) {
         let (completed_tx, completed_rx) = oneshot::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            run_csv_writer(path, file, NameContext::default(), commands, completed_tx)
-        });
+        let writer =
+            tokio::task::spawn_blocking(move || run_csv_writer(path, file, commands, completed_tx));
         (writer, completed_rx)
     }
 
@@ -553,6 +547,7 @@ mod tests {
             ExportCommand::Batch(vec![(
                 "id-1".to_string(),
                 json!({
+                    "id": "id-1",
                     "name": "=cmd",
                     "levels": 3,
                     "icons": null,
@@ -642,8 +637,8 @@ mod tests {
 
         assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
         let csv_text = String::from_utf8(csv_bytes).unwrap();
-        assert!(csv_text.contains("name,levels,icons,description"));
-        assert!(csv_text.contains("'=cmd,3,,说明"));
+        assert!(csv_text.contains("uuid,name,levels,icons,description"));
+        assert!(csv_text.contains("id-1,'=cmd,3,,说明"));
 
         drop(completed);
         writer.await.unwrap().unwrap();
@@ -673,8 +668,8 @@ mod tests {
         assert!(!csv_bytes.starts_with(b"PK"));
         assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
         let csv_text = String::from_utf8(csv_bytes).unwrap();
-        assert!(csv_text.contains("name,levels,icons,description"));
-        assert!(csv_text.contains("'=cmd,3,,说明"));
+        assert!(csv_text.contains("uuid,name,levels,icons,description"));
+        assert!(csv_text.contains("id-1,'=cmd,3,,说明"));
 
         drop(completed);
         writer.await.unwrap().unwrap();

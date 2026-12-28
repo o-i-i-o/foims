@@ -1,8 +1,10 @@
 /**
- * CSV 数据导入导出复用逻辑（系统-数据管理按模块 ZIP，资源管理按单表 CSV）：
+ * CSV 数据导入导出复用逻辑：
+ * - module 模式：按模块/整体导出 ZIP、仅导入 ZIP（系统数据管理、组织页、
+ *   可视化页）；
+ * - table 模式：单表裸 CSV 导入导出（资源管理各子页）。
  * 导入前前端校验文件类型/大小/真实内容（与后端校验形成双重防线），
- * 导入成功展示逐表明细并触发调用方刷新回调；导出按 mode 选择模块 ZIP
- * 或单表裸 CSV 并触发浏览器下载。
+ * 导入成功展示逐表明细并触发调用方刷新回调；导出按 mode 触发浏览器下载。
  */
 import { ref, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
@@ -35,15 +37,14 @@ export function useCsvTransfer(options: CsvTransferOptions = {}) {
   const importResults = ref<ImportResultRow[]>([]);
   const exporting = ref(false);
 
-  // 前端校验上传文件的真实类型：扩展名 + magic bytes（模块模式接受 ZIP
-  // 与 CSV，单表模式仅接受 CSV；ZIP 须为 PK 压缩包头，CSV 须为不含 NUL
-  // 的文本，UTF-8 合法性由后端对完整文件校验）
+  // 前端校验上传文件的真实类型：模块模式仅接受 ZIP，单表模式仅接受 CSV。
+  // ZIP 须为 PK 压缩包头，CSV 须为不含 NUL 的文本（UTF-8 合法性由后端对
+  // 完整文件校验）。
   async function validateImportFile(file: File): Promise<boolean> {
     const name = file.name.toLowerCase();
-    const allowZip = mode === "module";
     const isZipName = name.endsWith(".zip");
     const isCsvName = name.endsWith(".csv");
-    if (!isCsvName && !(allowZip && isZipName)) {
+    if (mode === "module" ? !isZipName : !isCsvName) {
       showToast(t("import_export.invalid_file_type"), "error");
       return false;
     }

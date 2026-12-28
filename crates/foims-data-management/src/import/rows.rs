@@ -157,20 +157,25 @@ pub fn parse_csv(data: &[u8]) -> DataResult<(Vec<String>, Vec<CsvRow>)> {
 }
 
 /// 比较表头的多重集合：列顺序可任意，但列数和每列出现次数必须完全一致。
-/// parse_csv 已拒绝重复/空表头，这里仍独立校验，避免其他调用方绕过。
+/// 首列本级 `uuid` 可省略（导入时本级 UUID 由程序生成）；带 `uuid` 时
+/// 它同时作为批内引用别名的来源。parse_csv 已拒绝重复/空表头，这里仍
+/// 独立校验，避免其他调用方绕过。
 fn headers_match(headers: &[String], spec: &TableSpec) -> bool {
-    if headers.len() != spec.columns.len() {
-        return false;
-    }
-    let mut expected = spec
+    let mut base = spec
         .columns
         .iter()
         .map(crate::spec::Col::csv_name)
         .collect::<Vec<_>>();
+    base.sort_unstable();
     let mut actual = headers.iter().map(String::as_str).collect::<Vec<_>>();
-    expected.sort_unstable();
     actual.sort_unstable();
-    expected == actual
+    if actual == base {
+        return true;
+    }
+    let mut with_uuid = base;
+    with_uuid.push(crate::spec::OWN_UUID_COL);
+    with_uuid.sort_unstable();
+    actual == with_uuid
 }
 
 /// 按表头集合识别表（单文件导入不比对文件名）。
@@ -224,10 +229,10 @@ pub fn validate_value(meta: &ColumnMeta, value: &str) -> Result<(), AppMessage> 
             "true" | "false" => Ok(()),
             _ => Err(msg("server.import_export.field_invalid_bool")),
         },
-        "inet" => crate::names::parse_inet(value)
+        "inet" => foims_common::net::parse_inet(value)
             .map(|_| ())
             .ok_or_else(|| msg("server.import_export.field_invalid_ip")),
-        "cidr" => crate::names::parse_cidr(value)
+        "cidr" => foims_common::net::parse_cidr(value)
             .map(|_| ())
             .ok_or_else(|| msg("server.import_export.field_invalid_cidr")),
         "_inet" | "_cidr" => {

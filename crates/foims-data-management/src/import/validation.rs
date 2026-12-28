@@ -383,7 +383,7 @@ pub(super) async fn validate_device_location(
             msg("server.import_export.room_mismatch")
                 .with("table", "devices")
                 .with("row", row.row_no)
-                .with("column", "room_name"),
+                .with("column", "room_uuid"),
         )),
         Some(false) => Ok(()),
     }

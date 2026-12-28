@@ -142,7 +142,6 @@ pub(super) async fn resolve_row<P: DataProvider>(
 
     for col in spec.columns {
         match col {
-            Col::Info(_) => {}
             Col::Plain(db_col) => {
                 let raw = row.cells.get(*db_col).cloned().unwrap_or_default();
                 let column_meta = meta.columns.get(*db_col).ok_or_else(|| {
@@ -165,20 +164,6 @@ pub(super) async fn resolve_row<P: DataProvider>(
                     }
                     // 有默认值的列缺省，交给数据库填充
                     continue;
-                }
-                // 参与复合引用（"/" 路径）的名称列禁止包含分隔符
-                let slash_forbidden =
-                    COMPOSITE_NAME_TABLES.contains(&(spec.table, *db_col)) && raw.contains('/');
-                let colon_forbidden = crate::spec::COLON_FORBIDDEN_TABLES
-                    .contains(&(spec.table, *db_col))
-                    && raw.contains(':');
-                if slash_forbidden || colon_forbidden {
-                    return Err(DataError::Validation(
-                        msg("server.import_export.name_contains_separator")
-                            .with("table", spec.table)
-                            .with("row", row.row_no)
-                            .with("column", db_col),
-                    ));
                 }
                 if let Err(reason) = validate_value(column_meta, &raw) {
                     return Err(DataError::Validation(
@@ -330,6 +315,32 @@ pub(super) async fn resolve_row<P: DataProvider>(
             }
         }
     }
+
+    // 网卡必须属于同一设备（旧名称解析路径隐含的同设备约束）。
+    if spec.table == "device_interfaces"
+        && let Some(Some(nic_id)) = values.get("nic_id")
+    {
+        let device_id = values.get("device_id").cloned().flatten();
+        let nic_device: Option<String> =
+            sqlx::query_scalar("SELECT device_id::text FROM device_nics WHERE id = $1::uuid")
+                .bind(nic_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(DataError::from)?;
+        if nic_device.is_none() || nic_device != device_id {
+            let raw = row.cells.get("nic_uuid").cloned().unwrap_or_default();
+            return Err(DataError::Validation(
+                msg("server.import_export.ref_not_found")
+                    .with("table", spec.table)
+                    .with("row", row.row_no)
+                    .with("column", "nic_uuid")
+                    .with("value", &raw),
+            ));
+        }
+    }
+
+    // 拓扑端口归属与成员一致性（依赖其余列已解析）。
+    validate_topology_row(conn, spec, &values, row).await?;
 
     Ok(values)
 }

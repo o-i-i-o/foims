@@ -22,6 +22,7 @@ import ConnectionDetailModal from "../components/visualization/ConnectionDetailM
 import ContainerCoordModal from "../components/visualization/ContainerCoordModal.vue";
 import DeviceDetailPanel from "../components/visualization/DeviceDetailPanel.vue";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import CsvImportResultModal from "../components/CsvImportResultModal.vue";
 import OrgRoomFilter from "../components/OrgRoomFilter.vue";
 import PageActions from "../components/PageActions.vue";
 import WorkstationModal from "../components/workstation/WorkstationModal.vue";
@@ -46,6 +47,7 @@ import {
   saveTopologyNodes,
   workstationsByRoomPath,
 } from "../api/visualization";
+import { useCsvTransfer } from "../composables/useCsvTransfer";
 import { showErrorWithDetail, showToast } from "../composables/useToast";
 import { useSubTabs } from "../composables/useSubTabs";
 import { VISUALIZATION_TABS } from "../config/subNavigation";
@@ -113,6 +115,8 @@ type LayoutLoadState = "saved" | "empty" | "stale" | "error";
 const { t } = useI18n();
 const auth = useAuthStore();
 const readonly = computed(() => isSectionReadonly("visualization", auth.role));
+/** 可视化数据整体导入导出（ZIP），与系统数据管理同权限口径 */
+const canTransferData = computed(() => !isSectionReadonly("system", auth.role));
 
 /** 画布页签不参与 hash 深链，侧栏通过一次性请求切换 */
 const { activeTab } = useSubTabs({
@@ -1264,6 +1268,28 @@ async function onWorkstationSaved(payload: WorkstationSavedPayload): Promise<voi
   }
 }
 
+/** 导入完成后的当前画布刷新：仅重载当前页签已选中的可视化数据 */
+function reloadAfterImport(): void {
+  if (activeTab.value === "workstation-visualization" && workstationRoomId.value) {
+    void loadWorkstationRoom(workstationRoomId.value);
+  } else if (activeTab.value === "cabinet-visualization" && cabinetRoomId.value) {
+    void loadCabinetRoom(cabinetRoomId.value);
+  } else if (activeTab.value === "global-visualization") {
+    void loadTopology();
+  }
+}
+
+const {
+  setImportFileInput,
+  importing,
+  importResultVisible,
+  importResults,
+  exporting,
+  triggerImportCsv,
+  handleImportFile,
+  exportCsvData
+} = useCsvTransfer({ mode: "module", onImported: reloadAfterImport });
+
 onMounted(() => {
   // 工位/机柜由 OrgRoomFilter 挂载后自动加载；仅拓扑画布需要主动拉取
   if (activeTab.value === "global-visualization") {
@@ -1322,6 +1348,14 @@ onBeforeUnmount(() => {
   >
     <!-- 页面级动作与画布筛选/缩放统一出口到页头右侧，不再占用第二行工具栏 -->
     <PageActions>
+      <template v-if="canTransferData">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData('visualization')">
+          {{ t("import_export.export_data") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="importing" @click="triggerImportCsv">
+          {{ t("import_export.import_data") }}
+        </button>
+      </template>
       <template v-if="activeTab === 'workstation-visualization'">
         <template v-if="!readonly">
           <button type="button" class="btn btn-primary btn-sm" @click="autoDrawWorkstationFromToolbar">
@@ -1455,6 +1489,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </PageActions>
+    <input :ref="setImportFileInput" type="file" accept=".zip" hidden @change="handleImportFile">
     <!-- 工位：拖动即自动保存（600ms 防抖） -->
     <div
       id="workstation-visualization"
@@ -1580,6 +1615,7 @@ onBeforeUnmount(() => {
       @confirm="runConfirm"
       @cancel="confirmTarget = null"
     />
+    <CsvImportResultModal :open="importResultVisible" :results="importResults" @close="importResultVisible = false" />
   </section>
 </template>
 

@@ -11,6 +11,7 @@ import { useI18n } from "vue-i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiDelete, apiGet } from "../api/client";
 import { showErrorWithDetail, showToast } from "../composables/useToast";
+import { useCsvTransfer } from "../composables/useCsvTransfer";
 import { resolveOrgIcon } from "../config/orgConfig";
 import type { Paged } from "../types/api";
 import type { OrganizationTreeNode } from "../types/api/generated/OrganizationTreeNode";
@@ -18,6 +19,7 @@ import type { OrgTemplate } from "../types/api/generated/OrgTemplate";
 import type { DependencyNode } from "../types/api/generated/DependencyNode";
 import { fetchDeleteDependencies } from "../api/resources";
 import ConfirmModal from "../components/ConfirmModal.vue";
+import CsvImportResultModal from "../components/CsvImportResultModal.vue";
 import DeleteBlockedModal from "../components/DeleteBlockedModal.vue";
 import PageActions from "../components/PageActions.vue";
 import OrgDetailPanel from "../components/org/OrgDetailPanel.vue";
@@ -32,6 +34,33 @@ const { t } = useI18n();
 const queryClient = useQueryClient();
 const auth = useAuthStore();
 const readonly = computed(() => isSectionReadonly("organization", auth.role));
+/** 组织数据整体导入导出（ZIP），与系统数据管理同权限口径 */
+const canTransferData = computed(() => !isSectionReadonly("system", auth.role));
+
+function invalidateAfterImport(): void {
+  const keys = [
+    queryKeys.organizationsTree,
+    ["org-available-types"],
+    ["org-templates"],
+    ["org-rooms"],
+    ["employees"],
+    queryKeys.rooms,
+  ];
+  for (const key of keys) {
+    void queryClient.invalidateQueries({ queryKey: key });
+  }
+}
+
+const {
+  setImportFileInput,
+  importing,
+  importResultVisible,
+  importResults,
+  exporting,
+  triggerImportCsv,
+  handleImportFile,
+  exportCsvData
+} = useCsvTransfer({ mode: "module", onImported: invalidateAfterImport });
 
 const treeQuery = useQuery({
   queryKey: queryKeys.organizationsTree,
@@ -298,6 +327,14 @@ watch(readonly, (value) => {
 <template>
   <section id="organization" class="content-section active" :aria-label="t('nav.organization')">
     <PageActions>
+      <template v-if="canTransferData">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsvData('organization')">
+          {{ t("import_export.export_data") }}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="importing" @click="triggerImportCsv">
+          {{ t("import_export.import_data") }}
+        </button>
+      </template>
       <button type="button" class="btn btn-secondary btn-sm" @click="toggleAll">
         {{ t(allExpanded ? "organization.collapse_all" : "organization.expand_all") }}
       </button>
@@ -315,6 +352,7 @@ watch(readonly, (value) => {
         {{ t("organization.add_node") }}
       </button>
     </PageActions>
+    <input :ref="setImportFileInput" type="file" accept=".zip" hidden @change="handleImportFile">
     <div class="org-page-layout">
       <div class="org-tree-panel">
         <div class="org-tree-container" role="tree" :aria-label="t('nav.organization')">
@@ -345,6 +383,8 @@ watch(readonly, (value) => {
 
     <!-- 层级模板管理 -->
     <TemplateModal :open="templateModalOpen" @close="templateModalOpen = false" />
+
+    <CsvImportResultModal :open="importResultVisible" :results="importResults" @close="importResultVisible = false" />
 
     <ConfirmModal
       v-if="deletingOrg"
