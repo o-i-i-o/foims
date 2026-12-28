@@ -151,8 +151,6 @@ type HistoryRangeKey = (typeof HISTORY_RANGES)[number]["key"];
 
 const props = defineProps<{
   agentId: number | string;
-  /** 已关联的台账设备 ID：提供时在主机观测详情后追加该设备的全部 IP 明细 */
-  deviceId?: string | null;
   monitoringEnabled?: Ref<boolean> | boolean;
 }>();
 
@@ -940,11 +938,6 @@ function formatUnit(unit: string): (value: number) => string {
         </div>
       </div>
     </template>
-
-    <section v-if="props.deviceId" class="agent-detail-card agent-detail-network">
-      <h4 class="agent-detail-card-title">{{ t("devices_management.network_tab") }}</h4>
-      <slot />
-    </section>
 
     <template v-if="agent && monitoringEnabled" #footer>
       <button

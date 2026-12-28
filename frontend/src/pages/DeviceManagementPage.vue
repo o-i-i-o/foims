@@ -3,8 +3,8 @@
  * 设备管理：设备级运行观测与网络定位主表。
  *
  * 一台台账设备一行，主 IP/MAC 与位置来自资源关系；CPU/内存/磁盘/温度、
- * 启停和删除作用于具体采集来源。操作系统、架构、版本和全部 IP 只在详情
- * 中展示。原主机监控的阈值、SNMP 事件、未知设备、定位与调试工具保留。
+ * 启停和删除作用于具体采集来源。操作系统、架构和版本在详情中展示；
+ * 无监控来源的设备详情展示全部 IP。原主机监控的阈值、SNMP 事件、未知设备、定位与调试工具保留。
  */
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
@@ -747,19 +747,12 @@ function onNetworkChanged(): void {
     <AgentDetailModal
       v-if="detailRow?.monitor"
       :agent-id="detailRow.monitor.primary_host_id"
-      :device-id="detailRow.device_id"
       :monitoring-enabled="canViewMonitoring"
       @selected-change="activeMonitor = $event"
       @toggle-enabled="next => activeMonitor && statusMutation.mutate({ id: activeMonitor.hostId, next })"
       @delete-selected="confirmDeleteActive"
       @close="closeDetail"
-    >
-      <DeviceNetworkPanel
-        v-if="detailRow.device_id"
-        :device-id="detailRow.device_id"
-        @pulled="onNetworkChanged"
-      />
-    </AgentDetailModal>
+    />
 
     <ModalShell
       v-if="networkOnlyDeviceId"
