@@ -146,10 +146,6 @@ pub struct LiveSnapshot {
     /// 厂商设计是否必须配备风扇（缺失即故障）
     pub fans_required: bool,
     pub uptime_secs: Option<i64>,
-    /// 本轮实际采集流量的端口名（配置端口未命中时回落探测结果首端口）。
-    pub monitor_if: Option<String>,
-    /// 已配置采集端口但未在探测端口清单中命中，实际已回落默认端口
-    pub monitor_if_fallback: bool,
     pub ports: Vec<LivePortSnapshot>,
     /// 采集端口的入/出向速率（bit/s），不再是全设备求和。
     pub rx_bps: Option<f64>,

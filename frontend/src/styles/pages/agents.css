@@ -304,10 +304,6 @@
     color: var(--color-text-muted);
   }
 
-  .agent-detail-hint-warn {
-    color: var(--color-warning-text);
-  }
-
   /* 弹窗内的容量条（内存/磁盘），比列表迷你条加高 */
   .agent-bar {
     display: block;

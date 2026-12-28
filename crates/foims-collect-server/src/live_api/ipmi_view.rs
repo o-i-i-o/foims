@@ -28,8 +28,6 @@ pub(super) fn ipmi_summary_row(device: &IpmiLiveDeviceSnapshot) -> LiveSummaryRo
         disk_usage_pct: None,
         temperature_c: snapshot.max_temp,
         uptime_secs: None,
-        monitor_if: None,
-        monitor_if_fallback: false,
         rx_bps: None,
         tx_bps: None,
         ports_up: None,

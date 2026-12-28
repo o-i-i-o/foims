@@ -23,8 +23,6 @@ pub(super) fn agent_summary_row(host: &AgentLiveDeviceSnapshot) -> LiveSummaryRo
         disk_usage_pct: snapshot.disk_usage_pct,
         temperature_c: snapshot.temperature_c,
         uptime_secs: snapshot.uptime_secs,
-        monitor_if: None,
-        monitor_if_fallback: false,
         rx_bps: snapshot.rx_bps,
         tx_bps: snapshot.tx_bps,
         ports_up: None,

@@ -15,14 +15,6 @@ source: string, vendor: string, cpu_usage_pct: number | null, mem_usage_pct: num
  */
 disk_usage_pct: number | null, temperature_c: number | null, uptime_secs: number | null, 
 /**
- * 本轮流量采集端口名（未配置时为首端口）
- */
-monitor_if: string | null, 
-/**
- * 已配置采集端口但未在探测清单中命中，实际已回落默认端口
- */
-monitor_if_fallback: boolean, 
-/**
  * 采集端口入/出向速率（bit/s），不再全设备求和
  */
 rx_bps: number | null, tx_bps: number | null, 

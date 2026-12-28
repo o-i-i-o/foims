@@ -13,8 +13,7 @@ last_error: string | null, consecutive_failures: number,
  */
 rtt_ms: number | null, 
 /**
- * 设备时间偏差（秒，hrSystemDate − 服务器时间；不可解析/未采集为 NULL，
- * F5 首版不做 NTP 状态，仅以 hrSystemDate 可解析性为前提）
+ * 设备时间偏差（秒，hrSystemDate − 服务器时间）；时间不可解析或未采集时为 NULL。
  */
 time_offset_secs: number | null, 
 /**

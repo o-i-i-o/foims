@@ -24,8 +24,6 @@ fn snapshot(device_id: Uuid) -> LiveDeviceSnapshot {
             sensors: Vec::new(),
             fans_required: false,
             uptime_secs: Some(100),
-            monitor_if: None,
-            monitor_if_fallback: false,
             ports: Vec::new(),
             rx_bps: None,
             tx_bps: None,

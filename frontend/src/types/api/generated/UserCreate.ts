@@ -14,6 +14,10 @@ phone: string | null,
  */
 role: string, 
 /**
+ * 账户启用状态；缺省按启用处理，显式 false 创建禁用账户
+ */
+enabled: boolean | null, 
+/**
  * 单独密码有效期（天），缺省或 0 表示不启用
  */
 password_expiry_days: number | null, };

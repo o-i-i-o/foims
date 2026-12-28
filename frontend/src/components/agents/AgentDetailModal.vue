@@ -820,20 +820,12 @@ function formatUnit(unit: string): (value: number) => string {
                 <span class="agent-live-tx">↑ {{ formatBps(liveNetwork.tx_bps) }}</span>
               </dd>
               <dd v-else>{{ t("agents.monitor_port_waiting") }}</dd>
-              <dt>{{ t("agents.monitor_port_active") }}</dt>
-              <dd>{{ liveNetwork?.monitor_if || "-" }}</dd>
               <dt>{{ t("agents.monitor_port_links") }}</dt>
               <dd>{{ livePortLinks }}</dd>
               <dt>{{ t("agents.live_updated_at") }}</dt>
               <dd>{{ liveCollectedAt ? formatDateTime(liveCollectedAt) : "-" }}</dd>
             </dl>
             <p v-if="liveLost" class="agent-detail-hint">{{ t("agents.live_stream_lost") }}</p>
-            <p
-              v-if="liveNetwork?.monitor_if_fallback"
-              class="agent-detail-hint agent-detail-hint-warn"
-            >
-              {{ t("agents.monitor_port_fallback") }}
-            </p>
             <p class="agent-detail-hint">{{ t("agents.monitor_port_hint") }}</p>
           </template>
           <div v-else class="agent-rows">

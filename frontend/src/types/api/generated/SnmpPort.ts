@@ -37,7 +37,7 @@ status: string | null,
  */
 speed: string | null, 
 /**
- * 最近一次链路状态变化时刻（ifLastChange + sysUpTime 换算，F6；
- * 设备未提供或回绕期无法换算时为 None）
+ * 最近一次链路状态变化时刻（ifLastChange + sysUpTime 换算）；
+ * 设备未提供或计数器回绕期间为 None。
  */
 last_change_at: string | null, description: string | null, };
