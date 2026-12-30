@@ -150,7 +150,7 @@ pub fn init_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         ))
         .route_layer(middleware::from_fn(admin_guard_middleware))
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
+            state,
             foims_auth::login::auth_middleware::<AppState>,
         ));
 

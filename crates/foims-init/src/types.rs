@@ -339,7 +339,7 @@ mod tests {
             "Admin".to_string(),
         ] {
             let mut req = valid_request();
-            req.role = role.clone();
+            req.role = role;
             assert_field_error(&req, "role", "server.user.validation.role_invalid");
         }
     }

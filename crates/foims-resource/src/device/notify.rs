@@ -57,10 +57,7 @@ async fn notify_device_ips(pool: &sqlx::PgPool, device_id: Uuid) -> Result<(), S
 
     let Some(info) = info else {
         // 设备未挂工位 / 工位未配管理人 / 管理人未填邮箱：无需通知
-        log_debug!(
-            "log.smtp.device_notify_skipped",
-            device_id = device_id.to_string()
-        );
+        log_debug!("log.smtp.device_notify_skipped", device_id = device_id);
         return Ok(());
     };
 
@@ -147,10 +144,7 @@ async fn notify_device_ips(pool: &sqlx::PgPool, device_id: Uuid) -> Result<(), S
         foims_notify::smtp::send_email_async(pool, &info.manager_email, &subject, &body).await
     {
         if matches!(&e, AppError::Validation(m) if m.key() == "server.smtp.not_configured") {
-            log_debug!(
-                "log.smtp.device_notify_skipped",
-                device_id = device_id.to_string()
-            );
+            log_debug!("log.smtp.device_notify_skipped", device_id = device_id);
         } else {
             log_warn!("log.smtp.device_notify_failed", error = e);
         }

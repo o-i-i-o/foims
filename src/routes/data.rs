@@ -51,7 +51,7 @@ pub(super) async fn data_export_csv(
         .get("type")
         .cloned()
         .unwrap_or_else(|| "all".to_string());
-    let result = foims_data_management::export_csv(state.as_ref().clone(), type_param)
+    let result = foims_data_management::export_csv(state.as_ref(), type_param)
         .await
         .map_err(AppError::from);
     let details = match table {
@@ -68,7 +68,7 @@ pub(super) async fn data_import_csv(
     State(state): State<Arc<AppState>>,
     payload: Multipart,
 ) -> Result<Response, AppError> {
-    let result = foims_data_management::import_csv(state.as_ref().clone(), payload)
+    let result = foims_data_management::import_csv(state.as_ref(), payload)
         .await
         .map_err(AppError::from);
     // 仅记录逐表新增/更新数量，不记录文件内容、名称路径或凭据列。
@@ -132,7 +132,7 @@ pub(super) async fn data_export_database(
     meta: foims_auth::meta::RequestMeta,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, AppError> {
-    let result = foims_data_management::export_database(state.as_ref().clone())
+    let result = foims_data_management::export_database(state.as_ref())
         .await
         .map_err(AppError::from);
     audit_data_operation(
@@ -155,7 +155,7 @@ pub(super) async fn data_clear_logs(
     // 请求参数先行留档：清理范围（类型/保留天数）与删除行数一并写入审计
     let log_type = req.log_type.clone();
     let days = req.days;
-    let (deleted, response) = foims_data_management::clear_logs(state.as_ref().clone(), req)
+    let (deleted, response) = foims_data_management::clear_logs(state.as_ref(), req)
         .await
         .map_err(AppError::from)?;
 
@@ -179,7 +179,7 @@ pub(super) async fn data_preview_logs_clear(
     State(state): State<Arc<AppState>>,
     AppJson(req): AppJson<foims_data_management::ClearLogsRequest>,
 ) -> Result<Response, AppError> {
-    foims_data_management::preview_logs_clear(state.as_ref().clone(), req)
+    foims_data_management::preview_logs_clear(state.as_ref(), req)
         .await
         .map_err(AppError::from)
 }
@@ -188,7 +188,7 @@ pub(super) async fn data_get_logs_stats(
     _viewer: foims_auth::extractor::AdminOrAuditorUser,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, AppError> {
-    foims_data_management::get_logs_stats(state.as_ref().clone())
+    foims_data_management::get_logs_stats(state.as_ref())
         .await
         .map_err(AppError::from)
 }

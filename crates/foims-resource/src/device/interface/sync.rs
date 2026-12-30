@@ -213,7 +213,7 @@ pub async fn sync_ports_from_snmp_inner(
                                         "log.device.snmp.mgmt_port_save_failed",
                                         device_id = device_id,
                                         name = old_name,
-                                        error = error.to_string()
+                                        error = error
                                     );
                                 }
                             }
@@ -356,7 +356,7 @@ pub async fn sync_ports_from_snmp_inner(
                         "log.device.snmp.port_save_failed",
                         device_id = device_id,
                         name = row.name,
-                        error = error.to_string()
+                        error = error
                     );
                 }
             }
@@ -430,7 +430,7 @@ pub async fn sync_ports_from_snmp_inner(
                         "log.device.snmp.ip_save_failed",
                         device_id = device_id,
                         ip = ip,
-                        error = error.to_string()
+                        error = error
                     );
                 }
             }

@@ -53,11 +53,7 @@ pub async fn debug_ping(AppJson(req): AppJson<PingRequest>) -> Result<Response, 
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let text = if stdout.is_empty() {
-        stderr.clone()
-    } else {
-        stdout
-    };
+    let text = if stdout.is_empty() { stderr } else { stdout };
 
     let parsed = parse_ping_output(&text);
     Ok(ok_json(

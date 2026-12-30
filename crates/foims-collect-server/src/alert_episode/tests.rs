@@ -261,7 +261,7 @@ fn 行映射_未知指标与状态跳过() {
     bad_metric.metric = "gpu".to_string();
     assert!(bad_metric.into_episode().is_none());
 
-    let mut bad_status = base.clone();
+    let mut bad_status = base;
     bad_status.status = "alerting".to_string();
     assert!(bad_status.into_episode().is_none());
 }
@@ -327,7 +327,7 @@ fn 实时覆盖snmp时兜底扫描只保留磁盘() {
     assert_eq!(full.disk_pct, Some(97.0));
     assert_eq!(full.temp_c, Some(98.0));
 
-    let mut ipmi = host.clone();
+    let mut ipmi = host;
     ipmi.source = "ipmi".to_string();
     let ipmi_values = ipmi.values(SnmpAlertCoverage::LiveMetrics);
     assert_eq!(ipmi_values.temp_c, Some(98.0));

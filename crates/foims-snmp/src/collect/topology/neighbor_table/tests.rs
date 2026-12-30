@@ -41,7 +41,7 @@ fn test_parse_qbridge_fdb_instance() {
     assert_eq!(mac, "AA:BB:CC:DD:EE:01");
 
     // 实例被截断（无 MAC 弧）不解析
-    let mut truncated = oid.clone();
+    let mut truncated = oid;
     truncated.pop();
     assert!(parse_qbridge_fdb_instance(&truncated).is_none());
     // 非本表 OID 不解析

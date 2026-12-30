@@ -643,7 +643,7 @@ async fn read_pem_optional(path: &Path, kind: &str) -> Result<Option<String>, Ce
             foims_common::log_warn!(
                 "log.certificate.ca_material_read_failed",
                 kind = kind,
-                path = path.display().to_string(),
+                path = path.display(),
                 error = e
             );
             Err(CertManagerError::Internal(

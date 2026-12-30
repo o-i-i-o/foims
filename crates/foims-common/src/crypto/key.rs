@@ -221,7 +221,7 @@ fn load_encryption_key() -> Result<Vec<u8>, CryptoKeyError> {
     let (key_path, key_backup_path) = get_key_paths();
 
     let Some(key_dir) = Path::new(&key_path).parent() else {
-        return Err(CryptoKeyError::KeyDirInvalid(key_path.clone()));
+        return Err(CryptoKeyError::KeyDirInvalid(key_path));
     };
     if !key_dir.exists()
         && let Err(e) = fs::create_dir_all(key_dir)

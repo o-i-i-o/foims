@@ -179,7 +179,7 @@ pub(super) async fn sync_switch_macs(
         }
 
         entry.observed_ip_ids.push(ip_row_id);
-        entry.observed_ip_addrs.push(ip.clone());
+        entry.observed_ip_addrs.push(ip);
     }
 
     for (iface_id, iface) in &interfaces {
@@ -556,7 +556,7 @@ fn merge_ip_claims(
                 "reason": reason,
                 "candidates": candidate_names,
                 "registered_interface": registered,
-                "mac": first_mac.clone(),
+                "mac": first_mac,
                 "macs": macs,
             }),
         });
@@ -586,7 +586,7 @@ fn merge_ip_claims(
                     "reason": "multiple_macs",
                     "candidates": candidate_names,
                     "registered_interface": "",
-                    "mac": first_mac.clone(),
+                    "mac": first_mac,
                     "macs": macs,
                 }),
             });
@@ -612,7 +612,7 @@ fn merge_ip_claims(
         evidence: serde_json::json!({
             "claim_source": claim_source,
             "interface": interface_name,
-            "mac": first_mac.clone(),
+            "mac": first_mac,
         }),
     })
 }

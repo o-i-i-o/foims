@@ -7,7 +7,7 @@ fn pick聚合_max_first() {
     let rows = vec![1.0, 5.0, 3.0];
     let got = aggregate(Pick::Max, rows.clone(), |v| *v);
     assert_eq!(got, vec![5.0]);
-    let got = aggregate(Pick::First, rows.clone(), |v| *v);
+    let got = aggregate(Pick::First, rows, |v| *v);
     assert_eq!(got, vec![1.0]);
 }
 

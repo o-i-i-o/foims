@@ -52,7 +52,7 @@ pub async fn debug_snmp(AppJson(req): AppJson<SnmpDebugRequest>) -> Result<Respo
     foims_common::log_info!(
         "log.device.snmp.test_request",
         device_id = "",
-        ip = ip.to_string(),
+        ip = ip,
         version = version
     );
 

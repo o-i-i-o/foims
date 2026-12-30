@@ -116,7 +116,7 @@ pub async fn clear_logs_core(pool: &PgPool, days: i32, log_type: &str) -> DataRe
 /// all）清理早于 `days` 天的日志（0 表示全部，缺省或越界 400）。
 /// 返回 (删除行数, 响应)，行数供调用方写审计详情复用。
 pub async fn clear_logs<P: DataProvider>(
-    provider: P,
+    provider: &P,
     req: ClearLogsRequest,
 ) -> DataResult<(u64, Response)> {
     let days = parse_clear_request(&req)?;
@@ -135,7 +135,7 @@ pub async fn clear_logs<P: DataProvider>(
 /// 将被删除的条数（不执行删除），供前端确认弹窗展示。响应载荷
 /// `{ items: [{log_type, count}], total }` 仅含本次清理涉及的目标。
 pub async fn preview_logs_clear<P: DataProvider>(
-    provider: P,
+    provider: &P,
     req: ClearLogsRequest,
 ) -> DataResult<Response> {
     let days = parse_clear_request(&req)?;
@@ -177,7 +177,7 @@ async fn fetch_oldest_log_time(
 
 /// GET /api/system/logs/stats：统计操作、登录、通知和任务日志的总数及
 /// 最早一条的时间。统计与清理共用 LOG_TARGETS，任务日志固定使用 start_time。
-pub async fn get_logs_stats<P: DataProvider>(provider: P) -> DataResult<Response> {
+pub async fn get_logs_stats<P: DataProvider>(provider: &P) -> DataResult<Response> {
     let pool = provider.pool()?;
     let mut stats = serde_json::Map::with_capacity(LOG_TARGETS.len());
 

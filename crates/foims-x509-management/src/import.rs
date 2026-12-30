@@ -105,7 +105,7 @@ async fn cleanup_new_cert_pair(cert_path: &std::path::Path) {
         {
             foims_common::log_warn!(
                 "log.certificate.import_cleanup_failed",
-                path = path.display().to_string(),
+                path = path.display(),
                 error = error
             );
         }

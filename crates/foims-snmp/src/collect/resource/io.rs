@@ -131,7 +131,13 @@ pub(crate) async fn get_rows<R: SnmpReader>(
     columns: &[(&Oid, bool)],
     indexes: impl Iterator<Item = RowIndex>,
 ) -> Result<BTreeMap<(usize, RowIndex), Value>, CandidateFailure> {
-    let mut pairs: Vec<((usize, RowIndex), Oid)> = Vec::new();
+    // 直接按分块收集（oids 与 keys 下标一一对应），每个 Oid 只创建一次并随块 move 进任务，
+    // 避免先存全量 pairs 再为每个分块 clone 出第二份 Oid。
+    let max_oids = crate::live::MAX_OIDS_PER_REQUEST.max(1);
+    type OidChunk = (Vec<Oid>, Vec<(usize, RowIndex)>);
+    let mut chunks: Vec<OidChunk> = Vec::new();
+    let mut cur_oids: Vec<Oid> = Vec::with_capacity(max_oids);
+    let mut cur_keys: Vec<(usize, RowIndex)> = Vec::with_capacity(max_oids);
     for index in indexes {
         for (ci, (base, indexed)) in columns.iter().enumerate() {
             let oid = if *indexed {
@@ -139,38 +145,43 @@ pub(crate) async fn get_rows<R: SnmpReader>(
             } else {
                 (*base).clone()
             };
-            pairs.push(((ci, index.clone()), oid));
+            cur_keys.push((ci, index.clone()));
+            cur_oids.push(oid);
+            if cur_oids.len() >= max_oids {
+                chunks.push((
+                    std::mem::replace(&mut cur_oids, Vec::with_capacity(max_oids)),
+                    std::mem::replace(&mut cur_keys, Vec::with_capacity(max_oids)),
+                ));
+            }
         }
+    }
+    if !cur_oids.is_empty() {
+        chunks.push((cur_oids, cur_keys));
     }
     // 分块并发：库层 get_many 会按单请求上限把 OID 串行切片，行数多时
     // 单轮采样被拖到秒级。按实时采集同口径分块并并发下发（各块不相交）。
-    let batches = join_all(
-        pairs
-            .chunks(crate::live::MAX_OIDS_PER_REQUEST)
-            .map(|chunk| {
-                let oids: Vec<Oid> = chunk.iter().map(|(_, oid)| oid.clone()).collect();
-                async move {
-                    let (binds, skipped) = get_many_isolated(reader, &oids).await?;
-                    if skipped > 0 {
-                        tracing::debug!(
-                            skipped,
-                            total = oids.len(),
-                            "SNMP 定向采样剔除被代理拒绝的 OID"
-                        );
-                    }
-                    // 按响应 OID 反查实例键：async-snmp 明确不保证响应与
-                    // 请求的位置对应（只保留收到顺序），位置 zip 会在多列
-                    // 或代理重排时把值错配到其他列/行。
-                    let mut out = Vec::with_capacity(binds.len());
-                    for vb in binds {
-                        if let Some((key, _)) = chunk.iter().find(|(_, oid)| oid == &vb.oid) {
-                            out.push((key.clone(), vb));
-                        }
-                    }
-                    Ok::<_, CandidateFailure>((out, skipped, oids.len()))
-                }
-            }),
-    )
+    let batches = join_all(chunks.into_iter().map(|(oids, keys)| async move {
+        let (binds, skipped) = get_many_isolated(reader, &oids).await?;
+        if skipped > 0 {
+            tracing::debug!(
+                skipped,
+                total = oids.len(),
+                "SNMP 定向采样剔除被代理拒绝的 OID"
+            );
+        }
+        // 按响应 OID 反查实例键：async-snmp 明确不保证响应与
+        // 请求的位置对应（只保留收到顺序），位置 zip 会在多列
+        // 或代理重排时把值错配到其他列/行。
+        let pos_by_oid: std::collections::HashMap<&Oid, usize> =
+            oids.iter().enumerate().map(|(i, o)| (o, i)).collect();
+        let mut out = Vec::with_capacity(binds.len());
+        for vb in binds {
+            if let Some(&i) = pos_by_oid.get(&vb.oid) {
+                out.push((keys[i].clone(), vb));
+            }
+        }
+        Ok::<_, CandidateFailure>((out, skipped, oids.len()))
+    }))
     .await;
     let mut out = BTreeMap::new();
     let mut total = 0usize;

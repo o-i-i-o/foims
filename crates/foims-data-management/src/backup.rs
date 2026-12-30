@@ -15,7 +15,7 @@ use sync::{ExportCancelGuard, TempOutputGuard};
 
 /// GET /api/system/import-export/export/database：pg_dump 导出全库 SQL
 /// 附件（pg_dump 缺失、执行失败或输出为空均 500）。
-pub async fn export_database<P: DataProvider>(provider: P) -> DataResult<Response> {
+pub async fn export_database<P: DataProvider>(provider: &P) -> DataResult<Response> {
     let db_config = provider.database_config();
     let mut cancel_guard = ExportCancelGuard::new();
     let cancel = cancel_guard.signal();

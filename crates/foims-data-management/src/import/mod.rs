@@ -46,7 +46,7 @@ use validation::{validate_device_location, validate_import_business_row, validat
 /// 或单个 CSV 导入（≤50MB，按真实类型与表头识别；整批单事务，任一行
 /// 字段/引用/业务键校验失败即全部回滚并返回 400）。
 pub async fn import_csv<P: DataProvider>(
-    provider: P,
+    provider: &P,
     mut payload: Multipart,
 ) -> DataResult<(Vec<serde_json::Value>, Response)> {
     let (filename, file_data) = read_upload(&mut payload).await?;
@@ -187,7 +187,7 @@ pub async fn import_csv<P: DataProvider>(
         if table == "devices" {
             for row in &ordered {
                 let mut values =
-                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    resolve_row(&mut tx, &mut resolver, provider, spec, &meta, row).await?;
                 normalize_row_key(table, &mut values);
                 resolved_devices.insert(row.row_no, values);
             }
@@ -213,7 +213,7 @@ pub async fn import_csv<P: DataProvider>(
         if table == "cable_links" {
             for row in &ordered {
                 let mut values =
-                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    resolve_row(&mut tx, &mut resolver, provider, spec, &meta, row).await?;
                 normalize_row_key(table, &mut values);
                 if !seen_keys.insert(key_tuple(spec, &values)) {
                     return Err(DataError::Validation(
@@ -249,7 +249,7 @@ pub async fn import_csv<P: DataProvider>(
                 })?
             } else {
                 let mut values =
-                    resolve_row(&mut tx, &mut resolver, &provider, spec, &meta, row).await?;
+                    resolve_row(&mut tx, &mut resolver, provider, spec, &meta, row).await?;
                 normalize_row_key(table, &mut values);
                 values
             };

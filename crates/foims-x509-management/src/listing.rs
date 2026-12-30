@@ -215,7 +215,7 @@ async fn scan_dir(dir: &str) -> Result<Vec<CertFileInfo>, CertManagerError> {
             Err(e) => {
                 foims_common::log_warn!(
                     "log.certificate.cert_read_failed",
-                    path = cert_path.display().to_string(),
+                    path = cert_path.display(),
                     error = e
                 );
                 Default::default()

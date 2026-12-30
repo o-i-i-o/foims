@@ -89,7 +89,7 @@ impl SchedulerState {
             workers.clone(),
         ));
         let handle = RunningScheduler {
-            notify: notify.clone(),
+            notify,
             shutdown: shutdown_tx,
             dispatch: AsyncMutex::new(Some(dispatch)),
             workers,
@@ -173,7 +173,7 @@ pub struct RunningScheduler {
 
 fn log_join_error(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result {
-        log_warn!("log.task.shutdown_failed", error = error.to_string());
+        log_warn!("log.task.shutdown_failed", error = error);
     }
 }
 
@@ -193,7 +193,7 @@ impl RunningScheduler {
         if let Some(dispatch) = dispatch
             && let Err(error) = dispatch.await
         {
-            log_warn!("log.task.shutdown_failed", error = error.to_string());
+            log_warn!("log.task.shutdown_failed", error = error);
         }
         // 派发循环已退出，不会再向 JoinSet 添加任务；这里等待全部已启动
         // 执行 future（主程序另有整体超时，超时后运行时取消会触发 guard）。

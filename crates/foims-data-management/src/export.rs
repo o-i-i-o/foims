@@ -281,7 +281,7 @@ async fn discard_completed_export(
 /// 指定单表并直接返回 CSV（未知表名 400）。REPEATABLE READ 只读快照，
 /// 设备 SNMP 凭据列脱敏置空。
 pub async fn export_csv<P: DataProvider>(
-    provider: P,
+    provider: &P,
     type_param: Query<HashMap<String, String>>,
 ) -> DataResult<Response> {
     let plan = resolve_export_plan(&type_param)?;
